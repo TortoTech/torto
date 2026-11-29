@@ -69,7 +69,7 @@ plutil -replace CFBundleIdentifier -string "$bundle_id" "$plist"
 plutil -replace CFBundleVersion -string "$build_number" "$plist"
 plutil -replace NSHumanReadableCopyright -string 'Copyright © 2026 TortoTech' "$plist"
 plutil -replace NSLocalNetworkUsageDescription -string 'Connect to your local WebDAV server or AI provider when you enable those features.' "$plist"
-cp -X LICENSE "$app/Contents/Resources/Torto-LICENSE.txt"
+cp LICENSE "$app/Contents/Resources/Torto-LICENSE.txt"
 plutil -lint "$plist" "$entitlements"
 
 if [[ "$mode" == distribution ]]; then
@@ -81,8 +81,13 @@ if [[ "$mode" == distribution ]]; then
         exit 1
     }
     mv "$staging/torto" "$executable"
-    # Profiles downloaded from Apple can carry Safari's quarantine attribute.
-    cp -X "$TORTO_MAS_PROFILE" "$app/Contents/embedded.provisionprofile"
+    # Copy the signed bytes without retaining the downloaded file's metadata.
+    cat "$TORTO_MAS_PROFILE" > "$app/Contents/embedded.provisionprofile"
+    app_attributes=$(xattr -r "$app")
+    if [[ "$app_attributes" == *': com.apple.quarantine'* ]]; then
+        echo "The Mac App Store rejects app bundles with quarantine metadata." >&2
+        exit 1
+    fi
 fi
 
 codesign --force --sign "$signer" --entitlements "$entitlements" "$app"
