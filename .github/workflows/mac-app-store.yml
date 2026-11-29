@@ -28,5 +28,5 @@ jobs:
           bash scripts/build-mac-app-store.sh sandbox 1 "$RUNNER_TEMP/mac-app-store"
           app="$RUNNER_TEMP/mac-app-store/Torto.app"
           test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = org.tortotech.torto
-          codesign -d --entitlements - "$app" > "$RUNNER_TEMP/entitlements.plist"
+          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/entitlements.plist"
           test "$(plutil -extract 'com\.apple\.security\.app-sandbox' raw -o - "$RUNNER_TEMP/entitlements.plist")" = true
