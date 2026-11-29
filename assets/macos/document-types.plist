@@ -1,3 +1,6 @@
+<key>CFBundleIconName</key>
+<string>AppIcon</string>
+
 <key>CFBundleDocumentTypes</key>
 <array>
     <dict>

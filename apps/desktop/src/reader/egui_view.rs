@@ -1022,7 +1022,8 @@ impl DesktopReader {
             self.ui.focus_scroll_motion = None;
         }
         if let Some(motion) = self.ui.focus_scroll_motion {
-            scroll_area = scroll_area.vertical_scroll_offset(motion.value * pdf_scale);
+            let offset = motion.focus_scroll_offset(ui.pixels_per_point() * pdf_scale);
+            scroll_area = scroll_area.vertical_scroll_offset(offset * pdf_scale);
         } else if let Some(target) = self.focus_target_offset.take() {
             scroll_area = scroll_area.vertical_scroll_offset(target * pdf_scale);
         }

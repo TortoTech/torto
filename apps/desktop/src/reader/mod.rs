@@ -3001,13 +3001,9 @@ impl DesktopReader {
     }
 
     fn animate_focus_scroll_to(&mut self, target: f32) {
-        let current = self.ui.focus_scroll_motion.map_or_else(
-            || {
-                self.scroll_viewport
-                    .map_or(target, |viewport| viewport.offset_y)
-            },
-            |motion| motion.value,
-        );
+        // A second navigation input can arrive before the next motion sample
+        // is displayed. Start from the offset the reader actually painted.
+        let current = self.scroll_viewport.map_or(target, |viewport| viewport.offset_y);
         let mut motion = Motion::settled_with_curve(
             current,
             focus_scroll_duration(target - current),
@@ -3328,8 +3324,12 @@ impl DesktopReader {
         let previous_viewport = self.scroll_viewport;
         let height_changed = previous_viewport
             .is_some_and(|previous| focus_viewport_height_changed(previous.size, viewport.size));
+        // The exact focus stop can be a fraction of a pixel past the last
+        // snapped frame. Render it once, even for a very small correction.
+        let offset_tolerance = if self.is_focus_mode() { 0.0 } else { 0.1 };
         let changed = previous_viewport.is_none_or(|previous| {
-            (previous.offset_y - viewport.offset_y).abs() > 0.1 || previous.size != viewport.size
+            (previous.offset_y - viewport.offset_y).abs() > offset_tolerance
+                || previous.size != viewport.size
         });
         self.scroll_viewport = Some(viewport);
         if changed {
@@ -4204,6 +4204,14 @@ impl Motion {
 
     fn is_animating(self) -> bool {
         (self.value - self.target).abs() > MOTION_EPSILON
+    }
+
+    fn focus_scroll_offset(self, pixels_per_point: f32) -> f32 {
+        // Keep glyphs at their starting subpixel phase so the renderer can
+        // move the cached strips throughout the animation.
+        let pixels = ((self.value - self.start) * pixels_per_point).round();
+        (self.start + pixels / pixels_per_point)
+            .clamp(self.start.min(self.target), self.start.max(self.target))
     }
 
     fn is_visible(self) -> bool {
@@ -7216,6 +7224,30 @@ mod tests {
         assert!(motion.value > 75.0);
         motion.advance(Duration::from_millis(50));
         assert!((motion.value - 100.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn focus_scroll_preserves_raster_phase_and_stops_at_the_exact_target() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (start, target) in [(100.375, 321.1875), (321.1875, 100.375)] {
+                let duration = Duration::from_millis(256);
+                let mut motion = Motion::settled_with_curve(start, duration, MotionCurve::EaseInOut);
+                motion.animate_to(target);
+                let mut previous = start;
+                for _ in 0..32 {
+                    motion.advance(Duration::from_millis(8));
+                    let offset = motion.focus_scroll_offset(scale);
+                    assert!((offset - previous) * (target - start) >= 0.0);
+                    assert!((offset - motion.value).abs() * scale <= 0.501);
+                    if offset != target {
+                        let pixels = (offset - start) * scale;
+                        assert!((pixels - pixels.round()).abs() < 0.001);
+                    }
+                    previous = offset;
+                }
+                assert_eq!(previous, target);
+            }
+        }
     }
 
     #[test]
