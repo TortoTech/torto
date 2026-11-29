@@ -56,7 +56,7 @@ cargo build --locked --release -p rebook-desktop --features mac-app-store --targ
 CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release -p rebook-desktop --features mac-app-store --format osx --target "$host"
 
 app="$staging/Torto.app"
-ditto "$target_dir/$host/release/bundle/osx/Torto.app" "$app"
+ditto --noqtn "$target_dir/$host/release/bundle/osx/Torto.app" "$app"
 executable="$app/Contents/MacOS/torto"
 plist="$app/Contents/Info.plist"
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
@@ -69,7 +69,7 @@ plutil -replace CFBundleIdentifier -string "$bundle_id" "$plist"
 plutil -replace CFBundleVersion -string "$build_number" "$plist"
 plutil -replace NSHumanReadableCopyright -string 'Copyright © 2026 TortoTech' "$plist"
 plutil -replace NSLocalNetworkUsageDescription -string 'Connect to your local WebDAV server or AI provider when you enable those features.' "$plist"
-cp LICENSE "$app/Contents/Resources/Torto-LICENSE.txt"
+cp -X LICENSE "$app/Contents/Resources/Torto-LICENSE.txt"
 plutil -lint "$plist" "$entitlements"
 
 if [[ "$mode" == distribution ]]; then
@@ -81,7 +81,8 @@ if [[ "$mode" == distribution ]]; then
         exit 1
     }
     mv "$staging/torto" "$executable"
-    cp "$TORTO_MAS_PROFILE" "$app/Contents/embedded.provisionprofile"
+    # Profiles downloaded from Apple can carry Safari's quarantine attribute.
+    cp -X "$TORTO_MAS_PROFILE" "$app/Contents/embedded.provisionprofile"
 fi
 
 codesign --force --sign "$signer" --entitlements "$entitlements" "$app"
