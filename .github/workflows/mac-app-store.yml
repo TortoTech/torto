@@ -15,7 +15,12 @@ permissions:
 
 jobs:
   sandbox-build:
-    runs-on: macos-15
+    name: Sandbox build (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
