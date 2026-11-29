@@ -22,7 +22,7 @@ Those providers process data under their own privacy policies. TortoTech does no
 
 ## Network access and updates
 
-The Microsoft Store edition receives updates through Microsoft Store. Other desktop editions may check Torto's public GitHub releases for updates. Torto may also access remote resources that are explicitly referenced by a book or requested by you.
+The Microsoft Store and Mac App Store editions receive updates through their respective stores. Direct-download editions may check Torto's public GitHub releases for updates. Torto may also access remote resources that are explicitly referenced by a book or requested by you.
 
 ## Feedback and feature requests
 
@@ -64,7 +64,7 @@ API Key、WebDAV 密码等凭据会在系统支持时通过操作系统的安全
 
 ## 网络访问与更新
 
-Microsoft Store 版本通过 Microsoft Store 获取更新。其他桌面版本可能会检查 Torto 的公开 GitHub Release。Torto 也可能访问书籍中明确引用或由你主动请求的远程资源。
+Microsoft Store 和 Mac App Store 版本分别通过各自的商店获取更新。直接下载的桌面版本可能会检查 Torto 的公开 GitHub Release。Torto 也可能访问书籍中明确引用或由你主动请求的远程资源。
 
 ## 问题反馈与功能请求
 

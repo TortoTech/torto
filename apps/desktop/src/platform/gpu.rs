@@ -685,7 +685,7 @@ impl GpuState {
             [extent.width, extent.height],
         )?;
         self.queue.present(frame);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
         crate::updater::macos::frame_presented();
         #[cfg(target_os = "windows")]
         crate::updater::portable::frame_presented();

@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [features]
+mac-app-store = ["dep:objc2-foundation"]
 memory-profiling = ["rebook-windows-window-background/memory-profiling"]
 
 [[bin]]
@@ -102,6 +103,7 @@ wgpu = { workspace = true, features = ["dx12", "vulkan"] }
 wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSPathUtilities", "NSString"], optional = true }
 rebook-macos-open-file = { path = "../../crates/macos-open-file" }
 security-framework = { version = "3.7.0", default-features = false }
 
