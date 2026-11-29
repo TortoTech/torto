@@ -1,8 +1,10 @@
 # Mac App Store distribution
 
-The Mac App Store build uses `org.tortotech.torto`, the same bundle ID as the native iOS target. Create one App Store Connect record with macOS first. Add iOS to that record when the iOS build is ready. The GitHub DMG build uses its existing bundle ID and updater.
+The Mac App Store and GitHub DMG builds share `org.tortotech.torto` with the native iOS target. Create one App Store Connect record with macOS first. Add iOS to that record when the iOS build is ready. The Mac App Store handles updates for its build. The GitHub DMG uses the direct distribution signing workflow and the in-app updater.
 
 The App Store build stores its library and settings in its own sandbox container. Users moving from the DMG can reimport books and retrieve synced reading data through their configured WebDAV service. Verify those paths in a clean test profile before shipping.
+
+GitHub builds with the previous bundle ID `io.github.l-chris.torto` require a one-time manual upgrade from the new DMG because their updater checks the bundle ID. Replace only `Torto.app` and leave any `torto-portable-data` folder next to it. The regular and portable GitHub data paths stay the same. The in-app updater works again after this upgrade.
 
 ## Build and sign
 

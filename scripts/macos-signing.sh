@@ -44,7 +44,7 @@ case "$mode" in
   sign)
     app="${2:?Pass the application bundle path}"
     bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")"
-    [[ "$bundle_id" == "io.github.l-chris.torto" ]] || {
+    [[ "$bundle_id" == "org.tortotech.torto" ]] || {
       echo "Unexpected application bundle identifier: $bundle_id" >&2
       exit 1
     }

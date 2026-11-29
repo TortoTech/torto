@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [package.metadata.bundle]
 name = "Torto"
-identifier = "io.github.l-chris.torto"
+identifier = "org.tortotech.torto"
 icon = [
     "assets/macos/torto-16.png",
     "assets/macos/torto-32.png",

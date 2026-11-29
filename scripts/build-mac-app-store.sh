@@ -59,13 +59,16 @@ app="$staging/Torto.app"
 ditto --noqtn "$target_dir/$host/release/bundle/osx/Torto.app" "$app"
 executable="$app/Contents/MacOS/torto"
 plist="$app/Contents/Info.plist"
+[[ "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" == "$bundle_id" ]] || {
+    echo "Expected the shared macOS bundle identifier $bundle_id." >&2
+    exit 1
+}
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
     echo "Expected a three-part app version, got: $version" >&2
     exit 1
 }
 
-plutil -replace CFBundleIdentifier -string "$bundle_id" "$plist"
 plutil -replace CFBundleVersion -string "$build_number" "$plist"
 plutil -replace NSHumanReadableCopyright -string 'Copyright © 2026 TortoTech' "$plist"
 plutil -replace NSLocalNetworkUsageDescription -string 'Connect to your local WebDAV server or AI provider when you enable those features.' "$plist"
