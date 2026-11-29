@@ -75,7 +75,11 @@ plutil -lint "$plist" "$entitlements"
 if [[ "$mode" == distribution ]]; then
     cargo build --locked --release -p rebook-desktop --features mac-app-store --target "$other"
     lipo -create "$executable" "$target_dir/$other/release/torto" -output "$staging/torto"
-    lipo -verify_arch arm64 x86_64 "$staging/torto"
+    architectures=" $(lipo -archs "$staging/torto") "
+    [[ "$architectures" == *' arm64 '* && "$architectures" == *' x86_64 '* ]] || {
+        echo "Expected both arm64 and x86_64 in the universal executable." >&2
+        exit 1
+    }
     mv "$staging/torto" "$executable"
     cp "$TORTO_MAS_PROFILE" "$app/Contents/embedded.provisionprofile"
 fi
