@@ -3,13 +3,13 @@ use std::slice;
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
-use objc2::{msg_send, msg_send_id, sel, ClassType};
+#[cfg(not(feature = "mac-app-store"))]
+use objc2::{msg_send, runtime::Sel, sel};
+use objc2::{msg_send_id, ClassType};
 use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSImage};
-use objc2_foundation::{
-    ns_string, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSSize,
-    NSString,
-};
+use objc2_foundation::{ns_string, NSData, NSPoint, NSSize, NSString};
+#[cfg(not(feature = "mac-app-store"))]
+use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol};
 
 use crate::cursor::{CursorImage, OnlyCursorImageSource};
 use crate::window::CursorIcon;
@@ -64,6 +64,7 @@ pub(crate) fn default_cursor() -> Retained<NSCursor> {
     NSCursor::arrowCursor()
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 unsafe fn try_cursor_from_selector(sel: Sel) -> Option<Retained<NSCursor>> {
     let cls = NSCursor::class();
     if msg_send![cls, respondsToSelector: sel] {
@@ -75,6 +76,7 @@ unsafe fn try_cursor_from_selector(sel: Sel) -> Option<Retained<NSCursor>> {
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 macro_rules! def_undocumented_cursor {
     {$(
         $(#[$($m:meta)*])*
@@ -88,6 +90,7 @@ macro_rules! def_undocumented_cursor {
     )*};
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 def_undocumented_cursor!(
     // Undocumented cursors: https://stackoverflow.com/a/46635398/5435443
     fn _helpCursor();
@@ -112,6 +115,7 @@ def_undocumented_cursor!(
 
 // Note that loading `busybutclickable` with this code won't animate
 // the frames; instead you'll just get them all in a column.
+#[cfg(not(feature = "mac-app-store"))]
 unsafe fn load_webkit_cursor(name: &NSString) -> Retained<NSCursor> {
     // Snatch a cursor from WebKit; They fit the style of the native
     // cursors, and will seem completely standard to macOS users.
@@ -155,10 +159,12 @@ unsafe fn load_webkit_cursor(name: &NSString) -> Retained<NSCursor> {
     NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 fn webkit_move() -> Retained<NSCursor> {
     unsafe { load_webkit_cursor(ns_string!("move")) }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 fn webkit_cell() -> Retained<NSCursor> {
     unsafe { load_webkit_cursor(ns_string!("cell")) }
 }
@@ -200,6 +206,13 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::NotAllowed | CursorIcon::NoDrop => NSCursor::operationNotAllowedCursor(),
         CursorIcon::ContextMenu => NSCursor::contextualMenuCursor(),
         CursorIcon::Crosshair => NSCursor::crosshairCursor(),
+        other => platform_cursor(other),
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn platform_cursor(icon: CursorIcon) -> Retained<NSCursor> {
+    match icon {
         CursorIcon::EResize => NSCursor::resizeRightCursor(),
         CursorIcon::NResize => NSCursor::resizeUpCursor(),
         CursorIcon::WResize => NSCursor::resizeLeftCursor(),
@@ -222,4 +235,54 @@ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::Cell => webkit_cell(),
         _ => default_cursor(),
     }
+}
+
+#[cfg(feature = "mac-app-store")]
+fn platform_cursor(icon: CursorIcon) -> Retained<NSCursor> {
+    // AppKit's public resize cursors are available on the store build's macOS 15 minimum.
+    // The older objc2 version used by winit 0.30 does not bind these selectors.
+    const TOP: usize = 1 << 0;
+    const LEFT: usize = 1 << 1;
+    const BOTTOM: usize = 1 << 2;
+    const RIGHT: usize = 1 << 3;
+    const OUTWARD: usize = 1 << 1;
+    const ALL_DIRECTIONS: usize = (1 << 0) | OUTWARD;
+
+    let (position, directions) = match icon {
+        CursorIcon::EResize => (RIGHT, OUTWARD),
+        CursorIcon::NResize => (TOP, OUTWARD),
+        CursorIcon::WResize => (LEFT, OUTWARD),
+        CursorIcon::SResize => (BOTTOM, OUTWARD),
+        CursorIcon::NeResize => (TOP | RIGHT, OUTWARD),
+        CursorIcon::NwResize => (TOP | LEFT, OUTWARD),
+        CursorIcon::SeResize => (BOTTOM | RIGHT, OUTWARD),
+        CursorIcon::SwResize => (BOTTOM | LEFT, OUTWARD),
+        CursorIcon::NeswResize => (TOP | RIGHT, ALL_DIRECTIONS),
+        CursorIcon::NwseResize => (TOP | LEFT, ALL_DIRECTIONS),
+        CursorIcon::EwResize | CursorIcon::ColResize => {
+            return unsafe { msg_send_id![NSCursor::class(), columnResizeCursor] };
+        },
+        CursorIcon::NsResize | CursorIcon::RowResize => {
+            return unsafe { msg_send_id![NSCursor::class(), rowResizeCursor] };
+        },
+        CursorIcon::Move | CursorIcon::AllScroll => return NSCursor::openHandCursor(),
+        CursorIcon::Cell => return NSCursor::crosshairCursor(),
+        CursorIcon::ZoomIn => return symbol_cursor(ns_string!("plus.magnifyingglass")),
+        CursorIcon::ZoomOut => return symbol_cursor(ns_string!("minus.magnifyingglass")),
+        _ => return default_cursor(),
+    };
+    unsafe {
+        msg_send_id![NSCursor::class(), frameResizeCursorFromPosition: position, inDirections: directions]
+    }
+}
+
+#[cfg(feature = "mac-app-store")]
+fn symbol_cursor(name: &NSString) -> Retained<NSCursor> {
+    let image = unsafe { NSImage::imageWithSystemSymbolName_accessibilityDescription(name, None) };
+    let Some(image) = image else {
+        return NSCursor::crosshairCursor();
+    };
+    let size = unsafe { image.size() };
+    let hotspot = NSPoint::new(size.width / 2.0, size.height / 2.0);
+    NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
 }

@@ -7,7 +7,10 @@ on:
       - '.github/workflows/mac-app-store.yml'
       - 'scripts/build-mac-app-store.sh'
       - 'assets/macos/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'apps/desktop/Cargo.toml'
+      - 'third_party/winit/**'
   workflow_dispatch:
 
 permissions:

@@ -68,6 +68,7 @@ rustdoc-args = [
 ]
 
 [features]
+mac-app-store = []
 android-game-activity = ["android-activity/game-activity"]
 android-native-activity = ["android-activity/native-activity"]
 default = [

@@ -887,6 +887,7 @@ impl WindowDelegate {
         self.window().setBackgroundColor(Some(&color));
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
     pub fn set_blur(&self, blur: bool) {
         // NOTE: in general we want to specify the blur radius, but the choice of 80
         // should be a reasonable default.
@@ -900,6 +901,10 @@ impl WindowDelegate {
             );
         }
     }
+
+    // Torto does not request background blur, so the App Store build can omit it.
+    #[cfg(feature = "mac-app-store")]
+    pub fn set_blur(&self, _blur: bool) {}
 
     pub fn set_visible(&self, visible: bool) {
         match visible {

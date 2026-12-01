@@ -44,6 +44,8 @@ if [[ "$mode" == distribution ]]; then
 fi
 
 export MACOSX_DEPLOYMENT_TARGET=15.0
+# Rust 1.97's debug stripping can produce binaries that macOS 27 refuses to load.
+export CARGO_PROFILE_RELEASE_STRIP=none
 host=$(rustc -vV | awk '/^host: / { print $2 }')
 case "$host" in
     aarch64-apple-darwin) other=x86_64-apple-darwin ;;
@@ -91,6 +93,18 @@ if [[ "$mode" == distribution ]]; then
         echo "The Mac App Store rejects app bundles with quarantine metadata." >&2
         exit 1
     fi
+fi
+
+# App Review 2.5.1 rejected winit's use of these private APIs in build 2.
+private_imports=$(nm -arch all -u "$executable")
+if grep -E '_(CGSMainConnectionID|CGSSetWindowBackgroundBlurRadius)$' <<< "$private_imports"; then
+    echo "The App Store executable imports private Core Graphics APIs." >&2
+    exit 1
+fi
+private_selectors=$(strings -a "$executable")
+if grep -Ex '_wantsKeyDownForEvent:|_(help|zoomIn|zoomOut|windowResize[A-Za-z]+)Cursor|busyButClickableCursor' <<< "$private_selectors"; then
+    echo "The App Store executable references private AppKit selectors." >&2
+    exit 1
 fi
 
 codesign --force --sign "$signer" --entitlements "$entitlements" "$app"
