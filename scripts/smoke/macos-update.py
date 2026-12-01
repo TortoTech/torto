@@ -27,18 +27,19 @@ spec = importlib.util.spec_from_file_location("package_update", ROOT / "scripts/
 pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
 ARCH = "arm64" if platform.machine() == "arm64" else "x86_64"
+BUNDLE_ID = "org.tortotech.torto"
 
 
 def run(*args):
     subprocess.run([str(a) for a in args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-def app(directory, version, healthy):
+def app(directory, version, healthy, *, bundle_id=BUNDLE_ID, sandboxed=False):
     target = directory / "Torto.app"
     binary = target / "Contents/MacOS/torto"
     binary.parent.mkdir(parents=True)
     (target / "Contents/Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleIdentifier": "io.github.l-chris.torto", "CFBundleExecutable": "torto",
+        "CFBundleIdentifier": bundle_id, "CFBundleExecutable": "torto",
         "CFBundlePackageType": "APPL", "CFBundleVersion": version,
         "CFBundleShortVersionString": version,
     }))
@@ -55,7 +56,8 @@ int main(int argc, char **argv) {
     FILE *f = fopen(file, "w"); if (!f) return 2;
     fputs(strrchr(argv[2], '/') + 1, f); fclose(f); sleep(2); return 0;''' if healthy else "return 23;"))
     run("/usr/bin/clang", source, "-o", binary)
-    run("/usr/bin/codesign", "--force", "--sign", "-", target)
+    entitlements = ("--entitlements", ROOT / "assets/macos/app-store.entitlements") if sandboxed else ()
+    run("/usr/bin/codesign", "--force", "--sign", "-", *entitlements, target)
     return target
 
 
@@ -90,7 +92,11 @@ def write_request(job, target, archive, signature, parent):
     file.chmod(0o600)
 
 
-def scenario(root, helper, signer, name, *, healthy=True, tamper=False, unsafe=False, symlink=False, bad_signature=False, wrong_version=False, downgrade=False, readonly=False, multiple=False):
+def scenario(
+    root, helper, signer, name, *, healthy=True, tamper=False, unsafe=False, symlink=False,
+    bad_signature=False, wrong_version=False, downgrade=False, readonly=False, multiple=False,
+    bundle_id=BUNDLE_ID, sandboxed=False,
+):
     directory = root / name
     directory.mkdir()
     target = app(directory / "installed", "0.0.1", True)
@@ -102,7 +108,8 @@ def scenario(root, helper, signer, name, *, healthy=True, tamper=False, unsafe=F
     portable_before = {str(path.relative_to(portable)): path.read_bytes() for path in portable.rglob("*") if path.is_file()}
     old = (target / "Contents/MacOS/torto").read_bytes()
     version = "0.0.1" if downgrade else "0.0.2"
-    source = app(directory / "source", "0.0.3" if wrong_version else version, healthy)
+    source = app(directory / "source", "0.0.3" if wrong_version else version, healthy,
+                 bundle_id=bundle_id, sandboxed=sandboxed)
     archive = pack.package(source, directory / "dist", version, ARCH)
     if unsafe:
         with zipfile.ZipFile(archive, "a") as zip:
@@ -132,8 +139,13 @@ def scenario(root, helper, signer, name, *, healthy=True, tamper=False, unsafe=F
     process = subprocess.Popen([str(helper), "--torto-update-helper", str(job)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         prepared = wait_for(job, process, {"waiting", "failed"})
-        if tamper or unsafe or symlink or bad_signature or wrong_version or downgrade or readonly or multiple:
+        if any((tamper, unsafe, symlink, bad_signature, wrong_version, downgrade,
+                readonly, multiple, bundle_id != BUNDLE_ID, sandboxed)):
             assert prepared["stage"] == "failed", prepared
+            if bundle_id != BUNDLE_ID:
+                assert prepared["detail"] == "The update is not a Torto application", prepared
+            if sandboxed:
+                assert "code requirement" in prepared["detail"], prepared
             assert parent.poll() is None
             assert (target / "Contents/MacOS/torto").read_bytes() == old
             assert not (directory / "installed/outside").exists()
@@ -205,6 +217,8 @@ def main():
             ("tampered-archive", {"tamper": True}), ("unsafe-archive-path", {"unsafe": True}),
             ("symlink-archive", {"symlink": True}), ("invalid-publisher-signature", {"bad_signature": True}),
             ("wrong-bundle-version", {"wrong_version": True}), ("reject-downgrade", {"downgrade": True}),
+            ("old-bundle-identifier", {"bundle_id": "io.github.l-chris.torto"}),
+            ("sandboxed-store-bundle", {"sandboxed": True}),
             ("readonly-installation", {"readonly": True}),
             ("another-instance-running", {"multiple": True}),
         ]:

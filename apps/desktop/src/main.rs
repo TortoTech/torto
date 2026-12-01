@@ -42,7 +42,7 @@ static ALLOCATOR: rebook_windows_window_background::CountingAllocator =
     rebook_windows_window_background::CountingAllocator;
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--torto-update-helper")) {
         return match env::args_os().nth(2).map(PathBuf::from)
             .ok_or_else(|| "Missing update job".to_string())
@@ -132,7 +132,7 @@ fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
         let Some(next) = arguments.next() else { return Ok(LaunchMode::Shelf); };
         first = next;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if first == "--torto-update-health" || first == "--torto-update-rollback" {
         let path = arguments.next().ok_or("Missing update session path")?;
         if first == "--torto-update-health" {

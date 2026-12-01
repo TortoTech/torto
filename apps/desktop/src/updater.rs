@@ -19,7 +19,7 @@ use crate::async_task::{TaskResult, TaskSlot};
 use crate::http::github;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::platform::UserEvent;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 pub(crate) mod macos;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod portable;
@@ -109,8 +109,10 @@ impl DesktopUpdater {
             manual_check: false,
             dialog_visible: false,
             release_notes_cache: CommonMarkCache::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             rollback_notice: macos::was_rolled_back(),
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            rollback_notice: false,
             #[cfg(target_os = "windows")]
             rollback_notice: portable::was_rolled_back(),
         }
@@ -557,7 +559,7 @@ pub(crate) fn manual_updates_supported() -> bool {
     });
 
     #[cfg(not(target_os = "windows"))]
-    cfg!(target_os = "macos")
+    cfg!(all(target_os = "macos", not(feature = "mac-app-store")))
 }
 
 async fn check_for_update() -> Result<Option<UpdateRelease>, String> {
@@ -601,6 +603,7 @@ mod tests {
         assert!(AppVersion::parse("1.0.0-beta").is_err());
     }
 
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[test]
     fn history_failure_does_not_block_download_and_stale_history_is_rejected() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -902,6 +905,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[test]
     fn update_action_starts_download_only_after_a_release_is_available() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -919,6 +923,27 @@ mod tests {
         assert!(updater.dialog_visible);
         assert!(updater.download_task.is_pending());
         assert!(matches!(updater.state, UpdateState::Downloading(_)));
+    }
+
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[test]
+    fn mac_app_store_build_leaves_updates_to_the_store() {
+        let mut updater = DesktopUpdater::new();
+        assert!(!manual_updates_supported());
+        assert!(!updater.check_task.is_pending());
+
+        updater.request_check();
+        let release = release_from_github(
+            github_release("v0.2.12", Some(&format!("sha256:{}", "a".repeat(64)))),
+            "0.2.11",
+        )
+        .unwrap()
+        .unwrap();
+        updater.state = UpdateState::Available(release);
+        updater.request_update();
+        assert!(!updater.check_task.is_pending());
+        assert!(!updater.download_task.is_pending());
+        assert!(!updater.dialog_visible);
     }
 
     #[test]

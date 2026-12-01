@@ -10,6 +10,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [features]
+mac-app-store = ["dep:objc2-foundation", "winit/mac-app-store"]
 memory-profiling = ["rebook-windows-window-background/memory-profiling"]
 
 [[bin]]
@@ -18,7 +19,7 @@ path = "src/main.rs"
 
 [package.metadata.bundle]
 name = "Torto"
-identifier = "io.github.l-chris.torto"
+identifier = "org.tortotech.torto"
 icon = [
     "assets/macos/torto-16.png",
     "assets/macos/torto-32.png",
@@ -102,6 +103,7 @@ wgpu = { workspace = true, features = ["dx12", "vulkan"] }
 wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSPathUtilities", "NSString"], optional = true }
 rebook-macos-open-file = { path = "../../crates/macos-open-file" }
 security-framework = { version = "3.7.0", default-features = false }
 

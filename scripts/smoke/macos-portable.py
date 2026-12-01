@@ -43,7 +43,7 @@ def make_app(source, destination):
             shutil.copyfile(binary_source, binary)
             shutil.copymode(binary_source, binary)
             (source / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleIdentifier": "io.github.l-chris.torto", "CFBundleExecutable": "torto",
+                "CFBundleIdentifier": "org.tortotech.torto", "CFBundleExecutable": "torto",
                 "CFBundleName": "Torto Portable Check", "CFBundlePackageType": "APPL",
                 "CFBundleVersion": "0.9.0", "CFBundleShortVersionString": "0.9.0",
                 "LSMinimumSystemVersion": "15.0", "NSHighResolutionCapable": True,
