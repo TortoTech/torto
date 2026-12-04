@@ -63,8 +63,6 @@ pub(crate) enum ReaderSettingsChange {
 pub(crate) struct SettingsFeature {
     pub(crate) font_statuses: Vec<crate::fonts::Status>,
     pub(crate) font_retry_requested: bool,
-    pub(crate) font_apply_requested: bool,
-    pub(crate) font_apply_available: bool,
     settings_tab: SettingsTab,
     credential_error: Option<String>,
     credentials_task: TaskSlot<SyncSettings>,
@@ -87,7 +85,7 @@ pub(crate) struct SettingsFeature {
     revision: u64,
     error: Option<String>,
     open: bool,
-    capturing_shortcut: Option<ShortcutAction>,
+    capturing_shortcut: Option<ShortcutCaptureTarget>,
     layout_probe_selection: Option<(String, String, String)>,
     pending_layout_probe: Option<(rebook_app_core::plugins::AiProvider, String)>,
     provider_models_task: TaskSlot<ProviderModelsRequest>,
@@ -169,8 +167,6 @@ impl SettingsFeature {
         Self {
             font_statuses: Default::default(),
             font_retry_requested: false,
-            font_apply_requested: false,
-            font_apply_available: false,
             settings_tab: SettingsTab::System,
             credential_error: None,
             credentials_task: TaskSlot::default(),
@@ -728,6 +724,12 @@ enum SettingsTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortcutCaptureTarget {
+    action: ShortcutAction,
+    slot: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShortcutAction {
     Fullscreen,
     ToggleLeftSidebar,
@@ -758,67 +760,176 @@ enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    fn binding(self, shortcuts: &ShortcutPreferences) -> egui::KeyboardShortcut {
+    const ALL: [Self; 26] = [
+        Self::Fullscreen,
+        Self::ToggleLeftSidebar,
+        Self::ToggleRightSidebar,
+        Self::ToggleTranslation,
+        Self::Search,
+        Self::Copy,
+        Self::ReturnToShelf,
+        Self::OpenSettings,
+        Self::OpenFeedback,
+        Self::ImportBooks,
+        Self::PreviousSection,
+        Self::NextSection,
+        Self::PreviousPageOrParagraph,
+        Self::NextPageOrParagraph,
+        Self::FocusActions,
+        Self::FocusChat,
+        Self::FocusHighlight,
+        Self::FocusNote,
+        Self::FocusStructure,
+        Self::FocusTableChart,
+        Self::FocusFootnotes,
+        Self::FocusImagePreview,
+        Self::FocusExtendSelectionPrevious,
+        Self::FocusExtendSelectionNext,
+        Self::FocusFirstParagraph,
+        Self::FocusLastParagraph,
+    ];
+
+    fn label(self, language: AppLanguage) -> &'static str {
         match self {
-            Self::Fullscreen => shortcuts.fullscreen,
-            Self::ToggleLeftSidebar => shortcuts.toggle_left_sidebar,
-            Self::ToggleRightSidebar => shortcuts.toggle_right_sidebar,
-            Self::ToggleTranslation => shortcuts.toggle_translation,
-            Self::Search => shortcuts.search,
-            Self::Copy => shortcuts.copy,
-            Self::ReturnToShelf => shortcuts.return_to_shelf,
-            Self::OpenSettings => shortcuts.open_settings,
-            Self::OpenFeedback => shortcuts.open_feedback,
-            Self::ImportBooks => shortcuts.import_books,
-            Self::PreviousSection => shortcuts.previous_section,
-            Self::NextSection => shortcuts.next_section,
-            Self::PreviousPageOrParagraph => shortcuts.previous_page_or_paragraph,
-            Self::NextPageOrParagraph => shortcuts.next_page_or_paragraph,
-            Self::FocusActions => shortcuts.focus_actions,
-            Self::FocusChat => shortcuts.focus_chat,
-            Self::FocusHighlight => shortcuts.focus_highlight,
-            Self::FocusNote => shortcuts.focus_note,
-            Self::FocusStructure => shortcuts.focus_structure,
-            Self::FocusTableChart => shortcuts.focus_table_chart,
-            Self::FocusFootnotes => shortcuts.focus_footnotes,
-            Self::FocusImagePreview => shortcuts.focus_image_preview,
-            Self::FocusExtendSelectionPrevious => shortcuts.focus_extend_selection_previous,
-            Self::FocusExtendSelectionNext => shortcuts.focus_extend_selection_next,
-            Self::FocusFirstParagraph => shortcuts.focus_first_paragraph,
-            Self::FocusLastParagraph => shortcuts.focus_last_paragraph,
+            Self::Fullscreen => language.text("全屏", "Fullscreen"),
+            Self::ToggleLeftSidebar => language.text("切换左侧栏", "Toggle left sidebar"),
+            Self::ToggleRightSidebar => language.text("切换对话框", "Toggle chat panel"),
+            Self::ToggleTranslation => language.text("翻译开关", "Toggle translation"),
+            Self::Search => language.text("搜索", "Search"),
+            Self::Copy => language.text("复制", "Copy"),
+            Self::ReturnToShelf => language.text("返回", "Back"),
+            Self::OpenSettings => language.text("打开设置", "Open settings"),
+            Self::OpenFeedback => language.text("反馈问题", "Report an issue"),
+            Self::ImportBooks => language.text("导入书籍", "Import books"),
+            Self::PreviousSection => language.text("上一节", "Previous section"),
+            Self::NextSection => language.text("下一节", "Next section"),
+            Self::PreviousPageOrParagraph => {
+                language.text("上一页/段", "Previous page/paragraph")
+            }
+            Self::NextPageOrParagraph => language.text("下一页/段", "Next page/paragraph"),
+            Self::FocusActions => language.text("唤起工具栏", "Open action toolbar"),
+            Self::FocusChat => language.text("聚焦对话输入", "Focus chat input"),
+            Self::FocusHighlight => language.text("高亮段落", "Highlight paragraph"),
+            Self::FocusNote => language.text("写想法", "Write a note"),
+            Self::FocusStructure => language.text("按句分段", "Split by sentence"),
+            Self::FocusTableChart => language.text("可视化当前块", "Visualize current block"),
+            Self::FocusFootnotes => language.text("预览注释", "Preview annotations"),
+            Self::FocusImagePreview => language.text("预览图表", "Preview figure or table"),
+            Self::FocusExtendSelectionPrevious => {
+                language.text("向上扩展选区", "Extend selection upward")
+            }
+            Self::FocusExtendSelectionNext => {
+                language.text("向下扩展选区", "Extend selection downward")
+            }
+            Self::FocusFirstParagraph => language.text("聚焦第一段", "Focus first paragraph"),
+            Self::FocusLastParagraph => language.text("聚焦最后一段", "Focus last paragraph"),
         }
     }
 
-    fn set_binding(self, shortcuts: &mut ShortcutPreferences, binding: egui::KeyboardShortcut) {
+    fn bindings<'a>(
+        self,
+        shortcuts: &'a ShortcutPreferences,
+    ) -> &'a crate::preferences::ShortcutBindings {
         match self {
-            Self::Fullscreen => shortcuts.fullscreen = binding,
-            Self::ToggleLeftSidebar => shortcuts.toggle_left_sidebar = binding,
-            Self::ToggleRightSidebar => shortcuts.toggle_right_sidebar = binding,
-            Self::ToggleTranslation => shortcuts.toggle_translation = binding,
-            Self::Search => shortcuts.search = binding,
-            Self::Copy => shortcuts.copy = binding,
-            Self::ReturnToShelf => shortcuts.return_to_shelf = binding,
-            Self::OpenSettings => shortcuts.open_settings = binding,
-            Self::OpenFeedback => shortcuts.open_feedback = binding,
-            Self::ImportBooks => shortcuts.import_books = binding,
-            Self::PreviousSection => shortcuts.previous_section = binding,
-            Self::NextSection => shortcuts.next_section = binding,
-            Self::PreviousPageOrParagraph => shortcuts.previous_page_or_paragraph = binding,
-            Self::NextPageOrParagraph => shortcuts.next_page_or_paragraph = binding,
-            Self::FocusActions => shortcuts.focus_actions = binding,
-            Self::FocusChat => shortcuts.focus_chat = binding,
-            Self::FocusHighlight => shortcuts.focus_highlight = binding,
-            Self::FocusNote => shortcuts.focus_note = binding,
-            Self::FocusStructure => shortcuts.focus_structure = binding,
-            Self::FocusTableChart => shortcuts.focus_table_chart = binding,
-            Self::FocusFootnotes => shortcuts.focus_footnotes = binding,
-            Self::FocusImagePreview => shortcuts.focus_image_preview = binding,
-            Self::FocusExtendSelectionPrevious => {
-                shortcuts.focus_extend_selection_previous = binding;
+            Self::Fullscreen => &shortcuts.fullscreen,
+            Self::ToggleLeftSidebar => &shortcuts.toggle_left_sidebar,
+            Self::ToggleRightSidebar => &shortcuts.toggle_right_sidebar,
+            Self::ToggleTranslation => &shortcuts.toggle_translation,
+            Self::Search => &shortcuts.search,
+            Self::Copy => &shortcuts.copy,
+            Self::ReturnToShelf => &shortcuts.return_to_shelf,
+            Self::OpenSettings => &shortcuts.open_settings,
+            Self::OpenFeedback => &shortcuts.open_feedback,
+            Self::ImportBooks => &shortcuts.import_books,
+            Self::PreviousSection => &shortcuts.previous_section,
+            Self::NextSection => &shortcuts.next_section,
+            Self::PreviousPageOrParagraph => &shortcuts.previous_page_or_paragraph,
+            Self::NextPageOrParagraph => &shortcuts.next_page_or_paragraph,
+            Self::FocusActions => &shortcuts.focus_actions,
+            Self::FocusChat => &shortcuts.focus_chat,
+            Self::FocusHighlight => &shortcuts.focus_highlight,
+            Self::FocusNote => &shortcuts.focus_note,
+            Self::FocusStructure => &shortcuts.focus_structure,
+            Self::FocusTableChart => &shortcuts.focus_table_chart,
+            Self::FocusFootnotes => &shortcuts.focus_footnotes,
+            Self::FocusImagePreview => &shortcuts.focus_image_preview,
+            Self::FocusExtendSelectionPrevious => &shortcuts.focus_extend_selection_previous,
+            Self::FocusExtendSelectionNext => &shortcuts.focus_extend_selection_next,
+            Self::FocusFirstParagraph => &shortcuts.focus_first_paragraph,
+            Self::FocusLastParagraph => &shortcuts.focus_last_paragraph,
+        }
+    }
+
+    fn bindings_mut<'a>(
+        self,
+        shortcuts: &'a mut ShortcutPreferences,
+    ) -> &'a mut crate::preferences::ShortcutBindings {
+        match self {
+            Self::Fullscreen => &mut shortcuts.fullscreen,
+            Self::ToggleLeftSidebar => &mut shortcuts.toggle_left_sidebar,
+            Self::ToggleRightSidebar => &mut shortcuts.toggle_right_sidebar,
+            Self::ToggleTranslation => &mut shortcuts.toggle_translation,
+            Self::Search => &mut shortcuts.search,
+            Self::Copy => &mut shortcuts.copy,
+            Self::ReturnToShelf => &mut shortcuts.return_to_shelf,
+            Self::OpenSettings => &mut shortcuts.open_settings,
+            Self::OpenFeedback => &mut shortcuts.open_feedback,
+            Self::ImportBooks => &mut shortcuts.import_books,
+            Self::PreviousSection => &mut shortcuts.previous_section,
+            Self::NextSection => &mut shortcuts.next_section,
+            Self::PreviousPageOrParagraph => &mut shortcuts.previous_page_or_paragraph,
+            Self::NextPageOrParagraph => &mut shortcuts.next_page_or_paragraph,
+            Self::FocusActions => &mut shortcuts.focus_actions,
+            Self::FocusChat => &mut shortcuts.focus_chat,
+            Self::FocusHighlight => &mut shortcuts.focus_highlight,
+            Self::FocusNote => &mut shortcuts.focus_note,
+            Self::FocusStructure => &mut shortcuts.focus_structure,
+            Self::FocusTableChart => &mut shortcuts.focus_table_chart,
+            Self::FocusFootnotes => &mut shortcuts.focus_footnotes,
+            Self::FocusImagePreview => &mut shortcuts.focus_image_preview,
+            Self::FocusExtendSelectionPrevious => &mut shortcuts.focus_extend_selection_previous,
+            Self::FocusExtendSelectionNext => &mut shortcuts.focus_extend_selection_next,
+            Self::FocusFirstParagraph => &mut shortcuts.focus_first_paragraph,
+            Self::FocusLastParagraph => &mut shortcuts.focus_last_paragraph,
+        }
+    }
+
+    fn find_conflict(
+        self,
+        shortcuts: &ShortcutPreferences,
+        candidate: egui::KeyboardShortcut,
+    ) -> Option<ShortcutAction> {
+        Self::ALL
+            .into_iter()
+            .find(|&other| other != self && other.bindings(shortcuts).contains(&candidate))
+    }
+
+    fn set_binding(
+        self,
+        shortcuts: &mut ShortcutPreferences,
+        slot: Option<usize>,
+        binding: egui::KeyboardShortcut,
+    ) {
+        let list = &mut self.bindings_mut(shortcuts).0;
+        if let Some(index) = slot {
+            if index < list.len() {
+                if !list.iter().enumerate().any(|(i, b)| i != index && *b == binding) {
+                    list[index] = binding;
+                }
+                return;
             }
-            Self::FocusExtendSelectionNext => shortcuts.focus_extend_selection_next = binding,
-            Self::FocusFirstParagraph => shortcuts.focus_first_paragraph = binding,
-            Self::FocusLastParagraph => shortcuts.focus_last_paragraph = binding,
+        }
+        if !list.contains(&binding)
+            && list.len() < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION
+        {
+            list.push(binding);
+        }
+    }
+
+    fn remove_binding(self, shortcuts: &mut ShortcutPreferences, index: usize) {
+        let list = &mut self.bindings_mut(shortcuts).0;
+        if index < list.len() {
+            list.remove(index);
         }
     }
 }
@@ -840,8 +951,8 @@ mod tests {
     fn table_chart_shortcut_defaults_migrates_and_detects_conflicts() {
         let mut shortcuts = ShortcutPreferences::default();
         assert_eq!(
-            ShortcutAction::FocusTableChart.binding(&shortcuts),
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num4)
+            ShortcutAction::FocusTableChart.bindings(&shortcuts).primary(),
+            Some(egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num4))
         );
         let mut legacy = serde_json::to_value(&shortcuts).unwrap();
         legacy.as_object_mut().unwrap().remove("focus_table_chart");
@@ -850,32 +961,39 @@ mod tests {
             shortcuts
         );
         let custom = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Num4);
-        ShortcutAction::FocusTableChart.set_binding(&mut shortcuts, custom);
-        assert_eq!(ShortcutAction::FocusTableChart.binding(&shortcuts), custom);
+        ShortcutAction::FocusTableChart.set_binding(&mut shortcuts, Some(0), custom);
+        assert_eq!(
+            ShortcutAction::FocusTableChart.bindings(&shortcuts).primary(),
+            Some(custom)
+        );
         assert!(!shortcuts.has_conflicts());
-        let conflict = shortcuts.focus_image_preview;
-        ShortcutAction::FocusTableChart.set_binding(&mut shortcuts, conflict);
+        let conflict = shortcuts.focus_image_preview.primary().unwrap();
+        assert_eq!(
+            ShortcutAction::FocusTableChart.find_conflict(&shortcuts, conflict),
+            Some(ShortcutAction::FocusImagePreview)
+        );
+        ShortcutAction::FocusTableChart.set_binding(&mut shortcuts, Some(0), conflict);
         assert!(shortcuts.has_conflicts());
     }
 
     #[test]
     fn feedback_shortcut_can_be_customized_and_checked_for_conflicts() {
         let mut shortcuts = ShortcutPreferences::default();
-        assert_eq!(
-            ShortcutAction::OpenFeedback.binding(&shortcuts),
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)
-        );
+        assert!(!shortcuts.open_feedback.is_empty());
         assert!(!shortcuts.has_conflicts());
         let custom = egui::KeyboardShortcut::new(
             egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
             egui::Key::P,
         );
-        ShortcutAction::OpenFeedback.set_binding(&mut shortcuts, custom);
+        ShortcutAction::OpenFeedback.set_binding(&mut shortcuts, Some(0), custom);
         let restored: ShortcutPreferences =
             serde_json::from_value(serde_json::to_value(&shortcuts).unwrap()).unwrap();
-        assert_eq!(ShortcutAction::OpenFeedback.binding(&restored), custom);
-        let conflicting = shortcuts.open_settings;
-        ShortcutAction::OpenFeedback.set_binding(&mut shortcuts, conflicting);
+        assert_eq!(
+            ShortcutAction::OpenFeedback.bindings(&restored).primary(),
+            Some(custom)
+        );
+        let conflicting = shortcuts.open_settings.primary().unwrap();
+        ShortcutAction::OpenFeedback.set_binding(&mut shortcuts, Some(0), conflicting);
         assert!(shortcuts.has_conflicts());
     }
 

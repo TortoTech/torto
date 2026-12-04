@@ -122,109 +122,481 @@ pub(crate) enum FocusStyle {
     SurroundingDim,
 }
 
+pub(crate) const MAX_SHORTCUT_BINDINGS_PER_ACTION: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct ShortcutBindings(pub(crate) Vec<egui::KeyboardShortcut>);
+
+impl ShortcutBindings {
+    pub(crate) fn new(bindings: Vec<egui::KeyboardShortcut>) -> Self {
+        let mut unique = Vec::with_capacity(bindings.len().min(MAX_SHORTCUT_BINDINGS_PER_ACTION));
+        for binding in bindings {
+            if !unique.contains(&binding) {
+                unique.push(binding);
+                if unique.len() >= MAX_SHORTCUT_BINDINGS_PER_ACTION {
+                    break;
+                }
+            }
+        }
+        Self(unique)
+    }
+
+    pub(crate) fn single(shortcut: egui::KeyboardShortcut) -> Self {
+        Self(vec![shortcut])
+    }
+
+    pub(crate) fn as_slice(&self) -> &[egui::KeyboardShortcut] {
+        &self.0
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, egui::KeyboardShortcut> {
+        self.0.iter()
+    }
+
+    pub(crate) fn primary(&self) -> Option<egui::KeyboardShortcut> {
+        self.0.first().copied()
+    }
+
+    pub(crate) fn contains(&self, shortcut: &egui::KeyboardShortcut) -> bool {
+        self.0.contains(shortcut)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn consume(&self, input: &mut egui::InputState) -> bool {
+        self.0
+            .iter()
+            .any(|shortcut| consume_exact_shortcut(input, shortcut))
+    }
+
+    pub(crate) fn format_for_tooltip(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = self
+            .0
+            .iter()
+            .take(2)
+            .map(|shortcut| format_shortcut_label(*shortcut))
+            .collect();
+        Some(labels.join(" / "))
+    }
+}
+
+impl From<egui::KeyboardShortcut> for ShortcutBindings {
+    fn from(shortcut: egui::KeyboardShortcut) -> Self {
+        Self::single(shortcut)
+    }
+}
+
+impl Serialize for ShortcutBindings {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ShortcutBindings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Single(egui::KeyboardShortcut),
+            Many(Vec<egui::KeyboardShortcut>),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Single(shortcut) => Ok(Self::single(shortcut)),
+            Wire::Many(bindings) => Ok(Self::new(bindings)),
+        }
+    }
+}
+
+pub(crate) fn consume_exact_shortcut(
+    input: &mut egui::InputState,
+    shortcut: &egui::KeyboardShortcut,
+) -> bool {
+    let expected = canonical_shortcut_modifiers(shortcut.modifiers);
+    if let Some(index) = input.events.iter().position(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *key == shortcut.logical_key
+                && canonical_shortcut_modifiers(*modifiers) == expected
+        )
+    }) {
+        input.events.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+fn canonical_shortcut_modifiers(modifiers: egui::Modifiers) -> egui::Modifiers {
+    let command = if cfg!(target_os = "macos") {
+        modifiers.mac_cmd || modifiers.command
+    } else {
+        modifiers.ctrl || modifiers.command
+    };
+    egui::Modifiers {
+        alt: modifiers.alt,
+        ctrl: if cfg!(target_os = "macos") {
+            modifiers.ctrl
+        } else {
+            command
+        },
+        shift: modifiers.shift,
+        mac_cmd: if cfg!(target_os = "macos") {
+            command
+        } else {
+            modifiers.mac_cmd
+        },
+        command,
+    }
+}
+
+pub(crate) fn tooltip_with_shortcut(label: &str, bindings: &ShortcutBindings) -> String {
+    match bindings.format_for_tooltip() {
+        Some(shortcut) => format!("{label} ({shortcut})"),
+        None => label.to_string(),
+    }
+}
+
+pub(crate) fn format_modifiers_label(modifiers: egui::Modifiers) -> String {
+    if cfg!(target_os = "macos") {
+        let mut out = String::new();
+        if modifiers.ctrl {
+            out.push('⌃');
+        }
+        if modifiers.alt {
+            out.push('⌥');
+        }
+        if modifiers.shift {
+            out.push('⇧');
+        }
+        if modifiers.mac_cmd || modifiers.command {
+            out.push('⌘');
+        }
+        out
+    } else {
+        let mut parts = Vec::new();
+        if modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd) {
+            parts.push("Ctrl");
+        }
+        if modifiers.alt {
+            parts.push("Alt");
+        }
+        if modifiers.shift {
+            parts.push("Shift");
+        }
+        if modifiers.mac_cmd {
+            parts.push("Cmd");
+        }
+        parts.join("+")
+    }
+}
+
+pub(crate) fn format_shortcut_label(shortcut: egui::KeyboardShortcut) -> String {
+    let key = shortcut_key_display(shortcut.logical_key);
+    let mods = format_modifiers_label(shortcut.modifiers);
+    if mods.is_empty() {
+        key.to_string()
+    } else if cfg!(target_os = "macos") {
+        format!("{mods}{key}")
+    } else {
+        format!("{mods}+{key}")
+    }
+}
+
+fn shortcut_key_display(key: egui::Key) -> &'static str {
+    match key {
+        egui::Key::Colon => ":",
+        egui::Key::Comma => ",",
+        egui::Key::Backslash => "\\",
+        egui::Key::Slash => "/",
+        egui::Key::Pipe => "|",
+        egui::Key::Questionmark => "?",
+        egui::Key::Exclamationmark => "!",
+        egui::Key::OpenBracket => "[",
+        egui::Key::CloseBracket => "]",
+        egui::Key::OpenCurlyBracket => "{",
+        egui::Key::CloseCurlyBracket => "}",
+        egui::Key::Backtick => "`",
+        egui::Key::Minus => "-",
+        egui::Key::Period => ".",
+        egui::Key::Plus => "+",
+        egui::Key::Equals => "=",
+        egui::Key::Semicolon => ";",
+        egui::Key::Quote => "'",
+        egui::Key::ArrowUp => "↑",
+        egui::Key::ArrowDown => "↓",
+        egui::Key::ArrowLeft => "←",
+        egui::Key::ArrowRight => "→",
+        egui::Key::AltLeft if cfg!(target_os = "macos") => "Left ⌥",
+        egui::Key::AltRight if cfg!(target_os = "macos") => "Right ⌥",
+        _ => key.name(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ShortcutPreferences {
     #[serde(default = "default_fullscreen_shortcut")]
-    pub(crate) fullscreen: egui::KeyboardShortcut,
+    pub(crate) fullscreen: ShortcutBindings,
     #[serde(default = "default_toggle_left_sidebar_shortcut")]
-    pub(crate) toggle_left_sidebar: egui::KeyboardShortcut,
+    pub(crate) toggle_left_sidebar: ShortcutBindings,
     #[serde(default = "default_toggle_right_sidebar_shortcut")]
-    pub(crate) toggle_right_sidebar: egui::KeyboardShortcut,
+    pub(crate) toggle_right_sidebar: ShortcutBindings,
     #[serde(default = "default_toggle_translation_shortcut")]
-    pub(crate) toggle_translation: egui::KeyboardShortcut,
+    pub(crate) toggle_translation: ShortcutBindings,
     #[serde(default = "default_search_shortcut")]
-    pub(crate) search: egui::KeyboardShortcut,
+    pub(crate) search: ShortcutBindings,
     #[serde(default = "default_copy_shortcut")]
-    pub(crate) copy: egui::KeyboardShortcut,
+    pub(crate) copy: ShortcutBindings,
     #[serde(default = "default_return_to_shelf_shortcut")]
-    pub(crate) return_to_shelf: egui::KeyboardShortcut,
+    pub(crate) return_to_shelf: ShortcutBindings,
     #[serde(default = "default_toggle_cursor_shortcut")]
-    pub(crate) toggle_cursor: egui::KeyboardShortcut,
+    pub(crate) toggle_cursor: ShortcutBindings,
     #[serde(default = "default_open_settings_shortcut")]
-    pub(crate) open_settings: egui::KeyboardShortcut,
+    pub(crate) open_settings: ShortcutBindings,
     #[serde(default = "default_open_feedback_shortcut")]
-    pub(crate) open_feedback: egui::KeyboardShortcut,
+    pub(crate) open_feedback: ShortcutBindings,
     #[serde(default = "default_import_books_shortcut")]
-    pub(crate) import_books: egui::KeyboardShortcut,
+    pub(crate) import_books: ShortcutBindings,
     #[serde(default = "default_previous_section_shortcut")]
-    pub(crate) previous_section: egui::KeyboardShortcut,
+    pub(crate) previous_section: ShortcutBindings,
     #[serde(default = "default_next_section_shortcut")]
-    pub(crate) next_section: egui::KeyboardShortcut,
+    pub(crate) next_section: ShortcutBindings,
     #[serde(default = "default_previous_page_or_paragraph_shortcut")]
-    pub(crate) previous_page_or_paragraph: egui::KeyboardShortcut,
+    pub(crate) previous_page_or_paragraph: ShortcutBindings,
     #[serde(default = "default_next_page_or_paragraph_shortcut")]
-    pub(crate) next_page_or_paragraph: egui::KeyboardShortcut,
+    pub(crate) next_page_or_paragraph: ShortcutBindings,
     #[serde(default = "default_focus_actions_shortcut")]
-    pub(crate) focus_actions: egui::KeyboardShortcut,
+    pub(crate) focus_actions: ShortcutBindings,
     #[serde(default = "default_focus_chat_shortcut")]
-    pub(crate) focus_chat: egui::KeyboardShortcut,
+    pub(crate) focus_chat: ShortcutBindings,
     #[serde(default = "default_focus_highlight_shortcut")]
-    pub(crate) focus_highlight: egui::KeyboardShortcut,
+    pub(crate) focus_highlight: ShortcutBindings,
     #[serde(default = "default_focus_note_shortcut")]
-    pub(crate) focus_note: egui::KeyboardShortcut,
+    pub(crate) focus_note: ShortcutBindings,
     #[serde(default = "default_focus_structure_shortcut")]
-    pub(crate) focus_structure: egui::KeyboardShortcut,
+    pub(crate) focus_structure: ShortcutBindings,
     #[serde(default = "default_focus_table_chart_shortcut")]
-    pub(crate) focus_table_chart: egui::KeyboardShortcut,
+    pub(crate) focus_table_chart: ShortcutBindings,
     #[serde(default = "default_focus_footnotes_shortcut")]
-    pub(crate) focus_footnotes: egui::KeyboardShortcut,
+    pub(crate) focus_footnotes: ShortcutBindings,
     #[serde(default = "default_focus_image_preview_shortcut")]
-    pub(crate) focus_image_preview: egui::KeyboardShortcut,
+    pub(crate) focus_image_preview: ShortcutBindings,
     #[serde(default = "default_focus_extend_selection_previous_shortcut")]
-    pub(crate) focus_extend_selection_previous: egui::KeyboardShortcut,
+    pub(crate) focus_extend_selection_previous: ShortcutBindings,
     #[serde(default = "default_focus_extend_selection_next_shortcut")]
-    pub(crate) focus_extend_selection_next: egui::KeyboardShortcut,
+    pub(crate) focus_extend_selection_next: ShortcutBindings,
     #[serde(default = "default_focus_first_paragraph_shortcut")]
-    pub(crate) focus_first_paragraph: egui::KeyboardShortcut,
+    pub(crate) focus_first_paragraph: ShortcutBindings,
     #[serde(default = "default_focus_last_paragraph_shortcut")]
-    pub(crate) focus_last_paragraph: egui::KeyboardShortcut,
+    pub(crate) focus_last_paragraph: ShortcutBindings,
 }
 
 impl ShortcutPreferences {
     pub(crate) fn has_conflicts(&self) -> bool {
-        let bindings = self.bindings();
-        bindings
-            .iter()
-            .enumerate()
-            .any(|(index, binding)| bindings[index + 1..].contains(binding))
+        let mut seen: Vec<egui::KeyboardShortcut> = Vec::new();
+        for group in self.active_binding_groups() {
+            for &binding in group.as_slice() {
+                if seen.contains(&binding) {
+                    return true;
+                }
+                seen.push(binding);
+            }
+        }
+        false
     }
 
     pub(crate) fn has_oversized_chords(&self) -> bool {
-        self.bindings()
+        self.active_binding_groups()
             .into_iter()
+            .flat_map(|group| group.iter())
             .any(|binding| shortcut_chord_key_count(binding.modifiers) > MAX_SHORTCUT_KEYS)
     }
 
-    fn bindings(&self) -> [egui::KeyboardShortcut; 27] {
+    fn active_binding_groups(&self) -> [&ShortcutBindings; 26] {
         [
-            self.fullscreen,
-            self.toggle_left_sidebar,
-            self.toggle_right_sidebar,
-            self.toggle_translation,
-            self.search,
-            self.copy,
-            self.return_to_shelf,
-            self.toggle_cursor,
-            self.open_settings,
-            self.open_feedback,
-            self.import_books,
-            self.previous_section,
-            self.next_section,
-            self.previous_page_or_paragraph,
-            self.next_page_or_paragraph,
-            self.focus_actions,
-            self.focus_chat,
-            self.focus_highlight,
-            self.focus_note,
-            self.focus_structure,
-            self.focus_table_chart,
-            self.focus_footnotes,
-            self.focus_image_preview,
-            self.focus_extend_selection_previous,
-            self.focus_extend_selection_next,
-            self.focus_first_paragraph,
-            self.focus_last_paragraph,
+            &self.fullscreen,
+            &self.toggle_left_sidebar,
+            &self.toggle_right_sidebar,
+            &self.toggle_translation,
+            &self.search,
+            &self.copy,
+            &self.return_to_shelf,
+            &self.open_settings,
+            &self.open_feedback,
+            &self.import_books,
+            &self.previous_section,
+            &self.next_section,
+            &self.previous_page_or_paragraph,
+            &self.next_page_or_paragraph,
+            &self.focus_actions,
+            &self.focus_chat,
+            &self.focus_highlight,
+            &self.focus_note,
+            &self.focus_structure,
+            &self.focus_table_chart,
+            &self.focus_footnotes,
+            &self.focus_image_preview,
+            &self.focus_extend_selection_previous,
+            &self.focus_extend_selection_next,
+            &self.focus_first_paragraph,
+            &self.focus_last_paragraph,
         ]
+    }
+
+    pub(crate) fn migrate_legacy_defaults(
+        &mut self,
+        raw_shortcuts: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) {
+        let is_legacy_field = |name: &str| {
+            raw_shortcuts.is_none_or(|map| map.get(name).is_some_and(serde_json::Value::is_object))
+        };
+        let legacy_return = ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::CTRL,
+            egui::Key::Q,
+        ));
+        if is_legacy_field("return_to_shelf") && self.return_to_shelf == legacy_return {
+            self.return_to_shelf = default_return_to_shelf_shortcut();
+        }
+        if is_legacy_field("previous_section")
+            && self.previous_section
+                == ShortcutBindings::single(egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::ArrowLeft,
+                ))
+        {
+            self.previous_section = default_previous_section_shortcut();
+        }
+        if is_legacy_field("next_section")
+            && self.next_section
+                == ShortcutBindings::single(egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::ArrowRight,
+                ))
+        {
+            self.next_section = default_next_section_shortcut();
+        }
+        if is_legacy_field("previous_page_or_paragraph")
+            && self.previous_page_or_paragraph
+                == ShortcutBindings::single(egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::ArrowUp,
+                ))
+        {
+            self.previous_page_or_paragraph = default_previous_page_or_paragraph_shortcut();
+        }
+        if is_legacy_field("next_page_or_paragraph")
+            && self.next_page_or_paragraph
+                == ShortcutBindings::single(egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::ArrowDown,
+                ))
+        {
+            self.next_page_or_paragraph = default_next_page_or_paragraph_shortcut();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let pairs: [(
+                &str,
+                &mut ShortcutBindings,
+                egui::KeyboardShortcut,
+                fn() -> ShortcutBindings,
+            ); 11] = [
+                (
+                    "fullscreen",
+                    &mut self.fullscreen,
+                    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F11),
+                    default_fullscreen_shortcut,
+                ),
+                (
+                    "toggle_left_sidebar",
+                    &mut self.toggle_left_sidebar,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::B),
+                    default_toggle_left_sidebar_shortcut,
+                ),
+                (
+                    "toggle_right_sidebar",
+                    &mut self.toggle_right_sidebar,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::E),
+                    default_toggle_right_sidebar_shortcut,
+                ),
+                (
+                    "toggle_translation",
+                    &mut self.toggle_translation,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::T),
+                    default_toggle_translation_shortcut,
+                ),
+                (
+                    "search",
+                    &mut self.search,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F),
+                    default_search_shortcut,
+                ),
+                (
+                    "copy",
+                    &mut self.copy,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C),
+                    default_copy_shortcut,
+                ),
+                (
+                    "open_settings",
+                    &mut self.open_settings,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Comma),
+                    default_open_settings_shortcut,
+                ),
+                (
+                    "open_feedback",
+                    &mut self.open_feedback,
+                    egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                        egui::Key::P,
+                    ),
+                    default_open_feedback_shortcut,
+                ),
+                (
+                    "import_books",
+                    &mut self.import_books,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O),
+                    default_import_books_shortcut,
+                ),
+                (
+                    "focus_first_paragraph",
+                    &mut self.focus_first_paragraph,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Home),
+                    default_focus_first_paragraph_shortcut,
+                ),
+                (
+                    "focus_last_paragraph",
+                    &mut self.focus_last_paragraph,
+                    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::End),
+                    default_focus_last_paragraph_shortcut,
+                ),
+            ];
+            for (name, slot, legacy, upgrade) in pairs {
+                if is_legacy_field(name) && *slot == ShortcutBindings::single(legacy) {
+                    *slot = upgrade();
+                }
+            }
+        }
     }
 }
 
@@ -278,112 +650,220 @@ impl Default for ShortcutPreferences {
     }
 }
 
-const fn default_fullscreen_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F11)
+#[cfg(target_os = "macos")]
+const PRIMARY_MODIFIER: egui::Modifiers = egui::Modifiers::MAC_CMD;
+#[cfg(not(target_os = "macos"))]
+const PRIMARY_MODIFIER: egui::Modifiers = egui::Modifiers::CTRL;
+
+fn default_fullscreen_shortcut() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::CTRL | egui::Modifiers::MAC_CMD,
+            egui::Key::F,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::F11,
+        ))
+    }
 }
 
-const fn default_toggle_left_sidebar_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::B)
+fn default_toggle_left_sidebar_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::B))
 }
 
-const fn default_toggle_right_sidebar_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::E)
+fn default_toggle_right_sidebar_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::E))
 }
 
-const fn default_toggle_translation_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::T)
+fn default_toggle_translation_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::T))
 }
 
-const fn default_search_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F)
+fn default_search_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::F))
 }
 
-const fn default_copy_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C)
+fn default_copy_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::C))
 }
 
-const fn default_return_to_shelf_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Q)
+fn default_return_to_shelf_shortcut() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::MAC_CMD,
+            egui::Key::OpenBracket,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::ALT,
+            egui::Key::ArrowLeft,
+        ))
+    }
 }
 
-const fn default_toggle_cursor_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::H)
+fn default_toggle_cursor_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::CTRL,
+        egui::Key::H,
+    ))
 }
 
-const fn default_open_settings_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Comma)
+fn default_open_settings_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        PRIMARY_MODIFIER,
+        egui::Key::Comma,
+    ))
 }
 
-const fn default_open_feedback_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers { ctrl: true, alt: true, ..egui::Modifiers::NONE }, egui::Key::P)
+fn default_open_feedback_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        PRIMARY_MODIFIER | egui::Modifiers::ALT,
+        egui::Key::P,
+    ))
 }
 
-const fn default_import_books_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O)
+fn default_import_books_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(PRIMARY_MODIFIER, egui::Key::O))
 }
 
-const fn default_previous_section_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+fn default_previous_section_shortcut() -> ShortcutBindings {
+    ShortcutBindings::new(vec![
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::A),
+    ])
 }
 
-const fn default_next_section_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowRight)
+fn default_next_section_shortcut() -> ShortcutBindings {
+    ShortcutBindings::new(vec![
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowRight),
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::D),
+    ])
 }
 
-const fn default_previous_page_or_paragraph_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowUp)
+fn default_previous_page_or_paragraph_shortcut() -> ShortcutBindings {
+    ShortcutBindings::new(vec![
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowUp),
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::W),
+    ])
 }
 
-const fn default_next_page_or_paragraph_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowDown)
+fn default_next_page_or_paragraph_shortcut() -> ShortcutBindings {
+    ShortcutBindings::new(vec![
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowDown),
+        egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::S),
+    ])
 }
 
-const fn default_focus_actions_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Space)
+fn default_focus_actions_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Space,
+    ))
 }
 
-const fn default_focus_chat_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Tab)
+fn default_focus_chat_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Tab,
+    ))
 }
 
-const fn default_focus_highlight_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num1)
+fn default_focus_highlight_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Num1,
+    ))
 }
 
-const fn default_focus_note_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num2)
+fn default_focus_note_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Num2,
+    ))
 }
 
-const fn default_focus_structure_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3)
+fn default_focus_structure_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Num3,
+    ))
 }
 
-const fn default_focus_image_preview_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num0)
+fn default_focus_image_preview_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Num0,
+    ))
 }
 
-const fn default_focus_table_chart_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num4)
+fn default_focus_table_chart_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::Num4,
+    ))
 }
 
-const fn default_focus_footnotes_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::AltLeft)
+fn default_focus_footnotes_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::NONE,
+        egui::Key::AltLeft,
+    ))
 }
 
-const fn default_focus_extend_selection_previous_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+fn default_focus_extend_selection_previous_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::SHIFT,
+        egui::Key::ArrowUp,
+    ))
 }
 
-const fn default_focus_extend_selection_next_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+fn default_focus_extend_selection_next_shortcut() -> ShortcutBindings {
+    ShortcutBindings::single(egui::KeyboardShortcut::new(
+        egui::Modifiers::SHIFT,
+        egui::Key::ArrowDown,
+    ))
 }
 
-const fn default_focus_first_paragraph_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Home)
+fn default_focus_first_paragraph_shortcut() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::MAC_CMD,
+            egui::Key::ArrowUp,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::CTRL,
+            egui::Key::Home,
+        ))
+    }
 }
 
-const fn default_focus_last_paragraph_shortcut() -> egui::KeyboardShortcut {
-    egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::End)
+fn default_focus_last_paragraph_shortcut() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::MAC_CMD,
+            egui::Key::ArrowDown,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ShortcutBindings::single(egui::KeyboardShortcut::new(
+            egui::Modifiers::CTRL,
+            egui::Key::End,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -590,7 +1070,11 @@ fn load_from(path: PathBuf) -> PreferencesResult<ReaderPreferences> {
     if !path.exists() {
         return Ok(ReaderPreferences::default());
     }
-    let stored: StoredReaderPreferences = serde_json::from_slice(&fs::read(path)?)?;
+    let raw = fs::read(path)?;
+    let raw_shortcuts = serde_json::from_slice::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|value| value.get("shortcuts").and_then(|v| v.as_object()).cloned());
+    let stored: StoredReaderPreferences = serde_json::from_slice(&raw)?;
     if stored.version != SETTINGS_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -605,6 +1089,8 @@ fn load_from(path: PathBuf) -> PreferencesResult<ReaderPreferences> {
     let mut typesetting = stored.typesetting;
     typesetting.normalize();
     migrate_legacy_typesetting_defaults(&mut typesetting);
+    let mut shortcuts = stored.shortcuts;
+    shortcuts.migrate_legacy_defaults(raw_shortcuts.as_ref());
     Ok(ReaderPreferences {
         interface_typography,
         typography,
@@ -617,7 +1103,7 @@ fn load_from(path: PathBuf) -> PreferencesResult<ReaderPreferences> {
         theme: stored.theme.into(),
         reader_theme: stored.reader_theme,
         selection_granularity: stored.selection_granularity.into(),
-        shortcuts: stored.shortcuts,
+        shortcuts,
     })
 }
 
@@ -672,17 +1158,17 @@ mod tests {
         let mut shortcuts: ShortcutPreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(
             shortcuts.focus_first_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Home)
+            default_focus_first_paragraph_shortcut()
         );
         assert_eq!(
             shortcuts.focus_last_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::End)
+            default_focus_last_paragraph_shortcut()
         );
         assert!(!shortcuts.has_conflicts());
-        shortcuts.focus_last_paragraph = shortcuts.focus_first_paragraph;
+        shortcuts.focus_last_paragraph = shortcuts.focus_first_paragraph.clone();
         assert!(shortcuts.has_conflicts());
         shortcuts.focus_last_paragraph =
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F8);
+            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F8).into();
         let restored: ShortcutPreferences =
             serde_json::from_str(&serde_json::to_string(&shortcuts).unwrap()).unwrap();
         assert_eq!(
@@ -737,7 +1223,8 @@ mod tests {
                 toggle_left_sidebar: egui::KeyboardShortcut::new(
                     egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
                     egui::Key::L,
-                ),
+                )
+                .into(),
                 ..ShortcutPreferences::default()
             },
         };
@@ -778,10 +1265,10 @@ mod tests {
         assert_eq!(loaded.selection_granularity, SelectionGranularity::Sentence);
         assert_eq!(
             loaded.shortcuts.toggle_left_sidebar,
-            egui::KeyboardShortcut::new(
+            ShortcutBindings::single(egui::KeyboardShortcut::new(
                 egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
                 egui::Key::L
-            )
+            ))
         );
         fs::remove_file(path).unwrap();
     }
@@ -822,50 +1309,30 @@ mod tests {
         let json = r#"{"version":1,"shortcuts":{}}"#;
         let stored: StoredReaderPreferences = serde_json::from_str(json).unwrap();
         assert_eq!(stored.shortcuts.open_feedback, default_open_feedback_shortcut());
-
-        assert_eq!(
-            stored.shortcuts.search,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F)
-        );
-        assert_eq!(
-            stored.shortcuts.copy,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C)
-        );
-        assert_eq!(
-            stored.shortcuts.toggle_cursor,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::H)
-        );
-        assert_eq!(
-            stored.shortcuts.open_settings,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Comma)
-        );
-        assert_eq!(
-            stored.shortcuts.import_books,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O)
-        );
+        assert_eq!(stored.shortcuts.search, default_search_shortcut());
+        assert_eq!(stored.shortcuts.copy, default_copy_shortcut());
+        assert_eq!(stored.shortcuts.open_settings, default_open_settings_shortcut());
+        assert_eq!(stored.shortcuts.import_books, default_import_books_shortcut());
         assert_eq!(
             stored.shortcuts.previous_section,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            default_previous_section_shortcut()
         );
-        assert_eq!(
-            stored.shortcuts.next_section,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowRight)
-        );
+        assert_eq!(stored.shortcuts.next_section, default_next_section_shortcut());
         assert_eq!(
             stored.shortcuts.previous_page_or_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            default_previous_page_or_paragraph_shortcut()
         );
         assert_eq!(
             stored.shortcuts.next_page_or_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            default_next_page_or_paragraph_shortcut()
         );
         assert_eq!(
             stored.shortcuts.focus_extend_selection_previous,
-            egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
+            default_focus_extend_selection_previous_shortcut()
         );
         assert_eq!(
             stored.shortcuts.focus_extend_selection_next,
-            egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
+            default_focus_extend_selection_next_shortcut()
         );
     }
 
@@ -905,88 +1372,75 @@ mod tests {
     #[test]
     fn shortcut_defaults_match_the_reader_contract_and_detect_conflicts() {
         let mut shortcuts = ShortcutPreferences::default();
-        assert_eq!(
-            shortcuts.fullscreen,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F11)
-        );
+        assert_eq!(shortcuts.fullscreen, default_fullscreen_shortcut());
         assert_eq!(
             shortcuts.toggle_left_sidebar,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::B)
+            default_toggle_left_sidebar_shortcut()
         );
         assert_eq!(
             shortcuts.toggle_right_sidebar,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::E)
+            default_toggle_right_sidebar_shortcut()
         );
         assert_eq!(
             shortcuts.toggle_translation,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::T)
+            default_toggle_translation_shortcut()
         );
-        assert_eq!(
-            shortcuts.search,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F)
-        );
-        assert_eq!(
-            shortcuts.copy,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::C)
-        );
-        assert_eq!(
-            shortcuts.return_to_shelf,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Q)
-        );
-        assert_eq!(
-            shortcuts.toggle_cursor,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::H)
-        );
-        assert_eq!(
-            shortcuts.open_settings,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Comma)
-        );
-        assert_eq!(
-            shortcuts.import_books,
-            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O)
-        );
-        assert_eq!(
-            shortcuts.previous_section,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowLeft)
-        );
-        assert_eq!(
-            shortcuts.next_section,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowRight)
-        );
-        assert_eq!(
-            shortcuts.previous_page_or_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowUp)
-        );
-        assert_eq!(
-            shortcuts.next_page_or_paragraph,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::ArrowDown)
-        );
-        assert_eq!(
-            shortcuts.focus_footnotes,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::AltLeft)
-        );
-        assert_eq!(
-            shortcuts.focus_structure,
-            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Num3)
-        );
-        assert_eq!(
-            shortcuts.focus_extend_selection_previous,
-            egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowUp)
-        );
-        assert_eq!(
-            shortcuts.focus_extend_selection_next,
-            egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::ArrowDown)
-        );
+        assert_eq!(shortcuts.search, default_search_shortcut());
+        assert_eq!(shortcuts.copy, default_copy_shortcut());
+        assert_eq!(shortcuts.return_to_shelf, default_return_to_shelf_shortcut());
+        assert_eq!(shortcuts.open_settings, default_open_settings_shortcut());
+        assert_eq!(shortcuts.import_books, default_import_books_shortcut());
+        assert!(shortcuts.previous_section.contains(&egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::ArrowLeft
+        )));
+        assert!(shortcuts.previous_section.contains(&egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::A
+        )));
+        assert!(shortcuts.next_section.contains(&egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::ArrowRight
+        )));
+        assert!(shortcuts.next_section.contains(&egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::D
+        )));
+        assert!(shortcuts
+            .previous_page_or_paragraph
+            .contains(&egui::KeyboardShortcut::new(
+                egui::Modifiers::NONE,
+                egui::Key::ArrowUp
+            )));
+        assert!(shortcuts
+            .previous_page_or_paragraph
+            .contains(&egui::KeyboardShortcut::new(
+                egui::Modifiers::NONE,
+                egui::Key::W
+            )));
+        assert!(shortcuts
+            .next_page_or_paragraph
+            .contains(&egui::KeyboardShortcut::new(
+                egui::Modifiers::NONE,
+                egui::Key::ArrowDown
+            )));
+        assert!(shortcuts
+            .next_page_or_paragraph
+            .contains(&egui::KeyboardShortcut::new(
+                egui::Modifiers::NONE,
+                egui::Key::S
+            )));
         assert!(!shortcuts.has_conflicts());
 
-        shortcuts.focus_note = shortcuts.focus_highlight;
+        shortcuts.focus_note = shortcuts.focus_highlight.clone();
         assert!(shortcuts.has_conflicts());
 
-        shortcuts.focus_note = egui::KeyboardShortcut::new(
+        let oversized = egui::KeyboardShortcut::new(
             egui::Modifiers::CTRL | egui::Modifiers::SHIFT | egui::Modifiers::ALT,
             egui::Key::N,
         );
-        assert_eq!(shortcut_chord_key_count(shortcuts.focus_note.modifiers), 4);
+        shortcuts.focus_note = oversized.into();
+        assert_eq!(shortcut_chord_key_count(oversized.modifiers), 4);
         assert!(shortcuts.has_oversized_chords());
     }
 

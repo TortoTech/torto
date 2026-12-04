@@ -115,7 +115,7 @@ impl OpeningShell {
             && !root.ctx().text_edit_focused()
             && root
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&shortcuts.return_to_shelf))
+                .input_mut(|input| shortcuts.return_to_shelf.consume(input))
         {
             action = Some(Action::Back);
         }
@@ -124,7 +124,7 @@ impl OpeningShell {
             && !root.ctx().text_edit_focused()
             && root
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&shortcuts.toggle_left_sidebar))
+                .input_mut(|input| shortcuts.toggle_left_sidebar.consume(input))
         {
             self.sidebar.open = !self.sidebar.open;
             self.sidebar_touched = true;
@@ -191,18 +191,21 @@ impl OpeningShell {
                         }
                         crate::reader::chrome::dim_loading_controls(ui);
                         ui.add_space(8.0);
+                        if icon_button(ui, Icon::ChevronLeft)
+                            .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                                language.text("返回", "Back"),
+                                &shortcuts.return_to_shelf,
+                            ))
+                            .clicked()
+                        {
+                            action = Some(Action::Back);
+                        }
                         if icon_button(ui, Icon::PanelLeft)
                             .on_hover_text(language.text("目录", "Contents"))
                             .clicked()
                         {
                             self.sidebar.open = !self.sidebar.open;
                             self.sidebar_touched = true;
-                        }
-                        if icon_button(ui, Icon::Library)
-                            .on_hover_text(language.text("返回书架", "Back to library"))
-                            .clicked()
-                        {
-                            action = Some(Action::Back);
                         }
                         ui.add_enabled_ui(false, |ui| {
                             icon_button(ui, Icon::Languages).on_disabled_hover_text(language.text(
@@ -667,11 +670,11 @@ mod tests {
                         vec![]
                     } else {
                         vec![egui::Event::Key {
-                            key: shortcuts.toggle_left_sidebar.logical_key,
+                            key: shortcuts.toggle_left_sidebar.primary().unwrap().logical_key,
                             physical_key: None,
                             pressed: true,
                             repeat: false,
-                            modifiers: shortcuts.toggle_left_sidebar.modifiers,
+                            modifiers: shortcuts.toggle_left_sidebar.primary().unwrap().modifiers,
                         }]
                     },
                     ..Default::default()

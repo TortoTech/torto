@@ -1,7 +1,9 @@
 use egui::{Align2, Color32, Response, RichText, Vec2};
 use rebook_layout::{SpreadMode, TypesettingMode};
 
-use super::{ProviderModelsRequest, SettingsFeature, SettingsTab, ShortcutAction};
+use super::{
+    ProviderModelsRequest, SettingsFeature, SettingsTab, ShortcutAction, ShortcutCaptureTarget,
+};
 use crate::plugins::{
     AiModelConfig, AiProviderKind, PdfOcrProviderKind, PluginSettings, ReasoningEffort,
     TARGET_LANGUAGE_ENGLISH, TARGET_LANGUAGE_SIMPLIFIED_CHINESE, TARGET_LANGUAGE_SYSTEM,
@@ -20,7 +22,7 @@ const SETTINGS_SELECT_WIDTH: f32 = 156.0;
 const SETTINGS_MODEL_SELECT_WIDTH: f32 = 280.0;
 const SETTINGS_FONT_SELECT_WIDTH: f32 = 260.0;
 const SETTINGS_SCROLLBAR_GUTTER: f32 = 14.0;
-const SHORTCUT_CONTROL_WIDTH: f32 = 180.0;
+const SHORTCUT_CONTROL_WIDTH: f32 = 82.0;
 
 #[derive(Clone)]
 struct ConfiguredModel {
@@ -176,10 +178,8 @@ fn settings_sidebar(ui: &mut egui::Ui, state: &mut SettingsFeature) {
 )]
 fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     const HEADER_HEIGHT: f32 = 42.0;
-    const SEPARATOR_HEIGHT: f32 = 1.0;
 
     let available = ui.available_size();
-    let body_height = (available.y - HEADER_HEIGHT - SEPARATOR_HEIGHT).max(120.0);
     ui.spacing_mut().item_spacing.y = 0.0;
 
     ui.allocate_ui_with_layout(
@@ -213,6 +213,14 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         },
     );
     ui.separator();
+    if state.settings_tab == SettingsTab::Shortcuts
+        && let Some(error) = &state.error
+    {
+        ui.add_space(8.0);
+        ui.colored_label(palette().error, error);
+        ui.add_space(4.0);
+    }
+    let body_height = ui.available_height().max(120.0);
     configure_settings_scrollbar(ui);
     egui::ScrollArea::vertical()
         .max_height(body_height)
@@ -261,7 +269,9 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     SettingsTab::About => about_settings(ui, state),
                 });
             });
-            if let Some(error) = &state.error {
+            if state.settings_tab != SettingsTab::Shortcuts
+                && let Some(error) = &state.error
+            {
                 ui.add_space(8.0);
                 ui.colored_label(palette().error, error);
             }
@@ -309,7 +319,7 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             ),
             (
                 ShortcutAction::ReturnToShelf,
-                language.text("返回书架", "Back to library"),
+                language.text("返回", "Back"),
             ),
             (
                 ShortcutAction::OpenFeedback,
@@ -485,99 +495,196 @@ fn shortcut_label_min_width() -> f32 {
 }
 
 fn shortcut_binding_button(ui: &mut egui::Ui, state: &mut SettingsFeature, action: ShortcutAction) {
-    let capturing = state.capturing_shortcut == Some(action);
-    let label = if capturing {
-        let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
-        shortcut_capture_label(ui.ctx(), state.draft_language, modifiers)
-    } else {
-        shortcut_display_label(ui.ctx(), action.binding(&state.draft_shortcuts))
-    };
-    let response = ui
-        .add_sized(
-            [SHORTCUT_CONTROL_WIDTH, 32.0],
-            egui::Button::new(RichText::new(label).color(if capturing {
-                palette().surface
+    let language = state.draft_language;
+    let bindings = action.bindings(&state.draft_shortcuts).as_slice().to_vec();
+    let mut remove_index = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+        for (index, shortcut) in bindings.iter().copied().enumerate() {
+            let target = ShortcutCaptureTarget {
+                action,
+                slot: Some(index),
+            };
+            let capturing = state.capturing_shortcut == Some(target);
+            let label = if capturing {
+                let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
+                shortcut_capture_label(ui.ctx(), language, modifiers)
             } else {
-                palette().text
-            }))
-            .fill(if capturing {
-                palette().accent
+                shortcut_display_label(ui.ctx(), shortcut)
+            };
+            let response = ui
+                .add_sized(
+                    [SHORTCUT_CONTROL_WIDTH, 30.0],
+                    egui::Button::new(RichText::new(label).color(if capturing {
+                        palette().surface
+                    } else {
+                        palette().text
+                    }))
+                    .fill(if capturing {
+                        palette().accent
+                    } else {
+                        palette().surface_muted
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if capturing {
+                            palette().accent
+                        } else {
+                            palette().border
+                        },
+                    ))
+                    .corner_radius(6),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let mut badge_clicked = false;
+            if !capturing {
+                let badge_center = egui::pos2(response.rect.right() - 1.0, response.rect.top() + 1.0);
+                let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::splat(16.0));
+                let show_badge = ui.input(|input| {
+                    input.pointer.hover_pos().is_some_and(|pos| {
+                        response.rect.contains(pos) || badge_rect.contains(pos)
+                    })
+                });
+                if show_badge {
+                    let badge_response = ui
+                        .interact(
+                            badge_rect,
+                            ui.scope_id().with(("shortcut-remove", action, index)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(language.text("移除此快捷键", "Remove shortcut"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hovered = badge_response.hovered();
+                    let painter = ui.painter();
+                    painter.circle(
+                        badge_center,
+                        7.5,
+                        if hovered {
+                            palette().error
+                        } else {
+                            palette().surface
+                        },
+                        egui::Stroke::new(
+                            1.0,
+                            if hovered {
+                                palette().error
+                            } else {
+                                palette().border
+                            },
+                        ),
+                    );
+                    painter.text(
+                        badge_center,
+                        Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(11.0),
+                        if hovered {
+                            palette().surface
+                        } else {
+                            palette().muted
+                        },
+                    );
+                    if badge_response.clicked() {
+                        remove_index = Some(index);
+                        badge_clicked = true;
+                    }
+                }
+            }
+            if response.clicked() && !badge_clicked {
+                state.capturing_shortcut = if capturing { None } else { Some(target) };
+                state.error = None;
+            }
+        }
+        if bindings.len() < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION {
+            let add_target = ShortcutCaptureTarget { action, slot: None };
+            let capturing_add = state.capturing_shortcut == Some(add_target);
+            let add_label = if capturing_add {
+                let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
+                shortcut_capture_label(ui.ctx(), language, modifiers)
+            } else if bindings.is_empty() {
+                language.text("未绑定", "Unbound").to_string()
             } else {
-                palette().surface_muted
-            })
-            .stroke(egui::Stroke::new(
-                1.0,
-                if capturing {
-                    palette().accent
+                "+".to_string()
+            };
+            let add_width = if capturing_add || bindings.is_empty() {
+                SHORTCUT_CONTROL_WIDTH
+            } else {
+                26.0
+            };
+            let add_btn = ui
+                .add_sized(
+                    [add_width, 30.0],
+                    egui::Button::new(RichText::new(add_label).color(if capturing_add {
+                        palette().surface
+                    } else {
+                        palette().muted
+                    }))
+                    .fill(if capturing_add {
+                        palette().accent
+                    } else {
+                        palette().surface_muted
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if capturing_add {
+                            palette().accent
+                        } else {
+                            palette().border
+                        },
+                    ))
+                    .corner_radius(6),
+                )
+                .on_hover_text(language.text("添加快捷键", "Add shortcut"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if add_btn.clicked() {
+                state.capturing_shortcut = if capturing_add {
+                    None
                 } else {
-                    palette().border
-                },
-            ))
-            .corner_radius(6),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        state.capturing_shortcut = if capturing { None } else { Some(action) };
+                    Some(add_target)
+                };
+                state.error = None;
+            }
+        }
+    });
+    if let Some(index) = remove_index {
+        action.remove_binding(&mut state.draft_shortcuts, index);
+        if state
+            .capturing_shortcut
+            .is_some_and(|target| target.action == action)
+        {
+            state.capturing_shortcut = None;
+        }
         state.error = None;
     }
 }
 
-fn shortcut_display_label(ctx: &egui::Context, shortcut: egui::KeyboardShortcut) -> String {
-    let formatted = ctx.format_shortcut(&shortcut);
-    let Some(symbol) = shortcut_key_symbol(shortcut.logical_key) else {
-        return formatted;
-    };
-    let key_name = shortcut.logical_key.name();
-    let Some(prefix) = formatted.strip_suffix(key_name) else {
-        return formatted;
-    };
-    format!("{prefix}{symbol}")
-}
-
-fn shortcut_key_symbol(key: egui::Key) -> Option<&'static str> {
-    Some(match key {
-        egui::Key::Colon => ":",
-        egui::Key::Comma => ",",
-        egui::Key::Backslash => "\\",
-        egui::Key::Slash => "/",
-        egui::Key::Pipe => "|",
-        egui::Key::Questionmark => "?",
-        egui::Key::Exclamationmark => "!",
-        egui::Key::OpenBracket => "[",
-        egui::Key::CloseBracket => "]",
-        egui::Key::OpenCurlyBracket => "{",
-        egui::Key::CloseCurlyBracket => "}",
-        egui::Key::Backtick => "`",
-        egui::Key::Minus => "-",
-        egui::Key::Period => ".",
-        egui::Key::Plus => "+",
-        egui::Key::Equals => "=",
-        egui::Key::Semicolon => ";",
-        egui::Key::Quote => "'",
-        _ => return None,
-    })
+fn shortcut_display_label(_ctx: &egui::Context, shortcut: egui::KeyboardShortcut) -> String {
+    crate::preferences::format_shortcut_label(shortcut)
 }
 
 fn shortcut_capture_label(
-    ctx: &egui::Context,
+    _ctx: &egui::Context,
     language: AppLanguage,
     modifiers: egui::Modifiers,
 ) -> String {
     if shortcut_chord_key_count(modifiers) > MAX_SHORTCUT_KEYS {
         return language.text("最多支持三个按键", "Up to three keys").into();
     }
-    let modifiers = ctx.format_modifiers(modifiers);
+    let modifiers = crate::preferences::format_modifiers_label(modifiers);
     if modifiers.is_empty() {
         language.text("请按快捷键…", "Press shortcut…").into()
+    } else if cfg!(target_os = "macos") {
+        format!("{modifiers}…")
     } else {
         format!("{modifiers}+…")
     }
 }
 
 fn capture_shortcut_input(ui: &mut egui::Ui, state: &mut SettingsFeature) {
-    let Some(action) = state.capturing_shortcut else {
+    let Some(target) = state.capturing_shortcut else {
         return;
     };
+    let action = target.action;
     let captured = ui.input_mut(|input| {
         let captured = input.events.iter().find_map(|event| {
             let egui::Event::Key {
@@ -624,10 +731,20 @@ fn capture_shortcut_input(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         );
         return;
     }
-    action.set_binding(
-        &mut state.draft_shortcuts,
-        egui::KeyboardShortcut::new(modifiers, key),
-    );
+    let candidate = egui::KeyboardShortcut::new(modifiers, key);
+    if let Some(conflict_action) = action.find_conflict(&state.draft_shortcuts, candidate) {
+        let key_text = crate::preferences::format_shortcut_label(candidate);
+        let conflict_name = conflict_action.label(state.draft_language);
+        state.error = Some(match state.draft_language {
+            AppLanguage::English => {
+                format!("Shortcut {key_text} conflicts with \"{conflict_name}\".")
+            }
+            _ => format!("快捷键 {key_text} 与「{conflict_name}」冲突"),
+        });
+        state.capturing_shortcut = None;
+        return;
+    }
+    action.set_binding(&mut state.draft_shortcuts, target.slot, candidate);
     state.capturing_shortcut = None;
     state.error = None;
 }
@@ -2692,8 +2809,13 @@ mod tests {
                 AppLanguage::SimplifiedChinese,
                 egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
             );
-            assert!(preview.contains("Ctrl"));
-            assert!(preview.contains("Shift"));
+            if cfg!(target_os = "macos") {
+                assert!(preview.contains('⌃'));
+                assert!(preview.contains('⇧'));
+            } else {
+                assert!(preview.contains("Ctrl"));
+                assert!(preview.contains("Shift"));
+            }
             assert!(preview.ends_with('…'));
             assert_eq!(
                 shortcut_capture_label(
@@ -2709,26 +2831,31 @@ mod tests {
     #[test]
     fn shortcut_labels_show_punctuation_symbols_instead_of_english_key_names() {
         egui::__run_test_ui(|ui| {
+            let prefix = if cfg!(target_os = "macos") {
+                "⌃"
+            } else {
+                "Ctrl+"
+            };
             assert_eq!(
                 shortcut_display_label(
                     ui.ctx(),
                     egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Comma),
                 ),
-                "Ctrl+,"
+                format!("{prefix},")
             );
             assert_eq!(
                 shortcut_display_label(
                     ui.ctx(),
                     egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Semicolon),
                 ),
-                "Ctrl+;"
+                format!("{prefix};")
             );
             assert_eq!(
                 shortcut_display_label(
                     ui.ctx(),
                     egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Quote),
                 ),
-                "Ctrl+'"
+                format!("{prefix}'")
             );
         });
     }

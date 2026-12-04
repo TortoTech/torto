@@ -69,6 +69,7 @@ const TOAST_HORIZONTAL_PADDING: f32 = 28.0;
 const TOAST_ICON_SIZE: f32 = 18.0;
 const TOAST_ITEM_SPACING: f32 = 10.0;
 const TOAST_CLOSE_SIZE: f32 = 28.0;
+const TOAST_ACTIONS_MIN_WIDTH: f32 = 182.0;
 static INTERFACE_FONT_SIZE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_INTERFACE_FONT_SIZE.to_bits());
 
 #[derive(Clone, Copy)]
@@ -440,10 +441,11 @@ pub(crate) fn show_toast_with_actions(
     message: &str,
     kind: ToastKind,
     anchor_offset: Vec2,
+    dismissible: bool,
     actions: impl FnOnce(&mut Ui),
 ) -> bool {
     show_toast_content(ctx, id, message, kind,
-        ToastPresentation { anchor_offset, dismissible: true, show_icon: false }, Some(actions))
+        ToastPresentation { anchor_offset, dismissible, show_icon: false }, Some(actions))
 }
 
 struct ToastPresentation {
@@ -496,7 +498,12 @@ fn show_toast_content(
     let fixed_content_width = icon_width + close_width;
     let available_width = (ctx.content_rect().width() - TOAST_SCREEN_MARGIN).max(1.0);
     let max_width = TOAST_MAX_WIDTH.min(available_width);
-    let min_width = if actions.is_some() { 220.0_f32 } else { TOAST_MIN_WIDTH }.min(max_width);
+    let min_width = if actions.is_some() {
+        TOAST_ACTIONS_MIN_WIDTH + close_width
+    } else {
+        TOAST_MIN_WIDTH
+    }
+    .min(max_width);
     let width =
         (TOAST_HORIZONTAL_PADDING + fixed_content_width + text_width).clamp(min_width, max_width);
     let label_width = (width - TOAST_HORIZONTAL_PADDING - fixed_content_width).max(1.0);

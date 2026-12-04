@@ -280,11 +280,11 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                             );
                         }
                         1 if state.maximized => {
-                            let stroke = Stroke::new(1.0, color);
+                            let stroke = Stroke::new(1.5, color);
                             let center = btn_rect.center();
                             let back = Rect::from_center_size(
                                 center + Vec2::new(1.5, -1.5),
-                                Vec2::splat(8.0),
+                                Vec2::splat(8.5),
                             );
                             ui.painter()
                                 .line_segment([back.left_top(), back.right_top()], stroke);
@@ -293,18 +293,18 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                             ui.painter().rect_stroke(
                                 Rect::from_center_size(
                                     center + Vec2::new(-1.0, 1.0),
-                                    Vec2::splat(8.0),
+                                    Vec2::splat(8.5),
                                 ),
-                                1.0,
+                                1.5,
                                 stroke,
                                 egui::StrokeKind::Inside,
                             );
                         }
                         1 => {
-                            let stroke = Stroke::new(1.0, color);
+                            let stroke = Stroke::new(1.5, color);
                             ui.painter().rect_stroke(
-                                Rect::from_center_size(btn_rect.center(), Vec2::splat(10.0)),
-                                1.0,
+                                Rect::from_center_size(btn_rect.center(), Vec2::splat(10.5)),
+                                1.5,
                                 stroke,
                                 egui::StrokeKind::Inside,
                             );

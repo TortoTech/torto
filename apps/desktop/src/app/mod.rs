@@ -169,18 +169,24 @@ impl DesktopApp {
         self.reconcile_state(ui.ctx());
         self.shelf.update_open_viewport(ui);
         self.shelf.poll_background_tasks();
-        let open_settings_shortcut = self.settings.applied().shortcuts.open_settings;
+        let open_settings_shortcut = self.settings.applied().shortcuts.open_settings.clone();
         if !self.settings.is_open()
             && !self.feedback.is_open()
             && ui
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&open_settings_shortcut))
+                .input_mut(|input| open_settings_shortcut.consume(input))
         {
             self.settings.open();
         }
         let feedback_shortcut_requested = !self.settings.is_open()
             && !self.feedback.is_open()
-            && ui.ctx().input_mut(|input| input.consume_shortcut(&self.settings.applied().shortcuts.open_feedback));
+            && ui.ctx().input_mut(|input| {
+                self.settings
+                    .applied()
+                    .shortcuts
+                    .open_feedback
+                    .consume(input)
+            });
         let interaction_blocked = self.settings.is_open() || self.feedback.is_open() || feedback_shortcut_requested;
         let plan = if self.shelf.opening_visible() {
             self.shelf.opening_ui(ui, interaction_blocked);
@@ -275,9 +281,6 @@ impl DesktopApp {
             &self.fonts.custom_fonts,
             self.settings.applied().language,
         );
-        self.settings.font_apply_available = self.reader.as_ref().is_some_and(|reader|
-            !reader.uses_fonts(&self.fonts.reader_fonts)
-                && (!reader.missing_font_resources() || self.fonts.statuses[0] == crate::fonts::Status::Ready));
         settings_overlay(ui.ctx(), &mut self.settings);
         if std::mem::take(&mut self.settings.font_retry_requested) {
             self.fonts.retry();
@@ -290,10 +293,6 @@ impl DesktopApp {
         }
         if let Some(target) = crate::fonts::take_custom_import_request(ui.ctx()) {
             self.pending_custom_font_import = Some(target);
-        }
-        if std::mem::take(&mut self.settings.font_apply_requested)
-            && let Some(reader) = self.reader.as_mut() {
-            reader.apply_downloaded_fonts();
         }
         self.feedback
             .overlay(ui.ctx(), self.settings.applied().language);
@@ -314,13 +313,17 @@ impl DesktopApp {
                 let l=self.settings.applied().language;let mut resume=false;
                 let dismissed=crate::ui::show_toast_with_actions(ui.ctx(),"cloud-resume",
                     l.text("发现其他设备进度","Reading progress found on another device"),crate::ui::ToastKind::Success,
-                    egui::vec2(-18.0,62.0),|ui| {resume=crate::ui::dialog_action_button(ui,l.text("跳转","Go to"),true).clicked();});
+                    egui::vec2(-18.0,62.0),true,|ui| {resume=crate::ui::dialog_action_button(ui,l.text("跳转","Go to"),true).clicked();});
                 if resume {self.cloud_resume_accept=Some((account,offer));}
                 if resume||dismissed {self.cloud_resume=None;}
             }
         }else{self.font_notice(ui.ctx());}
         if ui.ctx().input_mut(|input| {
-            input.consume_shortcut(&self.settings.applied().shortcuts.fullscreen)
+            self.settings
+                .applied()
+                .shortcuts
+                .fullscreen
+                .consume(input)
         }) {
             self.fullscreen_toggle_requested = true;
         }
@@ -419,7 +422,17 @@ impl DesktopApp {
     }
 
     pub(crate) fn open_settings_shortcut(&self) -> egui::KeyboardShortcut {
-        self.settings.applied().shortcuts.open_settings
+        self.settings
+            .applied()
+            .shortcuts
+            .open_settings
+            .primary()
+            .unwrap_or_else(|| {
+                crate::preferences::ShortcutPreferences::default()
+                    .open_settings
+                    .primary()
+                    .unwrap()
+            })
     }
 
     pub(crate) fn open_settings(&mut self) {

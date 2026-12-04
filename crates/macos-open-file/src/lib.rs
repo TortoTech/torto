@@ -56,7 +56,15 @@ mod macos {
                     let target = NSPoint::new(rect.origin.x + rect.size.width * 0.5, center_y);
                     let target: NSPoint = objc2::msg_send![parent, convertPoint: target fromView: content];
                     let origin = NSPoint::new(frame.origin.x, target.y - frame.size.height * 0.5);
+                    let ca_tx = AnyClass::get("CATransaction");
+                    if let Some(cls) = ca_tx {
+                        let _: () = objc2::msg_send![cls, begin];
+                        let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
+                    }
                     let _: () = objc2::msg_send![button, setFrameOrigin: origin];
+                    if let Some(cls) = ca_tx {
+                        let _: () = objc2::msg_send![cls, commit];
+                    }
                 }
                 // Measure in content coordinates rather than assuming the native
                 // title bar container shares winit's origin or flipped orientation.
@@ -75,10 +83,10 @@ mod macos {
             return;
         };
         let application = NSApplication::sharedApplication(marker);
-        let alpha = f64::from(visibility.clamp(0.0, 1.0));
-        let hidden = Bool::new(alpha <= 0.01);
-        // SAFETY: synchronous main-thread AppKit property update on the existing
-        // standard window buttons; no retained pointers or delegate changes.
+        let alpha = visibility.clamp(0.0, 1.0);
+        let enabled = Bool::new(alpha > 0.01);
+        // SAFETY: synchronous main-thread AppKit/Core Animation property update on
+        // the existing standard window buttons; no retained pointers or delegate changes.
         unsafe {
             let mut window: *mut AnyObject = objc2::msg_send![&application, mainWindow];
             if window.is_null() {
@@ -88,18 +96,39 @@ mod macos {
                 return;
             }
             let style: NSWindowStyleMask = objc2::msg_send![window, styleMask];
-            if !style.contains(NSWindowStyleMask::FullSizeContentView)
-                || style.contains(NSWindowStyleMask::FullScreen)
-            {
+            if !style.contains(NSWindowStyleMask::FullSizeContentView) {
                 return;
+            }
+            let fullscreen = style.contains(NSWindowStyleMask::FullScreen);
+            let target_opacity = if fullscreen { 1.0_f32 } else { alpha };
+            let target_enabled = if fullscreen { Bool::YES } else { enabled };
+            let ca_tx = AnyClass::get("CATransaction");
+            if let Some(cls) = ca_tx {
+                let _: () = objc2::msg_send![cls, begin];
+                let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
             }
             for kind in 0_usize..3 {
                 let button: *mut AnyObject = objc2::msg_send![window, standardWindowButton: kind];
                 if button.is_null() {
                     continue;
                 }
-                let _: () = objc2::msg_send![button, setAlphaValue: alpha];
-                let _: () = objc2::msg_send![button, setHidden: hidden];
+                let layer: *mut AnyObject = objc2::msg_send![button, layer];
+                if !layer.is_null() {
+                    let _: () = objc2::msg_send![layer, setOpacity: target_opacity];
+                } else {
+                    let _: () = objc2::msg_send![button, setAlphaValue: f64::from(target_opacity)];
+                }
+                let was_enabled: Bool = objc2::msg_send![button, isEnabled];
+                if was_enabled.as_bool() != target_enabled.as_bool() {
+                    let _: () = objc2::msg_send![button, setEnabled: target_enabled];
+                }
+                let was_hidden: Bool = objc2::msg_send![button, isHidden];
+                if was_hidden.as_bool() {
+                    let _: () = objc2::msg_send![button, setHidden: Bool::NO];
+                }
+            }
+            if let Some(cls) = ca_tx {
+                let _: () = objc2::msg_send![cls, commit];
             }
         }
     }

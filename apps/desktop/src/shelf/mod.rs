@@ -86,9 +86,11 @@ pub(crate) struct ShelfFeature {
     local_store: Option<SyncStore>,
     sync: SyncUiState,
     language: AppLanguage,
-    search_shortcut: egui::KeyboardShortcut,
-    import_books_shortcut: egui::KeyboardShortcut,
-    return_to_shelf_shortcut: egui::KeyboardShortcut,
+    search_shortcut: crate::preferences::ShortcutBindings,
+    import_books_shortcut: crate::preferences::ShortcutBindings,
+    return_to_shelf_shortcut: crate::preferences::ShortcutBindings,
+    open_settings_shortcut: crate::preferences::ShortcutBindings,
+    open_feedback_shortcut: crate::preferences::ShortcutBindings,
     settings_requested: bool,
     feedback_requested: bool,
     cover_textures: covers::CoverCache,
@@ -308,10 +310,14 @@ impl ShelfFeature {
                 monitor: sync_monitor::SyncMonitor::default(),
             },
             language,
-            search_shortcut: egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F),
-            import_books_shortcut: egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O),
+            search_shortcut: crate::preferences::ShortcutPreferences::default().search,
+            import_books_shortcut: crate::preferences::ShortcutPreferences::default().import_books,
             return_to_shelf_shortcut: crate::preferences::ShortcutPreferences::default()
                 .return_to_shelf,
+            open_settings_shortcut: crate::preferences::ShortcutPreferences::default()
+                .open_settings,
+            open_feedback_shortcut: crate::preferences::ShortcutPreferences::default()
+                .open_feedback,
             settings_requested: false,
             feedback_requested: false,
             cover_textures: covers::CoverCache::default(),
@@ -463,9 +469,11 @@ impl ShelfFeature {
             || self.sync.settings.enabled != settings.sync_settings.enabled
             || self.sync.settings.device_id != settings.sync_settings.device_id;
         self.language = settings.language;
-        self.search_shortcut = settings.shortcuts.search;
-        self.import_books_shortcut = settings.shortcuts.import_books;
-        self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf;
+        self.search_shortcut = settings.shortcuts.search.clone();
+        self.import_books_shortcut = settings.shortcuts.import_books.clone();
+        self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf.clone();
+        self.open_settings_shortcut = settings.shortcuts.open_settings.clone();
+        self.open_feedback_shortcut = settings.shortcuts.open_feedback.clone();
         self.sync.settings.clone_from(&settings.sync_settings);
         self.sync.password.clone_from(&settings.sync_password);
         if changed {
@@ -985,7 +993,7 @@ impl ShelfFeature {
                 root_ui,
                 self.language,
                 interaction_blocked,
-                self.return_to_shelf_shortcut,
+                &self.return_to_shelf_shortcut,
                 &mut |ui, id, size| {
                     let book = self
                         .shelf
@@ -1007,9 +1015,9 @@ impl ShelfFeature {
         let ctx = root_ui.ctx().clone();
         self.dismiss_transient_messages_if_due(&ctx);
         let focus_search = !interaction_blocked
-            && ctx.input_mut(|input| input.consume_shortcut(&self.search_shortcut));
+            && ctx.input_mut(|input| self.search_shortcut.consume(input));
         let import_books = !interaction_blocked
-            && ctx.input_mut(|input| input.consume_shortcut(&self.import_books_shortcut));
+            && ctx.input_mut(|input| self.import_books_shortcut.consume(input));
         if import_books && !self.import_task.is_pending() {
             self.import_task.begin(());
         }
@@ -1163,7 +1171,10 @@ impl ShelfFeature {
                                 icon_button(ui, Icon::Mail)
                             })
                             .inner
-                            .on_hover_text(self.language.text("反馈问题", "Report an issue"))
+                            .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                                self.language.text("反馈问题", "Report an issue"),
+                                &self.open_feedback_shortcut,
+                            ))
                             .clicked()
                         {
                             self.feedback_requested = true;
@@ -1190,13 +1201,22 @@ impl ShelfFeature {
                         }
                         if !interaction_blocked {
                             if settings
-                                .on_hover_text(self.language.text("设置", "Settings"))
+                                .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                                    self.language.text("设置", "Settings"),
+                                    &self.open_settings_shortcut,
+                                ))
                                 .clicked()
                             {
                                 self.settings_requested = true;
                             }
                         }
-                        let import = shelf_import_button(ui, self.language.text("导入", "Import"));
+                        let import = shelf_import_button(
+                            ui,
+                            &crate::preferences::tooltip_with_shortcut(
+                                self.language.text("导入书籍", "Import books"),
+                                &self.import_books_shortcut,
+                            ),
+                        );
                         if !interaction_blocked
                             && import.clicked()
                             && !self.import_task.is_pending()
