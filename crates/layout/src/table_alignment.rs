@@ -64,10 +64,15 @@ fn identifier_header(cell: &TableCell) -> bool {
     )
 }
 
-pub(super) fn allows_default(cell: &TableCell) -> bool {
+pub(super) fn allows_default(cell: &TableCell, unified: bool) -> bool {
+    let alignment_allows = |alignment: Option<rebook_publication::TextAlignment>| match alignment {
+        None => true,
+        Some(rebook_publication::TextAlignment::Start) if unified => true,
+        _ => false,
+    };
     !structural_cell(cell)
-        && cell.authored_alignment.is_none()
-        && cell.text.style.authored_alignment.is_none()
+        && alignment_allows(cell.authored_alignment)
+        && alignment_allows(cell.text.style.authored_alignment)
 }
 
 #[derive(Clone, Copy)]
@@ -110,14 +115,16 @@ fn value(cell: &TableCell) -> Value {
     if !long && matches!(s, "-" | "−" | "–" | "—" | "…" | "N/A" | "n/a") {
         return Value::Missing;
     }
-    // A bilingual cell can carry the same scalar on two independent lines.
-    if !long
-        && s.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .all(numeric)
-    {
-        return Value::Number;
+    // A bilingual cell can carry the same scalar on two independent lines,
+    // or a numeric original line followed by a translated line.
+    if !long {
+        let mut lines = s.lines().map(str::trim).filter(|line| !line.is_empty());
+        if let Some(first) = lines.next()
+            && numeric(first)
+            && lines.all(|line| numeric(line) || line.chars().count() <= 16)
+        {
+            return Value::Number;
+        }
     }
     if letter {
         Value::Text {
@@ -262,6 +269,8 @@ impl Column {
 pub(super) struct Columns {
     columns: Vec<Column>,
     pending: Vec<(usize, usize, Value)>,
+    #[allow(dead_code)]
+    unified: bool,
 }
 
 #[cfg(test)]
@@ -311,10 +320,11 @@ mod tests {
 }
 
 impl Columns {
-    pub(super) fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize, unified: bool) -> Self {
         Self {
             columns: (0..count).map(|_| Column::default()).collect(),
             pending: Vec::new(),
+            unified,
         }
     }
 
@@ -347,7 +357,11 @@ impl Columns {
             }
             Value::Other => stats.observed += 1,
         }
-        if allows_default(cell) && !matches!(value, Value::Empty | Value::Other) {
+        let allow = allows_default(
+            cell,
+            self.unified && matches!(value, Value::Number | Value::Missing),
+        );
+        if allow && !matches!(value, Value::Empty | Value::Other) {
             self.pending.push((index, column, value));
         }
     }

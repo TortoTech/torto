@@ -454,20 +454,65 @@ impl DesktopReader {
                 let batch_proxy = proxy.clone();
                 let logging_task = payload.clone();
                 let started = Instant::now();
-                let glossary = crate::plugins::glossary::Context::new(
-                    &book_id, &payload.settings.target_language, Some(payload.section_index),
-                );
-                let result = scheduler.run(task,&Default::default(),crate::plugins::translate_blocks_with_glossary(
-                    payload.settings,
-                    payload.blocks,
-                    Some(glossary),
-                    move |translations| {
+                let cache = rebook_app_core::translation_cache::TranslationCache::open_blocks(
+                    &book_id,
+                    payload.section_index,
+                    &payload.settings,
+                    &payload.blocks,
+                )
+                .ok()
+                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(c)));
+                let mut remaining = payload.blocks;
+                if let Some(cache_arc) = cache.as_ref()
+                    && let Ok(cache_guard) = cache_arc.lock()
+                {
+                    let cached = cache_guard.load();
+                    if !cached.is_empty() {
+                        let cached_keys: std::collections::HashSet<(usize, Option<usize>)> = cached
+                            .iter()
+                            .map(|t| (t.block_index, t.segment_index))
+                            .collect();
+                        remaining
+                            .retain(|b| !cached_keys.contains(&(b.block_index, b.segment_index)));
                         let _ = batch_proxy.send_event(UserEvent::ReaderTranslation(
-                            TranslationTaskMessage::Batch { id, translations },
+                            TranslationTaskMessage::Batch {
+                                id,
+                                translations: cached,
+                            },
                         ));
-                    },
-                ))
-                .await;
+                    }
+                }
+                let result = if remaining.is_empty() {
+                    Ok(())
+                } else {
+                    let glossary = crate::plugins::glossary::Context::new(
+                        &book_id,
+                        &payload.settings.target_language,
+                        Some(payload.section_index),
+                    );
+                    let cache_for_cb = cache.clone();
+                    scheduler
+                        .run(
+                            task,
+                            &Default::default(),
+                            crate::plugins::translate_blocks_with_glossary(
+                                payload.settings,
+                                remaining,
+                                Some(glossary),
+                                move |translations| {
+                                    if let Some(cache_arc) = cache_for_cb.as_ref()
+                                        && let Ok(mut cache_guard) = cache_arc.lock()
+                                    {
+                                        let _ = cache_guard.store(&translations);
+                                    }
+                                    let _ = batch_proxy.send_event(UserEvent::ReaderTranslation(
+                                        TranslationTaskMessage::Batch { id, translations },
+                                    ));
+                                },
+                            ),
+                        )
+                        .await
+                };
                 super::semantic_layout::translation_task_event(&logging_task, id, "translation.finished", serde_json::json!({"success":result.is_ok(),"elapsed_ms":started.elapsed().as_millis()}));
                 let _ = proxy.send_event(UserEvent::ReaderTranslation(
                     TranslationTaskMessage::Complete(crate::async_task::TaskResult { id, result }),

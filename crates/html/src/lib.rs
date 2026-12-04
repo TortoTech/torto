@@ -108,7 +108,9 @@ fn classify_footnote_links(
     }
 
     for (index, node) in anchors.iter().copied().enumerate() {
-        if media_return_link(node) {
+        if media_return_link(node)
+            && roles.get(&node.range().start) != Some(&LinkRole::FootnoteReference)
+        {
             roles.insert(node.range().start, LinkRole::Normal);
             continue;
         }
@@ -194,11 +196,6 @@ fn footnote_reference_fragment<'a>(node: Node<'a, '_>) -> Option<&'a str> {
 }
 
 fn explicit_link_role(node: Node<'_, '_>) -> Option<LinkRole> {
-    // doc-backlink also returns from a figure/table caption to its mention.
-    // Such a link must not turn a complete media container into a footnote.
-    if media_return_link(node) {
-        return Some(LinkRole::Normal);
-    }
     let tokens = [
         attribute_local(node, "type"),
         attribute_local(node, "role"),
@@ -211,7 +208,14 @@ fn explicit_link_role(node: Node<'_, '_>) -> Option<LinkRole> {
     {
         match token.to_ascii_lowercase().as_str() {
             "noteref" | "doc-noteref" => return Some(LinkRole::FootnoteReference),
-            "backlink" | "doc-backlink" => return Some(LinkRole::FootnoteBacklink),
+            "backlink" | "doc-backlink" => {
+                // doc-backlink also returns from a figure/table caption to its mention.
+                // Such a link must not turn a complete media container into a footnote.
+                if media_return_link(node) {
+                    return Some(LinkRole::Normal);
+                }
+                return Some(LinkRole::FootnoteBacklink);
+            }
             _ => {}
         }
     }
@@ -222,8 +226,7 @@ fn media_return_link(node: Node<'_, '_>) -> bool {
     if node.ancestors().any(is_semantic_footnote_definition) {
         return false;
     }
-    let label = rebook_publication::media_references::caption_label(&node_text(node));
-    label.is_some() && node.ancestors().skip(1).any(|parent| {
+    node.ancestors().skip(1).any(|parent| {
         matches!(parent.tag_name().name(), "figcaption" | "figure" | "caption" | "table")
     })
 }
@@ -863,6 +866,30 @@ impl<'a> ReadingIrParser<'a> {
             index += 1;
         }
         self.push_collected_text_block(TextBlockKind::Paragraph, style, collector);
+        if self.blocks.len() > group_start + 1
+            && !matches!(
+                container.tag_name().name(),
+                "body" | "main" | "article" | "section"
+            )
+            && let Some(combined) = combined_block_source(&self.blocks[group_start..])
+        {
+            let end_source = combined.end;
+            for fragment in [attribute_local(container, "id"), attribute_local(container, "name")]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|fragment| !fragment.is_empty() && !self.heading_fragments.contains(*fragment))
+            {
+                let end_fragment = format!("\0end:{fragment}");
+                if !self.anchors.iter().any(|a| a.fragment == end_fragment) {
+                    self.anchors.push(SectionAnchor {
+                        page_label: None,
+                        fragment: end_fragment,
+                        source: end_source.clone(),
+                    });
+                }
+            }
+        }
         for (at, clear) in clears {
             if let Some(Block::Text(text)) = self.blocks.get_mut(at) { text.style.clear_floats |= clear; }
         }

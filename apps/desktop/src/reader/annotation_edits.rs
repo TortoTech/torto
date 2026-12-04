@@ -36,7 +36,7 @@ impl DesktopReader {
                     self.bump_scene_revision();
                     self.error = None;
                 }
-                Err(error) => self.error = Some(format!("保存划线失败：{error}")),
+                Err(error) => self.error = Some(format!("保存高亮失败：{error}")),
             }
         }
     }

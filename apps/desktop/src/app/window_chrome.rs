@@ -128,11 +128,18 @@ pub(crate) fn set_background(ctx: &egui::Context, color: Color32) {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn set_controls_visibility(ctx: &egui::Context, visibility: f32) {
+    let clamped = visibility.clamp(0.0, 1.0);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx;
+        rebook_macos_open_file::set_titlebar_buttons_visibility(clamped);
+    }
+    #[cfg(target_os = "windows")]
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Geometry>(geometry_id())
-            .controls_visibility = Some(visibility.clamp(0.0, 1.0));
+            .controls_visibility = Some(clamped);
     });
 }
 

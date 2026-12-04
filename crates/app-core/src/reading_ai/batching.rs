@@ -28,12 +28,13 @@ impl Snapshots {
         }
         // Parsing and fingerprinting are worker work, outside the cache lock.
         let section = Arc::new(source.parse_section(index)?);
-        let bytes = serde_json::to_vec(section.as_ref()).unwrap();
+        let bytes = section.blocks.len().saturating_mul(256)
+            + section.anchors.len().saturating_mul(64);
         let prepared = Arc::new(PreparedSection {
             hash: super::super::plugins::semantic_layout::fingerprint(&section),
             plan: SectionPlan::new(index, section.clone(), toc),
             section,
-            bytes: bytes.len(),
+            bytes,
         });
         let mut entries = self.0.lock().unwrap();
         entries.retain(|&(i, r), _| i != index || r == revision);
@@ -181,13 +182,42 @@ impl SectionPlan {
             }
         }
         let touches = |range: &Range<usize>| touched.range(range.clone()).next().is_some();
+        const PREFETCH_AFTER: usize = 2;
+        const PREFETCH_BEFORE: usize = 1;
         let mut out = Vec::new();
         for subsection in &self.subsections {
             if touches(&subsection.range) {
-                out.extend(subsection.batches.iter().cloned().map(|mut batch| {
-                    batch.visible = touches(&batch.target);
-                    batch
-                }));
+                let mut batches: Vec<Batch> = subsection
+                    .batches
+                    .iter()
+                    .cloned()
+                    .map(|mut batch| {
+                        batch.visible = touches(&batch.target);
+                        batch
+                    })
+                    .collect();
+                let visible_indices: Vec<usize> = batches
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.visible.then_some(i))
+                    .collect();
+                if !visible_indices.is_empty() {
+                    let keep: Vec<bool> = (0..batches.len())
+                        .map(|idx| {
+                            visible_indices.iter().any(|&v| {
+                                idx >= v.saturating_sub(PREFETCH_BEFORE)
+                                    && idx <= v.saturating_add(PREFETCH_AFTER)
+                            })
+                        })
+                        .collect();
+                    let mut idx = 0;
+                    batches.retain(|_| {
+                        let kept = keep[idx];
+                        idx += 1;
+                        kept
+                    });
+                }
+                out.extend(batches);
             }
         }
         out.sort_by_key(|b| !b.visible);

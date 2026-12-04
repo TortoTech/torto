@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
         if(!choicePages.isOpen&&!feedbackState.visible&&state.active!=null&&!state.completionPage&&(state.annotationPreviewId!=null||!state.chromeVisible||readingBottomPanel(panel)))systemBars?.hide(WindowInsetsCompat.Type.systemBars())
         else systemBars?.show(WindowInsetsCompat.Type.systemBars())
     }
-    val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(model::importBook)}
+    val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){uris->if(uris.isNotEmpty())model.importBooks(uris)}
     val fontPicker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(model::importCustomFont)}
     fun open(route:String){ if(route=="ai")editingProvider=null;routes.add(route);if(route in listOf("ai","translation","assistant","sync","layout"))model.loadServices() }
     fun editProvider(provider:Provider){editingProvider=provider;open("provider")}
@@ -245,13 +245,15 @@ class MainActivity : ComponentActivity() {
                                 var readerHeightPx by remember { mutableIntStateOf(0) }
                                 val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
                                 val localDensity = LocalDensity.current
-                                val effectiveFocusBadges = remember(state.frame, state.focusChatWorking, state.focusChatWorkingKey) {
+                                val effectiveFocusBadges = remember(state.frame, state.focusChatWorking, state.focusChatWorkingKey, state.focusChatDrafts) {
                                     val info = state.frame?.info
                                     val existing = info?.focusChatBadges.orEmpty()
-                                    val workingKey = state.focusChatWorkingKey
-                                    if (state.focusChatWorking && workingKey != null && existing.none { it.key == workingKey } && info?.focusChatKey == workingKey) {
+                                    val currentKey = info?.focusChatKey
+                                    val needsWorkingBadge = state.focusChatWorking && state.focusChatWorkingKey != null && state.focusChatWorkingKey == currentKey
+                                    val needsDraftBadge = currentKey != null && state.focusChatDrafts[currentKey]?.isNotBlank() == true
+                                    if (currentKey != null && (needsWorkingBadge || needsDraftBadge) && existing.none { it.key == currentKey }) {
                                         val maxBottom = info.focusBounds.maxOfOrNull { it.y + it.height }
-                                        if (maxBottom != null) existing + org.tortotech.torto.core.FocusChatBadge(workingKey, org.tortotech.torto.core.Rect(0f, maxBottom, 0f, 0f), 1u)
+                                        if (maxBottom != null) existing + org.tortotech.torto.core.FocusChatBadge(currentKey, org.tortotech.torto.core.Rect(0f, maxBottom, 0f, 0f), 1u)
                                         else existing
                                     } else existing
                                 }
@@ -309,7 +311,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 Box(Modifier.fillMaxSize().onSizeChanged { readerHeightPx = it.height }){
-                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add){panel="note"}};onFocusChatGesture={model.openFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage;it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage)android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
+                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add){panel="note"}};onFocusChatGesture={model.toggleFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage;it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage)android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
                                     if (state.focusChatKey != null && inlineSplitYDp >= 0f && panel == null && !state.completionPage) {
                                         FocusChatInline(
                                             state = state,

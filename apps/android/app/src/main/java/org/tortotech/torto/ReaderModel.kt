@@ -58,7 +58,8 @@ data class ScreenState(
     val chatDraft:String="",val draftImages:List<ChatAttachment> = emptyList(),val sendingImages:List<ChatAttachment> = emptyList(),
     val chatContent: String = "", val chatReasoning: String = "", val chatActivity: String = "", val chatQuestion: String = "",
     val focusChatKey: String? = null, val focusChatMessages: List<ChatMessage> = emptyList(),
-    val focusChatDraft: String = "", val focusChatWorking: Boolean = false, val focusChatWorkingKey: String? = null,
+    val focusChatDraft: String = "", val focusChatDrafts: Map<String, String> = emptyMap(),
+    val focusChatWorking: Boolean = false, val focusChatWorkingKey: String? = null,
     val focusChatQuestion: String = "", val focusChatContent: String = "",
     val focusChatReasoning: String = "", val focusChatActivity: String = "",
     val changes: List<ChatChange> = emptyList(), val translated: Boolean = false,
@@ -545,28 +546,65 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     // Caller runs on the I/O dispatcher; provider metadata is never queried by painting.
     private fun documentName(uri:Uri,fallback:String):String = getApplication<Application>().contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {cursor->if(cursor.moveToFirst())cursor.getString(0) else null}?.takeIf {it.isNotBlank()} ?: fallback
-    fun importBook(uri: Uri) = runOperation {
+    fun importBook(uri: Uri) = importBooks(listOf(uri))
+    fun importBooks(uris: List<Uri>) = runOperation {
+        if (uris.isEmpty()) return@runOperation
         val app = getApplication<Application>()
-        val imported = withContext(Dispatchers.IO) {
-            val name = documentName(uri,"book.epub")
-            val dir = File(app.cacheDir, "imports").apply { mkdirs() }
-            val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+        var addedCount = 0
+        var skippedCount = 0
+        var lastError: String? = null
+        var latestBooks: List<BookSummary>? = null
+        for (uri in uris) {
+            val imported = try {
+                withContext(Dispatchers.IO) {
+                    val name = documentName(uri, "book.epub")
+                    val dir = File(app.cacheDir, "imports").apply { mkdirs() }
+                    val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+                    try {
+                        app.contentResolver.openInputStream(uri).use { input ->
+                            requireNotNull(input) { "无法读取文件" }
+                            file.outputStream().use { out ->
+                                val buffer = ByteArray(64 * 1024); var total = 0L
+                                while (true) {
+                                    val n = input.read(buffer); if (n < 0) break
+                                    total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
+                                    out.write(buffer, 0, n)
+                                }
+                            }
+                        }; file
+                    } catch (e: Exception) { file.delete(); throw e }
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "导入失败"
+                continue
+            }
             try {
-                app.contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "无法读取文件" }
-                    file.outputStream().use { out ->
-                        val buffer = ByteArray(64 * 1024); var total = 0L
-                        while (true) {
-                            val n = input.read(buffer); if (n < 0) break
-                            total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
-                            out.write(buffer, 0, n)
-                        }
-                    }
-                }; file
-            } catch (e: Exception) { file.delete(); throw e }
+                val outcome = core.importBookOutcome(imported.absolutePath)
+                latestBooks = outcome.books
+                if (outcome.added) addedCount++ else skippedCount++
+            } catch (e: Exception) {
+                lastError = e.message ?: "导入失败"
+            } finally {
+                withContext(Dispatchers.IO) { imported.delete() }
+            }
         }
-        try { val books = core.importBook(imported.absolutePath); mutable.update { it.copy(books = books) };CloudRuntime.libraryChanged() }
-        finally { withContext(Dispatchers.IO) { imported.delete() } }
+        latestBooks?.let { books ->
+            mutable.update { it.copy(books = books) }
+            if (addedCount > 0) {
+                CloudRuntime.libraryChanged()
+            }
+        }
+        if (lastError != null) {
+            val failed = uris.size - addedCount - skippedCount
+            if (uris.size == 1) throw IllegalStateException(lastError)
+            val parts = buildList {
+                if (addedCount > 0) add("已导入 $addedCount 本")
+                if (skippedCount > 0) add("$skippedCount 本已在书架")
+                add("$failed 本失败：$lastError")
+            }
+            val message = if (addedCount > 0 || skippedCount > 0) parts.joinToString("，") else lastError
+            mutable.update { it.copy(error = message) }
+        }
     }
     private suspend fun checkCloudResume(){
         val session=reader ?: return;val token=generation
@@ -1190,6 +1228,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val token=generation
         runOperation { if(token==generation) { reader?.clearChat();if(token==generation)mutable.update { it.copy(messages=emptyList(),changes=emptyList(),draftImages=emptyList(),sendingImages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet()) } } }
     }
+    fun toggleFocusChat() {
+        if (state.value.focusChatKey != null) {
+            closeFocusChat()
+        } else {
+            openFocusChat()
+        }
+    }
     fun openFocusChat(key: String? = null) {
         val target = key ?: state.value.frame?.info?.focusChatKey ?: return
         cancelAi()
@@ -1197,7 +1242,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update {
             it.copy(
                 focusChatKey = target,
-                focusChatDraft = "",
+                focusChatDraft = it.focusChatDrafts[target].orEmpty(),
                 focusChatMessages = if (it.focusChatKey == target) it.focusChatMessages else emptyList(),
                 chromeVisible = false,
                 selected = null,
@@ -1214,14 +1259,25 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     fun closeFocusChat() {
         mutable.update {
+            val nextDrafts = it.focusChatKey?.let { key ->
+                if (it.focusChatDraft.isNotBlank()) it.focusChatDrafts + (key to it.focusChatDraft)
+                else it.focusChatDrafts - key
+            } ?: it.focusChatDrafts
             it.copy(
                 focusChatKey = null,
                 focusChatDraft = "",
+                focusChatDrafts = nextDrafts,
             )
         }
     }
     fun editFocusChatDraft(text: String) {
-        mutable.update { it.copy(focusChatDraft = text) }
+        mutable.update {
+            val nextDrafts = it.focusChatKey?.let { key ->
+                if (text.isNotBlank()) it.focusChatDrafts + (key to text)
+                else it.focusChatDrafts - key
+            } ?: it.focusChatDrafts
+            it.copy(focusChatDraft = text, focusChatDrafts = nextDrafts)
+        }
     }
     fun cancelFocusChat() {
         focusChatRequest?.cancel()
@@ -1259,6 +1315,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 focusChatReasoning = "",
                 focusChatActivity = "",
                 focusChatDraft = "",
+                focusChatDrafts = it.focusChatDrafts - key,
             )
         }
         focusChatJob = viewModelScope.launch {
@@ -1291,8 +1348,10 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 if (token == generation) {
                     mutable.update {
+                        val restored = it.focusChatDrafts[key].orEmpty().ifBlank { trimmed }
                         it.copy(
-                            focusChatDraft = it.focusChatDraft.ifBlank { trimmed },
+                            focusChatDraft = if (it.focusChatKey == key) it.focusChatDraft.ifBlank { restored } else it.focusChatDraft,
+                            focusChatDrafts = it.focusChatDrafts + (key to restored),
                             error = if (e.message.orEmpty().contains("已停止")) it.error else e.message,
                         )
                     }

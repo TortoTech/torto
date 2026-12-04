@@ -60,6 +60,13 @@ impl FootnoteLoader {
         // and a second batch must not accumulate behind the obsolete one.
     }
 
+    pub(super) fn invalidate_cache(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cache.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
     pub(super) fn register(&mut self, id: egui::Id, target: PublicationUrl, marker: String) {
         self.references
             .entry(id)

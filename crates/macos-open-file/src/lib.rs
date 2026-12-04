@@ -68,6 +68,42 @@ mod macos {
         }
     }
 
+    /// Synchronize the native macOS traffic-light buttons' opacity and visibility
+    /// with the custom reader header fade.
+    pub fn set_titlebar_buttons_visibility(visibility: f32) {
+        let Some(marker) = MainThreadMarker::new() else {
+            return;
+        };
+        let application = NSApplication::sharedApplication(marker);
+        let alpha = f64::from(visibility.clamp(0.0, 1.0));
+        let hidden = Bool::new(alpha <= 0.01);
+        // SAFETY: synchronous main-thread AppKit property update on the existing
+        // standard window buttons; no retained pointers or delegate changes.
+        unsafe {
+            let mut window: *mut AnyObject = objc2::msg_send![&application, mainWindow];
+            if window.is_null() {
+                window = objc2::msg_send![&application, keyWindow];
+            }
+            if window.is_null() {
+                return;
+            }
+            let style: NSWindowStyleMask = objc2::msg_send![window, styleMask];
+            if !style.contains(NSWindowStyleMask::FullSizeContentView)
+                || style.contains(NSWindowStyleMask::FullScreen)
+            {
+                return;
+            }
+            for kind in 0_usize..3 {
+                let button: *mut AnyObject = objc2::msg_send![window, standardWindowButton: kind];
+                if button.is_null() {
+                    continue;
+                }
+                let _: () = objc2::msg_send![button, setAlphaValue: alpha];
+                let _: () = objc2::msg_send![button, setHidden: hidden];
+            }
+        }
+    }
+
     type Callback = Rc<dyn Fn(PathBuf)>;
     thread_local! {
         static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
@@ -171,4 +207,4 @@ mod macos {
 pub use macos::{OpenFileHandler, install};
 
 #[cfg(target_os = "macos")]
-pub use macos::layout_titlebar_buttons;
+pub use macos::{layout_titlebar_buttons, set_titlebar_buttons_visibility};

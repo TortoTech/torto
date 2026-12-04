@@ -11,6 +11,7 @@ fn draft() -> Draft {
             kind: Kind::Bug,
             description: "统一版式下出现重复的表格背景。".into(),
             screenshots: Vec::new(),
+            section_archive: None,
             context: seed.context,
         },
     }

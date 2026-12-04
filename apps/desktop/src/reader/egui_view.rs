@@ -84,15 +84,17 @@ fn scroll_at_boundary(direction: PageDirection, offset_y: f32, max_offset: f32) 
 const IMAGE_LONG_PRESS_DURATION: Duration = Duration::from_millis(500);
 const IMAGE_LONG_PRESS_MAX_TRAVEL: f32 = 8.0;
 
+const AUTO_HIDE_CURSOR_DELAY: Duration = Duration::from_millis(2500);
+
 const fn should_hide_reader_cursor(
-    is_focus_mode: bool,
-    hide_cursor_in_focus_mode: bool,
+    auto_hide_cursor: bool,
+    pointer_idle: bool,
     interaction_blocked: bool,
     floating_sidebar_visible: bool,
     assistant_visible: bool,
 ) -> bool {
-    is_focus_mode
-        && hide_cursor_in_focus_mode
+    auto_hide_cursor
+        && pointer_idle
         && !interaction_blocked
         && !floating_sidebar_visible
         && !assistant_visible
@@ -837,8 +839,11 @@ impl DesktopReader {
                     self.ui.toolbar_motion.value
                 };
                 paint_reader_header(ui.painter(), header_rect, background_ui, visibility);
-                #[cfg(target_os = "windows")]
-                crate::app::window_chrome::set_controls_visibility(&ctx, visibility);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                crate::app::window_chrome::set_controls_visibility(
+                    &ctx,
+                    chrome::header_opacity(visibility),
+                );
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::bounded_ui(ui, toolbar_rect, |ui| self.toolbar(ui));
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -897,26 +902,61 @@ impl DesktopReader {
         let pointer_over_header = crate::app::window_chrome::state(&ctx).header_hovered;
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let pointer_over_header = false;
+        let now = Instant::now();
+        let (pointer_pos, pointer_active) = ctx.input(|input| {
+            let pos = input.pointer.hover_pos().or(input.pointer.interact_pos());
+            let has_wheel_event = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO
+                )
+            });
+            let active = input.pointer.any_down()
+                || input.pointer.any_pressed()
+                || input.pointer.any_released()
+                || input.smooth_scroll_delta != egui::Vec2::ZERO
+                || has_wheel_event;
+            (pos, active)
+        });
+        let pointer_moved = pointer_pos.is_some()
+            && self
+                .cursor_last_pos
+                .is_none_or(|prev| prev != pointer_pos.unwrap());
+        if pointer_active || pointer_moved || pointer_pos.is_none() || pointer_over_header {
+            self.cursor_last_activity = now;
+        }
+        self.cursor_last_pos = pointer_pos;
+        let idle_elapsed = now.saturating_duration_since(self.cursor_last_activity);
+        let pointer_idle = pointer_pos.is_some() && idle_elapsed >= AUTO_HIDE_CURSOR_DELAY;
+        let blocked = interaction_blocked
+            || self.ui.overlay != ReaderOverlay::None
+            || self.anchor_preview.is_some()
+            || self.preview_is_open();
+        let sidebar_visible = floating_sidebar_visible || self.ui.sidebar_motion.is_visible();
+        let assistant_active =
+            self.focus_assistant_popup_visible() || self.ui.assistant_panel.is_some();
         if !pointer_over_header
             && should_hide_reader_cursor(
-                self.is_focus_mode(),
-                super::resolved_focus_cursor_hidden(
-                    self.hide_cursor_in_focus_mode,
-                    self.focus_cursor_hidden_override,
-                ),
-                interaction_blocked,
-                floating_sidebar_visible,
-                self.focus_assistant_popup_visible()
-                    || self.ui.assistant_panel.is_some()
-                        && (self.ui.assistant_keyboard_focus
-                            || ctx
-                                .pointer_hover_pos()
-                                .is_some_and(|point| point.x >= page_rect.right())),
+                self.hide_cursor_in_focus_mode,
+                pointer_idle,
+                blocked,
+                sidebar_visible,
+                assistant_active,
             )
         {
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if self.hide_cursor_in_focus_mode
+            && !pointer_over_header
+            && pointer_pos.is_some()
+            && !blocked
+            && !sidebar_visible
+            && !assistant_active
+            && idle_elapsed < AUTO_HIDE_CURSOR_DELAY
+        {
+            ctx.request_repaint_after(AUTO_HIDE_CURSOR_DELAY - idle_elapsed);
         }
 
+        self.show_anchor_preview(&ctx, page_rect);
         self.prepare_visible_images(&ctx);
         ReaderFramePlan {
             rect: page_rect,
@@ -1880,15 +1920,11 @@ impl DesktopReader {
         {
             return false;
         }
-        let cursor_toggle_allowed = self.is_focus_mode();
         let action = ctx.input_mut(|input| {
             if input.consume_shortcut(&self.shortcuts.toggle_translation) {
                 Some(0)
             } else if input.consume_shortcut(&self.shortcuts.return_to_shelf) {
                 Some(1)
-            } else if cursor_toggle_allowed && input.consume_shortcut(&self.shortcuts.toggle_cursor)
-            {
-                Some(2)
             } else {
                 None
             }
@@ -1896,7 +1932,6 @@ impl DesktopReader {
         match action {
             Some(0) => self.toggle_translation(),
             Some(1) => self.request_exit(),
-            Some(2) => self.toggle_focus_cursor_visibility(),
             Some(_) => unreachable!(),
             None => return false,
         }
@@ -3127,6 +3162,80 @@ impl DesktopReader {
         }
     }
 
+    fn show_anchor_preview(&mut self, ctx: &egui::Context, page_rect: Rect) {
+        let Some(preview) = self.anchor_preview.clone() else {
+            return;
+        };
+        let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let palette = palette();
+        let max_width = (page_rect.width() - 48.0).clamp(320.0, 560.0);
+        let max_height = (page_rect.height() - 80.0).clamp(220.0, 520.0);
+        let area = egui::Area::new(egui::Id::new("reader-anchor-preview"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(palette.surface)
+                    .stroke(egui::Stroke::new(1.0, palette.border))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_width(max_width.min(360.0));
+                        ui.set_max_width(max_width);
+                        ui.horizontal(|ui| {
+                            if !preview.title.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&preview.title)
+                                        .strong()
+                                        .size(16.0)
+                                        .color(palette.text),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(ui, Icon::X)
+                                    .on_hover_text(self.language.text("关闭", "Close"))
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                        if !preview.title.is_empty() && !preview.paragraphs.is_empty() {
+                            ui.add_space(8.0);
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(max_height - 56.0)
+                            .show(ui, |ui| {
+                                for (idx, paragraph) in preview.paragraphs.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(8.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(paragraph)
+                                            .size(14.5)
+                                            .color(palette.text),
+                                    );
+                                }
+                            });
+                    });
+            });
+        if !close
+            && ctx.input(|input| {
+                input.pointer.any_pressed()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !area.response.rect.contains(pos))
+            })
+        {
+            close = true;
+        }
+        if close {
+            self.anchor_preview = None;
+            ctx.request_repaint();
+        }
+    }
+
     fn active_popup_footnote_text(&self, ctx: &egui::Context) -> Option<&str> {
         let notes = self.popup_footnotes();
         let scroll_key = self.footnote_scroll_key();
@@ -3725,14 +3834,14 @@ impl DesktopReader {
         let marked=self.focus_annotation_payload().is_some_and(|(ranges,_)|rebook_app_core::highlights::selection::contains_highlight(&self.highlights,&ranges));
         let highlight_hover = shortcut_tooltip(
             self.language,
-            if marked {"删除划线"}else{"划线"},
+            if marked {"删除高亮"}else{"高亮"},
             if marked {"Remove highlight"}else{"Highlight"},
             &ctx.format_shortcut(&self.shortcuts.focus_highlight),
         );
         let note_hover = shortcut_tooltip(
             self.language,
-            "添加批注",
-            "Add note",
+            "写想法",
+            "Write a note",
             &ctx.format_shortcut(&self.shortcuts.focus_note),
         );
         let structure_active = self.focus_structure_is_active();
@@ -5057,7 +5166,7 @@ impl DesktopReader {
             .area(modal_area)
             .frame(
                 egui::Frame::new()
-                    .fill(palette().background.gamma_multiply(visible))
+                    .fill(palette().surface.gamma_multiply(visible))
                     .stroke(egui::Stroke::new(1.0, palette().border.gamma_multiply(visible)))
                     .shadow(egui::Shadow {
                         offset: [0, 8],
@@ -5132,6 +5241,7 @@ impl DesktopReader {
                 ui.style_mut().visuals.widgets.hovered.expansion = 0.0;
                 ui.style_mut().visuals.widgets.active.expansion = 0.0;
                 ui.style_mut().visuals.widgets.open.expansion = 0.0;
+                ui.style_mut().visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
 
                 let choices = [
                     (
@@ -5153,7 +5263,7 @@ impl DesktopReader {
                 ];
                 for (granularity, label) in choices {
                     let selected = self.selection_granularity == granularity;
-                    let btn = egui::Button::new(
+                    let mut btn = egui::Button::new(
                         RichText::new(label)
                             .size(crate::ui::scaled_font_size(13.0))
                             .color(if selected {
@@ -5162,13 +5272,11 @@ impl DesktopReader {
                                 palette().text
                             }),
                     )
-                    .fill(if selected {
-                        palette().accent.gamma_multiply(0.10)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
                     .stroke(egui::Stroke::NONE)
                     .corner_radius(egui::CornerRadius::same(7));
+                    if selected {
+                        btn = btn.fill(palette().accent.gamma_multiply(0.10));
+                    }
                     if ui
                         .add_sized(egui::vec2(ui.available_width(), 32.0), btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -6124,10 +6232,10 @@ impl DesktopReader {
                                 .on_hover_text(self.language.text("复制", "Copy"))
                                 .clicked();
                             create_highlight = icon_button(ui, if highlighted {Icon::SelectionRemoveHighlight}else{Icon::SelectionHighlight})
-                                .on_hover_text(if highlighted {self.language.text("删除划线", "Remove highlight")}else{self.language.text("划线", "Highlight")})
+                                .on_hover_text(if highlighted {self.language.text("删除高亮", "Remove highlight")}else{self.language.text("高亮", "Highlight")})
                                 .clicked();
                             open_note = icon_button(ui, Icon::SelectionNote)
-                                .on_hover_text(self.language.text("添加批注", "Add note"))
+                                .on_hover_text(self.language.text("写想法", "Write a note"))
                                 .clicked();
                             quote_selection = icon_button(ui, Icon::AtSign)
                                 .on_hover_text(self.language.text("引用", "Quote"))
@@ -6353,6 +6461,21 @@ impl DesktopReader {
                 return;
             }
             if let Some(target)=self.internal_link_at_canvas(x,y) {
+                let is_toc_target = self
+                    .reader
+                    .toc_items()
+                    .iter()
+                    .any(|item| item.target.as_ref() == Some(&target));
+                if !is_toc_target
+                    && let Some(fragment) = target.fragment()
+                    && let Some(section_index) = self.reader.section_index_for_href(&target)
+                    && let Ok(section) = self.source.parse_section(section_index)
+                    && let Some(preview) = rebook_app_core::media::resolve_anchor_preview(&section, fragment)
+                {
+                    self.anchor_preview = Some(preview);
+                    response.ctx.request_repaint();
+                    return;
+                }
                 self.go_to_toc("",&target);
                 return;
             }
@@ -11237,16 +11360,7 @@ mod reference_suggestion_label_tests {
     }
 
     #[test]
-    fn cursor_hiding_is_scoped_to_the_unblocked_focus_reader() {
-        assert!(crate::reader::resolved_focus_cursor_hidden(true, None));
-        assert!(!crate::reader::resolved_focus_cursor_hidden(
-            true,
-            Some(false)
-        ));
-        assert!(crate::reader::resolved_focus_cursor_hidden(
-            false,
-            Some(true)
-        ));
+    fn cursor_hiding_requires_auto_hide_idle_and_unblocked_reader() {
         assert!(should_hide_reader_cursor(true, true, false, false, false));
         assert!(!should_hide_reader_cursor(false, true, false, false, false));
         assert!(!should_hide_reader_cursor(true, false, false, false, false));

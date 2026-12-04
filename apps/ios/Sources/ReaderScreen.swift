@@ -410,7 +410,7 @@ struct ReaderScreen: View {
                 model.clearSelection()
             }
             selectionAction(selection.highlighted ? "remove_underline" : "underline",
-                            selection.highlighted ? mobileText("删除划线", "Remove") : mobileText("划线", "Highlight"), action: model.toggleHighlight)
+                            selection.highlighted ? mobileText("删除高亮", "Remove") : mobileText("高亮", "Highlight"), action: model.toggleHighlight)
             selectionAction("thought", mobileText("写想法", "Write a note")) { panel = .compose }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -425,12 +425,36 @@ struct ReaderScreen: View {
     private func selectionAction(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
-                MobileIcon(icon, size: 24, tint: .white)
+                if icon == "underline" || icon == "remove_underline" {
+                    highlightActionIcon(remove: icon == "remove_underline")
+                } else {
+                    MobileIcon(icon, size: 24, tint: .white)
+                }
                 Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
                     .lineLimit(1).minimumScaleFactor(0.8)
             }.frame(width: 68, height: 64).contentShape(Rectangle())
         }.buttonStyle(MobileInkButtonStyle())
             .accessibilityLabel(label).accessibilityIdentifier("selection-" + icon)
+    }
+
+    private func highlightActionIcon(remove: Bool) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(MobilePalette.hex(0x60A5FA))
+                .frame(width: 22, height: 22)
+            Text("A")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(MobilePalette.hex(0x2B2B2B))
+            if remove {
+                Path { path in
+                    path.move(to: CGPoint(x: 3, y: 3))
+                    path.addLine(to: CGPoint(x: 19, y: 19))
+                }
+                .stroke(MobilePalette.hex(0x2B2B2B), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .frame(width: 22, height: 22)
+            }
+        }
+        .frame(width: 24, height: 24)
     }
 
     @ViewBuilder private func panelContent(_ panel: Panel, height: CGFloat) -> some View {

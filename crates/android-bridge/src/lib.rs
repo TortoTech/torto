@@ -34,6 +34,12 @@ mod statistics_detail;
 
 uniffi::setup_scaffolding!();
 
+#[derive(Clone, uniffi::Record)]
+pub struct BookImportOutcome {
+    pub books: Vec<BookSummary>,
+    pub added: bool,
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
     #[error("{detail}")]
@@ -311,24 +317,32 @@ impl MobileCore {
         .await
     }
     pub async fn import_book(self: Arc<Self>, path: String) -> Result<Vec<BookSummary>> {
+        Ok(self.import_book_outcome(path).await?.books)
+    }
+    pub async fn import_book_outcome(self: Arc<Self>, path: String) -> Result<BookImportOutcome> {
         let owner = self.clone();
-        work(move || {
+        let added = work(move || {
             let path = PathBuf::from(path);
             if std::fs::metadata(&path).map_err(error)?.len() > 256 * 1024 * 1024 {
                 return Err(error("Book exceeds 256 MiB import limit"));
             }
             let _guard = owner.library_lock.lock().map_err(error)?;
             let mut library = LocalLibrary::load_from(owner.root.join("library")).map_err(error)?;
+            let before_count = library.books().len();
             library.import_files(&[path]).map_err(error)?;
             let store = services::store()?;
             for book in library.books() {
                 store.register_book_if_missing(&book.id).map_err(error)?;
             }
-            cloud::library_changed(&owner)?;
-            Ok(())
+            let added = library.books().len() > before_count;
+            if added {
+                cloud::library_changed(&owner)?;
+            }
+            Ok(added)
         })
         .await?;
-        self.books().await
+        let books = self.books().await?;
+        Ok(BookImportOutcome { books, added })
     }
     pub async fn remove_book(self: Arc<Self>, id: String) -> Result<()> {
         work(move || {

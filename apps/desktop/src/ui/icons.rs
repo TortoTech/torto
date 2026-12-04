@@ -259,8 +259,13 @@ pub(crate) fn paint_icon_rotated(ui: &Ui, rect: Rect, glyph: Icon, color: Color3
     let mut image = egui::Image::from_bytes(format!("bytes://lucide/{name}.svg"), bytes)
         .fit_to_exact_size(rect.size())
         .texture_options(egui::TextureOptions::LINEAR)
-        .tint(color)
         .show_loading_spinner(false);
+    if !matches!(
+        glyph,
+        Icon::SelectionHighlight | Icon::SelectionRemoveHighlight
+    ) {
+        image = image.tint(color);
+    }
     if angle != 0.0 {
         image = image.rotate(angle, egui::Vec2::splat(0.5));
     }

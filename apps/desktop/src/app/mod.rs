@@ -261,10 +261,12 @@ impl DesktopApp {
             if window_chrome::geometry(ui.ctx()).header.is_none() {
                 window_chrome::fallback_header(ui);
             }
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if self.reader.is_none() {
+                window_chrome::set_controls_visibility(ui.ctx(), 1.0);
+            }
             if self.settings.is_open() || self.feedback.is_open() {
                 window_chrome::block_drag(ui.ctx());
-                #[cfg(target_os = "windows")]
-                window_chrome::set_controls_visibility(ui.ctx(), 1.0);
             }
         }
         crate::fonts::publish_labels(

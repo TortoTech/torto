@@ -300,10 +300,6 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         language.text("系统", "System"),
         &[
             (
-                ShortcutAction::ToggleCursor,
-                language.text("鼠标开关", "Toggle cursor"),
-            ),
-            (
                 ShortcutAction::ImportBooks,
                 language.text("导入书籍", "Import books"),
             ),
@@ -405,7 +401,7 @@ fn focus_shortcut_group(ui: &mut egui::Ui, state: &mut SettingsFeature, language
             ),
             (
                 ShortcutAction::FocusNote,
-                language.text("唤起批注框", "Open note panel"),
+                language.text("写想法", "Write a note"),
             ),
             (
                 ShortcutAction::FocusStructure,
@@ -967,13 +963,23 @@ fn reader_layout_settings(
                         }
                     });
                     ui.end_row();
-
-                    settings_row_label(ui, language.text("隐藏鼠标", "Hide cursor"));
-                    settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
-                        toggle_switch(ui, hide_cursor_in_focus_mode);
-                    });
-                    ui.end_row();
                 }
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    settings_row_label(ui, language.text("自动隐藏光标", "Auto-hide cursor"));
+                    ui.label(
+                        egui::RichText::new(
+                            language.text("静止片刻后隐藏", "Hide after a moment of inactivity"),
+                        )
+                        .size(12.0)
+                        .color(palette().muted),
+                    );
+                });
+                settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
+                    toggle_switch(ui, hide_cursor_in_focus_mode);
+                });
+                ui.end_row();
 
                 semantic_layout_rows(ui, language, plugin_settings, &model_options);
             });

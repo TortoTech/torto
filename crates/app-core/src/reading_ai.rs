@@ -19,8 +19,42 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 pub const TRANSLATION_BATCH_CHARS: usize = 2_000;
 const IDLE_GRACE: Duration = Duration::from_millis(250);
 pub const MAX_QUEUED: usize = 32;
-const MAX_ACTIVE: usize = 3;
+const MAX_ACTIVE: usize = 4;
 pub type Demand = Vec<(usize, Vec<SourceRange>)>;
+
+/// Order translation inputs by:
+/// 1. focused blocks
+/// 2. visible blocks after the focused block
+/// 3. visible blocks before the focused block
+/// 4. any remaining blocks (linked footnotes / prefetch)
+pub fn order_translation_inputs(
+    inputs: Vec<crate::plugins::TranslationBlockInput>,
+    focused_blocks: &[usize],
+    visible_blocks: &[usize],
+) -> Vec<crate::plugins::TranslationBlockInput> {
+    let mut focused_items = Vec::new();
+    let mut visible_after = Vec::new();
+    let mut visible_before = Vec::new();
+    let mut rest = Vec::new();
+    let max_focused_block = focused_blocks.iter().copied().max();
+    for input in inputs {
+        if focused_blocks.contains(&input.block_index) {
+            focused_items.push(input);
+        } else if visible_blocks.contains(&input.block_index) {
+            if max_focused_block.is_some_and(|pivot| input.block_index < pivot) {
+                visible_before.push(input);
+            } else {
+                visible_after.push(input);
+            }
+        } else {
+            rest.push(input);
+        }
+    }
+    focused_items.extend(visible_after);
+    focused_items.extend(visible_before);
+    focused_items.extend(rest);
+    focused_items
+}
 pub fn translation_key(
     book: &str,
     index: usize,
@@ -101,6 +135,14 @@ impl Kind {
             Self::Structure => 0,
             Self::Translation | Self::Contents => 1,
             Self::Enhancement => 2,
+        }
+    }
+
+    pub fn lane_concurrency(self) -> usize {
+        match self {
+            Self::Structure => 2,
+            Self::Translation | Self::Contents => 2,
+            Self::Enhancement => 1,
         }
     }
 }
@@ -370,7 +412,8 @@ impl Scheduler {
                         }
                     }
                 }
-                let free = blockers.is_empty();
+                let free = blockers.len()
+                    < state.entries[&registration.id].task.kind.lane_concurrency();
                 let ready = !state.paused
                     && best == Some(registration.id)
                     && free
