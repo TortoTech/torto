@@ -53,6 +53,23 @@ fn error(e: impl std::fmt::Display) -> CoreError {
         detail: e.to_string(),
     }
 }
+fn load_book_groups_snapshot() -> Result<BookGroupsSnapshot> {
+    let store = services::store()?;
+    let groups = store
+        .list_book_groups()
+        .map_err(error)?
+        .into_iter()
+        .map(|g| BookGroup {
+            id: g.id,
+            name: g.name,
+        })
+        .collect();
+    let assignments = store.book_group_map().map_err(error)?;
+    Ok(BookGroupsSnapshot {
+        groups,
+        assignments,
+    })
+}
 
 // UniFFI futures do not implicitly enter a Tokio runtime. All work is explicitly
 // submitted here; CPU/file operations never execute on the UI calling thread.
@@ -71,6 +88,16 @@ async fn work<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static)
     runtime().spawn_blocking(f).await.map_err(error)?
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct BookGroup {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Clone, uniffi::Record)]
+pub struct BookGroupsSnapshot {
+    pub groups: Vec<BookGroup>,
+    pub assignments: std::collections::HashMap<String, String>,
+}
 #[derive(Clone, uniffi::Record)]
 pub struct BookSummary {
     pub progress: f64,
@@ -355,6 +382,53 @@ impl MobileCore {
                 .set_book_present(&id, false)
                 .map_err(error)?;
             cloud::library_changed(&self)
+        })
+        .await
+    }
+    pub async fn book_groups(self: Arc<Self>) -> Result<BookGroupsSnapshot> {
+        work(move || load_book_groups_snapshot()).await
+    }
+    pub async fn create_book_group(self: Arc<Self>, name: String) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?.create_book_group(&name).map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn rename_book_group(
+        self: Arc<Self>,
+        id: String,
+        name: String,
+    ) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?
+                .rename_book_group(&id, &name)
+                .map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn delete_book_group(self: Arc<Self>, id: String) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?.delete_book_group(&id).map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn set_books_group(
+        self: Arc<Self>,
+        book_ids: Vec<String>,
+        group_id: Option<String>,
+    ) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?
+                .set_books_group(&book_ids, group_id.as_deref())
+                .map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
         })
         .await
     }

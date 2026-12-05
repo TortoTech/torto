@@ -22,7 +22,7 @@ const SETTINGS_SELECT_WIDTH: f32 = 156.0;
 const SETTINGS_MODEL_SELECT_WIDTH: f32 = 280.0;
 const SETTINGS_FONT_SELECT_WIDTH: f32 = 260.0;
 const SETTINGS_SCROLLBAR_GUTTER: f32 = 14.0;
-const SHORTCUT_CONTROL_WIDTH: f32 = 82.0;
+const SHORTCUT_CONTROL_WIDTH: f32 = 118.0;
 
 #[derive(Clone)]
 struct ConfiguredModel {
@@ -2158,6 +2158,53 @@ fn paint_centered_button_content(
 
 fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     let language = state.draft_language;
+    let applied_sync = &state.applied.sync_settings;
+    settings_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let status_text = if !applied_sync.enabled {
+                language.text("未开启", "Disabled")
+            } else if applied_sync.base_url.trim().is_empty() {
+                language.text("已开启（待配置服务器）", "Enabled (server not configured)")
+            } else {
+                language.text("已开启 · 自动同步中", "Enabled · Auto-sync active")
+            };
+            ui.label(
+                RichText::new(language.text("同步状态", "Sync status"))
+                    .size(crate::ui::scaled_font_size(14.0))
+                    .strong()
+                    .color(palette().text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(status_text)
+                        .size(crate::ui::scaled_font_size(13.0))
+                        .color(if applied_sync.enabled {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        }),
+                );
+            });
+        });
+        if applied_sync.enabled {
+            ui.add_space(6.0);
+            let provider_name = cloud_provider_kind_label(language, applied_sync.provider);
+            let detail = if applied_sync.device_name.trim().is_empty() {
+                format!("{provider_name} · {}", applied_sync.base_url)
+            } else {
+                format!(
+                    "{provider_name} · {} · {}",
+                    applied_sync.device_name, applied_sync.base_url
+                )
+            };
+            ui.label(
+                RichText::new(detail)
+                    .size(crate::ui::scaled_font_size(12.0))
+                    .color(palette().muted),
+            );
+        }
+    });
+    ui.add_space(12.0);
     let settings = &mut state.draft_sync_settings;
     settings_card(ui, |ui| {
         egui::Grid::new("cloud-settings-grid")

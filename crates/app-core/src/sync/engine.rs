@@ -595,7 +595,9 @@ where
         completed: 0,
         total: 0,
     });
-    let (remote_book_ids, mut devices) = discover_remote_books(&webdav).await?;
+    let (remote_book_ids, mut devices, remote_groups, remote_assignments) =
+        discover_remote_books(&webdav).await?;
+    store.merge_remote_book_groups(&remote_groups, &remote_assignments)?;
     devices.insert(settings.device_id.clone());
     let mut all_book_ids = remote_book_ids.clone();
     all_book_ids.extend(local_by_id.keys().cloned());
@@ -808,12 +810,16 @@ async fn publish_device_library(
     let local_ids = local_by_id.keys().cloned().collect::<Vec<_>>();
     let path = format!("library/devices/{}.json", settings.device_id);
     let books = store.membership_entries(&local_ids)?;
+    let groups = store.all_book_group_states()?;
+    let book_groups = store.book_group_assignments()?;
     if let Some(remote) = webdav.get_optional(&path).await? {
         let previous: DeviceLibrary = serde_json::from_slice(&remote.bytes)?;
         if previous.version == PROTOCOL_VERSION
             && previous.device_id == settings.device_id
             && previous.device_name == settings.device_name
             && previous.books == books
+            && previous.groups == groups
+            && previous.book_groups == book_groups
         {
             return Ok(());
         }
@@ -824,6 +830,8 @@ async fn publish_device_library(
         device_name: settings.device_name.clone(),
         updated_at: store.tick()?,
         books,
+        groups,
+        book_groups,
     };
     webdav.put_mutable_json(&path, &library).await
 }
@@ -1229,9 +1237,16 @@ async fn upload_new_book(
 
 async fn discover_remote_books(
     webdav: &WebDavClient,
-) -> SyncResult<(BTreeSet<String>, BTreeSet<String>)> {
+) -> SyncResult<(
+    BTreeSet<String>,
+    BTreeSet<String>,
+    Vec<super::protocol::BookGroupState>,
+    Vec<super::protocol::BookGroupAssignment>,
+)> {
     let mut books = BTreeSet::new();
     let mut devices = BTreeSet::new();
+    let mut groups = Vec::new();
+    let mut assignments = Vec::new();
     for file_name in webdav.list_json_files("library/devices/").await? {
         let Some(object) = webdav
             .get_optional(&format!("library/devices/{file_name}"))
@@ -1254,8 +1269,10 @@ async fn discover_remote_books(
                 books.insert(entry.book_id);
             }
         }
+        groups.extend(library.groups);
+        assignments.extend(library.book_groups);
     }
-    Ok((books, devices))
+    Ok((books, devices, groups, assignments))
 }
 
 async fn download_manifest(webdav: &WebDavClient, book_id: &str) -> SyncResult<BookManifest> {
@@ -1580,6 +1597,8 @@ pub mod tests {
                     changed_at: timestamp.clone(),
                 })
                 .collect(),
+            groups: Vec::new(),
+            book_groups: Vec::new(),
         };
         server.objects.lock().unwrap().insert(
             format!("/dav/Rebook/v1/library/devices/{peer}.json"),

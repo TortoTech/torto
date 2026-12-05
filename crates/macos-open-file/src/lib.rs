@@ -11,6 +11,9 @@ mod macos {
     use std::path::PathBuf;
     use std::rc::Rc;
 
+    const TRAFFIC_LIGHT_LEFT_MARGIN: f64 = 14.0;
+    const TRAFFIC_LIGHT_CONTROLS_GAP: f64 = 16.0;
+
     /// Align the existing traffic lights with the custom header and return the
     /// horizontal inset in logical content coordinates. AppKit owns fullscreen
     /// layout; only windowed full-size content windows are adjusted.
@@ -44,35 +47,58 @@ mod macos {
             } else {
                 bounds.size.height - f64::from(header_height) * 0.5
             };
-            let mut right = 0.0_f64;
-            for kind in 0_usize..3 {
+            // Measure in content coordinates since AppKit's title bar views
+            // can use a different origin or orientation from the content view.
+            let mut buttons: [_; 3] = std::array::from_fn(|kind| {
                 let button: *mut AnyObject = objc2::msg_send![window, standardWindowButton: kind];
-                if button.is_null() { continue; }
-                let parent: *mut AnyObject = objc2::msg_send![button, superview];
-                if parent.is_null() { continue; }
-                let frame: NSRect = objc2::msg_send![button, frame];
-                let rect: NSRect = objc2::msg_send![parent, convertRect: frame toView: content];
-                if (rect.origin.y + rect.size.height * 0.5 - center_y).abs() > 0.25 {
-                    let target = NSPoint::new(rect.origin.x + rect.size.width * 0.5, center_y);
-                    let target: NSPoint = objc2::msg_send![parent, convertPoint: target fromView: content];
-                    let origin = NSPoint::new(frame.origin.x, target.y - frame.size.height * 0.5);
-                    let ca_tx = AnyClass::get("CATransaction");
-                    if let Some(cls) = ca_tx {
-                        let _: () = objc2::msg_send![cls, begin];
-                        let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
-                    }
-                    let _: () = objc2::msg_send![button, setFrameOrigin: origin];
-                    if let Some(cls) = ca_tx {
-                        let _: () = objc2::msg_send![cls, commit];
-                    }
+                if button.is_null() {
+                    return None;
                 }
-                // Measure in content coordinates rather than assuming the native
-                // title bar container shares winit's origin or flipped orientation.
+                let parent: *mut AnyObject = objc2::msg_send![button, superview];
+                if parent.is_null() {
+                    return None;
+                }
                 let frame: NSRect = objc2::msg_send![button, frame];
                 let rect: NSRect = objc2::msg_send![parent, convertRect: frame toView: content];
-                right = right.max(rect.origin.x + rect.size.width - bounds.origin.x);
+                Some((button, parent, frame, rect))
+            });
+            let left = buttons.iter().flatten()
+                .map(|(_, _, _, rect)| rect.origin.x)
+                .reduce(f64::min)?;
+            // Move the cluster together to keep AppKit's spacing between buttons.
+            let delta_x = bounds.origin.x + TRAFFIC_LIGHT_LEFT_MARGIN - left;
+            if delta_x.abs() > 0.25 || buttons.iter().flatten()
+                .any(|(_, _, _, rect)| (rect.origin.y + rect.size.height * 0.5 - center_y).abs() > 0.25)
+            {
+                let ca_tx = AnyClass::get("CATransaction");
+                if let Some(cls) = ca_tx {
+                    let _: () = objc2::msg_send![cls, begin];
+                    let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
+                }
+                for &(button, parent, frame, rect) in buttons.iter().flatten() {
+                    let target = NSPoint::new(
+                        rect.origin.x + rect.size.width * 0.5 + delta_x,
+                        center_y,
+                    );
+                    let target: NSPoint = objc2::msg_send![parent, convertPoint: target fromView: content];
+                    let origin = NSPoint::new(
+                        target.x - frame.size.width * 0.5,
+                        target.y - frame.size.height * 0.5,
+                    );
+                    let _: () = objc2::msg_send![button, setFrameOrigin: origin];
+                }
+                if let Some(cls) = ca_tx {
+                    let _: () = objc2::msg_send![cls, commit];
+                }
+                for (button, parent, _, rect) in buttons.iter_mut().flatten() {
+                    let frame: NSRect = objc2::msg_send![*button, frame];
+                    *rect = objc2::msg_send![*parent, convertRect: frame toView: content];
+                }
             }
-            (right > 0.0).then_some((right + 16.0) as f32)
+            let right = buttons.iter().flatten()
+                .map(|(_, _, _, rect)| rect.origin.x + rect.size.width - bounds.origin.x)
+                .reduce(f64::max)?;
+            Some((right + TRAFFIC_LIGHT_CONTROLS_GAP) as f32)
         }
     }
 

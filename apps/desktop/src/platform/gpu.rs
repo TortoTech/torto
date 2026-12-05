@@ -147,7 +147,14 @@ impl GpuState {
         let surface = instance
             .create_surface(window)
             .map_err(|error| error.to_string())?;
-        let adapter = instance
+        let device_descriptor = wgpu::DeviceDescriptor {
+            label: Some("rebook-device"),
+            // Large default GPU heaps consume system RAM on integrated
+            // GPUs even when the reader only needs a few small textures.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        };
+        let (adapter, device, queue) = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
@@ -155,17 +162,53 @@ impl GpuState {
                 ..Default::default()
             })
             .await
-            .map_err(|error| error.to_string())?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("rebook-device"),
-                // Large default GPU heaps consume system RAM on integrated
-                // GPUs even when the reader only needs a few small textures.
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(adapter) => match adapter.request_device(&device_descriptor).await {
+                Ok((device, queue)) => (adapter, device, queue),
+                Err(primary_device_error) => {
+                    tracing::warn!(%primary_device_error, "primary GPU device creation failed, trying software fallback");
+                    let fallback_adapter = instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|fallback_error| {
+                            format!("GPU device failed ({primary_device_error}); software fallback adapter unavailable ({fallback_error})")
+                        })?;
+                    let (device, queue) = fallback_adapter
+                        .request_device(&device_descriptor)
+                        .await
+                        .map_err(|fallback_device_error| {
+                            format!("GPU device failed ({primary_device_error}); software fallback device failed ({fallback_device_error})")
+                        })?;
+                    (fallback_adapter, device, queue)
+                }
+            },
+            Err(primary_error) => {
+                tracing::warn!(%primary_error, "primary GPU adapter unavailable, trying software fallback");
+                let fallback_adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: Some(&surface),
+                        force_fallback_adapter: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|fallback_error| {
+                        format!("GPU adapter initialization failed (primary: {primary_error}; fallback: {fallback_error})")
+                    })?;
+                let (device, queue) = fallback_adapter
+                    .request_device(&device_descriptor)
+                    .await
+                    .map_err(|fallback_device_error| {
+                        format!("GPU adapter unavailable ({primary_error}); software fallback device failed ({fallback_device_error})")
+                    })?;
+                (fallback_adapter, device, queue)
+            }
+        };
         let capabilities = surface.get_capabilities(&adapter);
         let info = adapter.get_info();
         crate::diagnostics::log(

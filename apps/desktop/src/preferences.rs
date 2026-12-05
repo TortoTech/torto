@@ -14,6 +14,102 @@ const SETTINGS_VERSION: u32 = 1;
 const LEGACY_BODY_LINE_HEIGHT: f32 = 1.72;
 const LEGACY_PARAGRAPH_GAP_EM: f32 = 0.75;
 const SETTINGS_FILE: &str = "reader-settings.json";
+const WINDOW_STATE_FILE: &str = "window-state.json";
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct StoredWindowSize {
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShelfUiState {
+    #[serde(default = "default_true")]
+    pub(crate) sidebar_expanded: bool,
+    #[serde(default = "default_shelf_page")]
+    pub(crate) last_page: String,
+    #[serde(default = "default_shelf_filter")]
+    pub(crate) active_filter: String,
+    #[serde(default)]
+    pub(crate) to_read_book_ids: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_shelf_page() -> String {
+    "shelf".into()
+}
+fn default_shelf_filter() -> String {
+    "all".into()
+}
+
+impl Default for ShelfUiState {
+    fn default() -> Self {
+        Self {
+            sidebar_expanded: true,
+            last_page: default_shelf_page(),
+            active_filter: default_shelf_filter(),
+            to_read_book_ids: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn load_shelf_ui_state() -> ShelfUiState {
+    let Some(project) = crate::smoke::project_dirs() else {
+        return ShelfUiState::default();
+    };
+    let path = project.config_dir().join("shelf-ui-state.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shelf_ui_state(state: &ShelfUiState) {
+    let Some(project) = crate::smoke::project_dirs() else {
+        return;
+    };
+    let path = project.config_dir().join("shelf-ui-state.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+pub(crate) fn load_window_size() -> Option<(f64, f64)> {
+    let path = settings_path().ok()?.with_file_name(WINDOW_STATE_FILE);
+    let bytes = fs::read(path).ok()?;
+    let stored: StoredWindowSize = serde_json::from_slice(&bytes).ok()?;
+    if !stored.width.is_finite() || !stored.height.is_finite() {
+        return None;
+    }
+    Some((
+        stored.width.clamp(720.0, 3840.0),
+        stored.height.clamp(520.0, 2160.0),
+    ))
+}
+
+pub(crate) fn save_window_size(width: f64, height: f64) {
+    if !width.is_finite() || !height.is_finite() {
+        return;
+    }
+    let Ok(path) = settings_path().map(|p| p.with_file_name(WINDOW_STATE_FILE)) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let stored = StoredWindowSize {
+        width: width.clamp(720.0, 3840.0),
+        height: height.clamp(520.0, 2160.0),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&stored) {
+        let _ = fs::write(path, bytes);
+    }
+}
 pub(crate) const SYSTEM_INTERFACE_FONT: &str = "System UI";
 pub(crate) const DEFAULT_INTERFACE_FONT_SIZE: f32 = 14.0;
 

@@ -847,7 +847,11 @@ impl DesktopReader {
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::set_controls_visibility(
                     &ctx,
-                    chrome::header_opacity(visibility),
+                    chrome::header_opacity(if self.ui.sidebar_open {
+                        1.0
+                    } else {
+                        visibility.max(sidebar_progress)
+                    }),
                 );
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::bounded_ui(ui, toolbar_rect, |ui| self.toolbar(ui));
@@ -2567,6 +2571,14 @@ impl DesktopReader {
                 - 12.0,
             screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5,
         );
+        let toolbar_opacity = if matches!(
+            self.ui.overlay,
+            ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
+        ) {
+            1.0
+        } else {
+            chrome::header_opacity(self.ui.toolbar_motion.value)
+        };
         egui::Area::new(egui::Id::unique("reader-window-menu"))
             .fade_in(false)
             .order(egui::Order::Foreground)
@@ -2574,6 +2586,7 @@ impl DesktopReader {
             .constrain(false)
             .default_size(Vec2::splat(TOOLBAR_CONTROL_SIZE))
             .show(ctx, |ui| {
+                ui.multiply_opacity(toolbar_opacity);
                 if self.ui.opening_toolbar_pending {
                     chrome::dim_loading_controls(ui);
                 }
@@ -2634,31 +2647,74 @@ impl DesktopReader {
         } else {
             toolbar_opacity
         };
+        let reader_header_circle_btn = |ui: &mut egui::Ui, ic: Icon, tooltip: &str| -> egui::Response {
+            let is_dark = palette().background.r() < 128;
+            let default_icon_color = if is_dark {
+                Color32::from_rgb(148, 148, 156)
+            } else {
+                Color32::from_rgb(138, 138, 146)
+            };
+            let hover_circle_bg = if is_dark {
+                Color32::from_white_alpha(20)
+            } else {
+                Color32::from_black_alpha(15)
+            };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+            let hovered = resp.hovered();
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if hovered {
+                ui.painter()
+                    .circle_filled(rect.center(), 15.0, hover_circle_bg);
+            }
+            crate::ui::paint_icon(
+                ui,
+                Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                ic,
+                if hovered {
+                    palette().text
+                } else {
+                    default_icon_color
+                },
+            );
+            resp.on_hover_text(tooltip)
+        };
         if (hovered || self.ui.sidebar_open || floating) && left_opacity > 0.02 {
+            #[cfg(target_os = "macos")]
+            let left_toggle_x = if left <= crate::app::window_chrome::left_edge(ctx) + 1.0 {
+                (crate::app::window_chrome::left_edge(ctx) - 2.0).max(0.0)
+            } else {
+                left + f32::from(SIDEBAR_PADDING)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let left_toggle_x = if left <= 1.0 {
+                8.0
+            } else {
+                left + f32::from(SIDEBAR_PADDING)
+            };
             egui::Area::new(egui::Id::unique("reader-left-sidebar-toggle"))
                 .fade_in(false)
                 .order(egui::Order::Foreground)
-                .fixed_pos(Pos2::new(
-                    left + f32::from(SIDEBAR_PADDING) + TOOLBAR_CONTROL_SIZE,
-                    y,
-                ))
+                .fixed_pos(Pos2::new(left_toggle_x, y))
                 .constrain(false)
-                .default_size(Vec2::splat(TOOLBAR_CONTROL_SIZE))
+                .default_size(Vec2::splat(32.0))
                 .show(ctx, |ui| {
                     ui.multiply_opacity(left_opacity);
                     if self.ui.opening_toolbar_pending {
                         chrome::dim_loading_controls(ui);
                     }
-                    if icon_button(ui, Icon::PanelLeft)
-                        .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                    if reader_header_circle_btn(
+                        ui,
+                        Icon::PanelLeft,
+                        &crate::preferences::tooltip_with_shortcut(
                             if self.ui.sidebar_open {
                                 self.language.text("收起左侧栏", "Close left sidebar")
                             } else {
                                 self.language.text("展开左侧栏", "Open left sidebar")
                             },
                             &self.shortcuts.toggle_left_sidebar,
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         self.set_sidebar_open(!self.ui.sidebar_open);
                     }
@@ -2667,6 +2723,51 @@ impl DesktopReader {
         let text_button_left =
             super::chrome::right_sidebar_button_left(page_rect.right(), menu_left)
                 - TOOLBAR_CONTROL_SIZE;
+        let extra_right_edge = if self.is_focus_mode() {
+            text_button_left
+        } else {
+            text_button_left - TOOLBAR_CONTROL_SIZE
+        };
+        let extra_control_count = 1.0 + self.pdf_ocr_toolbar_control_count();
+        let extra_controls_width = TOOLBAR_CONTROL_SIZE * extra_control_count;
+        if hovered {
+            let extra_left = extra_right_edge - extra_controls_width;
+            let extra_rect = Rect::from_min_size(
+                Pos2::new(extra_left, y),
+                Vec2::new(extra_controls_width, TOOLBAR_CONTROL_SIZE),
+            );
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            crate::app::window_chrome::exclude(ctx, extra_rect);
+            egui::Area::new(egui::Id::unique("reader-right-extra-controls"))
+                .fade_in(false)
+                .order(egui::Order::Foreground)
+                .fixed_pos(extra_rect.min)
+                .constrain(false)
+                .default_size(extra_rect.size())
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(toolbar_opacity);
+                    if self.ui.opening_toolbar_pending {
+                        chrome::dim_loading_controls(ui);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        self.pdf_ocr_toolbar_controls(ui);
+                        if selectable_icon_button(ui, Icon::Languages, self.translation.enabled)
+                            .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                                if self.translation.enabled {
+                                    self.language.text("关闭翻译", "Turn translation off")
+                                } else {
+                                    self.language.text("开启翻译", "Turn translation on")
+                                },
+                                &self.shortcuts.toggle_translation,
+                            ))
+                            .clicked()
+                        {
+                            self.toggle_translation();
+                        }
+                    });
+                });
+        }
         if !self.is_focus_mode() && (hovered || self.ui.overlay == ReaderOverlay::SelectionMode) {
             let selection_button_left = text_button_left - TOOLBAR_CONTROL_SIZE;
             let opacity = if self.ui.overlay == ReaderOverlay::SelectionMode {
@@ -2720,7 +2821,7 @@ impl DesktopReader {
                     }
                     if selectable_icon_button(
                         ui,
-                        Icon::Type,
+                        Icon::FontSettings,
                         self.ui.overlay == ReaderOverlay::TextSettings,
                     )
                     .on_hover_text(self.language.text("字体设置", "Font settings"))
@@ -2814,7 +2915,7 @@ impl DesktopReader {
                         chrome::dim_loading_controls(ui);
                     }
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let left_control_count = 3.0 + self.pdf_ocr_toolbar_control_count();
+                    let left_control_count = 2.0;
                     let left_controls_width = TOOLBAR_CONTROL_SIZE * left_control_count;
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
                     if toolbar_actions_visible {
@@ -2831,15 +2932,71 @@ impl DesktopReader {
                             ),
                         );
                     }
-                    // Keep the first toolbar action clear of the sidebar divider.
-                    // Only the spacer after the action group may collapse on narrow layouts.
-                    let button_left = f32::from(SIDEBAR_PADDING);
+                    // Keep the first toolbar action clear of the sidebar divider (and aligned
+                    // with the shelf sidebar toggle distance from traffic lights on macOS).
+                    #[cfg(target_os = "macos")]
+                    let button_left =
+                        if hover_rect.left() <= crate::app::window_chrome::left_edge(ui.ctx()) + 1.0
+                        {
+                            0.0
+                        } else {
+                            f32::from(SIDEBAR_PADDING)
+                        };
+                    #[cfg(not(target_os = "macos"))]
+                    let button_left = if hover_rect.left() <= 1.0 {
+                        8.0
+                    } else {
+                        f32::from(SIDEBAR_PADDING)
+                    };
                     ui.add_space(button_left);
                     if toolbar_actions_visible {
                         ui.scope(|ui| {
                             ui.multiply_opacity(left_opacity);
                             if left_opacity <= 0.02 { ui.set_invisible(); }
-                            if icon_button(ui, Icon::ChevronLeft)
+                            #[cfg(target_os = "macos")]
+                            let toggle_slot = if hover_rect.left()
+                                <= crate::app::window_chrome::left_edge(ui.ctx()) + 1.0
+                            {
+                                (TOOLBAR_CONTROL_SIZE - 2.0).max(0.0) + 2.0
+                            } else {
+                                TOOLBAR_CONTROL_SIZE + 2.0
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let toggle_slot = TOOLBAR_CONTROL_SIZE + 12.0;
+                            ui.allocate_space(Vec2::new(toggle_slot, TOOLBAR_CONTROL_SIZE));
+                            let is_dark = palette().background.r() < 128;
+                            let default_icon_color = if is_dark {
+                                Color32::from_rgb(148, 148, 156)
+                            } else {
+                                Color32::from_rgb(138, 138, 146)
+                            };
+                            let hover_circle_bg = if is_dark {
+                                Color32::from_white_alpha(20)
+                            } else {
+                                Color32::from_black_alpha(15)
+                            };
+                            let (back_rect, back_resp) =
+                                ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+                            let back_hovered = back_resp.hovered();
+                            if back_hovered {
+                                ui.painter().circle_filled(
+                                    back_rect.center(),
+                                    15.0,
+                                    hover_circle_bg,
+                                );
+                            }
+                            crate::ui::paint_icon(
+                                ui,
+                                Rect::from_center_size(back_rect.center(), Vec2::splat(16.0)),
+                                Icon::ChevronLeft,
+                                if back_hovered {
+                                    palette().text
+                                } else {
+                                    default_icon_color
+                                },
+                            );
+                            if back_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(crate::preferences::tooltip_with_shortcut(
                                     self.language.text("返回", "Back"),
                                     &self.shortcuts.return_to_shelf,
@@ -2848,21 +3005,6 @@ impl DesktopReader {
                             {
                                 self.request_exit();
                             }
-                            ui.allocate_space(Vec2::splat(TOOLBAR_CONTROL_SIZE));
-                            if selectable_icon_button(ui, Icon::Languages, self.translation.enabled)
-                                .on_hover_text(crate::preferences::tooltip_with_shortcut(
-                                    if self.translation.enabled {
-                                        self.language.text("关闭翻译", "Turn translation off")
-                                    } else {
-                                        self.language.text("开启翻译", "Turn translation on")
-                                    },
-                                    &self.shortcuts.toggle_translation,
-                                ))
-                                .clicked()
-                            {
-                                self.toggle_translation();
-                            }
-                            self.pdf_ocr_toolbar_controls(ui);
                         });
                     } else {
                         ui.allocate_space(Vec2::new(left_controls_width, TOOLBAR_CONTROL_SIZE));
@@ -5297,7 +5439,7 @@ impl DesktopReader {
         if visible <= 0.001 {
             return;
         }
-        let offset = Vec2::new(-16.0, 52.0 + (1.0 - visible) * 8.0);
+        let offset = Vec2::new(-16.0, TOOLBAR_HEIGHT + 8.0 - (1.0 - visible) * 8.0);
         let modal_id = egui::Id::unique("reader-selection-mode-modal");
         let modal_area = crate::ui::modal_area(ctx, modal_id)
             .anchor(egui::Align2::RIGHT_TOP, offset);
@@ -5306,7 +5448,7 @@ impl DesktopReader {
             .area(modal_area)
             .frame(
                 egui::Frame::new()
-                    .fill(palette().background.gamma_multiply(visible))
+                    .fill(palette().surface.gamma_multiply(visible))
                     .stroke(egui::Stroke::new(
                         1.0,
                         palette().border.gamma_multiply(visible),
@@ -5317,18 +5459,14 @@ impl DesktopReader {
                         spread: 0,
                         color: egui::Color32::from_black_alpha((32.0 * visible) as u8),
                     })
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
+                    .corner_radius(9)
+                    .inner_margin(6),
             )
             .show(ctx, |ui| {
                 ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
                 ui.multiply_opacity(visible);
-                ui.set_width(148.0);
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                ui.style_mut().visuals.widgets.hovered.expansion = 0.0;
-                ui.style_mut().visuals.widgets.active.expansion = 0.0;
-                ui.style_mut().visuals.widgets.open.expansion = 0.0;
-                ui.style_mut().visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                ui.set_width(156.0);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
 
                 let choices = [
                     (
@@ -5350,25 +5488,7 @@ impl DesktopReader {
                 ];
                 for (granularity, label) in choices {
                     let selected = self.selection_granularity == granularity;
-                    let mut btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(crate::ui::scaled_font_size(13.0))
-                            .color(if selected {
-                                palette().accent
-                            } else {
-                                palette().text
-                            }),
-                    )
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(egui::CornerRadius::same(7));
-                    if selected {
-                        btn = btn.fill(palette().accent.gamma_multiply(0.10));
-                    }
-                    if ui
-                        .add_sized(egui::vec2(ui.available_width(), 32.0), btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if navigation_text_button(ui, label, selected).clicked() {
                         self.selection_granularity = granularity;
                         self.request_settings_change(
                             ReaderSettingsChange::SelectionGranularity(granularity),

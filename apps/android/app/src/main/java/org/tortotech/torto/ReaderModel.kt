@@ -34,6 +34,7 @@ data class DocumentFrame(val id:String,val index:UInt,val total:UInt,val frame:R
 data class ReadingCompletion(val statistics:BookStatistics,val finishedBooks:UInt)
 data class ScreenState(
     val books: List<BookSummary> = emptyList(), val loaded: Boolean = false, val active: BookSummary? = null,
+    val bookGroups: List<BookGroup> = emptyList(), val bookGroupAssignments: Map<String, String> = emptyMap(),
     val bookLanguages:List<String> = emptyList(),
     val cloudResume:CloudResumeOffer?=null,
     val frame: ReaderFrame? = null, val openingBook:Boolean=false, val readerContentLoading:Boolean=false, val turnCompletion:Long=0, val toc: List<TocItem> = emptyList(),
@@ -166,8 +167,15 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { CloudRuntime.state.map { it.revision }.distinctUntilChanged().drop(1).collectLatest {
             delay(250)
             runCatching { core.books() }.onSuccess { books ->
+                val groups = runCatching { core.bookGroups() }.getOrNull()
                 missingCovers.evictAll()
-                mutable.update { it.copy(books = books) }
+                mutable.update {
+                    it.copy(
+                        books = books,
+                        bookGroups = groups?.groups ?: it.bookGroups,
+                        bookGroupAssignments = groups?.assignments ?: it.bookGroupAssignments,
+                    )
+                }
                 checkCloudResume()
             }
         } }
@@ -198,7 +206,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if(!migrated){ai=core.saveAiOptions(ai.copy(layoutEnabled=automatic.first&&ai.layoutEnabled));withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).edit().putBoolean("aiSettingsMigrated",true).commit()}}
         updateMonospace(reading.monospaceFont)
         mutable.update {it.copy(reading=reading,aiOptions=ai,autoLayout=ai.layoutEnabled,translated=reading.translated,selectionMode=selectionFor(it.focus))}
-        val books = core.books(); val services = runCatching { core.serviceSettings() }.getOrNull(); mutable.update { it.copy(books = books,services=services,loaded=true,fontSize=preferences.first,unified=preferences.second,dark=preferences.third) }
+        val books = core.books(); val services = runCatching { core.serviceSettings() }.getOrNull(); val groupsSnapshot = runCatching { core.bookGroups() }.getOrNull(); mutable.update { it.copy(books = books,bookGroups=groupsSnapshot?.groups?:it.bookGroups,bookGroupAssignments=groupsSnapshot?.assignments?:it.bookGroupAssignments,services=services,loaded=true,fontSize=preferences.first,unified=preferences.second,dark=preferences.third) }
         if (previewOnboardingRequested) {
             previewOnboardingRequested = false
             preferredFocus = true
@@ -1087,6 +1095,29 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(appTheme=theme,language=language) }
     }
     fun removeBook(book: BookSummary) = runOperation { core.removeBook(book.id);CloudRuntime.libraryChanged(); covers.remove(book.id); missingCovers.remove(book.id); val books=core.books(); mutable.update { it.copy(books=books) } }
+    fun removeBooks(ids: List<String>) = runOperation {
+        for (id in ids) { core.removeBook(id); covers.remove(id); missingCovers.remove(id) }
+        CloudRuntime.libraryChanged()
+        val books = core.books()
+        val groups = runCatching { core.bookGroups() }.getOrNull()
+        mutable.update { it.copy(books=books, bookGroups=groups?.groups?:it.bookGroups, bookGroupAssignments=groups?.assignments?:it.bookGroupAssignments) }
+    }
+    fun createBookGroup(name: String) = runOperation {
+        val snapshot = core.createBookGroup(name); CloudRuntime.libraryChanged()
+        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
+    }
+    fun renameBookGroup(id: String, name: String) = runOperation {
+        val snapshot = core.renameBookGroup(id, name); CloudRuntime.libraryChanged()
+        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
+    }
+    fun deleteBookGroup(id: String) = runOperation {
+        val snapshot = core.deleteBookGroup(id); CloudRuntime.libraryChanged()
+        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
+    }
+    fun setBooksGroup(bookIds: List<String>, groupId: String?) = runOperation {
+        val snapshot = core.setBooksGroup(bookIds, groupId); CloudRuntime.libraryChanged()
+        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
+    }
     fun loadStatistics() = runOperation(quietUpdate=true) { val statistics=core.statistics(); mutable.update { it.copy(statistics=statistics) } }
     fun loadAnnotations() {
         val token=generation

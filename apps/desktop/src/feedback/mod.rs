@@ -1037,3 +1037,40 @@ async fn execute(work: Work) -> Result<Output, String> {
 fn save_draft(path:&std::path::Path,draft:&Draft)->std::io::Result<()> {
     rebook_app_core::feedback::store::save(path,draft)
 }
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
+    let context = model::Context {
+        source: "shelf".into(),
+        app: model::App {
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        os: model::Os {
+            name: std::env::consts::OS.into(),
+            version: "unknown".into(),
+            arch: std::env::consts::ARCH.into(),
+        },
+        display: model::Display {
+            width: 1,
+            height: 1,
+            scale: 1.0,
+        },
+        book: None,
+        location: None,
+        reader: None,
+    };
+    let mut draft = rebook_app_core::feedback::store::new_draft(context)?;
+    draft.payload.kind = model::Kind::Bug;
+    draft.payload.description = format!("Startup failure: {error}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    match runtime.block_on(transport::submit(&draft)) {
+        transport::Outcome::Submitted(issue) => Ok(issue.url),
+        transport::Outcome::Pending(_) => {
+            Err("Submission pending; please check network and try again.".into())
+        }
+        transport::Outcome::Failed(failure, _) => Err(format!("{failure:?}")),
+    }
+}

@@ -551,7 +551,7 @@ mod tests {
 #[cfg(target_os = "macos")]
 pub(crate) fn left_edge(ctx: &egui::Context) -> f32 {
     ctx.content_rect().left() + if state(ctx).fullscreen { 0.0 } else {
-        ctx.data(|data| data.get_temp::<f32>(egui::Id::unique("mac-titlebar-inset"))).unwrap_or(86.0)
+        ctx.data(|data| data.get_temp::<f32>(egui::Id::unique("mac-titlebar-inset"))).unwrap_or(90.0)
     }
 }
 
