@@ -184,16 +184,36 @@ const FIGURE_TRUE: &str =
 const FIGURE_FALSE: &str =
     "普通正文、引用图号、与图内容不符、属于另一张图、仅是章节标题，或证据不充分。";
 
+const CODE_QUESTION: &str = "target 是否是程序代码、命令行、配置片段、HTML/XML 或伪代码？";
+const CODE_TRUE: &str = "包含代码语法、命令行指令、缩进代码块、配置键值或明显程序语句。";
+const CODE_FALSE: &str = "普通散文、书信、诗歌、引文、格言、列表或普通对话。";
+
+const QUOTE_ATTR_QUESTION: &str = "credit 是否是紧邻引文 quote 的出处/作者署名？";
+const QUOTE_ATTR_TRUE: &str = "简短的作者名、书名、年份、出处或以破折号引出的署名。";
+const QUOTE_ATTR_FALSE: &str = "独立正文段落、继续阐述的内容、小标题或无关文字。";
+
+const GROUP_QUOTE_QUESTION: &str = "这组连续段落 items 是否是独立引文、格言、书信或文学摘录？";
+const GROUP_QUOTE_TRUE: &str = "明显属于引用他人的话、格言、诗句或独立摘录段落。";
+const GROUP_QUOTE_FALSE: &str = "编号列表、要点清单、操作步骤、提示条目或普通正文。";
+
+const GROUP_LIST_QUESTION: &str = "这组连续段落 items 是否是编号列表、要点清单、提示条目或操作步骤？";
+const GROUP_LIST_TRUE: &str = "并列的要点、编号项、提示/建议清单、步骤或枚举条目。";
+const GROUP_LIST_FALSE: &str = "引文、格言、诗句、对话或连续叙事正文。";
+
 impl Endpoint<'_> {
     pub(super) fn figure_identity(&self) -> Value {
         json!([
-            "figure-decisions-v2",
+            "window-decisions-v3",
             self.provider.id,
             self.model,
             self.url.as_str(),
             FIGURE_QUESTION,
             FIGURE_TRUE,
             FIGURE_FALSE,
+            CODE_QUESTION,
+            QUOTE_ATTR_QUESTION,
+            GROUP_QUOTE_QUESTION,
+            GROUP_LIST_QUESTION,
             YES,
             NO
         ])
@@ -216,6 +236,7 @@ impl Endpoint<'_> {
 
 // Only use the alternate route where citation validation can complete this
 // window. Preserve the normal combined request for any other plausible role.
+#[cfg(test)]
 pub(super) fn citation_only(
     section: &Section,
     target: Range<usize>,
@@ -271,6 +292,7 @@ pub(super) fn citation_only(
     true
 }
 
+#[cfg(test)]
 fn plain_prose(
     text: &TextBlock,
     block: usize,
@@ -322,6 +344,7 @@ fn plain_prose(
     })
 }
 
+#[cfg(test)]
 fn math_script(ch: char) -> bool {
     matches!(ch, '\u{0370}'..='\u{03ff}' | '\u{1f00}'..='\u{1fff}' | '\u{1d400}'..='\u{1d7ff}')
 }
@@ -499,6 +522,483 @@ pub(super) async fn resolve(
     Some(selected)
 }
 
+pub(super) async fn resolve_window(
+    endpoint: &Endpoint<'_>,
+    book_id: &str,
+    fingerprint: &str,
+    section: &Section,
+    config: &RecognitionRoles,
+    target: Range<usize>,
+    context: Range<usize>,
+    code_only: bool,
+    citation_candidates: &[WindowCandidate],
+    evidence: &[(usize, String)],
+) -> WindowResult {
+    let mut result = WindowResult::default();
+    let mut used = HashSet::new();
+
+    if !code_only && !citation_candidates.is_empty() {
+        match resolve(endpoint, book_id, fingerprint, section, citation_candidates).await {
+            Some(citations) => result.citations = citations,
+            None => result.skipped_groups += 1,
+        }
+    }
+
+    if !code_only && config.captions && supports_images(endpoint) && !evidence.is_empty() {
+        match resolve_figures_relaxed(endpoint, section, target.clone(), context.clone(), evidence).await {
+            Some(groups) => {
+                for group in groups {
+                    let ids = proposal_ids(&group);
+                    if ids.iter().all(|id| !used.contains(id)) {
+                        used.extend(ids);
+                        result.groups.push(group);
+                    }
+                }
+            }
+            None => result.skipped_groups += 1,
+        }
+    }
+
+    if config.quotes {
+        match resolve_structural_groups(
+            endpoint,
+            section,
+            target.clone(),
+            context.clone(),
+            code_only,
+            &used,
+        )
+        .await
+        {
+            Some(groups) => {
+                for group in groups {
+                    let ids = proposal_ids(&group);
+                    if ids.iter().all(|id| !used.contains(id)) {
+                        used.extend(ids);
+                        result.groups.push(group);
+                    }
+                }
+            }
+            None => result.skipped_groups += 1,
+        }
+    }
+
+    if validate_window(&result.groups, section, config, target, context).is_err() {
+        result.groups.clear();
+        result.skipped_groups += 1;
+    }
+    result
+}
+
+async fn resolve_figures_relaxed(
+    endpoint: &Endpoint<'_>,
+    section: &Section,
+    target: Range<usize>,
+    context: Range<usize>,
+    evidence: &[(usize, String)],
+) -> Option<Vec<Proposal>> {
+    if evidence.len() > FIGURE_MAX_IMAGES
+        || evidence
+            .iter()
+            .any(|(_, url)| url.len() > FIGURE_MAX_IMAGE_URL_BYTES)
+    {
+        return Some(Vec::new());
+    }
+    let Some(pairs) = figure_captions::decision_pairs(section, target.clone(), context.clone(), evidence)
+    else {
+        return Some(Vec::new());
+    };
+    let mut state = serde_json::Map::new();
+    let mut questions = serde_json::Map::new();
+    let mut filtered_pairs = Vec::new();
+    for (index, (image, neighbors)) in pairs.iter().enumerate() {
+        let Block::Image(block) = &section.blocks[*image] else {
+            return Some(Vec::new());
+        };
+        let mut kept_neighbors = Vec::new();
+        for &neighbor in neighbors {
+            let Some(p) = paragraph(&section.blocks[neighbor]) else {
+                continue;
+            };
+            let id = format!("fig{image}_p{neighbor}");
+            let target_text = text_block_text(p);
+            if target_text.chars().count() > 450 {
+                continue;
+            }
+            kept_neighbors.push(neighbor);
+            state.insert(
+                id.clone(),
+                json!({
+                    "image_position": index + 1, "image_block": image, "alt": block.alt,
+                    "paragraph_block": neighbor, "target": target_text,
+                    "side": if neighbor < *image { "above" } else { "below" }
+                }),
+            );
+            questions.insert(
+                id.clone(),
+                json!({
+                    "type": "noul",
+                    "instructions": format!("只判断 {id} 的第 {} 张图片。{FIGURE_QUESTION}", index + 1),
+                    "criteria": {"true": FIGURE_TRUE, "false": FIGURE_FALSE}
+                }),
+            );
+        }
+        if !kept_neighbors.is_empty() {
+            filtered_pairs.push((*image, kept_neighbors));
+        }
+    }
+    if questions.is_empty() {
+        return Some(Vec::new());
+    }
+    let images: Vec<_> = evidence.iter().map(|(_, image)| image).collect();
+    let body = json!({"model": endpoint.model, "state": state, "questions": questions, "images": images});
+    let answers = request(endpoint, &body, Duration::from_secs(8)).await?;
+    figure_groups(&filtered_pairs, &questions, &answers)
+}
+
+enum StructuralTask {
+    CodeBlock { id: String, block: usize },
+    QuoteAttrExternal { id: String, quote: usize, attr: usize },
+    QuoteAttrInternal { id: String, quote: usize, body_index: usize },
+    ParagraphGroup { q_id: String, l_id: String, range: Range<usize>, ordered: bool },
+    QuoteListRun { l_id: String, range: Range<usize>, ordered: bool },
+    AdjacentQuote { id: String, body: usize, attr: usize },
+}
+
+async fn resolve_structural_groups(
+    endpoint: &Endpoint<'_>,
+    section: &Section,
+    target: Range<usize>,
+    context: Range<usize>,
+    code_only: bool,
+    used: &HashSet<usize>,
+) -> Option<Vec<Proposal>> {
+    let mut state = serde_json::Map::new();
+    let mut questions = serde_json::Map::new();
+    let mut tasks = Vec::new();
+    let mut claimed = used.clone();
+
+    // Detect runs of 2+ consecutive unattributed Quote blocks first (e.g. "15 Money Tips")
+    // using a single question per run, before per-block CodeBlock classification can claim them.
+    if !code_only {
+        let mut cursor = context.start;
+        while cursor < context.end && questions.len() < MAX_QUESTIONS {
+            if !claimed.contains(&cursor) && unattributed_quote_body(&section.blocks[cursor]).is_some() {
+                let run_start = cursor;
+                while cursor < context.end
+                    && !claimed.contains(&cursor)
+                    && unattributed_quote_body(&section.blocks[cursor]).is_some()
+                {
+                    cursor += 1;
+                }
+                let range = run_start..cursor;
+                if range.len() >= 2 && range.clone().any(|id| target.contains(&id)) {
+                    let items: Vec<String> = range
+                        .clone()
+                        .filter_map(|id| {
+                            unattributed_quote_body(&section.blocks[id]).map(|body| {
+                                body.iter()
+                                    .map(text_block_text)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                        .collect();
+                    let ordered = items.first().is_some_and(|first| {
+                        let t = first.trim_start();
+                        t.split_once(['.', ')', '、']).is_some_and(|(h, _)| {
+                            !h.is_empty() && h.len() <= 4 && h.chars().all(|c| c.is_ascii_digit())
+                        })
+                    });
+                    let l_id = format!("ql_{run_start}");
+                    state.insert(l_id.clone(), json!({"items": items}));
+                    questions.insert(
+                        l_id.clone(),
+                        json!({
+                            "type": "noul",
+                            "instructions": format!("只判断 {l_id}。{GROUP_LIST_QUESTION}"),
+                            "criteria": {"true": GROUP_LIST_TRUE, "false": GROUP_LIST_FALSE}
+                        }),
+                    );
+                    claimed.extend(range.clone());
+                    tasks.push(StructuralTask::QuoteListRun { l_id, range, ordered });
+                }
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+
+    let eligible_code = code_blocks::eligible_ids(section);
+    for i in target.clone() {
+        if questions.len() >= MAX_QUESTIONS {
+            break;
+        }
+        if !claimed.contains(&i) && eligible_code.contains(&i) {
+            if let Some(body) = code_blocks::body(&section.blocks[i]) {
+                let text = body
+                    .iter()
+                    .map(text_block_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let id = format!("code_{i}");
+                state.insert(id.clone(), json!({"target": text}));
+                questions.insert(
+                    id.clone(),
+                    json!({
+                        "type": "noul",
+                        "instructions": format!("只判断 {id}。{CODE_QUESTION}"),
+                        "criteria": {"true": CODE_TRUE, "false": CODE_FALSE}
+                    }),
+                );
+                tasks.push(StructuralTask::CodeBlock { id, block: i });
+                claimed.insert(i);
+            }
+        }
+    }
+
+    if !code_only {
+        for i in target.clone() {
+            if questions.len() >= MAX_QUESTIONS {
+                break;
+            }
+            if claimed.contains(&i) {
+                continue;
+            }
+            let Some(body) = unattributed_quote_body(&section.blocks[i]) else {
+                continue;
+            };
+            let quote_text = body
+                .iter()
+                .map(text_block_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if i + 1 < context.end && !claimed.contains(&(i + 1)) {
+                if let Some(attr) = attribution_text(&section.blocks[i + 1]) {
+                    let attr_text = text_block_text(attr);
+                    if quote_sources::credit_like(&attr_text) {
+                        let id = format!("qa_ext_{i}");
+                        state.insert(id.clone(), json!({"quote": quote_text, "credit": attr_text}));
+                        questions.insert(
+                            id.clone(),
+                            json!({
+                                "type": "noul",
+                                "instructions": format!("只判断 {id}。{QUOTE_ATTR_QUESTION}"),
+                                "criteria": {"true": QUOTE_ATTR_TRUE, "false": QUOTE_ATTR_FALSE}
+                            }),
+                        );
+                        tasks.push(StructuralTask::QuoteAttrExternal {
+                            id,
+                            quote: i,
+                            attr: i + 1,
+                        });
+                        claimed.insert(i);
+                        claimed.insert(i + 1);
+                        continue;
+                    }
+                }
+            }
+            if body.len() > 1 {
+                let last_idx = body.len() - 1;
+                let last_text = text_block_text(&body[last_idx]);
+                if body[last_idx].source.is_some() && quote_sources::credit_like(&last_text) {
+                    let id = format!("qa_int_{i}");
+                    state.insert(id.clone(), json!({"quote": quote_text, "credit": last_text}));
+                    questions.insert(
+                        id.clone(),
+                        json!({
+                            "type": "noul",
+                            "instructions": format!("只判断 {id}。{QUOTE_ATTR_QUESTION}"),
+                            "criteria": {"true": QUOTE_ATTR_TRUE, "false": QUOTE_ATTR_FALSE}
+                        }),
+                    );
+                    tasks.push(StructuralTask::QuoteAttrInternal {
+                        id,
+                        quote: i,
+                        body_index: last_idx,
+                    });
+                    claimed.insert(i);
+                }
+            }
+        }
+
+        let refs: Vec<_> = section.blocks.iter().collect();
+        let paragraph_groups = rebook_layout::semantic_paragraph_groups(&refs);
+        for range in paragraph_groups {
+            if questions.len() + 2 > MAX_QUESTIONS {
+                break;
+            }
+            if range.len() < 2
+                || !range.clone().any(|id| target.contains(&id))
+                || !range.clone().all(|id| context.contains(&id) && !claimed.contains(&id) && paragraph(&section.blocks[id]).is_some())
+            {
+                continue;
+            }
+            let items: Vec<String> = range
+                .clone()
+                .filter_map(|id| paragraph(&section.blocks[id]).map(text_block_text))
+                .collect();
+            let ordered = items.first().is_some_and(|first| {
+                let t = first.trim_start();
+                t.split_once(['.', ')', '、'])
+                    .is_some_and(|(h, _)| !h.is_empty() && h.len() <= 4 && h.chars().all(|c| c.is_ascii_digit()))
+            });
+            let q_id = format!("pg_q_{}", range.start);
+            let l_id = format!("pg_l_{}", range.start);
+            state.insert(q_id.clone(), json!({"items": items}));
+            state.insert(l_id.clone(), json!({"items": items}));
+            questions.insert(
+                q_id.clone(),
+                json!({
+                    "type": "noul",
+                    "instructions": format!("只判断 {q_id}。{GROUP_QUOTE_QUESTION}"),
+                    "criteria": {"true": GROUP_QUOTE_TRUE, "false": GROUP_QUOTE_FALSE}
+                }),
+            );
+            questions.insert(
+                l_id.clone(),
+                json!({
+                    "type": "noul",
+                    "instructions": format!("只判断 {l_id}。{GROUP_LIST_QUESTION}"),
+                    "criteria": {"true": GROUP_LIST_TRUE, "false": GROUP_LIST_FALSE}
+                }),
+            );
+            claimed.extend(range.clone());
+            tasks.push(StructuralTask::ParagraphGroup {
+                q_id,
+                l_id,
+                range,
+                ordered,
+            });
+        }
+
+        for i in target.clone() {
+            if questions.len() >= MAX_QUESTIONS {
+                break;
+            }
+            if i + 1 >= context.end || claimed.contains(&i) || claimed.contains(&(i + 1)) {
+                continue;
+            }
+            let (Some(body_p), Some(attr_p)) = (
+                paragraph(&section.blocks[i]),
+                paragraph(&section.blocks[i + 1]),
+            ) else {
+                continue;
+            };
+            let attr_text = text_block_text(attr_p);
+            if !quote_sources::credit_like(&attr_text) {
+                continue;
+            }
+            let id = format!("adj_q_{i}");
+            state.insert(
+                id.clone(),
+                json!({"quote": text_block_text(body_p), "credit": attr_text}),
+            );
+            questions.insert(
+                id.clone(),
+                json!({
+                    "type": "noul",
+                    "instructions": format!("只判断 {id}。{QUOTE_ATTR_QUESTION}"),
+                    "criteria": {"true": QUOTE_ATTR_TRUE, "false": QUOTE_ATTR_FALSE}
+                }),
+            );
+            claimed.insert(i);
+            claimed.insert(i + 1);
+            tasks.push(StructuralTask::AdjacentQuote {
+                id,
+                body: i,
+                attr: i + 1,
+            });
+        }
+    }
+
+    if questions.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let answers = request(endpoint, &body, Duration::from_secs(12)).await?;
+    let mut proposals = Vec::new();
+    for task in tasks {
+        match task {
+            StructuralTask::CodeBlock { id, block } => {
+                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
+                    proposals.push(Proposal::CodeOrQuote {
+                        body: vec![block],
+                        presentation: code_blocks::Presentation::Code,
+                        language: None,
+                        captions: Vec::new(),
+                        sources: Vec::new(),
+                        body_index: None,
+                    });
+                }
+            }
+            StructuralTask::QuoteAttrExternal { id, quote, attr } => {
+                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
+                    proposals.push(Proposal::QuoteAttribution {
+                        quote,
+                        attribution: Some(attr),
+                        body_index: None,
+                    });
+                }
+            }
+            StructuralTask::QuoteAttrInternal { id, quote, body_index } => {
+                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
+                    proposals.push(Proposal::QuoteAttribution {
+                        quote,
+                        attribution: None,
+                        body_index: Some(body_index),
+                    });
+                }
+            }
+            StructuralTask::ParagraphGroup {
+                q_id,
+                l_id,
+                range,
+                ordered,
+            } => {
+                let q = answers.get(&q_id).map(|a| a.noul).unwrap_or(0.0);
+                let l = answers.get(&l_id).map(|a| a.noul).unwrap_or(0.0);
+                if l >= YES && q < YES {
+                    proposals.push(Proposal::List {
+                        items: range.collect(),
+                        ordered,
+                    });
+                } else if q >= YES && l < YES {
+                    proposals.push(Proposal::Quote {
+                        body: range.collect(),
+                        attribution: None,
+                        alignment: None,
+                    });
+                }
+            }
+            StructuralTask::QuoteListRun {
+                l_id,
+                range,
+                ordered,
+            } => {
+                if answers.get(&l_id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
+                    proposals.push(Proposal::List {
+                        items: range.collect(),
+                        ordered,
+                    });
+                }
+            }
+            StructuralTask::AdjacentQuote { id, body, attr } => {
+                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
+                    proposals.push(Proposal::Quote {
+                        body: vec![body],
+                        attribution: Some(attr),
+                        alignment: None,
+                    });
+                }
+            }
+        }
+    }
+    Some(proposals)
+}
+
+#[cfg(test)]
 pub(super) async fn resolve_figures(
     endpoint: &Endpoint<'_>,
     section: &Section,

@@ -128,11 +128,18 @@ pub(crate) fn set_background(ctx: &egui::Context, color: Color32) {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn set_controls_visibility(ctx: &egui::Context, visibility: f32) {
+    let clamped = visibility.clamp(0.0, 1.0);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx;
+        rebook_macos_open_file::set_titlebar_buttons_visibility(clamped);
+    }
+    #[cfg(target_os = "windows")]
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Geometry>(geometry_id())
-            .controls_visibility = Some(visibility.clamp(0.0, 1.0));
+            .controls_visibility = Some(clamped);
     });
 }
 
@@ -273,11 +280,11 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                             );
                         }
                         1 if state.maximized => {
-                            let stroke = Stroke::new(1.0, color);
+                            let stroke = Stroke::new(1.5, color);
                             let center = btn_rect.center();
                             let back = Rect::from_center_size(
                                 center + Vec2::new(1.5, -1.5),
-                                Vec2::splat(8.0),
+                                Vec2::splat(8.5),
                             );
                             ui.painter()
                                 .line_segment([back.left_top(), back.right_top()], stroke);
@@ -286,18 +293,18 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                             ui.painter().rect_stroke(
                                 Rect::from_center_size(
                                     center + Vec2::new(-1.0, 1.0),
-                                    Vec2::splat(8.0),
+                                    Vec2::splat(8.5),
                                 ),
-                                1.0,
+                                1.5,
                                 stroke,
                                 egui::StrokeKind::Inside,
                             );
                         }
                         1 => {
-                            let stroke = Stroke::new(1.0, color);
+                            let stroke = Stroke::new(1.5, color);
                             ui.painter().rect_stroke(
-                                Rect::from_center_size(btn_rect.center(), Vec2::splat(10.0)),
-                                1.0,
+                                Rect::from_center_size(btn_rect.center(), Vec2::splat(10.5)),
+                                1.5,
                                 stroke,
                                 egui::StrokeKind::Inside,
                             );
@@ -544,7 +551,7 @@ mod tests {
 #[cfg(target_os = "macos")]
 pub(crate) fn left_edge(ctx: &egui::Context) -> f32 {
     ctx.content_rect().left() + if state(ctx).fullscreen { 0.0 } else {
-        ctx.data(|data| data.get_temp::<f32>(egui::Id::unique("mac-titlebar-inset"))).unwrap_or(86.0)
+        ctx.data(|data| data.get_temp::<f32>(egui::Id::unique("mac-titlebar-inset"))).unwrap_or(90.0)
     }
 }
 

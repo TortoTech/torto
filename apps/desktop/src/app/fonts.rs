@@ -15,9 +15,11 @@ impl DesktopApp {
         if reader.has_status_notice() {
             return;
         }
-        let ready =
-            self.fonts.settled() && self.fonts.preload_ready() && self.settings.font_apply_available;
         let missing = reader.missing_font_resources();
+        let ready = self.fonts.settled()
+            && self.fonts.preload_ready()
+            && !reader.uses_fonts(&self.fonts.reader_fonts)
+            && (!missing || self.fonts.statuses.first() == Some(&crate::fonts::Status::Ready));
         if !ready && !missing {
             return;
         }
@@ -43,6 +45,7 @@ impl DesktopApp {
                 crate::ui::ToastKind::Error
             },
             egui::vec2(-18.0, 62.0),
+            !ready,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ready {

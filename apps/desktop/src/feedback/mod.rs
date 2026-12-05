@@ -49,6 +49,8 @@ pub(crate) struct FeedbackFeature {
     focus_input: bool,
     draft: Option<Draft>,
     editor: Option<(Kind, String, Vec<model::Screenshot>)>,
+    available_section_archive: Option<model::SectionArchive>,
+    include_section_archive: bool,
     seed: Option<OpenContext>,
     status: Status,
     retry_at: Option<Instant>,
@@ -105,6 +107,8 @@ impl FeedbackFeature {
         self.locked = false;
         self.retry_at = None;
         self.status = Status::Preparing;
+        self.available_section_archive = None;
+        self.include_section_archive = seed.section_payload.is_some();
         self.seed = Some(seed.clone());
         self.task.begin(Work::Prepare(seed, !self.loaded));
     }
@@ -116,10 +120,19 @@ impl FeedbackFeature {
         match message.result {
             Ok(Output::Ready(mut draft, restored)) => {
                 self.opening_size = None;
-                if !restored && let Some((kind, description, screenshots)) = self.editor.take() {
-                    draft.payload.kind = kind;
-                    draft.payload.description = description;
-                    draft.payload.screenshots = screenshots;
+                self.available_section_archive = draft.payload.section_archive.clone();
+                if !restored {
+                    if let Some((kind, description, screenshots)) = self.editor.take() {
+                        draft.payload.kind = kind;
+                        draft.payload.description = description;
+                        draft.payload.screenshots = screenshots;
+                    }
+                    draft.payload.section_archive =
+                        if draft.payload.kind == Kind::Bug && self.include_section_archive {
+                            self.available_section_archive.clone()
+                        } else {
+                            None
+                        };
                 }
                 if !draft.payload.screenshots.is_empty() {
                     self.image_task.begin(screenshots::Source::Restore(
@@ -417,6 +430,11 @@ impl FeedbackFeature {
                                     for (kind, label) in [(Kind::Bug, language.text("缺陷", "Bug")), (Kind::Feature, language.text("功能", "Feature"))] {
                                         if crate::settings::choice_button(ui, label, draft.payload.kind == kind).clicked() {
                                             draft.payload.kind = kind;
+                                            draft.payload.section_archive = if kind == Kind::Bug && self.include_section_archive {
+                                                self.available_section_archive.clone()
+                                            } else {
+                                                None
+                                            };
                                         }
                                     }
                                 });
@@ -459,6 +477,24 @@ impl FeedbackFeature {
                                 } else { language.text("无法读取截图，请选择有效的图片文件。", "Could not read this screenshot. Choose a valid image file.") });
                             }
                             ui.add_space(8.0);
+                            if draft.payload.kind == Kind::Bug && self.available_section_archive.is_some() {
+                                ui.add_enabled_ui(!self.locked, |ui| {
+                                    if ui.checkbox(
+                                        &mut self.include_section_archive,
+                                        language.text(
+                                            "上传当前小节内容辅助排查",
+                                            "Upload current section content to help diagnose",
+                                        ),
+                                    ).changed() {
+                                        draft.payload.section_archive = if self.include_section_archive {
+                                            self.available_section_archive.clone()
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
                             egui::CollapsingHeader::new(language.text("附带信息", "Included information")).show(ui, |ui| show_context(ui, &draft.payload.context, language));
                         });
                     }
@@ -920,6 +956,10 @@ fn prepare(mut seed: OpenContext, restore: bool) -> Result<Output, String> {
             return Ok(Output::Ready(draft,true));
         }
     }
+    let section_archive = seed
+        .section_payload
+        .take()
+        .and_then(|(name, bytes)| model::pack_section_archive(&name, &bytes));
     seed.context.os = collect_os();
     if let Some(id) = seed.pdf_id
         && let Some(reader) = &mut seed.context.reader
@@ -932,7 +972,9 @@ fn prepare(mut seed: OpenContext, restore: bool) -> Result<Output, String> {
             .into(),
         );
     }
-    Ok(Output::Ready(rebook_app_core::feedback::store::new_draft(seed.context)?,false))
+    let mut draft = rebook_app_core::feedback::store::new_draft(seed.context)?;
+    draft.payload.section_archive = section_archive;
+    Ok(Output::Ready(draft, false))
 }
 
 fn collect_os() -> model::Os {
@@ -994,4 +1036,41 @@ async fn execute(work: Work) -> Result<Output, String> {
 
 fn save_draft(path:&std::path::Path,draft:&Draft)->std::io::Result<()> {
     rebook_app_core::feedback::store::save(path,draft)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
+    let context = model::Context {
+        source: "shelf".into(),
+        app: model::App {
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        os: model::Os {
+            name: std::env::consts::OS.into(),
+            version: "unknown".into(),
+            arch: std::env::consts::ARCH.into(),
+        },
+        display: model::Display {
+            width: 1,
+            height: 1,
+            scale: 1.0,
+        },
+        book: None,
+        location: None,
+        reader: None,
+    };
+    let mut draft = rebook_app_core::feedback::store::new_draft(context)?;
+    draft.payload.kind = model::Kind::Bug;
+    draft.payload.description = format!("Startup failure: {error}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    match runtime.block_on(transport::submit(&draft)) {
+        transport::Outcome::Submitted(issue) => Ok(issue.url),
+        transport::Outcome::Pending(_) => {
+            Err("Submission pending; please check network and try again.".into())
+        }
+        transport::Outcome::Failed(failure, _) => Err(format!("{failure:?}")),
+    }
 }

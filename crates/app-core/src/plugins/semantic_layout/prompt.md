@@ -26,7 +26,8 @@ A continuation of quoted speech is not a credit.
 If the credit association is uncertain, omit the whole new quote.
 `paragraph_groups` lists complete authored containers of ordinary paragraphs. Classify their content together using the surrounding narration; a container alone does not prove a quotation.
 For a complete supplied group that clearly contains a borrowed excerpt, `quote` may use every member ID as `body` with `attribution: null` when no credit is supplied. Never invent a credit or select only a fragment of such a group.
-Examples, recognition output, algorithms, logical derivations and ordinary grouped prose remain paragraph groups; return no quote for them. Do not turn their individual lines into headings.
+For a complete supplied group that clearly contains an enumerated, bulleted, or tips list, use `list` with every member ID in `items` and `ordered: true` for numbered lists or `ordered: false` for bulleted/unnumbered lists.
+Examples, recognition output, algorithms, logical derivations, and ordinary grouped prose remain paragraph groups; return no quote for them. Do not turn their individual lines into headings.
 Keep each member's authored center/end alignment, including when classifying it as a quote; use `alignment: null` for mixed alignment.
 For prose/dialogue outside authored paragraph groups, use `start` or `justify`, even when the original is centered.
 Use `center` for intentionally lineated compact verse or a balanced dedication, not automatic wrapping.

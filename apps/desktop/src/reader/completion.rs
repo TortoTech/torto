@@ -175,18 +175,23 @@ impl DesktopReader {
             if blocked {
                 return (false, false);
             }
-            let exit = i.consume_shortcut(&self.shortcuts.return_to_shelf);
+            let exit = self.shortcuts.return_to_shelf.consume(i);
             // Use the configured shortcuts, including custom chords. Repeats
             // from the forward turn that opened this page must not dismiss it.
             let mut back = false;
-            for shortcut in [
-                self.shortcuts.previous_page_or_paragraph,
-                self.shortcuts.previous_section,
-                egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp),
-                egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape),
-            ] {
+            for shortcut in self
+                .shortcuts
+                .previous_page_or_paragraph
+                .iter()
+                .chain(self.shortcuts.previous_section.iter())
+                .copied()
+                .chain([
+                    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::PageUp),
+                    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape),
+                ])
+            {
                 let fresh = super::egui_view::shortcut_has_fresh_press(i, &shortcut);
-                back |= i.consume_shortcut(&shortcut) && fresh;
+                back |= crate::preferences::consume_exact_shortcut(i, &shortcut) && fresh;
             }
             (back, exit)
         });
@@ -408,14 +413,14 @@ mod tests {
                     };
                     if custom {
                         reader.shortcuts.previous_page_or_paragraph =
-                            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::J);
+                            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::J).into();
                         reader.shortcuts.previous_section =
-                            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::K);
+                            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::K).into();
                     }
                     let shortcut = if section {
-                        reader.shortcuts.previous_section
+                        reader.shortcuts.previous_section.primary().unwrap()
                     } else {
-                        reader.shortcuts.previous_page_or_paragraph
+                        reader.shortcuts.previous_page_or_paragraph.primary().unwrap()
                     };
                     let before = reader.reader.current_locator();
                     let focus_before = reader.focus_unit_index;
@@ -459,7 +464,7 @@ mod tests {
         let (mut reader, _, _) = super::super::semantic_layout::tests::fixture();
         page(&mut reader);
         let ctx = egui::Context::default();
-        let shortcut = reader.shortcuts.previous_section;
+        let shortcut = reader.shortcuts.previous_section.primary().unwrap();
         let _ = run(&ctx, input(vec![key(shortcut, true, false)]), |ui| {
             reader.ui(ui, None, true);
         });
@@ -469,7 +474,11 @@ mod tests {
         });
         let _ = run(
             &ctx,
-            input(vec![key(reader.shortcuts.next_section, true, false)]),
+            input(vec![key(
+                reader.shortcuts.next_section.primary().unwrap(),
+                true,
+                false,
+            )]),
             |ui| {
                 reader.ui(ui, None, false);
             },

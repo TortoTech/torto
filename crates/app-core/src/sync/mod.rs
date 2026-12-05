@@ -24,6 +24,7 @@ pub use engine::{
     LocalSyncBook, SyncMode, SyncProgress, SyncReport, SyncStage, acknowledge_downloaded_cover,
     run_sync,
 };
+pub use protocol::{BookGroupAssignment, BookGroupState};
 pub use rate_limit::RateLimited;
 pub use resume::ResumeNoticeHistory;
 pub use schedule::{ScheduleSnapshot, SyncSchedule};

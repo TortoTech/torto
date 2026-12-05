@@ -155,6 +155,14 @@ jobs:
           fi
 
           file "$executable" | grep -F "$ARCH"
+          xcrun actool \
+            --compile "$app_bundle/Contents/Resources" \
+            --platform macosx \
+            --minimum-deployment-target 15.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$RUNNER_TEMP/assetcatalog_generated_info.plist" \
+            assets/macos/AppIcon.xcassets
+          test -f "$app_bundle/Contents/Resources/Assets.car"
           plutil -lint "$app_bundle/Contents/Info.plist"
           bash scripts/prepare-macos-symbols.sh "$executable" "dist/symbols/macos-$ARCH" "target/$TARGET/release/torto.dSYM"
           bash scripts/macos-signing.sh sign "$app_bundle"

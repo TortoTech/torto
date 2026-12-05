@@ -49,7 +49,7 @@ pub(super) fn preserve_group_bold(captions: &[TextBlock]) -> bool {
     (compound
         || captions
             .iter()
-            .any(|caption| has_hard_break(&caption.content)))
+            .any(|caption| !caption.style.sentence_indents && has_hard_break(&caption.content)))
         && !captions
             .iter()
             .any(|caption| has_numbered_label(&caption.content))

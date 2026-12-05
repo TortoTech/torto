@@ -23,6 +23,7 @@ pub mod reading;
 pub mod reading_ai;
 
 pub mod reading_text;
+pub mod title_translations;
 
 pub mod translation_cache;
 

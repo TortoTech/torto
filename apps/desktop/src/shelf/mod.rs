@@ -47,6 +47,7 @@ const NOTICE_AUTO_DISMISS_DELAY: Duration = Duration::from_secs(3);
 // never cover the import or settings actions.
 const SHELF_TOAST_TOP_OFFSET: f32 = 84.0;
 const SHELF_SCROLLBAR_GUTTER: f32 = 16.0;
+const SHELF_ICON_RAIL_WIDTH: f32 = 48.0;
 const CARD_WIDTH: f32 = 180.0;
 const CARD_HEIGHT: f32 = 300.0;
 const COVER_INSET: i8 = 10;
@@ -86,9 +87,11 @@ pub(crate) struct ShelfFeature {
     local_store: Option<SyncStore>,
     sync: SyncUiState,
     language: AppLanguage,
-    search_shortcut: egui::KeyboardShortcut,
-    import_books_shortcut: egui::KeyboardShortcut,
-    return_to_shelf_shortcut: egui::KeyboardShortcut,
+    search_shortcut: crate::preferences::ShortcutBindings,
+    import_books_shortcut: crate::preferences::ShortcutBindings,
+    return_to_shelf_shortcut: crate::preferences::ShortcutBindings,
+    open_settings_shortcut: crate::preferences::ShortcutBindings,
+    open_feedback_shortcut: crate::preferences::ShortcutBindings,
     settings_requested: bool,
     feedback_requested: bool,
     cover_textures: covers::CoverCache,
@@ -98,6 +101,42 @@ pub(crate) struct ShelfFeature {
     refresh_job: BackgroundJob<(u64, Result<ShelfSnapshot, String>)>,
     cover_job: BackgroundJob<Vec<(String, Vec<u8>)>>,
     cover_attempts: std::collections::HashSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShelfFilter {
+    All,
+    Finished,
+    ToRead,
+    Group(String),
+}
+
+impl ShelfFilter {
+    fn from_stored(value: &str) -> Self {
+        match value {
+            "finished" => Self::Finished,
+            "to_read" => Self::ToRead,
+            other => other
+                .strip_prefix("group:")
+                .map(|id| Self::Group(id.to_owned()))
+                .unwrap_or(Self::All),
+        }
+    }
+
+    fn to_stored(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::Finished => "finished".into(),
+            Self::ToRead => "to_read".into(),
+            Self::Group(id) => format!("group:{id}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShelfNavEntry {
+    Shelf(ShelfFilter),
+    Statistics,
 }
 
 struct ShelfState {
@@ -110,6 +149,24 @@ struct ShelfState {
     remove_confirmation: Option<ShelfRemoveConfirmation>,
     selected_book_id: Option<String>,
     focus_selected_book: bool,
+    groups: Vec<crate::sync::BookGroupState>,
+    book_groups: HashMap<String, String>,
+    to_read_book_ids: std::collections::BTreeSet<String>,
+    active_filter: ShelfFilter,
+    sidebar_expanded: bool,
+    renaming_group: Option<(String, String)>,
+    multi_select_mode: bool,
+    selected_book_ids: std::collections::BTreeSet<String>,
+    group_dialog: Option<GroupDialogState>,
+    batch_remove_confirmation: Option<Vec<String>>,
+    nav_history: Vec<ShelfNavEntry>,
+    nav_cursor: usize,
+}
+
+#[derive(Clone, Debug)]
+enum GroupDialogState {
+    Create { name: String },
+    Rename { id: String, name: String },
 }
 
 struct SyncUiState {
@@ -126,6 +183,108 @@ struct ShelfSnapshot {
     statistics: crate::statistics::Page,
     activity: HashMap<String, u64>,
     metadata: Vec<LibraryMetadataUpdate>,
+}
+
+fn shelf_context_menu_frame() -> egui::Frame {
+    let p = palette();
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(28),
+        })
+}
+
+fn apply_shelf_context_menu_style(ui: &mut egui::Ui) {
+    let p = palette();
+    let style = ui.style_mut();
+    style.visuals.window_fill = p.surface;
+    style.visuals.window_stroke = egui::Stroke::new(1.0, p.border);
+    style.visuals.menu_corner_radius = egui::CornerRadius::same(12);
+    style.visuals.popup_shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(28),
+    };
+    style.spacing.menu_margin = egui::Margin::same(6);
+}
+
+fn shelf_context_menu_item(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: Option<Icon>,
+    label: &str,
+    trailing_chevron: bool,
+    destructive: bool,
+    enabled: bool,
+) -> egui::Response {
+    let p = palette();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, 30.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(8),
+            p.surface_muted,
+        );
+    }
+    let fg = if !enabled {
+        p.muted.gamma_multiply(0.55)
+    } else if destructive {
+        egui::Color32::from_rgb(217, 45, 32)
+    } else {
+        p.text
+    };
+    let text_left = if let Some(icon) = icon {
+        let icon_rect =
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(15.0));
+        paint_icon(ui, icon_rect, icon, fg);
+        rect.left() + 36.0
+    } else {
+        rect.left() + 12.0
+    };
+    ui.painter().text(
+        egui::pos2(text_left, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(crate::ui::scaled_font_size(13.5)),
+        fg,
+    );
+    if trailing_chevron {
+        let chevron_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 14.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        paint_icon(ui, chevron_rect, Icon::ChevronRight, p.muted);
+    }
+    response
+}
+
+fn shelf_context_menu_separator(ui: &mut egui::Ui, width: f32) {
+    let p = palette();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 6.0, y),
+            egui::pos2(rect.right() - 6.0, y),
+        ],
+        egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+    );
 }
 
 fn load_shelf_snapshot(
@@ -278,6 +437,7 @@ impl ShelfFeature {
         let sidebar_preferences = crate::reader::chrome::SidebarPreferences::load();
         let mut opening = opening::Opening::default();
         opening.classic_sidebar = sidebar_preferences.classic;
+        let shelf_ui_state = crate::preferences::load_shelf_ui_state();
         let mut feature = Self {
             statistics: crate::statistics::Page::default(),
             shelf: ShelfState {
@@ -290,6 +450,22 @@ impl ShelfFeature {
                 remove_confirmation: None,
                 selected_book_id: None,
                 focus_selected_book: true,
+                groups: Vec::new(),
+                book_groups: HashMap::new(),
+                to_read_book_ids: shelf_ui_state.to_read_book_ids.iter().cloned().collect(),
+                active_filter: ShelfFilter::from_stored(&shelf_ui_state.active_filter),
+                sidebar_expanded: shelf_ui_state.sidebar_expanded,
+                renaming_group: None,
+                multi_select_mode: false,
+                selected_book_ids: std::collections::BTreeSet::new(),
+                group_dialog: None,
+                batch_remove_confirmation: None,
+                nav_history: vec![if shelf_ui_state.last_page == "statistics" {
+                    ShelfNavEntry::Statistics
+                } else {
+                    ShelfNavEntry::Shelf(ShelfFilter::from_stored(&shelf_ui_state.active_filter))
+                }],
+                nav_cursor: 0,
             },
             import_task: TaskSlot::default(),
             pending_reader: None,
@@ -308,10 +484,14 @@ impl ShelfFeature {
                 monitor: sync_monitor::SyncMonitor::default(),
             },
             language,
-            search_shortcut: egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::F),
-            import_books_shortcut: egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O),
+            search_shortcut: crate::preferences::ShortcutPreferences::default().search,
+            import_books_shortcut: crate::preferences::ShortcutPreferences::default().import_books,
             return_to_shelf_shortcut: crate::preferences::ShortcutPreferences::default()
                 .return_to_shelf,
+            open_settings_shortcut: crate::preferences::ShortcutPreferences::default()
+                .open_settings,
+            open_feedback_shortcut: crate::preferences::ShortcutPreferences::default()
+                .open_feedback,
             settings_requested: false,
             feedback_requested: false,
             cover_textures: covers::CoverCache::default(),
@@ -324,6 +504,12 @@ impl ShelfFeature {
         };
         feature.refresh_read_activity();
         feature.register_local_membership();
+        feature.reload_groups();
+        if shelf_ui_state.last_page == "statistics" {
+            feature
+                .statistics
+                .open(feature.shelf.library.books(), feature.local_store.as_ref());
+        }
         if can_start_sync {
             feature.start_sync(SyncMode::Full {
                 force_statistics: false,
@@ -463,9 +649,11 @@ impl ShelfFeature {
             || self.sync.settings.enabled != settings.sync_settings.enabled
             || self.sync.settings.device_id != settings.sync_settings.device_id;
         self.language = settings.language;
-        self.search_shortcut = settings.shortcuts.search;
-        self.import_books_shortcut = settings.shortcuts.import_books;
-        self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf;
+        self.search_shortcut = settings.shortcuts.search.clone();
+        self.import_books_shortcut = settings.shortcuts.import_books.clone();
+        self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf.clone();
+        self.open_settings_shortcut = settings.shortcuts.open_settings.clone();
+        self.open_feedback_shortcut = settings.shortcuts.open_feedback.clone();
         self.sync.settings.clone_from(&settings.sync_settings);
         self.sync.password.clone_from(&settings.sync_password);
         if changed {
@@ -890,6 +1078,7 @@ impl ShelfFeature {
     }
 
     pub(crate) fn complete_sync(&mut self, message: SyncTaskMessage) {
+        self.reload_groups();
         let Some(task) = self.sync.task.complete(message.id) else {
             return;
         };
@@ -980,12 +1169,137 @@ impl ShelfFeature {
 
     pub(crate) fn ui(&mut self, root_ui: &mut egui::Ui, interaction_blocked: bool) {
         self.cover_textures.begin_frame(root_ui.ctx());
+        let ctx = root_ui.ctx().clone();
+        self.dismiss_transient_messages_if_due(&ctx);
+        let was_stats_open = self.statistics.open;
+
+        let is_dark = palette().background.r() < 128;
+        let main_bg = if is_dark {
+            palette().background
+        } else {
+            Color32::from_rgb(255, 255, 255)
+        };
+        let drawer_expanded = !self.statistics.open && self.shelf.sidebar_expanded;
+        // Match ChatGPT macOS desktop sidebar feel:
+        // ~0.15s crisp quadratic ease-in-out curtain reveal/collapse.
+        let drawer_t = ctx.animate_bool_with_time(
+            egui::Id::unique("shelf-drawer-slide"),
+            drawer_expanded,
+            0.15,
+        );
+        let drawer_eased = egui::emath::easing::quadratic_in_out(drawer_t);
+        let drawer_width = 210.0 * drawer_eased;
+        let rail_collapsed_bg = if is_dark {
+            palette().background
+        } else {
+            Color32::from_rgb(252, 252, 253)
+        };
+        let drawer_bg = if is_dark {
+            palette().surface
+        } else {
+            Color32::from_rgb(245, 246, 248)
+        };
+        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+        };
+        let rail_bg = Color32::from_rgba_unmultiplied(
+            lerp_u8(rail_collapsed_bg.r(), drawer_bg.r(), drawer_eased),
+            lerp_u8(rail_collapsed_bg.g(), drawer_bg.g(), drawer_eased),
+            lerp_u8(rail_collapsed_bg.b(), drawer_bg.b(), drawer_eased),
+            255,
+        );
+        let divider_color = if is_dark {
+            Color32::from_white_alpha(24)
+        } else {
+            Color32::from_black_alpha(26)
+        };
+        let drawer_divider_color = Color32::from_rgba_unmultiplied(
+            divider_color.r(),
+            divider_color.g(),
+            divider_color.b(),
+            (divider_color.a() as f32 * drawer_eased).round() as u8,
+        );
+
+        // Top window header (always present on both Shelf and Statistics pages)
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        egui::Panel::top("shelf-window-header")
+            .exact_size(crate::app::window_chrome::HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(main_bg))
+            .show(root_ui, |ui| {
+                let rect = ui.max_rect();
+                let rail_header = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(
+                        (rect.left() + SHELF_ICON_RAIL_WIDTH).min(rect.right()),
+                        rect.bottom(),
+                    ),
+                );
+                ui.painter().rect_filled(rail_header, 0.0, rail_bg);
+                if drawer_width > 0.5 {
+                    let drawer_header = egui::Rect::from_min_max(
+                        egui::pos2(rail_header.right(), rect.top()),
+                        egui::pos2(
+                            (rail_header.right() + drawer_width).min(rect.right()),
+                            rect.bottom(),
+                        ),
+                    );
+                    ui.painter().rect_filled(drawer_header, 0.0, drawer_bg);
+                    ui.painter().line_segment(
+                        [drawer_header.right_top(), drawer_header.right_bottom()],
+                        egui::Stroke::new(1.0, drawer_divider_color),
+                    );
+                }
+                crate::app::window_chrome::header(ui.ctx(), rect);
+                let reserved = crate::app::window_chrome::reserve_width(ui.ctx());
+                let actions = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(
+                        (rect.right() - reserved - 12.0).max(rect.left() + 1.0),
+                        rect.bottom(),
+                    ),
+                );
+                crate::app::window_chrome::bounded_ui(ui, actions, |ui| {
+                    self.shelf_header(ui, interaction_blocked, drawer_width)
+                })
+            });
+
+        // Permanent far-left icon rail (ChatGPT/Codex desktop style)
+        let rail = egui::Panel::left("shelf-icon-rail")
+            .exact_size(SHELF_ICON_RAIL_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(rail_bg)
+                    .inner_margin(egui::Margin {
+                        left: 5,
+                        right: 5,
+                        top: 8,
+                        bottom: 10,
+                    }),
+            )
+            .show(root_ui, |ui| self.shelf_icon_rail(ui, interaction_blocked))
+            .response
+            .rect;
+        // Paint inside the allocated rail below the header so it never cuts through
+        // the window controls (matching ChatGPT desktop).
+        root_ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2((rail.right() - 1.0).max(rail.left()), rail.top() + 8.0),
+                rail.right_bottom(),
+            ),
+            0.0,
+            divider_color,
+        );
+
         if self.statistics.open {
             self.statistics.ui(
                 root_ui,
                 self.language,
                 interaction_blocked,
-                self.return_to_shelf_shortcut,
+                &self.return_to_shelf_shortcut,
                 &mut |ui, id, size| {
                     let book = self
                         .shelf
@@ -1001,46 +1315,52 @@ impl ShelfFeature {
                     )
                 },
             );
+            if was_stats_open && !self.statistics.open {
+                self.persist_shelf_ui_state();
+            }
             self.cover_textures.trim();
             return;
         }
-        let ctx = root_ui.ctx().clone();
-        self.dismiss_transient_messages_if_due(&ctx);
+
+        // Expandable library drawer with smooth horizontal slide animation
+        if drawer_width > 0.5 {
+            egui::Panel::left("shelf-library-drawer")
+                .exact_size(drawer_width)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(drawer_bg))
+                .show(root_ui, |ui| {
+                    let panel_rect = ui.max_rect();
+                    let content_rect = egui::Rect::from_min_size(
+                        egui::pos2(panel_rect.left() + 10.0, panel_rect.top() + 8.0),
+                        Vec2::new(190.0, (panel_rect.height() - 18.0).max(1.0)),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(panel_rect));
+                        ui.set_opacity(drawer_eased.clamp(0.0, 1.0));
+                        self.shelf_library_drawer(ui, interaction_blocked);
+                    });
+                    ui.painter().line_segment(
+                        [panel_rect.right_top(), panel_rect.right_bottom()],
+                        egui::Stroke::new(1.0, drawer_divider_color),
+                    );
+                });
+        }
+
         let focus_search = !interaction_blocked
-            && ctx.input_mut(|input| input.consume_shortcut(&self.search_shortcut));
+            && ctx.input_mut(|input| self.search_shortcut.consume(input));
         let import_books = !interaction_blocked
-            && ctx.input_mut(|input| input.consume_shortcut(&self.import_books_shortcut));
+            && ctx.input_mut(|input| self.import_books_shortcut.consume(input));
         if import_books && !self.import_task.is_pending() {
             self.import_task.begin(());
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        egui::Panel::top("shelf-window-header")
-            .exact_size(crate::app::window_chrome::HEIGHT)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(palette().background))
-            .show(root_ui, |ui| {
-                let rect = ui.max_rect();
-                crate::app::window_chrome::header(ui.ctx(), rect);
-                let reserved = crate::app::window_chrome::reserve_width(ui.ctx());
-                let actions = egui::Rect::from_min_max(
-                    rect.min + egui::vec2(f32::from(SHELF_CONTENT_LEFT_MARGIN), 0.0),
-                    egui::pos2(
-                        (rect.right() - reserved - 12.0)
-                            .max(rect.left() + f32::from(SHELF_CONTENT_LEFT_MARGIN) + 1.0),
-                        rect.bottom(),
-                    ),
-                );
-                crate::app::window_chrome::bounded_ui(ui, actions, |ui| {
-                    self.shelf_header(ui, interaction_blocked)
-                })
-            });
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette().background)
+                    .fill(main_bg)
                     .inner_margin(egui::Margin {
-                        left: SHELF_CONTENT_LEFT_MARGIN,
+                        left: 16,
                         right: 16,
                         top: 12,
                         bottom: 0,
@@ -1054,10 +1374,51 @@ impl ShelfFeature {
                 let search_response = egui::Frame::NONE
                     .inner_margin(egui::Margin {
                         left: COVER_INSET,
+                        right: COVER_INSET,
                         ..Default::default()
                     })
                     .show(ui, |ui| {
-                        shelf_search_field(ui, &mut self.shelf.query, &search_hint)
+                        ui.horizontal(|ui| {
+                            let resp = shelf_search_field(ui, &mut self.shelf.query, &search_hint);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let multi_label = if self.shelf.multi_select_mode {
+                                    self.language.text("退出多选", "Done")
+                                } else {
+                                    self.language.text("多选", "Select")
+                                };
+                                let multi_btn = egui::Button::new(
+                                    RichText::new(multi_label)
+                                        .size(crate::ui::scaled_font_size(12.0))
+                                        .color(if self.shelf.multi_select_mode {
+                                            palette().accent
+                                        } else {
+                                            palette().muted
+                                        }),
+                                )
+                                .fill(if self.shelf.multi_select_mode {
+                                    palette().accent_soft.gamma_multiply(0.5)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if self.shelf.multi_select_mode {
+                                        palette().accent
+                                    } else {
+                                        palette().border
+                                    },
+                                ))
+                                .corner_radius(14.0);
+                                if ui.add_enabled(!interaction_blocked, multi_btn).clicked() {
+                                    self.shelf.multi_select_mode = !self.shelf.multi_select_mode;
+                                    if !self.shelf.multi_select_mode {
+                                        self.shelf.selected_book_ids.clear();
+                                    }
+                                }
+                            });
+                            resp
+                        })
+                        .inner
                     })
                     .inner;
                 if interaction_blocked && search_response.has_focus() {
@@ -1067,15 +1428,30 @@ impl ShelfFeature {
                     search_response.request_focus();
                     self.shelf.focus_selected_book = false;
                 }
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 let query = self.shelf.query.trim().to_lowercase();
+                let active_filter = self.shelf.active_filter.clone();
                 let mut books: Vec<LibraryBook> = self
                     .shelf
                     .library
                     .books()
                     .iter()
                     .filter(|book| book_matches_query(book, &query))
+                    .filter(|book| match &active_filter {
+                        ShelfFilter::All => true,
+                        ShelfFilter::Finished => {
+                            self.statistics.status(&book.id)
+                                == crate::statistics::Status::Finished
+                        }
+                        ShelfFilter::ToRead => {
+                            self.shelf.to_read_book_ids.contains(&book.id)
+                        }
+                        ShelfFilter::Group(gid) => {
+                            self.shelf.book_groups.get(&book.id).map(String::as_str)
+                                == Some(gid.as_str())
+                        }
+                    })
                     // Covers remain in the library; copying their encoded
                     // bytes on every animation frame dominates shelf CPU work.
                     .map(|book| LibraryBook {
@@ -1103,20 +1479,26 @@ impl ShelfFeature {
                     self.shelf.focus_selected_book = !search_response.has_focus();
                 }
                 if books.is_empty() {
-                    self.empty_shelf(ui, query.is_empty());
+                    self.empty_shelf(ui, query.is_empty() && active_filter == ShelfFilter::All);
                 } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.set_width(
-                            (ui.available_width() - SHELF_SCROLLBAR_GUTTER).max(CARD_WIDTH),
-                        );
-                        self.book_grid(
-                            ui,
-                            &books,
-                            search_response.has_focus(),
-                            interaction_blocked,
-                        );
-                        ui.add_space(28.0);
-                    });
+                    let bottom_reserve = if self.shelf.multi_select_mode { 56.0 } else { 0.0 };
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - bottom_reserve).max(120.0))
+                        .show(ui, |ui| {
+                            ui.set_width(
+                                (ui.available_width() - SHELF_SCROLLBAR_GUTTER).max(CARD_WIDTH),
+                            );
+                            self.book_grid(
+                                ui,
+                                &books,
+                                search_response.has_focus(),
+                                interaction_blocked,
+                            );
+                            ui.add_space(28.0);
+                        });
+                }
+                if self.shelf.multi_select_mode {
+                    self.shelf_batch_bar(ui, &books, interaction_blocked);
                 }
             });
         self.cover_textures.trim();
@@ -1125,86 +1507,182 @@ impl ShelfFeature {
         }
     }
 
-    fn shelf_header(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
+    fn shelf_header(&mut self, ui: &mut egui::Ui, interaction_blocked: bool, drawer_width: f32) {
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 44.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 let row = ui.max_rect();
-                let actions_left = (row.right() - 200.0).max(row.left());
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                {
-                    let rect = ui.max_rect();
-                    crate::app::window_chrome::exclude(
-                        ui.ctx(),
-                        egui::Rect::from_min_max(
-                            egui::pos2((rect.right() - 200.0).max(rect.left()), rect.top()),
-                            rect.max,
-                        ),
+                #[cfg(target_os = "macos")]
+                let left_start = (row.left() - 10.0).max(0.0);
+                #[cfg(not(target_os = "macos"))]
+                let left_start = (row.left() + 8.0).min(row.right());
+                let is_dark = palette().background.r() < 128;
+                let default_icon_color = if is_dark {
+                    Color32::from_rgb(148, 148, 156)
+                } else {
+                    Color32::from_rgb(138, 138, 146)
+                };
+                let disabled_icon_color = if is_dark {
+                    Color32::from_white_alpha(52)
+                } else {
+                    Color32::from_black_alpha(52)
+                };
+                let hover_circle_bg = if is_dark {
+                    Color32::from_white_alpha(20)
+                } else {
+                    Color32::from_black_alpha(15)
+                };
+                let header_circle_btn = |ui: &mut egui::Ui,
+                                         ic: Icon,
+                                         enabled: bool,
+                                         tooltip: &str|
+                 -> egui::Response {
+                    let sense = if enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), sense);
+                    let hovered = enabled && !interaction_blocked && resp.hovered();
+                    let resp = if !enabled || interaction_blocked {
+                        resp
+                    } else {
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+                    if hovered {
+                        ui.painter().circle_filled(rect.center(), 15.0, hover_circle_bg);
+                    }
+                    paint_icon(
+                        ui,
+                        egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                        ic,
+                        if !enabled {
+                            disabled_icon_color
+                        } else if hovered {
+                            palette().text
+                        } else {
+                            default_icon_color
+                        },
                     );
-                }
-                let actions_rect =
-                    egui::Rect::from_min_max(egui::pos2(actions_left, row.top()), row.max);
+                    if !enabled || interaction_blocked {
+                        resp
+                    } else {
+                        resp.on_hover_text(tooltip)
+                    }
+                };
+
+                #[cfg(target_os = "macos")]
+                let left_start = (row.left() - 2.0).max(0.0);
+                #[cfg(not(target_os = "macos"))]
+                let left_start = (row.left() + 8.0).min(row.right());
+                let toggle_rect = egui::Rect::from_min_size(
+                    egui::pos2(left_start, row.top()),
+                    Vec2::new(32.0, row.height()),
+                );
+                // ChatGPT desktop header positioning:
+                // - macOS collapsed: `< >` sit snugly next to `PanelLeft` (+2pt gap).
+                // - macOS expanded: `< >` slide to the inner right edge of the expanded sidebar.
+                // - Windows/Linux: `PanelLeft` centers over the 48pt rail (`x = 8pt`), and
+                //   `< >` stay at a fixed +12pt gap to its right in both states.
+                #[cfg(target_os = "macos")]
+                let nav_group_width = 32.0 + 32.0;
+                #[cfg(not(target_os = "macos"))]
+                let nav_group_width = 32.0 + 6.0 + 32.0;
+                #[cfg(target_os = "macos")]
+                let nav_left = {
+                    let collapsed_x = toggle_rect.right() + 2.0;
+                    let sidebar_right = SHELF_ICON_RAIL_WIDTH + drawer_width;
+                    let expanded_x = sidebar_right - nav_group_width - 10.0;
+                    collapsed_x.max(expanded_x)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let nav_left = toggle_rect.right() + 12.0;
+                let nav_rect = egui::Rect::from_min_size(
+                    egui::pos2(nav_left, row.top()),
+                    Vec2::new(nav_group_width, row.height()),
+                );
+                let controls_union = toggle_rect.union(nav_rect);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                crate::app::window_chrome::exclude(ui.ctx(), controls_union);
+                let can_back = self.can_nav_back();
+                let can_forward = self.can_nav_forward();
+                let mut go_back = false;
+                let mut go_forward = false;
                 ui.scope_builder(
                     egui::UiBuilder::new()
-                        .max_rect(actions_rect)
-                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        .max_rect(toggle_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(actions_rect));
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if interaction_blocked {
-                            // The modal backdrop dims this entire action row.
-                            // Keep disabled actions inert without fading them twice.
-                            ui.visuals_mut().disabled_alpha = 1.0;
-                        }
-                        let settings = icon_button(ui, Icon::Settings);
-                        if ui
-                            .add_enabled_ui(!interaction_blocked, |ui| {
-                                icon_button(ui, Icon::Mail)
-                            })
-                            .inner
-                            .on_hover_text(self.language.text("反馈问题", "Report an issue"))
-                            .clicked()
+                        ui.set_clip_rect(ui.clip_rect().union(toggle_rect));
+                        if header_circle_btn(
+                            ui,
+                            Icon::PanelLeft,
+                            true,
+                            if !self.statistics.open && self.shelf.sidebar_expanded {
+                                self.language.text("收起侧边栏", "Collapse sidebar")
+                            } else {
+                                self.language.text("展开侧边栏", "Expand sidebar")
+                            },
+                        )
+                        .clicked()
+                            && !interaction_blocked
                         {
-                            self.feedback_requested = true;
-                        }
-                        if self.sync.settings.enabled
-                            && self
-                                .sync
-                                .button
-                                .show(ui, interaction_blocked, self.language)
-                                .clicked()
-                        {
-                            self.start_sync(SyncMode::Full {
-                                force_statistics: true,
-                            });
-                        }
-                        if ui
-                            .add_enabled_ui(!interaction_blocked, |ui| icon_button(ui, Icon::Chart))
-                            .inner
-                            .on_hover_text(self.language.text("阅读统计", "Reading statistics"))
-                            .clicked()
-                        {
-                            self.statistics
-                                .open(self.shelf.library.books(), self.local_store.as_ref());
-                        }
-                        if !interaction_blocked {
-                            if settings
-                                .on_hover_text(self.language.text("设置", "Settings"))
-                                .clicked()
-                            {
-                                self.settings_requested = true;
+                            if self.statistics.open {
+                                self.statistics.open = false;
+                                self.shelf.sidebar_expanded = true;
+                                let filter = self.shelf.active_filter.clone();
+                                self.push_nav(ShelfNavEntry::Shelf(filter));
+                            } else {
+                                self.shelf.sidebar_expanded = !self.shelf.sidebar_expanded;
                             }
-                        }
-                        let import = shelf_import_button(ui, self.language.text("导入", "Import"));
-                        if !interaction_blocked
-                            && import.clicked()
-                            && !self.import_task.is_pending()
-                        {
-                            self.import_task.begin(());
+                            self.persist_shelf_ui_state();
                         }
                     },
                 );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(nav_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().union(nav_rect));
+                        #[cfg(target_os = "macos")]
+                        {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                        }
+                        if header_circle_btn(
+                            ui,
+                            Icon::ChevronLeft,
+                            can_back,
+                            self.language.text("后退", "Back"),
+                        )
+                        .clicked()
+                            && !interaction_blocked
+                        {
+                            go_back = true;
+                        }
+                        if header_circle_btn(
+                            ui,
+                            Icon::ChevronRight,
+                            can_forward,
+                            self.language.text("前进", "Forward"),
+                        )
+                        .clicked()
+                            && !interaction_blocked
+                        {
+                            go_forward = true;
+                        }
+                    },
+                );
+                if go_back {
+                    self.nav_back();
+                } else if go_forward {
+                    self.nav_forward();
+                }
             },
         );
     }
@@ -1249,7 +1727,8 @@ impl ShelfFeature {
         search_has_focus: bool,
         interaction_blocked: bool,
     ) {
-        let columns = shelf_grid_columns(ui.available_width());
+        let metrics = shelf_card_metrics(ui.available_width());
+        let columns = metrics.columns;
         let selected_index = self
             .shelf
             .selected_book_id
@@ -1287,6 +1766,7 @@ impl ShelfFeature {
             ui,
             books.len(),
             columns,
+            metrics.card_size(),
             request_selected_focus.then_some(selected_index),
             |ui, index| {
                 let book = &books[index];
@@ -1296,6 +1776,7 @@ impl ShelfFeature {
                         self.book_card(
                             ui,
                             book,
+                            metrics,
                             selected,
                             selected && request_selected_focus,
                             interaction_blocked,
@@ -1321,12 +1802,13 @@ impl ShelfFeature {
         &mut self,
         ui: &mut egui::Ui,
         book: &LibraryBook,
+        metrics: ShelfCardMetrics,
         selected: bool,
         request_focus: bool,
         interaction_blocked: bool,
     ) -> bool {
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(CARD_WIDTH, CARD_HEIGHT), egui::Sense::click());
+            ui.allocate_exact_size(metrics.card_size(), egui::Sense::click());
         let response = if interaction_blocked {
             response
         } else {
@@ -1342,36 +1824,72 @@ impl ShelfFeature {
             });
         }
         let texture = self.cover_texture(ui.ctx(), book);
+        let is_multi_selected = self.shelf.multi_select_mode
+            && self.shelf.selected_book_ids.contains(&book.id);
+        let is_hovered = !interaction_blocked && response.hovered();
         let painter = ui.painter();
-        if selected {
+        if is_multi_selected {
+            painter.rect_filled(rect, 10.0, palette().accent_soft.gamma_multiply(0.85));
+            painter.rect_stroke(
+                rect,
+                10.0,
+                egui::Stroke::new(1.5, palette().accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if selected {
             painter.rect_filled(rect, 10.0, palette().accent_soft.gamma_multiply(0.65));
-        } else if !interaction_blocked && response.hovered() {
-            painter.rect_filled(rect, 10.0, palette().accent_soft.gamma_multiply(0.42));
         }
-        let cover_rect = egui::Rect::from_min_size(
+        let slot_rect = egui::Rect::from_min_size(
             rect.min + Vec2::splat(f32::from(COVER_INSET)),
-            Vec2::new(COVER_WIDTH, COVER_HEIGHT),
+            Vec2::new(metrics.cover_width, metrics.cover_height),
         );
         if let Some(texture) = texture {
-            egui::Image::new(&texture)
-                .uv(cover_uv_rect(cover_rect.size(), texture.size_vec2()))
-                .fit_to_exact_size(cover_rect.size())
-                .corner_radius(6)
-                .show_loading_spinner(false)
-                .paint_at(ui, cover_rect);
+            let cover_rect = cover_contain_rect(slot_rect, texture.size_vec2());
+            paint_apple_books_cover(ui, cover_rect, &texture, is_hovered);
         } else {
-            painter.rect_filled(cover_rect, 6.0, palette().surface_muted);
+            let book_radius = egui::CornerRadius {
+                nw: 1,
+                sw: 1,
+                ne: 5,
+                se: 5,
+            };
+            painter.rect_filled(slot_rect, book_radius, palette().surface_muted);
+            if is_hovered {
+                painter.rect_filled(
+                    slot_rect,
+                    book_radius,
+                    egui::Color32::from_white_alpha(if palette().background.r() < 128 { 14 } else { 18 }),
+                );
+            }
             paint_icon(
                 ui,
-                egui::Rect::from_center_size(cover_rect.center(), Vec2::splat(24.0)),
+                egui::Rect::from_center_size(slot_rect.center(), Vec2::splat(24.0)),
                 Icon::BookOpen,
                 palette().muted,
             );
         }
 
+        if self.shelf.multi_select_mode {
+            let badge_center = egui::pos2(slot_rect.right() - 12.0, slot_rect.top() + 12.0);
+            let badge_radius = 9.0;
+            if is_multi_selected {
+                painter.circle_filled(badge_center, badge_radius, palette().accent);
+                painter.text(
+                    badge_center,
+                    egui::Align2::CENTER_CENTER,
+                    "✓",
+                    egui::FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.circle_filled(badge_center, badge_radius, palette().surface.gamma_multiply(0.85));
+                painter.circle_stroke(badge_center, badge_radius, egui::Stroke::new(1.5, palette().border));
+            }
+        }
+
         let title_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 12.0, cover_rect.bottom() + 12.0),
-            Vec2::new(CARD_WIDTH - 24.0, 20.0),
+            egui::pos2(rect.left() + 12.0, slot_rect.bottom() + 12.0),
+            Vec2::new(metrics.card_width - 24.0, 20.0),
         );
         let title = painter.layout_job(single_line_card_text_job(
             book.title.clone(),
@@ -1387,7 +1905,17 @@ impl ShelfFeature {
             palette().text,
         );
 
-        let clicked = !interaction_blocked && response.clicked();
+        let mut clicked = !interaction_blocked && response.clicked();
+        if clicked {
+            let modifier_multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            if self.shelf.multi_select_mode || modifier_multi {
+                self.shelf.multi_select_mode = true;
+                if !self.shelf.selected_book_ids.remove(&book.id) {
+                    self.shelf.selected_book_ids.insert(book.id.clone());
+                }
+                clicked = false;
+            }
+        }
         painter.text(
             egui::pos2(rect.left() + 12.0, rect.bottom() - 18.0),
             egui::Align2::LEFT_CENTER,
@@ -1396,32 +1924,200 @@ impl ShelfFeature {
             palette().muted,
         );
         if !interaction_blocked {
-            response.context_menu(|ui| {
-                if ui
-                    .button(self.language.text("阅读详情", "Reading details"))
+            let current_group = self.shelf.book_groups.get(&book.id).cloned();
+            let groups_snapshot = self.shelf.groups.clone();
+            let in_to_read = self.shelf.active_filter == ShelfFilter::ToRead
+                || self.shelf.to_read_book_ids.contains(&book.id);
+            let is_finished = self.shelf.active_filter == ShelfFilter::Finished
+                || self.statistics.status(&book.id) == crate::statistics::Status::Finished;
+            egui::Popup::context_menu(&response)
+                .frame(shelf_context_menu_frame())
+                .show(|ui| {
+                    const MENU_W: f32 = 160.0;
+                    const SUBMENU_W: f32 = 152.0;
+                    apply_shelf_context_menu_style(ui);
+                    ui.set_width(MENU_W);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    if in_to_read {
+                        if shelf_context_menu_item(
+                            ui,
+                            MENU_W,
+                            Some(Icon::X),
+                            self.language.text("从待读移除", "Remove from To Read"),
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.shelf.to_read_book_ids.remove(&book.id);
+                            self.persist_shelf_ui_state();
+                            ui.close();
+                        }
+                    } else if shelf_context_menu_item(
+                        ui,
+                        MENU_W,
+                        Some(Icon::CircleArrowRight),
+                        self.language.text("添加到待读", "Add to To Read"),
+                        false,
+                        false,
+                        true,
+                    )
                     .clicked()
-                {
-                    self.statistics.show_book(
-                        book,
-                        self.shelf.library.books(),
-                        self.local_store.as_ref(),
+                    {
+                        self.shelf.to_read_book_ids.insert(book.id.clone());
+                        self.persist_shelf_ui_state();
+                        ui.close();
+                    }
+
+                    let add_to_group_resp = shelf_context_menu_item(
+                        ui,
+                        MENU_W,
+                        Some(Icon::ListTree),
+                        self.language.text("添加到分组", "Add to group"),
+                        true,
+                        false,
+                        true,
                     );
-                    ui.close();
-                }
-                if ui
-                    .button(self.language.text("从书架移除", "Remove from library"))
-                    .clicked()
-                {
-                    self.shelf.remove_confirmation = Some(ShelfRemoveConfirmation {
-                        id: book.id.clone(),
-                        title: book.title.clone(),
+                    egui::containers::menu::SubMenu::new().show(ui, &add_to_group_resp, |ui| {
+                        ui.set_width(SUBMENU_W);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if groups_snapshot.is_empty() {
+                            shelf_context_menu_item(
+                                ui,
+                                SUBMENU_W,
+                                None,
+                                self.language.text("暂无分组", "No groups"),
+                                false,
+                                false,
+                                false,
+                            );
+                        } else {
+                            for group in &groups_snapshot {
+                                let is_current =
+                                    current_group.as_deref() == Some(group.id.as_str());
+                                let label = if is_current {
+                                    format!("{} ✓", group.name)
+                                } else {
+                                    group.name.clone()
+                                };
+                                if shelf_context_menu_item(
+                                    ui,
+                                    SUBMENU_W,
+                                    None,
+                                    &label,
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.assign_books_to_group(
+                                        &[book.id.clone()],
+                                        Some(&group.id),
+                                    );
+                                    ui.close();
+                                }
+                            }
+                        }
                     });
-                    ui.close();
-                }
-            });
+
+                    if is_finished {
+                        if shelf_context_menu_item(
+                            ui,
+                            MENU_W,
+                            Some(Icon::BookOpen),
+                            self.language.text("标记为仍在阅读", "Mark as reading"),
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.mark_book_reading(&book.id);
+                            ui.close();
+                        }
+                    } else if shelf_context_menu_item(
+                        ui,
+                        MENU_W,
+                        Some(Icon::CheckCircle),
+                        self.language.text("标记为已读完", "Mark as finished"),
+                        false,
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.mark_book_finished(&book.id);
+                        ui.close();
+                    }
+
+                    if matches!(self.shelf.active_filter, ShelfFilter::Group(_))
+                        && current_group.is_some()
+                        && shelf_context_menu_item(
+                            ui,
+                            MENU_W,
+                            Some(Icon::X),
+                            self.language.text("从分组移除", "Remove from group"),
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                    {
+                        self.assign_books_to_group(&[book.id.clone()], None);
+                        ui.close();
+                    }
+
+                    shelf_context_menu_separator(ui, MENU_W);
+
+                    if shelf_context_menu_item(
+                        ui,
+                        MENU_W,
+                        Some(Icon::Trash2),
+                        self.language.text("删除", "Delete"),
+                        false,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.shelf.remove_confirmation = Some(ShelfRemoveConfirmation {
+                            id: book.id.clone(),
+                            title: book.title.clone(),
+                        });
+                        ui.close();
+                    }
+                });
             response.on_hover_text(&book.title);
         }
         clicked
+    }
+
+    fn mark_book_finished(&mut self, book_id: &str) {
+        let finished_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        rebook_app_core::statistics::record(
+            book_id,
+            rebook_app_core::statistics::EventKind::Status {
+                status: rebook_app_core::statistics::Status::Finished,
+                finished: Some(finished_day),
+            },
+        );
+        rebook_app_core::statistics::flush();
+        self.refresh_requested = true;
+    }
+
+    fn mark_book_reading(&mut self, book_id: &str) {
+        rebook_app_core::statistics::record(
+            book_id,
+            rebook_app_core::statistics::EventKind::Status {
+                status: rebook_app_core::statistics::Status::Reading,
+                finished: None,
+            },
+        );
+        rebook_app_core::statistics::flush();
+        self.refresh_requested = true;
     }
 
     fn cover_texture(&mut self, ctx: &egui::Context, book: &LibraryBook) -> Option<TextureHandle> {
@@ -1522,6 +2218,1124 @@ impl ShelfFeature {
                 self.shelf.remove_confirmation = None;
             }
         }
+        self.group_modal(ctx);
+        self.batch_remove_modal(ctx);
+    }
+
+    fn push_nav(&mut self, entry: ShelfNavEntry) {
+        if self.shelf.nav_history.get(self.shelf.nav_cursor) == Some(&entry) {
+            return;
+        }
+        self.shelf.nav_history.truncate(self.shelf.nav_cursor + 1);
+        self.shelf.nav_history.push(entry);
+        self.shelf.nav_cursor = self.shelf.nav_history.len() - 1;
+    }
+
+    fn can_nav_back(&self) -> bool {
+        self.shelf.nav_cursor > 0
+    }
+
+    fn can_nav_forward(&self) -> bool {
+        self.shelf.nav_cursor + 1 < self.shelf.nav_history.len()
+    }
+
+    fn apply_nav_entry(&mut self, entry: ShelfNavEntry) {
+        self.shelf.multi_select_mode = false;
+        self.shelf.selected_book_ids.clear();
+        match entry {
+            ShelfNavEntry::Shelf(filter) => {
+                self.statistics.open = false;
+                self.shelf.active_filter = filter;
+            }
+            ShelfNavEntry::Statistics => {
+                if !self.statistics.open {
+                    self.statistics
+                        .open(self.shelf.library.books(), self.local_store.as_ref());
+                }
+            }
+        }
+        self.persist_shelf_ui_state();
+    }
+
+    fn nav_back(&mut self) {
+        if self.can_nav_back() {
+            self.shelf.nav_cursor -= 1;
+            let entry = self.shelf.nav_history[self.shelf.nav_cursor].clone();
+            self.apply_nav_entry(entry);
+        }
+    }
+
+    fn nav_forward(&mut self) {
+        if self.can_nav_forward() {
+            self.shelf.nav_cursor += 1;
+            let entry = self.shelf.nav_history[self.shelf.nav_cursor].clone();
+            self.apply_nav_entry(entry);
+        }
+    }
+
+    fn persist_shelf_ui_state(&self) {
+        crate::preferences::save_shelf_ui_state(&crate::preferences::ShelfUiState {
+            sidebar_expanded: self.shelf.sidebar_expanded,
+            last_page: if self.statistics.open {
+                "statistics".into()
+            } else {
+                "shelf".into()
+            },
+            active_filter: self.shelf.active_filter.to_stored(),
+            to_read_book_ids: self.shelf.to_read_book_ids.iter().cloned().collect(),
+        });
+    }
+
+    fn reload_groups(&mut self) {
+        let Some(store) = &self.local_store else {
+            return;
+        };
+        if let Ok(groups) = store.list_book_groups() {
+            self.shelf.groups = groups;
+        }
+        if let Ok(map) = store.book_group_map() {
+            self.shelf.book_groups = map;
+        }
+        if let ShelfFilter::Group(active) = &self.shelf.active_filter
+            && !self.shelf.groups.iter().any(|g| &g.id == active)
+        {
+            self.shelf.active_filter = ShelfFilter::All;
+            self.shelf.multi_select_mode = false;
+            self.shelf.selected_book_ids.clear();
+        }
+    }
+
+    fn assign_books_to_group(&mut self, book_ids: &[String], group_id: Option<&str>) {
+        if let Some(store) = &self.local_store {
+            match store.set_books_group(book_ids, group_id) {
+                Ok(()) => {
+                    self.reload_groups();
+                    self.show_notice(
+                        self.language
+                            .text("已更新书籍分组", "Book group updated")
+                            .to_owned(),
+                    );
+                }
+                Err(error) => self.show_error(error.to_string()),
+            }
+        }
+    }
+
+    fn shelf_icon_rail(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
+        let is_dark = palette().background.r() < 128;
+        let default_icon_color = if is_dark {
+            Color32::from_rgb(148, 148, 156)
+        } else {
+            Color32::from_rgb(138, 138, 146)
+        };
+        let circle_bg = if is_dark {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::from_black_alpha(15)
+        };
+        let rail_btn = |ui: &mut egui::Ui,
+                        outline_icon: Icon,
+                        filled_icon: Option<Icon>,
+                        active: bool,
+                        tooltip: &str|
+         -> egui::Response {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+            let hovered = !interaction_blocked && resp.hovered();
+            let resp = if interaction_blocked {
+                resp
+            } else {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            if active || hovered {
+                ui.painter().circle_filled(rect.center(), 18.0, circle_bg);
+            }
+            let ic = if active {
+                filled_icon.unwrap_or(outline_icon)
+            } else {
+                outline_icon
+            };
+            let color = if active || hovered {
+                palette().text
+            } else {
+                default_icon_color
+            };
+            paint_icon(
+                ui,
+                egui::Rect::from_center_size(rect.center(), Vec2::splat(20.5)),
+                ic,
+                color,
+            );
+            if interaction_blocked {
+                resp
+            } else {
+                resp.on_hover_text(tooltip)
+            }
+        };
+
+        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let library_active = !self.statistics.open;
+            if rail_btn(
+                ui,
+                Icon::Library,
+                Some(Icon::LibraryFilled),
+                library_active,
+                self.language.text("书库", "Library"),
+            )
+            .clicked()
+                && !interaction_blocked
+            {
+                if self.statistics.open {
+                    self.statistics.open = false;
+                    self.shelf.sidebar_expanded = true;
+                    let filter = self.shelf.active_filter.clone();
+                    self.push_nav(ShelfNavEntry::Shelf(filter));
+                } else {
+                    self.shelf.sidebar_expanded = !self.shelf.sidebar_expanded;
+                }
+                self.persist_shelf_ui_state();
+            }
+
+            let stats_active = self.statistics.open;
+            if rail_btn(
+                ui,
+                Icon::Chart,
+                Some(Icon::ChartFilled),
+                stats_active,
+                self.language.text("阅读统计", "Reading statistics"),
+            )
+            .clicked()
+                && !interaction_blocked
+            {
+                if !self.statistics.open {
+                    self.statistics
+                        .open(self.shelf.library.books(), self.local_store.as_ref());
+                    self.push_nav(ShelfNavEntry::Statistics);
+                    self.persist_shelf_ui_state();
+                }
+            }
+
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if rail_btn(
+                    ui,
+                    Icon::Settings,
+                    None,
+                    false,
+                    &crate::preferences::tooltip_with_shortcut(
+                        self.language.text("设置", "Settings"),
+                        &self.open_settings_shortcut,
+                    ),
+                )
+                .clicked()
+                    && !interaction_blocked
+                {
+                    self.settings_requested = true;
+                }
+                if rail_btn(
+                    ui,
+                    Icon::Mail,
+                    None,
+                    false,
+                    &crate::preferences::tooltip_with_shortcut(
+                        self.language.text("反馈问题", "Report an issue"),
+                        &self.open_feedback_shortcut,
+                    ),
+                )
+                .clicked()
+                    && !interaction_blocked
+                {
+                    self.feedback_requested = true;
+                }
+            });
+        });
+    }
+
+    fn shelf_library_drawer(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
+        let total_count = self.shelf.library.books().len();
+        let finished_count = self
+            .shelf
+            .library
+            .books()
+            .iter()
+            .filter(|b| self.statistics.status(&b.id) == crate::statistics::Status::Finished)
+            .count();
+        let to_read_count = self
+            .shelf
+            .library
+            .books()
+            .iter()
+            .filter(|b| self.shelf.to_read_book_ids.contains(&b.id))
+            .count();
+
+        let active_filter = self.shelf.active_filter.clone();
+        let mut next_filter: Option<ShelfFilter> = None;
+        let mut open_create = false;
+        let mut start_inline_rename: Option<(String, String)> = None;
+        let mut commit_rename: Option<(String, String)> = None;
+        let mut cancel_rename = false;
+        let mut delete_target: Option<String> = None;
+
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let mut trigger_import = false;
+        let is_dark = ui.visuals().dark_mode;
+        let group_section_color = if is_dark {
+            Color32::from_rgb(148, 148, 156)
+        } else {
+            Color32::from_rgb(138, 138, 146)
+        };
+        let empty_group_color = if is_dark {
+            Color32::from_rgb(106, 106, 114)
+        } else {
+            Color32::from_rgb(176, 178, 184)
+        };
+        let drawer_title_color = if is_dark {
+            palette().text
+        } else {
+            Color32::from_rgb(24, 24, 27)
+        };
+        let drawer_item_color = if is_dark {
+            palette().text
+        } else {
+            Color32::from_rgb(38, 38, 42)
+        };
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 38.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_space(6.0);
+                let title_text = self.language.text("书库", "Library");
+                let title_font = egui::FontId::new(
+                    crate::ui::scaled_font_size(16.5),
+                    egui::FontFamily::Name(egui_commonmark_backend::STRONG_FONT_FAMILY.into()),
+                );
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(title_text.to_string(), title_font, drawer_title_color);
+                let (title_rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                // Subtle 0.45pt horizontal micro-offset ensures CJK titles render visibly bold
+                // even when the system CJK fallback face lacks a 700 weight.
+                ui.painter()
+                    .galley(title_rect.min, galley.clone(), drawer_title_color);
+                ui.painter().galley(
+                    title_rect.min + egui::vec2(0.45, 0.0),
+                    galley,
+                    drawer_title_color,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                    if !interaction_blocked && resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, 6.0, palette().surface_muted);
+                    }
+                    paint_icon(
+                        ui,
+                        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+                        Icon::Plus,
+                        if !interaction_blocked && resp.hovered() {
+                            palette().text
+                        } else {
+                            group_section_color
+                        },
+                    );
+                    if !interaction_blocked
+                        && resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(crate::preferences::tooltip_with_shortcut(
+                                self.language.text("导入书籍", "Import books"),
+                                &self.import_books_shortcut,
+                            ))
+                            .clicked()
+                        && !self.import_task.is_pending()
+                    {
+                        trigger_import = true;
+                    }
+                });
+            },
+        );
+        if trigger_import {
+            self.import_task.begin(());
+        }
+        ui.add_space(8.0);
+
+        let nav_row = |ui: &mut egui::Ui,
+                       ic: Icon,
+                       label: &str,
+                       count: usize,
+                       selected: bool|
+         -> egui::Response {
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Sense::click(),
+            );
+            let resp = if interaction_blocked {
+                resp
+            } else {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            if selected {
+                ui.painter().rect_filled(
+                    rect,
+                    7.0,
+                    palette().accent_soft.gamma_multiply(0.8),
+                );
+            } else if !interaction_blocked && resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 7.0, palette().surface_muted);
+            }
+            let icon_size = match ic {
+                Icon::Library => 16.0,
+                Icon::CheckCircle => 16.0,
+                Icon::CircleArrowRight => 18.0,
+                _ => 16.0,
+            };
+            paint_icon(
+                ui,
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    Vec2::splat(icon_size),
+                ),
+                ic,
+                if selected {
+                    palette().accent
+                } else {
+                    palette().muted
+                },
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 32.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(crate::ui::scaled_font_size(13.0)),
+                drawer_item_color,
+            );
+            ui.painter().text(
+                egui::pos2(rect.right() - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                count.to_string(),
+                egui::FontId::proportional(11.0),
+                palette().muted,
+            );
+            resp
+        };
+
+        if nav_row(
+            ui,
+            Icon::Library,
+            self.language.text("全部", "All"),
+            total_count,
+            active_filter == ShelfFilter::All,
+        )
+        .clicked()
+            && !interaction_blocked
+        {
+            next_filter = Some(ShelfFilter::All);
+        }
+        if nav_row(
+            ui,
+            Icon::CircleArrowRight,
+            self.language.text("待读", "To Read"),
+            to_read_count,
+            active_filter == ShelfFilter::ToRead,
+        )
+        .clicked()
+            && !interaction_blocked
+        {
+            next_filter = Some(ShelfFilter::ToRead);
+        }
+        if nav_row(
+            ui,
+            Icon::CheckCircle,
+            self.language.text("已读完", "Finished"),
+            finished_count,
+            active_filter == ShelfFilter::Finished,
+        )
+        .clicked()
+            && !interaction_blocked
+        {
+            next_filter = Some(ShelfFilter::Finished);
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(self.language.text("分组", "Groups"))
+                    .size(crate::ui::scaled_font_size(13.0))
+                    .color(group_section_color),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                if !interaction_blocked && resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 6.0, palette().surface_muted);
+                }
+                paint_icon(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+                    Icon::Plus,
+                    group_section_color,
+                );
+                if !interaction_blocked
+                    && resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(self.language.text("新建分组", "New group"))
+                        .clicked()
+                {
+                    open_create = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let groups = self.shelf.groups.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("shelf-drawer-groups")
+            .show(ui, |ui| {
+                if groups.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(self.language.text("暂无分组", "No groups"))
+                                .size(crate::ui::scaled_font_size(13.0))
+                                .color(empty_group_color),
+                        );
+                    });
+                }
+                for group in &groups {
+                    let is_renaming = self
+                        .shelf
+                        .renaming_group
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &group.id);
+                    if is_renaming {
+                        if let Some((ref id, ref mut draft)) = self.shelf.renaming_group {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(draft)
+                                    .font(egui::FontId::proportional(crate::ui::scaled_font_size(
+                                        13.0,
+                                    )))
+                                    .desired_width(ui.available_width())
+                                    .margin(egui::Margin::symmetric(8, 5)),
+                            );
+                            let escape_pressed = ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
+                            let enter_pressed = ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
+                            if escape_pressed {
+                                cancel_rename = true;
+                            } else if edit.lost_focus() || enter_pressed {
+                                commit_rename = Some((id.clone(), draft.clone()));
+                            } else if !edit.has_focus() {
+                                edit.request_focus();
+                            }
+                        }
+                        continue;
+                    }
+
+                    let count = self
+                        .shelf
+                        .book_groups
+                        .values()
+                        .filter(|gid| gid.as_str() == group.id.as_str())
+                        .count();
+                    let selected = active_filter == ShelfFilter::Group(group.id.clone());
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 30.0),
+                        egui::Sense::click(),
+                    );
+                    let hovered = !interaction_blocked && ui.rect_contains_pointer(rect);
+                    let resp = if interaction_blocked {
+                        resp
+                    } else {
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+                    if selected {
+                        ui.painter().rect_filled(
+                            rect,
+                            7.0,
+                            palette().accent_soft.gamma_multiply(0.8),
+                        );
+                    } else if hovered {
+                        ui.painter()
+                            .rect_filled(rect, 7.0, palette().surface_muted);
+                    }
+
+                    let text_right = if hovered {
+                        rect.right() - 50.0
+                    } else {
+                        rect.right() - 32.0
+                    };
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 10.0, rect.top()),
+                        egui::pos2(text_right.max(rect.left() + 20.0), rect.bottom()),
+                    );
+                    let galley = ui.painter().layout_job(single_line_card_text_job(
+                        group.name.clone(),
+                        egui::FontId::proportional(crate::ui::scaled_font_size(13.0)),
+                        drawer_item_color,
+                        text_rect.width(),
+                    ));
+                    ui.painter().with_clip_rect(text_rect).galley(
+                        egui::pos2(
+                            text_rect.left(),
+                            text_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        drawer_item_color,
+                    );
+
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        count.to_string(),
+                        egui::FontId::proportional(11.0),
+                        palette().muted,
+                    );
+
+                    if !interaction_blocked {
+                        if resp.double_clicked() {
+                            start_inline_rename = Some((group.id.clone(), group.name.clone()));
+                        } else if resp.clicked() {
+                            next_filter = Some(ShelfFilter::Group(group.id.clone()));
+                        }
+                        egui::Popup::context_menu(&resp)
+                            .frame(shelf_context_menu_frame())
+                            .show(|ui| {
+                                const MENU_W: f32 = 128.0;
+                                ui.set_width(MENU_W);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if shelf_context_menu_item(
+                                    ui,
+                                    MENU_W,
+                                    Some(Icon::Pencil),
+                                    self.language.text("重命名", "Rename"),
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    start_inline_rename =
+                                        Some((group.id.clone(), group.name.clone()));
+                                    ui.close();
+                                }
+                                shelf_context_menu_separator(ui, MENU_W);
+                                if shelf_context_menu_item(
+                                    ui,
+                                    MENU_W,
+                                    Some(Icon::Trash2),
+                                    self.language.text("删除", "Delete"),
+                                    false,
+                                    true,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    delete_target = Some(group.id.clone());
+                                    ui.close();
+                                }
+                            });
+                    }
+                }
+            });
+
+        if let Some(filter) = next_filter {
+            if self.shelf.active_filter != filter {
+                self.shelf.multi_select_mode = false;
+                self.shelf.selected_book_ids.clear();
+            }
+            self.shelf.active_filter = filter.clone();
+            self.push_nav(ShelfNavEntry::Shelf(filter));
+            self.persist_shelf_ui_state();
+        }
+        if open_create {
+            let base = self.language.text("未命名分组", "Untitled Group");
+            let mut candidate = base.to_string();
+            let mut suffix = 2usize;
+            while self.shelf.groups.iter().any(|g| g.name == candidate) {
+                candidate = format!("{base} {suffix}");
+                suffix += 1;
+            }
+            if let Some(store) = self.local_store.as_ref() {
+                match store.create_book_group(&candidate) {
+                    Ok(created) => {
+                        self.reload_groups();
+                        self.shelf.renaming_group = Some((created.id, created.name));
+                    }
+                    Err(error) => {
+                        self.shelf.error = Some(error.to_string());
+                    }
+                }
+            }
+        }
+        if let Some((id, name)) = start_inline_rename {
+            self.shelf.renaming_group = Some((id, name));
+        }
+        if cancel_rename {
+            self.shelf.renaming_group = None;
+        }
+        if let Some((id, name)) = commit_rename {
+            self.shelf.renaming_group = None;
+            if let Some(store) = &self.local_store
+                && !name.trim().is_empty()
+            {
+                match store.rename_book_group(&id, &name) {
+                    Ok(_) => self.reload_groups(),
+                    Err(error) => self.show_error(error.to_string()),
+                }
+            }
+        }
+        if let Some(id) = delete_target
+            && let Some(store) = &self.local_store
+        {
+            match store.delete_book_group(&id) {
+                Ok(_) => {
+                    self.reload_groups();
+                    self.persist_shelf_ui_state();
+                    self.show_notice(
+                        self.language
+                            .text("已删除分组", "Group deleted")
+                            .to_owned(),
+                    );
+                }
+                Err(error) => self.show_error(error.to_string()),
+            }
+        }
+    }
+
+    fn shelf_batch_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        visible_books: &[LibraryBook],
+        interaction_blocked: bool,
+    ) {
+        let selected_count = self.shelf.selected_book_ids.len();
+        let all_visible_selected = !visible_books.is_empty()
+            && visible_books
+                .iter()
+                .all(|book| self.shelf.selected_book_ids.contains(&book.id));
+        let groups = self.shelf.groups.clone();
+        let selected_ids: Vec<String> = self.shelf.selected_book_ids.iter().cloned().collect();
+
+        let in_group_filter = matches!(self.shelf.active_filter, ShelfFilter::Group(_));
+        egui::Frame::new()
+            .fill(palette().surface)
+            .stroke(egui::Stroke::new(1.0, palette().border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(if self.language == AppLanguage::English {
+                                format!("{selected_count} selected")
+                            } else {
+                                format!("已选择 {selected_count} 本")
+                            })
+                            .size(crate::ui::scaled_font_size(13.0))
+                            .strong()
+                            .color(palette().text),
+                        );
+                        ui.add_space(8.0);
+                        let select_all_label = if all_visible_selected {
+                            self.language.text("取消全选", "Deselect all")
+                        } else {
+                            self.language.text("全选", "Select all")
+                        };
+                        if ui
+                            .add_enabled(!interaction_blocked, egui::Button::new(select_all_label))
+                            .clicked()
+                        {
+                            if all_visible_selected {
+                                for book in visible_books {
+                                    self.shelf.selected_book_ids.remove(&book.id);
+                                }
+                            } else {
+                                for book in visible_books {
+                                    self.shelf.selected_book_ids.insert(book.id.clone());
+                                }
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (close_rect, close_resp) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                            let close_resp = close_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(self.language.text("退出多选", "Exit selection"));
+                            if close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    egui::CornerRadius::same(7),
+                                    palette().surface_muted,
+                                );
+                            }
+                            paint_icon(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    close_rect.center(),
+                                    Vec2::splat(15.0),
+                                ),
+                                Icon::X,
+                                if close_resp.hovered() {
+                                    palette().text
+                                } else {
+                                    palette().muted
+                                },
+                            );
+                            if close_resp.clicked() {
+                                self.shelf.multi_select_mode = false;
+                                self.shelf.selected_book_ids.clear();
+                            }
+                            if selected_count > 0 {
+                                let in_to_read = self.shelf.active_filter == ShelfFilter::ToRead
+                                    || selected_ids
+                                        .iter()
+                                        .all(|id| self.shelf.to_read_book_ids.contains(id));
+                                let all_finished =
+                                    self.shelf.active_filter == ShelfFilter::Finished
+                                        || selected_ids.iter().all(|id| {
+                                            self.statistics.status(id)
+                                                == crate::statistics::Status::Finished
+                                        });
+                                let action_btn = dialog_action_button(
+                                    ui,
+                                    self.language.text("操作", "Actions"),
+                                    true,
+                                );
+                                egui::Popup::menu(&action_btn)
+                                    .frame(shelf_context_menu_frame())
+                                    .show(|ui| {
+                                        const MENU_W: f32 = 160.0;
+                                        const SUBMENU_W: f32 = 152.0;
+                                        apply_shelf_context_menu_style(ui);
+                                        ui.set_width(MENU_W);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                                        if in_to_read {
+                                            if shelf_context_menu_item(
+                                                ui,
+                                                MENU_W,
+                                                Some(Icon::X),
+                                                self.language
+                                                    .text("从待读移除", "Remove from To Read"),
+                                                false,
+                                                false,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                for id in &selected_ids {
+                                                    self.shelf.to_read_book_ids.remove(id);
+                                                }
+                                                self.persist_shelf_ui_state();
+                                                self.shelf.multi_select_mode = false;
+                                                self.shelf.selected_book_ids.clear();
+                                                ui.close();
+                                            }
+                                        } else if shelf_context_menu_item(
+                                            ui,
+                                            MENU_W,
+                                            Some(Icon::CircleArrowRight),
+                                            self.language.text("添加到待读", "Add to To Read"),
+                                            false,
+                                            false,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            for id in &selected_ids {
+                                                self.shelf.to_read_book_ids.insert(id.clone());
+                                            }
+                                            self.persist_shelf_ui_state();
+                                            self.shelf.multi_select_mode = false;
+                                            self.shelf.selected_book_ids.clear();
+                                            ui.close();
+                                        }
+
+                                        let add_to_group_resp = shelf_context_menu_item(
+                                            ui,
+                                            MENU_W,
+                                            Some(Icon::ListTree),
+                                            self.language.text("添加到分组", "Add to group"),
+                                            true,
+                                            false,
+                                            true,
+                                        );
+                                        egui::containers::menu::SubMenu::new().show(
+                                            ui,
+                                            &add_to_group_resp,
+                                            |ui| {
+                                                ui.set_width(SUBMENU_W);
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                if groups.is_empty() {
+                                                    shelf_context_menu_item(
+                                                        ui,
+                                                        SUBMENU_W,
+                                                        None,
+                                                        self.language.text("暂无分组", "No groups"),
+                                                        false,
+                                                        false,
+                                                        false,
+                                                    );
+                                                } else {
+                                                    for group in &groups {
+                                                        if shelf_context_menu_item(
+                                                            ui,
+                                                            SUBMENU_W,
+                                                            None,
+                                                            &group.name,
+                                                            false,
+                                                            false,
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.assign_books_to_group(
+                                                                &selected_ids,
+                                                                Some(&group.id),
+                                                            );
+                                                            self.shelf.multi_select_mode = false;
+                                                            self.shelf.selected_book_ids.clear();
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+
+                                        if all_finished {
+                                            if shelf_context_menu_item(
+                                                ui,
+                                                MENU_W,
+                                                Some(Icon::BookOpen),
+                                                self.language
+                                                    .text("标记为仍在阅读", "Mark as reading"),
+                                                false,
+                                                false,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                for id in &selected_ids {
+                                                    self.mark_book_reading(id);
+                                                }
+                                                self.shelf.multi_select_mode = false;
+                                                self.shelf.selected_book_ids.clear();
+                                                ui.close();
+                                            }
+                                        } else if shelf_context_menu_item(
+                                            ui,
+                                            MENU_W,
+                                            Some(Icon::CheckCircle),
+                                            self.language.text("标记为已读完", "Mark as finished"),
+                                            false,
+                                            false,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            for id in &selected_ids {
+                                                self.mark_book_finished(id);
+                                            }
+                                            self.shelf.multi_select_mode = false;
+                                            self.shelf.selected_book_ids.clear();
+                                            ui.close();
+                                        }
+
+                                        if in_group_filter
+                                            && shelf_context_menu_item(
+                                                ui,
+                                                MENU_W,
+                                                Some(Icon::X),
+                                                self.language
+                                                    .text("从分组移除", "Remove from group"),
+                                                false,
+                                                false,
+                                                true,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.assign_books_to_group(&selected_ids, None);
+                                            self.shelf.multi_select_mode = false;
+                                            self.shelf.selected_book_ids.clear();
+                                            ui.close();
+                                        }
+
+                                        shelf_context_menu_separator(ui, MENU_W);
+
+                                        if shelf_context_menu_item(
+                                            ui,
+                                            MENU_W,
+                                            Some(Icon::Trash2),
+                                            self.language.text("删除", "Delete"),
+                                            false,
+                                            true,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.shelf.batch_remove_confirmation =
+                                                Some(selected_ids.clone());
+                                            ui.close();
+                                        }
+                                    });
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    fn group_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.shelf.group_dialog.clone() else {
+            return;
+        };
+        let is_create = matches!(dialog, GroupDialogState::Create { .. });
+        let mut cancel = false;
+        let mut submit = false;
+        let screen_width = crate::ui::overlay_rect(ctx).width();
+        let modal_width = (screen_width - 48.0).clamp(280.0, 360.0).min(screen_width);
+        let modal = crate::ui::modal(ctx, egui::Id::unique("shelf-group-modal"), 0.42)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().surface)
+                    .stroke(egui::Stroke::new(1.0, palette().border))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(22, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_width);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                let title = if is_create {
+                    self.language.text("新建分组", "New group")
+                } else {
+                    self.language.text("重命名分组", "Rename group")
+                };
+                ui.label(
+                    RichText::new(title)
+                        .size(crate::ui::scaled_font_size(17.0))
+                        .strong()
+                        .color(palette().text),
+                );
+                let name = match &mut dialog {
+                    GroupDialogState::Create { name } | GroupDialogState::Rename { name, .. } => {
+                        name
+                    }
+                };
+                let edit = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(self.language.text("输入分组名称", "Group name")),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dialog_action_button(ui, self.language.text("确定", "Save"), true).clicked()
+                    {
+                        submit = true;
+                    }
+                    if dialog_action_button(ui, self.language.text("取消", "Cancel"), false)
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        cancel |= modal.should_close();
+        if submit {
+            if let Some(store) = &self.local_store {
+                let res = match &dialog {
+                    GroupDialogState::Create { name } => store.create_book_group(name).map(|_| ()),
+                    GroupDialogState::Rename { id, name } => {
+                        store.rename_book_group(id, name).map(|_| ())
+                    }
+                };
+                match res {
+                    Ok(()) => {
+                        self.shelf.group_dialog = None;
+                        self.reload_groups();
+                    }
+                    Err(error) => {
+                        self.shelf.group_dialog = Some(dialog);
+                        self.show_error(error.to_string());
+                    }
+                }
+            }
+        } else if cancel {
+            self.shelf.group_dialog = None;
+        } else {
+            self.shelf.group_dialog = Some(dialog);
+        }
+    }
+
+    fn batch_remove_modal(&mut self, ctx: &egui::Context) {
+        let Some(ids) = self.shelf.batch_remove_confirmation.clone() else {
+            return;
+        };
+        let mut cancel = false;
+        let mut remove = false;
+        let screen_width = crate::ui::overlay_rect(ctx).width();
+        let modal_width = (screen_width - 48.0).clamp(280.0, 380.0).min(screen_width);
+        let modal = crate::ui::modal(ctx, egui::Id::unique("shelf-batch-remove-modal"), 0.42)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().surface)
+                    .stroke(egui::Stroke::new(1.0, palette().border))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(22, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_width);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.label(
+                    RichText::new(if self.language == AppLanguage::English {
+                        format!("Remove {} books", ids.len())
+                    } else {
+                        format!("移除 {} 本书籍", ids.len())
+                    })
+                    .size(crate::ui::scaled_font_size(17.0))
+                    .strong()
+                    .color(palette().text),
+                );
+                ui.label(
+                    RichText::new(self.language.text(
+                        "只会移除这台设备上的本地副本，不会删除云端文件。",
+                        "This only removes local copies from this device. Cloud files are not deleted.",
+                    ))
+                    .size(crate::ui::scaled_font_size(12.0))
+                    .color(palette().muted),
+                );
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dialog_danger_button(ui, self.language.text("移除", "Remove")).clicked() {
+                        remove = true;
+                    }
+                    if dialog_action_button(ui, self.language.text("取消", "Cancel"), false)
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        cancel |= modal.should_close();
+        if remove {
+            self.shelf.batch_remove_confirmation = None;
+            for id in &ids {
+                self.remove_book(id);
+            }
+            self.shelf.selected_book_ids.clear();
+            self.shelf.multi_select_mode = false;
+        } else if cancel {
+            self.shelf.batch_remove_confirmation = None;
+        }
     }
 
     fn show_notice(&mut self, message: String) {
@@ -1604,14 +3418,50 @@ const fn shelf_book_focus_filter() -> egui::EventFilter {
 
 /// Allocates the entire scroll extent but instantiates only visible rows and
 /// one row of overscan. Returns whether the requested keyboard target exists.
+#[derive(Clone, Copy, Debug)]
+struct ShelfCardMetrics {
+    columns: usize,
+    card_width: f32,
+    card_height: f32,
+    cover_width: f32,
+    cover_height: f32,
+}
+
+impl ShelfCardMetrics {
+    fn card_size(self) -> Vec2 {
+        Vec2::new(self.card_width, self.card_height)
+    }
+}
+
+const SHELF_GRID_GAP_X: f32 = 6.0;
+
+fn shelf_card_metrics(available_width: f32) -> ShelfCardMetrics {
+    let columns = shelf_grid_columns(available_width);
+    let total_gap = SHELF_GRID_GAP_X * columns.saturating_sub(1) as f32;
+    let card_width = ((available_width - total_gap) / columns as f32)
+        .floor()
+        .clamp(CARD_WIDTH, 232.0);
+    let cover_width = (card_width - f32::from(COVER_INSET) * 2.0).max(80.0);
+    let cover_height = (cover_width * (COVER_HEIGHT / COVER_WIDTH)).round();
+    let card_height = cover_height + (CARD_HEIGHT - COVER_HEIGHT);
+    ShelfCardMetrics {
+        columns,
+        card_width,
+        card_height,
+        cover_width,
+        cover_height,
+    }
+}
+
 fn show_virtual_shelf_grid(
     ui: &mut egui::Ui,
     count: usize,
     columns: usize,
+    card_size: Vec2,
     focus_index: Option<usize>,
     mut card: impl FnMut(&mut egui::Ui, usize),
 ) -> bool {
-    let row_height = CARD_HEIGHT + 24.0;
+    let row_height = card_size.y + 24.0;
     let rows = count.div_ceil(columns);
     let (grid_rect, _) = ui.allocate_exact_size(
         Vec2::new(
@@ -1624,7 +3474,7 @@ fn show_virtual_shelf_grid(
         ui.scroll_to_rect(
             egui::Rect::from_min_size(
                 grid_rect.min + Vec2::new(0.0, (index / columns) as f32 * row_height),
-                Vec2::new(CARD_WIDTH, CARD_HEIGHT),
+                card_size,
             ),
             None,
         );
@@ -1653,7 +3503,7 @@ fn show_virtual_shelf_grid(
         |ui| {
             egui::Grid::new("shelf-grid")
                 .num_columns(columns)
-                .spacing(Vec2::new(20.0, 24.0))
+                .spacing(Vec2::new(SHELF_GRID_GAP_X, 24.0))
                 .show(ui, |ui| {
                     for index in visible {
                         card(ui, index);
@@ -1670,9 +3520,9 @@ fn show_virtual_shelf_grid(
 fn shelf_grid_columns(available_width: f32) -> usize {
     let mut columns = 1_usize;
     let mut occupied = CARD_WIDTH;
-    while occupied + 20.0 + CARD_WIDTH <= available_width {
+    while occupied + SHELF_GRID_GAP_X + CARD_WIDTH <= available_width {
         columns += 1;
-        occupied += 20.0 + CARD_WIDTH;
+        occupied += SHELF_GRID_GAP_X + CARD_WIDTH;
     }
     columns
 }
@@ -1760,6 +3610,150 @@ fn shelf_import_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     icon_button(ui, Icon::Plus).on_hover_text(label)
 }
 
+fn cover_contain_rect(slot: egui::Rect, image_size: Vec2) -> egui::Rect {
+    if image_size.x <= 0.0
+        || image_size.y <= 0.0
+        || !image_size.x.is_finite()
+        || !image_size.y.is_finite()
+    {
+        return slot;
+    }
+    let aspect = (image_size.x / image_size.y).clamp(0.55, 1.35);
+    let slot_aspect = slot.width() / slot.height().max(1.0);
+    let (width, height) = if aspect > slot_aspect {
+        let w = slot.width();
+        (w, (w / aspect).min(slot.height()))
+    } else {
+        let h = slot.height();
+        ((h * aspect).min(slot.width()), h)
+    };
+    let left = slot.center().x - width * 0.5;
+    let top = slot.bottom() - height;
+    egui::Rect::from_min_size(egui::pos2(left, top), Vec2::new(width, height))
+}
+
+fn paint_apple_books_cover(
+    ui: &egui::Ui,
+    cover_rect: egui::Rect,
+    texture: &egui::TextureHandle,
+    hovered: bool,
+) {
+    let book_radius = egui::CornerRadius {
+        nw: 1,
+        sw: 1,
+        ne: 5,
+        se: 5,
+    };
+    let painter = ui.painter();
+    let is_dark = palette().background.r() < 128;
+    let (contact_a, mid_a, ambient_a) = if is_dark {
+        (56, 42, 30)
+    } else {
+        (42, 30, 20)
+    };
+    let shadows = [
+        // Tight neutral contact shadow directly beneath the book
+        (
+            cover_rect,
+            egui::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(contact_a),
+            },
+        ),
+        // Medium elevation shadow
+        (
+            cover_rect.shrink2(Vec2::new(2.0, 1.0)),
+            egui::Shadow {
+                offset: [0, 5],
+                blur: 14,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(mid_a),
+            },
+        ),
+        // Wide soft ambient drop shadow
+        (
+            cover_rect.shrink2(Vec2::new(4.0, 2.0)),
+            egui::Shadow {
+                offset: [0, 9],
+                blur: 28,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(ambient_a),
+            },
+        ),
+    ];
+    for (shadow_rect, shadow) in shadows {
+        painter.add(shadow.as_shape(shadow_rect, book_radius));
+    }
+    egui::Image::new(texture)
+        .uv(cover_uv_rect(cover_rect.size(), texture.size_vec2()))
+        .fit_to_exact_size(cover_rect.size())
+        .corner_radius(book_radius)
+        .show_loading_spinner(false)
+        .paint_at(ui, cover_rect);
+
+    // Restrained Apple Books left-edge spine crease (~6% width, smooth gradient,
+    // inset vertically by 1pt so it stays cleanly inside the corner radius).
+    let w = cover_rect.width();
+    let stops: &[(f32, egui::Color32)] = &[
+        (0.000, egui::Color32::from_black_alpha(28)),
+        (0.010, egui::Color32::from_white_alpha(44)),
+        (0.022, egui::Color32::from_black_alpha(30)),
+        (0.036, egui::Color32::from_white_alpha(14)),
+        (0.060, egui::Color32::TRANSPARENT),
+    ];
+    let mut mesh = egui::Mesh::default();
+    let top = cover_rect.top() + 1.0;
+    let bottom = cover_rect.bottom() - 1.0;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let x = cover_rect.left() + w * t;
+        mesh.colored_vertex(egui::pos2(x, top), color);
+        mesh.colored_vertex(egui::pos2(x, bottom), color);
+        if i > 0 {
+            let base = (i as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Subtle top-edge specular highlight (instead of a full-perimeter white ring)
+    painter.line_segment(
+        [
+            egui::pos2(cover_rect.left() + 1.0, cover_rect.top() + 0.5),
+            egui::pos2(cover_rect.right() - 5.0, cover_rect.top() + 0.5),
+        ],
+        egui::Stroke::new(
+            0.5,
+            egui::Color32::from_white_alpha(if is_dark { 26 } else { 48 }),
+        ),
+    );
+
+    // Restrained outer hairline; in dark mode use low-contrast light edge so dark covers separate
+    let outline_color = if is_dark {
+        egui::Color32::from_white_alpha(24)
+    } else {
+        egui::Color32::from_black_alpha(26)
+    };
+    painter.rect_stroke(
+        cover_rect,
+        book_radius,
+        egui::Stroke::new(0.5, outline_color),
+        egui::StrokeKind::Outside,
+    );
+
+    // Cover-fitted hover cue that keeps the drop shadow clean and stable
+    if hovered {
+        painter.rect_filled(
+            cover_rect,
+            book_radius,
+            egui::Color32::from_white_alpha(if is_dark { 14 } else { 18 }),
+        );
+    }
+}
+
+#[allow(dead_code)]
 fn cover_uv_rect(bounds_size: Vec2, image_size: Vec2) -> egui::Rect {
     let full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
     if bounds_size.x <= 0.0
@@ -1799,9 +3793,7 @@ fn book_matches_query(book: &LibraryBook, query: &str) -> bool {
 
 fn shelf_search_hint(language: AppLanguage, book_count: usize) -> String {
     match language.resolved() {
-        AppLanguage::SimplifiedChinese => {
-            format!("从{book_count}本书籍中搜索书名或作者")
-        }
+        AppLanguage::SimplifiedChinese => "搜索书名或作者".into(),
         AppLanguage::English if book_count == 1 => "Search title or author in 1 book".into(),
         AppLanguage::English => format!("Search titles or authors in {book_count} books"),
         AppLanguage::System => unreachable!(),
@@ -1883,6 +3875,7 @@ mod tests {
                             ui,
                             70,
                             3,
+                            Vec2::new(CARD_WIDTH, CARD_HEIGHT),
                             focus_pending.then_some(69),
                             |ui, index| {
                                 cards.push(index);
@@ -2137,7 +4130,7 @@ mod tests {
     fn shelf_search_hint_includes_the_library_book_count() {
         assert_eq!(
             shelf_search_hint(AppLanguage::SimplifiedChinese, 27),
-            "从27本书籍中搜索书名或作者"
+            "搜索书名或作者"
         );
         assert_eq!(
             shelf_search_hint(AppLanguage::English, 1),

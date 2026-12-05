@@ -3238,8 +3238,8 @@ impl LayoutEngine {
         let mut row_heights = vec![minimum_row_height; row_count];
         let mut cells = Vec::with_capacity(grid_cells.len());
         let mut inferred_alignment = grid_cells.iter().any(|(_, _, _, _, cell)| {
-            table_alignment::allows_default(cell)
-        }).then(|| table_alignment::Columns::new(column_count));
+            table_alignment::allows_default(cell, unified)
+        }).then(|| table_alignment::Columns::new(column_count, unified));
         for (((row, row_span, column, column_span, cell), rasters), measured) in
             grid_cells.into_iter().zip(&rasters).zip(measured_cells)
         {
@@ -4749,7 +4749,10 @@ fn resolve_text_block_with_caption_emphasis<'a>(
 
     let preserve_caption_bold = block.kind == TextBlockKind::Caption
         && preserve_caption_bold
-            .unwrap_or_else(|| caption_labels::preserve_single_bold(&block.content));
+            .unwrap_or_else(|| {
+                !block.style.sentence_indents
+                    && caption_labels::preserve_single_bold(&block.content)
+            });
     let body_runs: Vec<_> = block.content.iter().flat_map(Inline::text_runs)
         .filter(|run| {
             !run.text.trim().is_empty()
@@ -5071,14 +5074,34 @@ fn resolve_text_block_with_caption_emphasis<'a>(
         caption_labels::normalize(&mut resolved.content);
     }
     resolve_semantic_inline_presentation(&mut resolved.content, reader_style.writing_system);
+    let link_blue = if reader_style.foreground.red > 128 {
+        Rgba { red: 140, green: 180, blue: 245, alpha: 255 }
+    } else {
+        Rgba { red: 45, green: 104, blue: 210, alpha: 255 }
+    };
     if block.kind != TextBlockKind::Caption {
-    rebook_publication::media_references::style_links(
-        &mut resolved.content,
-        if reader_style.foreground.red > 128 { Rgba { red: 140, green: 180, blue: 245, alpha: 255,
-                } }
-        else { Rgba { red: 45, green: 104, blue: 210, alpha: 255,
-                } },
-    );
+        rebook_publication::media_references::style_links(&mut resolved.content, link_blue);
+    }
+    if matches!(
+        block.kind,
+        TextBlockKind::Paragraph
+            | TextBlockKind::ListItem { .. }
+            | TextBlockKind::DefinitionTerm { .. }
+            | TextBlockKind::DefinitionDescription { .. }
+            | TextBlockKind::FootnoteDefinition
+    ) {
+        for inline in &mut resolved.content {
+            if let Inline::Text(run) = inline
+                && run.style.color == reader_style.foreground
+                && run.style.link_role == LinkRole::Normal
+                && run.style.baseline == TextBaseline::Normal
+                && run.link.as_ref().is_some_and(|url| {
+                    url.website_url().is_none() && url.fragment().is_some()
+                })
+            {
+                run.style.color = link_blue;
+            }
+        }
     }
     web_links::detect(&mut resolved.content);
     if block.kind == TextBlockKind::Preformatted {
@@ -9372,8 +9395,13 @@ mod tests {
             for i in [4, 7] {
                 assert!((fractions(i) - 1.0).abs() < 0.02, "number {i}");
             }
+            if style.typesetting == ReaderTypesetting::unified() {
+                assert!((fractions(10) - 1.0).abs() < 0.02, "unified numeric cell 10");
+            } else {
+                assert!(fractions(10).abs() < 0.02, "authored left aligned cell 10");
+            }
             assert!(layout.cells[5].text.lines.len() > 1);
-            for i in [6, 8, 9, 10, 11] {
+            for i in [6, 8, 9, 11] {
                 assert!(fractions(i).abs() < 0.02, "left aligned cell {i}");
             }
         }

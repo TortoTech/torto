@@ -67,8 +67,33 @@ fn main() -> ExitCode {
             eprintln!("torto failed: {error}");
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if !smoke::enabled() {
-                rfd::MessageDialog::new().set_title("Torto")
-                    .set_level(rfd::MessageLevel::Error).set_description(error.to_string()).show();
+                let error_text = error.to_string();
+                let choice = rfd::MessageDialog::new()
+                    .set_title("Torto")
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_description(format!(
+                        "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
+                    ))
+                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                        "上报问题".into(),
+                        "关闭".into(),
+                    ))
+                    .show();
+                if matches!(
+                    choice,
+                    rfd::MessageDialogResult::Ok
+                ) || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
+                {
+                    let result_message = match feedback::submit_startup_error(&error_text) {
+                        Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
+                        Err(submit_err) => format!("上报失败：{submit_err}"),
+                    };
+                    rfd::MessageDialog::new()
+                        .set_title("Torto")
+                        .set_level(rfd::MessageLevel::Info)
+                        .set_description(result_message)
+                        .show();
+                }
             }
             ExitCode::FAILURE
         }

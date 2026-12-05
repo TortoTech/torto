@@ -11,6 +11,9 @@ mod macos {
     use std::path::PathBuf;
     use std::rc::Rc;
 
+    const TRAFFIC_LIGHT_LEFT_MARGIN: f64 = 14.0;
+    const TRAFFIC_LIGHT_CONTROLS_GAP: f64 = 16.0;
+
     /// Align the existing traffic lights with the custom header and return the
     /// horizontal inset in logical content coordinates. AppKit owns fullscreen
     /// layout; only windowed full-size content windows are adjusted.
@@ -44,27 +47,115 @@ mod macos {
             } else {
                 bounds.size.height - f64::from(header_height) * 0.5
             };
-            let mut right = 0.0_f64;
-            for kind in 0_usize..3 {
+            // Measure in content coordinates since AppKit's title bar views
+            // can use a different origin or orientation from the content view.
+            let mut buttons: [_; 3] = std::array::from_fn(|kind| {
                 let button: *mut AnyObject = objc2::msg_send![window, standardWindowButton: kind];
-                if button.is_null() { continue; }
+                if button.is_null() {
+                    return None;
+                }
                 let parent: *mut AnyObject = objc2::msg_send![button, superview];
-                if parent.is_null() { continue; }
+                if parent.is_null() {
+                    return None;
+                }
                 let frame: NSRect = objc2::msg_send![button, frame];
                 let rect: NSRect = objc2::msg_send![parent, convertRect: frame toView: content];
-                if (rect.origin.y + rect.size.height * 0.5 - center_y).abs() > 0.25 {
-                    let target = NSPoint::new(rect.origin.x + rect.size.width * 0.5, center_y);
+                Some((button, parent, frame, rect))
+            });
+            let left = buttons.iter().flatten()
+                .map(|(_, _, _, rect)| rect.origin.x)
+                .reduce(f64::min)?;
+            // Move the cluster together to keep AppKit's spacing between buttons.
+            let delta_x = bounds.origin.x + TRAFFIC_LIGHT_LEFT_MARGIN - left;
+            if delta_x.abs() > 0.25 || buttons.iter().flatten()
+                .any(|(_, _, _, rect)| (rect.origin.y + rect.size.height * 0.5 - center_y).abs() > 0.25)
+            {
+                let ca_tx = AnyClass::get("CATransaction");
+                if let Some(cls) = ca_tx {
+                    let _: () = objc2::msg_send![cls, begin];
+                    let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
+                }
+                for &(button, parent, frame, rect) in buttons.iter().flatten() {
+                    let target = NSPoint::new(
+                        rect.origin.x + rect.size.width * 0.5 + delta_x,
+                        center_y,
+                    );
                     let target: NSPoint = objc2::msg_send![parent, convertPoint: target fromView: content];
-                    let origin = NSPoint::new(frame.origin.x, target.y - frame.size.height * 0.5);
+                    let origin = NSPoint::new(
+                        target.x - frame.size.width * 0.5,
+                        target.y - frame.size.height * 0.5,
+                    );
                     let _: () = objc2::msg_send![button, setFrameOrigin: origin];
                 }
-                // Measure in content coordinates rather than assuming the native
-                // title bar container shares winit's origin or flipped orientation.
-                let frame: NSRect = objc2::msg_send![button, frame];
-                let rect: NSRect = objc2::msg_send![parent, convertRect: frame toView: content];
-                right = right.max(rect.origin.x + rect.size.width - bounds.origin.x);
+                if let Some(cls) = ca_tx {
+                    let _: () = objc2::msg_send![cls, commit];
+                }
+                for (button, parent, _, rect) in buttons.iter_mut().flatten() {
+                    let frame: NSRect = objc2::msg_send![*button, frame];
+                    *rect = objc2::msg_send![*parent, convertRect: frame toView: content];
+                }
             }
-            (right > 0.0).then_some((right + 16.0) as f32)
+            let right = buttons.iter().flatten()
+                .map(|(_, _, _, rect)| rect.origin.x + rect.size.width - bounds.origin.x)
+                .reduce(f64::max)?;
+            Some((right + TRAFFIC_LIGHT_CONTROLS_GAP) as f32)
+        }
+    }
+
+    /// Synchronize the native macOS traffic-light buttons' opacity and visibility
+    /// with the custom reader header fade.
+    pub fn set_titlebar_buttons_visibility(visibility: f32) {
+        let Some(marker) = MainThreadMarker::new() else {
+            return;
+        };
+        let application = NSApplication::sharedApplication(marker);
+        let alpha = visibility.clamp(0.0, 1.0);
+        let enabled = Bool::new(alpha > 0.01);
+        // SAFETY: synchronous main-thread AppKit/Core Animation property update on
+        // the existing standard window buttons; no retained pointers or delegate changes.
+        unsafe {
+            let mut window: *mut AnyObject = objc2::msg_send![&application, mainWindow];
+            if window.is_null() {
+                window = objc2::msg_send![&application, keyWindow];
+            }
+            if window.is_null() {
+                return;
+            }
+            let style: NSWindowStyleMask = objc2::msg_send![window, styleMask];
+            if !style.contains(NSWindowStyleMask::FullSizeContentView) {
+                return;
+            }
+            let fullscreen = style.contains(NSWindowStyleMask::FullScreen);
+            let target_opacity = if fullscreen { 1.0_f32 } else { alpha };
+            let target_enabled = if fullscreen { Bool::YES } else { enabled };
+            let ca_tx = AnyClass::get("CATransaction");
+            if let Some(cls) = ca_tx {
+                let _: () = objc2::msg_send![cls, begin];
+                let _: () = objc2::msg_send![cls, setDisableActions: Bool::YES];
+            }
+            for kind in 0_usize..3 {
+                let button: *mut AnyObject = objc2::msg_send![window, standardWindowButton: kind];
+                if button.is_null() {
+                    continue;
+                }
+                let layer: *mut AnyObject = objc2::msg_send![button, layer];
+                if !layer.is_null() {
+                    let _: () = objc2::msg_send![layer, setOpacity: target_opacity];
+                } else {
+                    let _: () = objc2::msg_send![button, setAlphaValue: f64::from(target_opacity)];
+                }
+                let was_enabled: Bool = objc2::msg_send![button, isEnabled];
+                if was_enabled.as_bool() != target_enabled.as_bool() {
+                    let _: () = objc2::msg_send![button, setEnabled: target_enabled];
+                }
+                let was_hidden: Bool = objc2::msg_send![button, isHidden];
+                if was_hidden.as_bool() {
+                    let _: () = objc2::msg_send![button, setHidden: Bool::NO];
+                }
+            }
+            if let Some(cls) = ca_tx {
+                let _: () = objc2::msg_send![cls, commit];
+            }
         }
     }
 
@@ -171,4 +262,4 @@ mod macos {
 pub use macos::{OpenFileHandler, install};
 
 #[cfg(target_os = "macos")]
-pub use macos::layout_titlebar_buttons;
+pub use macos::{layout_titlebar_buttons, set_titlebar_buttons_visibility};

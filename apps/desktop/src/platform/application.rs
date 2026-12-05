@@ -2,9 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-#[cfg(target_os = "windows")]
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -168,6 +166,44 @@ fn compositor_fullscreen_bounds(
     )
 }
 
+fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| event_loop.available_monitors().next())
+    else {
+        return;
+    };
+    let (work_left, work_top, work_width, work_height) = monitor_work_area(&monitor);
+    let win_size = window.outer_size();
+    let clamped_w = win_size.width.min(work_width.max(1));
+    let clamped_h = win_size.height.min(work_height.max(1));
+    if clamped_w != win_size.width || clamped_h != win_size.height {
+        let _ = window.request_inner_size(PhysicalSize::new(clamped_w, clamped_h));
+    }
+    let x = work_left + ((work_width as i32) - (clamped_w as i32)) / 2;
+    let y = work_top + ((work_height as i32) - (clamped_h as i32)) / 2;
+    window.set_outer_position(PhysicalPosition::new(x.max(work_left), y.max(work_top)));
+}
+
+#[cfg(target_os = "windows")]
+fn monitor_work_area(monitor: &winit::monitor::MonitorHandle) -> (i32, i32, u32, u32) {
+    use winit::platform::windows::MonitorHandleExtWindows as _;
+    if let Some(area) = rebook_windows_window_background::monitor_work_area(monitor.hmonitor()) {
+        return area;
+    }
+    let pos = monitor.position();
+    let size = monitor.size();
+    (pos.x, pos.y, size.width, size.height)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn monitor_work_area(monitor: &winit::monitor::MonitorHandle) -> (i32, i32, u32, u32) {
+    let pos = monitor.position();
+    let size = monitor.size();
+    (pos.x, pos.y, size.width, size.height)
+}
+
 const fn native_window_theme(theme: AppTheme) -> Option<Theme> {
     match theme {
         AppTheme::System => None,
@@ -307,6 +343,7 @@ struct Application {
     proxy: EventLoopProxy<UserEvent>,
     runtime: tokio::runtime::Runtime,
     modifiers: ModifiersState,
+    last_windowed_size: Option<(f64, f64)>,
     #[cfg(target_os = "windows")]
     open_settings_modifiers_released_at: Option<Instant>,
 }
@@ -314,6 +351,9 @@ struct Application {
 impl Application {
     fn begin_exit(&mut self) {
         if self.closing{return;}self.closing=true;
+        if let Some((w, h)) = self.last_windowed_size {
+            crate::preferences::save_window_size(w, h);
+        }
         let (save,task)=self.app.begin_exit();let proxy=self.proxy.clone();
         self.runtime.spawn(async move {
             let saved=tokio::task::spawn_blocking(save).await;
@@ -376,6 +416,7 @@ impl Application {
             proxy,
             runtime,
             modifiers: ModifiersState::default(),
+            last_windowed_size: None,
             closing:false,exit_requested:false,
             #[cfg(target_os = "windows")]
             open_settings_modifiers_released_at: None,
@@ -420,11 +461,13 @@ impl ApplicationHandler<UserEvent> for Application {
         if self.window.is_some() {
             return;
         }
+        let (initial_width, initial_height) = crate::preferences::load_window_size()
+            .unwrap_or((f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)));
         let attributes = Window::default_attributes()
             .with_title("Torto")
             .with_window_icon(app_icon())
             .with_theme(native_window_theme(self.app.theme()))
-            .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
+            .with_inner_size(LogicalSize::new(initial_width, initial_height))
             .with_min_inner_size(LogicalSize::new(720_u32, 520_u32));
         #[cfg(target_os = "macos")]
         let attributes = {
@@ -450,6 +493,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 return;
             }
         };
+        center_window_in_work_area(&window, event_loop);
         crate::smoke::stage("window-created");
         #[cfg(target_os = "windows")]
         let (native_background, native_frame) = {
@@ -777,6 +821,24 @@ impl ApplicationHandler<UserEvent> for Application {
                             crate::diagnostics::Field::U64("height", u64::from(size.height)),
                         ],
                     );
+                } else if !state.window.is_maximized() && state.window.fullscreen().is_none() {
+                    #[cfg(target_os = "windows")]
+                    let is_custom_fullscreen = state.windowed_placement.is_some();
+                    #[cfg(not(target_os = "windows"))]
+                    let is_custom_fullscreen = false;
+                    if !is_custom_fullscreen {
+                        let scale = state.window.scale_factor().max(0.5);
+                        let logical_w = f64::from(size.width) / scale;
+                        let logical_h = f64::from(size.height) / scale;
+                        let fills_monitor = state.window.current_monitor().is_some_and(|m| {
+                            let mon_w = f64::from(m.size().width) / scale;
+                            let mon_h = f64::from(m.size().height) / scale;
+                            logical_w >= mon_w - 80.0 && logical_h >= mon_h - 160.0
+                        });
+                        if !fills_monitor {
+                            self.last_windowed_size = Some((logical_w, logical_h));
+                        }
+                    }
                 }
                 state.gpu.resize(size);
                 // Keep Windows' synchronous resize presentation, but compose
@@ -897,6 +959,12 @@ impl ApplicationHandler<UserEvent> for Application {
             }
         }
         self.update_repaint_schedule(event_loop);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some((w, h)) = self.last_windowed_size {
+            crate::preferences::save_window_size(w, h);
+        }
     }
 }
 

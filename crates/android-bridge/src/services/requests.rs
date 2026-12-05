@@ -300,40 +300,54 @@ pub(crate) async fn translate(
     let total = batches.iter().map(Vec::len).sum::<usize>();
     let mut completed = 0;
     request.report("translation", 0, total);
-    for blocks in batches {
-        check(&request)?;
-        let descriptor = Task {
-            key: reading_ai::translation_key(
-                &snapshot.book,
-                snapshot.index,
-                &snapshot.settings,
-                &blocks,
-            ),
-            kind: Kind::Translation,
-            section: snapshot.index,
-            sources: target.ranges.clone(),
-            prefetch: target.prefetch,
-        };
-        let glossary = plugins::glossary::Context::new(
-            &snapshot.book,
-            &snapshot.settings.target_language,
-            Some(snapshot.index),
-        );
-        let mut result = Vec::new();
-        reader
-            .scheduler
-            .run(
-                descriptor,
-                &request.scheduling,
-                plugins::translate_blocks_with_glossary(
-                    snapshot.settings.clone(),
-                    blocks,
-                    Some(glossary),
-                    |batch| result.extend(batch),
-                ),
-            )
-            .await
-            .map_err(error)?;
+    let max_concurrent = Kind::Translation.lane_concurrency().max(1);
+    let mut iter = batches.into_iter();
+    let mut join_set: tokio::task::JoinSet<Result<Vec<plugins::BlockTranslation>>> =
+        tokio::task::JoinSet::new();
+    let spawn_batch = |join_set: &mut tokio::task::JoinSet<Result<Vec<plugins::BlockTranslation>>>,
+                       blocks: Vec<plugins::TranslationBlockInput>| {
+        let reader = reader.clone();
+        let request = request.clone();
+        let book = snapshot.book.clone();
+        let index = snapshot.index;
+        let settings = snapshot.settings.clone();
+        let ranges = target.ranges.clone();
+        let prefetch = target.prefetch;
+        join_set.spawn(async move {
+            check(&request)?;
+            let descriptor = Task {
+                key: reading_ai::translation_key(&book, index, &settings, &blocks),
+                kind: Kind::Translation,
+                section: index,
+                sources: ranges,
+                prefetch,
+            };
+            let glossary = plugins::glossary::Context::new(&book, &settings.target_language, Some(index));
+            let mut result = Vec::new();
+            reader
+                .scheduler
+                .run(
+                    descriptor,
+                    &request.scheduling,
+                    plugins::translate_blocks_with_glossary(
+                        settings,
+                        blocks,
+                        Some(glossary),
+                        |batch| result.extend(batch),
+                    ),
+                )
+                .await
+                .map_err(error)?;
+            Ok(result)
+        });
+    };
+    for _ in 0..max_concurrent {
+        if let Some(blocks) = iter.next() {
+            spawn_batch(&mut join_set, blocks);
+        }
+    }
+    while let Some(joined) = join_set.join_next().await {
+        let result = joined.map_err(|e| error(e.to_string()))??;
         completed += result.len();
         request.report("translation", completed, total);
         let (next_cache, result) = work(move || {
@@ -345,6 +359,9 @@ pub(crate) async fn translate(
         .await?;
         cache = next_cache;
         translated.extend(result);
+        if let Some(blocks) = iter.next() {
+            spawn_batch(&mut join_set, blocks);
+        }
     }
     // Each fixed semantic batch publishes atomically. A large table can require
     // multiple HTTP batches without exposing a half-translated table/code run.
@@ -357,6 +374,68 @@ pub(crate) async fn translate(
                     return Err(error("已停止处理：配置或原文已变化"));
                 }
                 let source = snapshot.semantic.clone();
+                // Keep TOC labels and body headings consistent on mobile.
+                let toc_rows = s.session.toc_items().to_vec();
+                for item in &mut translated {
+                    if item.segment_index.is_some() {
+                        continue;
+                    }
+                    let linked = rebook_app_core::title_translations::linked_rows(
+                        &snapshot.section,
+                        item.block_index,
+                        &toc_rows,
+                    );
+                    if linked.is_empty() {
+                        continue;
+                    }
+                    if let Some(existing) = linked
+                        .iter()
+                        .find_map(|id| s.toc_labels.get(id))
+                    {
+                        let existing_plain = existing
+                            .split_once('\n')
+                            .map_or(existing.as_str(), |(_, tr)| tr);
+                        if let Some(orig) = snapshot
+                            .section
+                            .blocks
+                            .get(item.block_index)
+                            .and_then(rebook_app_core::title_translations::heading_text)
+                            && rebook_app_core::title_translations::ordinal_title(&orig).is_none()
+                        {
+                            item.text = rebook_app_core::title_translations::ordinal_title(existing_plain)
+                                .map_or(existing_plain, |(_, t)| t)
+                                .to_owned();
+                        } else {
+                            item.text = existing_plain.to_owned();
+                        }
+                    } else {
+                        let orig_toc = toc_rows
+                            .iter()
+                            .find(|r| linked.contains(&r.id))
+                            .map(|r| r.label.as_str())
+                            .unwrap_or_default();
+                        let canonical = rebook_app_core::title_translations::preserve_ordinal(
+                            orig_toc,
+                            &item.text,
+                        );
+                        let label = rebook_app_core::title_translations::plain(&canonical);
+                        for id in linked {
+                            let orig_label = toc_rows
+                                .iter()
+                                .find(|r| r.id == id)
+                                .map(|r| r.label.as_str())
+                                .unwrap_or_default();
+                            s.toc_labels.insert(
+                                id,
+                                if snapshot.settings.translation_mode == plugins::TranslationMode::Bilingual {
+                                    format!("{orig_label}\n{label}")
+                                } else {
+                                    label.clone()
+                                },
+                            );
+                        }
+                    }
+                }
                 source.commit_together(|| {
                     snapshot
                         .translation
@@ -591,30 +670,51 @@ pub(crate) async fn contents(
     let total = missing.len();
     let mut completed = 0;
     request.report("toc", 0, total);
-    for blocks in plugins::translation_batches(missing, reading_ai::TRANSLATION_BATCH_CHARS) {
-        let descriptor = Task {
-            key: reading_ai::translation_key(&book, usize::MAX, &settings, &blocks),
-            kind: Kind::Contents,
-            section: usize::MAX,
-            sources: vec![],
-            prefetch: false,
-        };
-        let glossary = plugins::glossary::Context::new(&book, &settings.target_language, None);
-        let mut batch = Vec::new();
-        reader
-            .scheduler
-            .run(
-                descriptor,
-                &request.scheduling,
-                plugins::translate_blocks_with_glossary(
-                    settings.clone(),
-                    blocks,
-                    Some(glossary),
-                    |result| batch.extend(result),
-                ),
-            )
-            .await
-            .map_err(error)?;
+    let toc_batches = plugins::translation_batches(missing, reading_ai::TRANSLATION_BATCH_CHARS);
+    let max_concurrent = Kind::Contents.lane_concurrency().max(1);
+    let mut iter = toc_batches.into_iter();
+    let mut join_set: tokio::task::JoinSet<Result<Vec<plugins::BlockTranslation>>> =
+        tokio::task::JoinSet::new();
+    let spawn_toc = |join_set: &mut tokio::task::JoinSet<Result<Vec<plugins::BlockTranslation>>>,
+                     blocks: Vec<plugins::TranslationBlockInput>| {
+        let reader = reader.clone();
+        let request = request.clone();
+        let book = book.clone();
+        let settings = settings.clone();
+        join_set.spawn(async move {
+            let descriptor = Task {
+                key: reading_ai::translation_key(&book, usize::MAX, &settings, &blocks),
+                kind: Kind::Contents,
+                section: usize::MAX,
+                sources: vec![],
+                prefetch: false,
+            };
+            let glossary = plugins::glossary::Context::new(&book, &settings.target_language, None);
+            let mut batch = Vec::new();
+            reader
+                .scheduler
+                .run(
+                    descriptor,
+                    &request.scheduling,
+                    plugins::translate_blocks_with_glossary(
+                        settings,
+                        blocks,
+                        Some(glossary),
+                        |result| batch.extend(result),
+                    ),
+                )
+                .await
+                .map_err(error)?;
+            Ok(batch)
+        });
+    };
+    for _ in 0..max_concurrent {
+        if let Some(blocks) = iter.next() {
+            spawn_toc(&mut join_set, blocks);
+        }
+    }
+    while let Some(joined) = join_set.join_next().await {
+        let batch = joined.map_err(|e| error(e.to_string()))??;
         completed += batch.len();
         request.report("toc", completed, total);
         let (next_cache, batch) = work(move || {
@@ -624,6 +724,9 @@ pub(crate) async fn contents(
         .await?;
         cache = next_cache;
         translations.extend(batch);
+        if let Some(blocks) = iter.next() {
+            spawn_toc(&mut join_set, blocks);
+        }
     }
     work(move || {
         reader.with(|s| {
@@ -636,17 +739,20 @@ pub(crate) async fn contents(
             {
                 return Err(error("已停止处理：配置已变化"));
             }
-            s.toc_labels.clear();
             for translation in translations {
                 if let Some(row) = rows.get(translation.block_index) {
-                    s.toc_labels.insert(
-                        row.id.clone(),
-                        if settings.translation_mode == plugins::TranslationMode::Bilingual {
-                            format!("{}\n{}", row.label, translation.text)
-                        } else {
-                            translation.text
-                        },
+                    let canonical = rebook_app_core::title_translations::preserve_ordinal(
+                        &row.label,
+                        &translation.text,
                     );
+                    let label = rebook_app_core::title_translations::plain(&canonical);
+                    s.toc_labels.entry(row.id.clone()).or_insert_with(|| {
+                        if settings.translation_mode == plugins::TranslationMode::Bilingual {
+                            format!("{}\n{}", row.label, label)
+                        } else {
+                            label
+                        }
+                    });
                 }
             }
             s.toc_config = Some(

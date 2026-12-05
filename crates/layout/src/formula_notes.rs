@@ -50,13 +50,23 @@ fn lines(text: &str, width: f32, size: f32) -> Vec<String> {
     result
 }
 
+fn char_advance(ch: char, size: f32) -> f32 {
+    if ch.is_whitespace() {
+        size * 0.5
+    } else if ch.is_ascii_lowercase() && !matches!(ch, 'm' | 'w') || ch.is_ascii_digit() {
+        size * 0.75
+    } else {
+        size
+    }
+}
+
 /// No filesystem or font discovery: geometry can be prepared on a layout worker.
 fn geometry(
     notes: &[FormulaNote],
     width: f32,
     size: f32,
     color: Rgba,
-) -> Result<(String, f32), String> {
+) -> Result<(String, f32, f32), String> {
     let ink = format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue);
     let padding = (size * 0.5).min(width * 0.03);
     let gap = (size * 0.65).min(width * 0.04);
@@ -72,35 +82,60 @@ fn geometry(
         .min(width * 0.35)
         .max(4.0);
     let description_x = padding + symbol_width + gap;
-    let description_width = (width - description_x - padding).max(size);
+    let max_description_width = (width - description_x - padding).max(size);
+    let natural_description_width = notes
+        .iter()
+        .take(32)
+        .map(|note| {
+            let description = if note.unit.is_empty() {
+                note.meaning.clone()
+            } else {
+                format!("{} ({})", note.meaning, note.unit)
+            };
+            description
+                .lines()
+                .map(|line| line.chars().map(|ch| char_advance(ch, size)).sum::<f32>())
+                .fold(0.0_f32, f32::max)
+        })
+        .fold(0.0_f32, f32::max)
+        .min(max_description_width);
+    let box_width = (description_x + natural_description_width + padding).min(width);
+    let description_width = (box_width - description_x - padding).max(size);
     let line_height = size * 1.45;
     let mut y = padding;
     let mut body = String::new();
     for (note, symbol) in notes.iter().zip(symbols) {
         let scale = ((symbol_width - 4.0).max(1.0) / symbol.width.max(1.0)).min(1.0);
         let symbol_height = (symbol.ascent + symbol.descent) * scale;
-        body.push_str(&format!(
-            r#"<g transform="translate({padding} {}) scale({scale})">{}</g>"#,
-            y + symbol.ascent * scale + 2.0,
-            symbol.svg_fragment
-        ));
         let description = if note.unit.is_empty() {
             note.meaning.clone()
         } else {
             format!("{} ({})", note.meaning, note.unit)
         };
         let rows = lines(&description, description_width, size);
+        let text_block_height = rows.len() as f32 * line_height;
+        let row_height = symbol_height.max(text_block_height);
+        let symbol_top = y + (row_height - symbol_height) * 0.5;
+        let symbol_x = padding + ((symbol_width - 4.0) - symbol.width * scale).max(0.0) * 0.5;
+        body.push_str(&format!(
+            r#"<g transform="translate({symbol_x} {}) scale({scale})">{}</g>"#,
+            symbol_top + symbol.ascent * scale,
+            symbol.svg_fragment
+        ));
+        let text_top = y + (row_height - text_block_height) * 0.5;
         for (index, line) in rows.iter().enumerate() {
-            body.push_str(&format!(r#"<text x="{description_x}" y="{}" font-family="sans-serif" font-size="{size}" fill="{ink}" text-anchor="start">{}</text>"#,
-                y + size + index as f32 * line_height, escape(line)));
+            let baseline = text_top + index as f32 * line_height + line_height * 0.5 + size * 0.35;
+            body.push_str(&format!(r#"<text x="{description_x}" y="{baseline}" font-family="sans-serif" font-size="{size}" fill="{ink}" text-anchor="start">{}</text>"#,
+                escape(line)));
         }
-        y += symbol_height.max(rows.len() as f32 * line_height) + size * 0.5;
+        y += row_height + size * 0.5;
     }
     let height = (y + padding).max(1.0);
     Ok((
         format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">{body}</svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{box_width}" height="{height}">{body}</svg>"#
         ),
+        box_width,
         height,
     ))
 }
@@ -119,8 +154,8 @@ pub(super) fn append(
     }
     let size = (typography.font_size * 0.85).max(typography.minimum_font_size);
     let width = width.max(1.0);
-    let (svg, height) = geometry(notes, width, size, color)?;
-    let notes_image = formula_raster::prepare_svg(svg, width, height, options, deferred)?;
+    let (svg, notes_width, height) = geometry(notes, width, size, color)?;
+    let notes_image = formula_raster::prepare_svg(svg, notes_width, height, options, deferred)?;
     let (body, bw, bh) = body;
     let gap = size * 0.6;
     let total_height = bh + gap + height;
@@ -137,9 +172,9 @@ pub(super) fn append(
             },
             formula_raster::Placement {
                 image: notes_image,
-                x: 0.0,
+                x: (width - notes_width) * 0.5,
                 y: bh + gap,
-                width,
+                width: notes_width,
                 height,
             },
         ],
@@ -308,7 +343,7 @@ mod tests {
         ];
         let mut wide_column_x: Option<f32> = None;
         for width in [240.0, 800.0, 1600.0] {
-            let (svg, height) = geometry(
+            let (svg, _box_width, height) = geometry(
                 &notes,
                 width,
                 20.0,

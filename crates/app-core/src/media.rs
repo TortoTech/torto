@@ -13,6 +13,100 @@ use std::{
 };
 const BUDGET: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorPreview {
+    pub title: String,
+    pub paragraphs: Vec<String>,
+}
+
+/// Resolves a bounded container `id` anchor (such as a sidebar/box) into a preview.
+pub fn resolve_anchor_preview(section: &Section, fragment: &str) -> Option<AnchorPreview> {
+    let anchor = section
+        .anchors
+        .iter()
+        .find(|anchor| anchor.fragment == fragment)?;
+    let end_fragment = format!("\0end:{fragment}");
+    let end_source = section
+        .anchors
+        .iter()
+        .find(|anchor| anchor.fragment == end_fragment)
+        .map(|anchor| &anchor.source)?;
+    fn block_source(block: &Block) -> Option<&SourceRange> {
+        match block {
+            Block::Text(b) => b.source.as_ref(),
+            Block::Quote(b) => b.source.as_ref(),
+            Block::Table(b) => b.source.as_ref(),
+            Block::Image(b) => b.source.as_ref(),
+            Block::Figure(b) => b.source.as_ref(),
+            Block::Note(b) => b.source.as_ref(),
+            _ => None,
+        }
+    }
+    let start_idx = section
+        .blocks
+        .iter()
+        .position(|block| block_source(block).is_some_and(|s| s.start.node == anchor.source.node))?;
+    let end_idx = section
+        .blocks
+        .iter()
+        .rposition(|block| block_source(block).is_some_and(|s| s.end.node == end_source.node))?;
+    if end_idx < start_idx {
+        return None;
+    }
+    let slice = &section.blocks[start_idx..=end_idx];
+    // Exclude whole-chapter wrapper containers.
+    if (start_idx == 0 && end_idx + 1 == section.blocks.len())
+        || slice.len() > 30
+        || (section.blocks.len() > 20 && slice.len() * 10 > section.blocks.len() * 6)
+    {
+        return None;
+    }
+    let mut title = String::new();
+    let mut paragraphs = Vec::new();
+    fn collect_block(block: &Block, title: &mut String, paragraphs: &mut Vec<String>) {
+        match block {
+            Block::Text(text) => {
+                let value = plain(text).trim().to_owned();
+                if value.is_empty() {
+                    return;
+                }
+                if title.is_empty() && matches!(text.kind, TextBlockKind::Heading(_) | TextBlockKind::HeadingOrdinal(_)) {
+                    *title = value;
+                } else {
+                    paragraphs.push(value);
+                }
+            }
+            Block::Quote(quote) => {
+                for b in &quote.body {
+                    let value = plain(b).trim().to_owned();
+                    if !value.is_empty() {
+                        paragraphs.push(value);
+                    }
+                }
+                for b in &quote.attribution {
+                    let value = plain(b).trim().to_owned();
+                    if !value.is_empty() {
+                        paragraphs.push(value);
+                    }
+                }
+            }
+            Block::Note(note) => {
+                for child in &note.blocks {
+                    collect_block(child, title, paragraphs);
+                }
+            }
+            _ => {}
+        }
+    }
+    for block in slice {
+        collect_block(block, &mut title, &mut paragraphs);
+    }
+    if title.is_empty() && paragraphs.is_empty() {
+        return None;
+    }
+    Some(AnchorPreview { title, paragraphs })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub section: usize,
     pub block: usize,

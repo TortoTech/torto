@@ -62,7 +62,7 @@ pub async fn submit(draft: &Draft) -> Outcome {
     let Ok(bytes) = serde_json::to_vec(&draft.payload) else {
         return Outcome::Failed(Failure::Invalid, None);
     };
-    if bytes.len() > 9 * 1024 * 1024 {
+    if bytes.len() > 12 * 1024 * 1024 {
         return Outcome::Failed(Failure::Invalid, None);
     }
     let client = match crate::http::builder()

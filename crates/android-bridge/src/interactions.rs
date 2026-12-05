@@ -444,6 +444,25 @@ impl MobileReader {
                                     .with_markup(rich_note(s, &target, &marker)));
                             }
                         }
+                        let is_toc_target = s
+                            .session
+                            .toc_items()
+                            .iter()
+                            .any(|item| item.target.as_ref() == Some(&target));
+                        if role == LinkRole::Normal
+                            && !is_toc_target
+                            && let Some(fragment) = target.fragment()
+                            && let Some(target_section_index) = s.session.section_index_for_href(&target)
+                            && let Ok(target_section) = s.source.parse_section(target_section_index)
+                            && let Some(preview) = rebook_app_core::media::resolve_anchor_preview(&target_section, fragment)
+                        {
+                            let mut parts = Vec::new();
+                            if !preview.title.is_empty() {
+                                parts.push(preview.title);
+                            }
+                            parts.extend(preview.paragraphs);
+                            return Ok(TouchAction::new("note", parts.join("\n\n"), target.to_string()));
+                        }
                         s.store.wake().allow_progress(&s.book_id);
                         let page = follow(s, &target)?;
                         return Ok(TouchAction {

@@ -50,6 +50,7 @@ fn annotation_blocks(section: &Section, annotation: &Annotation) -> Vec<usize> {
         Annotation::Quote {
             body, attribution, ..
         } => body.iter().chain(attribution.iter()).collect(),
+        Annotation::List { items, .. } => items.iter().collect(),
         Annotation::Figure {
             images, captions, ..
         } => images.iter().chain(captions).collect(),

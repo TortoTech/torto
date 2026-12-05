@@ -80,6 +80,17 @@ impl TranslationCache {
             .cache;
         Self::open_at(&root, book, usize::MAX, settings, inputs.iter())
     }
+    pub fn open_blocks(
+        book: &str,
+        section: usize,
+        settings: &PluginSettings,
+        inputs: &[TranslationBlockInput],
+    ) -> io::Result<Self> {
+        let root = crate::environment::paths()
+            .ok_or_else(|| io::Error::other("Core environment unavailable"))?
+            .cache;
+        Self::open_at(&root, book, section, settings, inputs.iter())
+    }
     fn open_at<'a>(
         root: &Path,
         book: &str,
