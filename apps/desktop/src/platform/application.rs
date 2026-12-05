@@ -189,35 +189,8 @@ fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
 #[cfg(target_os = "windows")]
 fn monitor_work_area(monitor: &winit::monitor::MonitorHandle) -> (i32, i32, u32, u32) {
     use winit::platform::windows::MonitorHandleExtWindows as _;
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[repr(C)]
-    struct MonitorInfo {
-        cb_size: u32,
-        rc_monitor: Rect,
-        rc_work: Rect,
-        dw_flags: u32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
-    }
-    let mut info = MonitorInfo {
-        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-        rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
-        rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
-        dw_flags: 0,
-    };
-    // SAFETY: `hmonitor` is a valid HMONITOR from winit and `info.cb_size` is initialized.
-    if unsafe { GetMonitorInfoW(monitor.hmonitor(), &mut info) } != 0 {
-        let w = (info.rc_work.right - info.rc_work.left).max(1) as u32;
-        let h = (info.rc_work.bottom - info.rc_work.top).max(1) as u32;
-        return (info.rc_work.left, info.rc_work.top, w, h);
+    if let Some(area) = rebook_windows_window_background::monitor_work_area(monitor.hmonitor()) {
+        return area;
     }
     let pos = monitor.position();
     let size = monitor.size();
