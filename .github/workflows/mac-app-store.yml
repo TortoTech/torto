@@ -1,0 +1,40 @@
+name: Validate Mac App Store build
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/mac-app-store.yml'
+      - 'scripts/build-mac-app-store.sh'
+      - 'assets/macos/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/desktop/Cargo.toml'
+      - 'third_party/winit/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox-build:
+    name: Sandbox build (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --version 0.11.0 --locked
+      - name: Test App Store update gating
+        run: cargo test --locked -p rebook-desktop --features mac-app-store mac_app_store_build_leaves_updates_to_the_store
+      - name: Build and verify the sandboxed app
+        run: |
+          bash scripts/build-mac-app-store.sh sandbox 1 "$RUNNER_TEMP/mac-app-store"
+          app="$RUNNER_TEMP/mac-app-store/Torto.app"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = org.tortotech.torto
+          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/entitlements.plist"
+          test "$(plutil -extract 'com\.apple\.security\.app-sandbox' raw -o - "$RUNNER_TEMP/entitlements.plist")" = true

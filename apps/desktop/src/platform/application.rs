@@ -904,7 +904,7 @@ impl ApplicationHandler<UserEvent> for Application {
                         .gpu
                         .prewarm_reader(&self.app, &self.runtime, &self.proxy);
                     if !self.closing { self.app.spawn_pending_tasks(&self.runtime, &self.proxy); }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
                     {
                         crate::updater::macos::confirm_health(&self.runtime);
                         if let Some(request) = self.app.take_update_install_request() {

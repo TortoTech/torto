@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-const ID: &str = "io.github.l-chris.torto";
+const ID: &str = "org.tortotech.torto";
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Job {
@@ -133,6 +133,9 @@ fn verify_bundle(app: &Path, version: Option<&str>) -> Result<(), String> {
             "--verify".as_ref(),
             "--deep".as_ref(),
             "--strict".as_ref(),
+            // Both channels share the bundle ID. The GitHub updater only handles direct builds.
+            "-R".as_ref(),
+            r#"=! entitlement["com.apple.security.app-sandbox"] exists"#.as_ref(),
             app.as_os_str(),
         ],
     )?;

@@ -52,7 +52,11 @@ pub(crate) fn initialize() -> Result<Profile, Box<dyn std::error::Error>> {
         #[cfg(target_os = "windows")]
         let portable = open_portable(&executable)?;
         #[cfg(target_os = "macos")]
-        let portable = open_macos_portable(&executable)?;
+        let portable = if cfg!(feature = "mac-app-store") {
+            None
+        } else {
+            open_macos_portable(&executable)?
+        };
         if let Some((paths, profile)) = portable {
             crate::smoke::validate_portable_directory(
                 paths.data.parent().ok_or("Missing portable directory")?,
@@ -67,6 +71,18 @@ pub(crate) fn initialize() -> Result<Profile, Box<dyn std::error::Error>> {
     if crate::smoke::portable() {
         return Err("Portable fixture data directory is missing".into());
     }
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    let paths = {
+        let home = std::path::PathBuf::from(objc2_foundation::NSHomeDirectory().to_string());
+        let support = home.join("Library/Application Support/Torto");
+        AppPaths {
+            data: support.clone(),
+            roaming: support.clone(),
+            config: support,
+            cache: home.join("Library/Caches/Torto"),
+        }
+    };
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     let paths = environment::paths().ok_or("Application profile unavailable")?;
     environment::initialize(paths)?;
     CONFIGURED.store(true, Ordering::Relaxed);
