@@ -214,6 +214,8 @@ impl OpeningShell {
                                     Vec2::splat(32.0),
                                     egui::Sense::click(),
                                 );
+                                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                                crate::app::window_chrome::exclude(ui.ctx(), rect);
                                 let hovered = !blocked && resp.hovered();
                                 if hovered {
                                     ui.painter().circle_filled(
@@ -419,7 +421,8 @@ impl OpeningShell {
                 let ui = &mut sidebar_ui;
                 ui.set_min_size(sidebar.size());
                 ui.set_max_size(sidebar.size());
-                let frame = crate::reader::chrome::sidebar_frame(!pinned);
+                let mut frame = crate::reader::chrome::sidebar_frame(!pinned);
+                frame.inner_margin.right = crate::reader::chrome::SIDEBAR_CONTENT_RIGHT_PADDING;
                 let inset = frame.total_margin().sum();
                 frame.show(ui, |ui| {
                     ui.set_min_size(sidebar.size() - inset);
@@ -705,22 +708,30 @@ mod tests {
                                 shell.ui(ui, &mut covers, AppLanguage::English, &Default::default(), false);
                                 window_chrome::paint_controls(ui.ctx());
                             });
+                            output.textures_delta.clear();
                             let left = shell.sidebar.reserved_width(mode);
                             let right = width - window_chrome::reserve_width(&ctx) - 44.0;
                             let expected_center = (left + width) * 0.5;
-                            let (shape, title) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                            let title_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
                                 egui::Shape::Text(text) if text.pos.y < 44.0 && Some(text.galley.text()) == shell.header_title.as_deref() => Some((shape, text)),
                                 _ => None,
-                            }).expect("opening header title is painted in the first frame");
-                            let center = title.pos.x + title.galley.size().x * 0.5;
-                            assert!((center - expected_center).abs() < 1.0, "frame={frame} width={width} mode={mode:?} title center={center} expected={expected_center}");
-                            assert!(shape.clip_rect.left() >= left && shape.clip_rect.right() <= right);
+                            });
                             let geometry = window_chrome::geometry(&ctx);
-                            for control_center_x in [left + 24.0, left + 56.0, left + 88.0, right - 16.0, right + 16.0] {
-                                assert!(geometry.excluded.iter().any(|rect| (rect.center().x - control_center_x).abs() < 1.0 && (rect.center().y - 22.0).abs() < 1.0), "all five loading header controls are present from frame={frame}");
+                            let controls = [left + 24.0, left + 68.0, right - 80.0, right - 48.0, right - 16.0, right + 16.0];
+                            let classic_translate = (mode == ReadingMode::Classic).then_some(right - 112.0);
+                            for control_center_x in controls.into_iter().chain(classic_translate) {
+                                assert!(geometry.excluded.iter().any(|rect| (rect.center().x - control_center_x).abs() < 1.0 && (rect.center().y - 22.0).abs() < 1.0), "loading control at x={control_center_x} is present on frame={frame}, width={width}, mode={mode:?}");
                             }
-                            assert!(geometry.excluded.iter().filter(|rect| rect.right() <= right).all(|rect| !rect.intersects(shape.clip_rect)), "title cannot overlap action buttons");
-                            output.textures_delta.clear();
+                            let first_right_control = if mode == ReadingMode::Classic { right - 112.0 } else { right - 80.0 };
+                            if expected_center >= first_right_control - 16.0 - 8.0 {
+                                assert!(title_shape.is_none(), "no centered title fits between the action groups");
+                            } else {
+                                let (shape, title) = title_shape.unwrap_or_else(|| panic!("title is missing on frame={frame}, width={width}, mode={mode:?}, sidebar_open={sidebar_open}, fullscreen={fullscreen}"));
+                                let center = title.pos.x + title.galley.size().x * 0.5;
+                                assert!((center - expected_center).abs() < 1.0, "frame={frame} width={width} mode={mode:?} title center={center} expected={expected_center}");
+                                assert!(shape.clip_rect.left() >= left && shape.clip_rect.right() <= right);
+                                assert!(geometry.excluded.iter().filter(|rect| rect.right() <= right).all(|rect| !rect.intersects(shape.clip_rect)), "title cannot overlap action buttons");
+                            }
                         }
                     }
                 }

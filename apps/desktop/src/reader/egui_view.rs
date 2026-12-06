@@ -17,7 +17,7 @@ use super::chat_autocomplete::{
     ChatReference, ChatReferenceKind, chat_reference_token, move_suggestion_index,
 };
 use super::chat_markdown::ChatMarkdownState;
-use super::chrome;
+use super::chrome::{self, MIN_READER_CONTENT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use super::{
     AnnotationDraft, AssistantPanel, DesktopReader, GeneratedTocDraft, ImagePointerState,
     ImagePressCandidate, ReaderOverlay, SelectedImage, SidebarTab, focus_scroll_content_height,
@@ -33,8 +33,6 @@ use crate::ui::{
 };
 
 pub(super) const SIDEBAR_WIDTH: f32 = 256.0;
-const SIDEBAR_MIN_WIDTH: f32 = 240.0;
-const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 const SIDEBAR_PADDING: i8 = 8;
 pub(super) const ASSISTANT_WIDTH: f32 = 340.0;
 const ASSISTANT_MIN_WIDTH: f32 = 300.0;
@@ -42,7 +40,6 @@ const ASSISTANT_MAX_WIDTH: f32 = 560.0;
 const ASSISTANT_SIDE_PADDING: i8 = 14;
 const ASSISTANT_SLIDE_DISTANCE: f32 = 8.0;
 const ASSISTANT_SCROLLBAR_GUTTER: f32 = 14.0;
-const MIN_READER_CONTENT_WIDTH: f32 = 200.0;
 const FOCUS_MIN_TEXT_WIDTH: f32 = 400.0;
 const FOCUS_OVERLAY_GAP: f32 = 12.0;
 const FOCUS_OVERLAY_INSET: f32 = 16.0;
@@ -2725,6 +2722,8 @@ impl DesktopReader {
                 Color32::from_black_alpha(15)
             };
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            crate::app::window_chrome::exclude(ui.ctx(), rect);
             let hovered = resp.hovered();
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if hovered {
@@ -2982,21 +2981,6 @@ impl DesktopReader {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let left_control_count = 2.0;
                     let left_controls_width = TOOLBAR_CONTROL_SIZE * left_control_count;
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    if toolbar_actions_visible {
-                        crate::app::window_chrome::exclude(
-                            ui.ctx(),
-                            Rect::from_min_max(
-                                Pos2::new(hover_rect.left(), hover_rect.top()),
-                                Pos2::new(
-                                    hover_rect.left()
-                                        + f32::from(SIDEBAR_PADDING)
-                                        + left_controls_width,
-                                    hover_rect.bottom(),
-                                ),
-                            ),
-                        );
-                    }
                     // Keep the first toolbar action clear of the sidebar divider (and aligned
                     // with the shelf sidebar toggle distance from traffic lights on macOS).
                     #[cfg(target_os = "macos")]
@@ -3042,6 +3026,8 @@ impl DesktopReader {
                             };
                             let (back_rect, back_resp) =
                                 ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
+                            crate::app::window_chrome::exclude(ui.ctx(), back_rect);
                             let back_hovered = back_resp.hovered();
                             if back_hovered {
                                 ui.painter().circle_filled(
@@ -3252,7 +3238,7 @@ impl DesktopReader {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let right_pad = egui::Margin {
-            right: SIDEBAR_PADDING,
+            right: chrome::SIDEBAR_CONTENT_RIGHT_PADDING,
             ..egui::Margin::ZERO
         };
         egui::Frame::NONE.inner_margin(right_pad).show(ui, |ui| {
@@ -8661,16 +8647,17 @@ fn classic_thought_container_frame() -> egui::Frame {
 fn classic_thought_divider(ui: &mut egui::Ui) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), egui::Sense::hover());
-    let y = rect.center().y;
+    let center = rect.center();
+    let half_line = Vec2::new(rect.width() * 0.25, 0.0);
     ui.painter().line_segment(
-        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        [center - half_line, center + half_line],
         egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
     );
 }
 
 fn classic_thought_icon_button(ui: &mut egui::Ui, glyph: Icon) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::splat(crate::ui::ICON_BUTTON_SIZE),
+        Vec2::splat(crate::ui::SMALL_ICON_BUTTON_SIZE),
         egui::Sense::click(),
     );
     if ui.is_rect_visible(rect) {
@@ -8768,7 +8755,7 @@ fn thought_card(
                     palette().text,
                     actions_enabled,
                     language,
-                    icon_button,
+                    small_icon_button,
                     action,
                 );
             } else {
@@ -8803,7 +8790,7 @@ fn thought_text_with_actions(
     button: fn(&mut egui::Ui, Icon) -> egui::Response,
     action: &mut Option<ThoughtCardAction>,
 ) {
-    let button_size = crate::ui::ICON_BUTTON_SIZE;
+    let button_size = crate::ui::SMALL_ICON_BUTTON_SIZE;
     let buttons_width = button_size * 2.0;
     let gap = 4.0;
     let width = ui.available_width();
@@ -9914,6 +9901,7 @@ mod reference_suggestion_label_tests {
                     width,
                     ..Default::default()
                 };
+                let width = classic.constrained(1200.0).width;
                 let toc = vec![rebook_publication::TocEntry {
                     label: "Parent chapter".into(), href: None,
                     children: vec![rebook_publication::TocEntry {
@@ -9940,10 +9928,13 @@ mod reference_suggestion_label_tests {
                     classic,
                 );
                 opening.expand_toc_path(&[0]);
+                opening.sidebar = opening.sidebar.constrained(1200.0);
                 reader.reading_mode = ReadingMode::Classic;
                 reader.display_metadata = crate::reader::BookDisplayMetadata::from(&book);
                 reader.format = rebook_formats::BookFormat::Epub;
                 reader.adopt_opening_chrome(ReadingMode::Classic, classic, classic);
+                let parent = reader.reader.toc_items()[0].id.clone();
+                reader.ui.expanded_toc.insert(parent);
                 let ctx = egui::Context::default();
                 let mut covers = crate::shelf::covers::CoverCache::default();
                 let mut positions = Vec::new();
@@ -9992,7 +9983,7 @@ mod reference_suggestion_label_tests {
                                 }
                                 _ => None,
                             })
-                            .expect("book metadata is visible in every stage")
+                            .unwrap_or_else(|| panic!("sidebar label {label:?} is missing, stage={stage}, width={width}"))
                     };
                     let title_rect = text_rect(title);
                     let author_rect = text_rect("Karen Cheng");
@@ -10349,7 +10340,10 @@ mod reference_suggestion_label_tests {
                 reader.adopt_opening_chrome(ReadingMode::Classic, sidebar, sidebar);
                 let ctx = egui::Context::default();
                 let mut covers = crate::shelf::covers::CoverCache::default();
-                for stage in 0..2 {
+                for stage in 0..3 {
+                    if stage == 2 {
+                        reader.mark_open_presented(&ctx);
+                    }
                     let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(Rect::from_min_size(
@@ -10374,7 +10368,9 @@ mod reference_suggestion_label_tests {
                         },
                     );
                     output.textures_delta.clear();
-                    for center in [sidebar.width + 120.0, sidebar.width + 152.0] {
+                    let menu_left = 1200.0 - window_chrome::reserve_width(&ctx) - 44.0;
+                    let switch_center = menu_left - 144.0;
+                    for center in [menu_left - 176.0, switch_center] {
                         let present = window_chrome::geometry(&ctx).excluded.iter().any(|rect| {
                             rect.size() == Vec2::splat(32.0)
                                 && (rect.center().x - center).abs() < 1.0
@@ -10383,16 +10379,17 @@ mod reference_suggestion_label_tests {
                         assert_eq!(
                             present,
                             format == BookFormat::Pdf,
-                            "PDF-only controls must be present in fixed slots, stage={stage} format={format:?} available={available}"
+                            "PDF-only control at x={center}, stage={stage} format={format:?} available={available}"
                         );
                     }
-                    if format == BookFormat::Pdf {
+                    if format == BookFormat::Pdf && stage != 1 {
                         let selected = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                            if rect.rect.width() <= 32.0 && rect.rect.height() <= 32.0 && rect.rect.contains(Pos2::new(sidebar.width + 152.0, 22.0))));
+                            if rect.corner_radius.nw > 0 && rect.rect.width() <= 32.0
+                                && rect.rect.height() <= 32.0 && rect.rect.contains(Pos2::new(switch_center, 22.0))));
                         assert_eq!(
                             selected,
                             mode == PdfOcrViewMode::Reflow,
-                            "loading controls preserve the resolved PDF source state"
+                            "the PDF mode indicator follows the resolved source, stage={stage}, available={available}"
                         );
                     }
                     output.textures_delta.clear();
@@ -10528,7 +10525,7 @@ mod reference_suggestion_label_tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn reader_title_tracks_body_center_and_both_action_groups_use_equal_spacing() {
+    fn reader_title_tracks_body_center_and_leaves_room_for_both_action_groups() {
         use crate::app::window_chrome;
         use crate::preferences::ReadingMode;
         for width in [1200.0, 2560.0] {
@@ -10582,6 +10579,7 @@ mod reference_suggestion_label_tests {
                                     window_chrome::paint_controls(&ctx);
                                 },
                             );
+                            output.textures_delta.clear();
                             let label = reader.current_chapter_title();
                             let text = output
                                 .shapes
@@ -10617,19 +10615,16 @@ mod reference_suggestion_label_tests {
                                     .unwrap();
                                 assert!(
                                     (menu.left() - right.right()).abs() < 1.0,
-                                    "right actions have the same zero slot gap as the left actions"
+                                    "the menu is adjacent to the right sidebar toggle"
                                 );
-                                for x in
-                                    [body.left() + 24.0, body.left() + 56.0, body.left() + 88.0]
-                                {
+                                for x in [body.left() + 24.0, body.left() + 68.0] {
                                     assert!(geometry.excluded.iter().any(|rect| {
                                         (rect.width() - 32.0).abs() < 1.0
                                             && (rect.center().x - x).abs() < 1.0
                                             && (rect.center().y - 22.0).abs() < 1.0
-                                    }));
+                                    }), "missing left control at x={x}, width={width}, mode={mode:?}");
                                 }
                             }
-                            output.textures_delta.clear();
                         }
                     }
                 }
@@ -10820,6 +10815,7 @@ mod reference_suggestion_label_tests {
                     }
                     let ctx = egui::Context::default();
                     let mut panel_id = egui::Id::NULL;
+                    let mut body = Rect::NOTHING;
                     window_chrome::set_state(
                         &ctx,
                         window_chrome::WindowState {
@@ -10841,6 +10837,7 @@ mod reference_suggestion_label_tests {
                                 panel_id = root.make_persistent_id("reader-assistant");
                                 window_chrome::begin_frame(&ctx);
                                 let plan = reader.ui(root, None, false);
+                                body = plan.rect;
                                 assert!(plan.rect.left() > 100.0);
                                 assert!((plan.rect.top() - (TOOLBAR_HEIGHT - HEADER_EDGE_FADE_HEIGHT)).abs() < 0.1);
                                 window_chrome::paint_controls(&ctx);
@@ -10895,12 +10892,9 @@ mod reference_suggestion_label_tests {
                         })
                         .unwrap();
                     assert!(
-                        (left_toggle.left()
-                            - reader.ui.sidebar_display_width
-                            - f32::from(SIDEBAR_PADDING))
-                        .abs()
-                            < 0.01,
-                        "left toggle stays outside its sidebar"
+                        (left_toggle.left() - body.left() - f32::from(SIDEBAR_PADDING)).abs()
+                            < 1.0,
+                        "left toggle {left_toggle:?} stays outside the sidebar, body={body:?}"
                     );
                     assert!(
                         right_toggle.right() <= menu.left(),

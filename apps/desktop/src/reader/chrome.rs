@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::preferences::ReadingMode;
 
 pub(crate) const SIDEBAR_COVER_SIZE: [u32; 2] = [52, 74];
+pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+pub(crate) const MIN_READER_CONTENT_WIDTH: f32 = 200.0;
+pub(crate) const SIDEBAR_CONTENT_RIGHT_PADDING: i8 = 8;
 
 /// Apply the loading appearance to a scoped toolbar from its first frame.
 /// Actions may remain usable (back, pin, contents), but share the same opacity.
@@ -379,8 +383,8 @@ impl SidebarState {
             Self::default().width
         };
         Self {
-            width: width.clamp(220.0, 420.0).min(if self.open && self.pinned {
-                (viewport_width - 200.0).max(1.0)
+            width: width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH).min(if self.open && self.pinned {
+                (viewport_width - MIN_READER_CONTENT_WIDTH).max(1.0)
             } else {
                 viewport_width.max(1.0)
             }),

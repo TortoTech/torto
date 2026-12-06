@@ -59,6 +59,7 @@ fn render(
     let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1450.0, 900.0))),
+            predicted_dt: 0.1,
             events,
             ..Default::default()
         },
@@ -757,10 +758,11 @@ fn classic_thought_container_keeps_its_width_and_centered_half_width_divider() {
     for width in [1050.0, 310.0] {
         let page = Rect::from_center_size(page_rect().center(), Vec2::new(width, 760.0));
         let mut divider = None;
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1450.0, 900.0))),
+                    predicted_dt: 0.1,
                     ..Default::default()
                 },
                 |ui| reader.thought_popup_overlay(ui.ctx(), page, ctx.content_rect().right()),
