@@ -50,7 +50,8 @@ class HighlightSelectionTest {
             await("model ready"){model!!.state.value.loaded&&!model!!.state.value.busy};previous=model!!.state.value
             instrumentation.runOnMainSync {model!!.interfaceSettings("light","en");model!!.open(book)}
             await("book opens"){model!!.state.value.frame!=null&&!model!!.state.value.busy}
-            instrumentation.runOnMainSync {model!!.focus(true)};await("focus opens"){model!!.state.value.focus&&!model!!.state.value.busy}
+            instrumentation.runOnMainSync {model!!.focus(false)}
+            await("classic mode opens") {!model!!.state.value.focus&&!model!!.state.value.busy}
             instrumentation.runOnMainSync {model!!.selectionMode("free")};await("free mode sets"){model!!.state.value.selectionMode=="free"&&!model!!.state.value.busy}
             SystemClock.sleep(500)
             val bounds=model!!.state.value.frame!!.info.regions.first {it.text.startsWith("Alpha bravo")}.bounds.first()
@@ -70,7 +71,7 @@ class HighlightSelectionTest {
             select(130f,210f,false);click("Highlight");marked(1)
             assertEquals(original,model!!.state.value.annotations.single().id)
             for(thought in listOf("First independent thought","Second independent thought")){
-                select(2f,100f,false);click("Note")
+                select(2f,100f,true);click("Note")
                 await("note input focuses without tapping") {node {it.isEditable&&it.isFocused}!=null&&label("Send note")!=null}
                 await("note keyboard opens automatically"){keyboard()!=null}
                 SystemClock.sleep(350)
@@ -88,7 +89,7 @@ class HighlightSelectionTest {
                 await("sent note closes its editor") {label("Send note")==null&&!model!!.state.value.busy&&model!!.state.value.annotations.any {it.note==thought}}
             }
             assertEquals(1,model!!.state.value.annotations.count {it.note==null});assertEquals(2,model!!.state.value.annotations.count {it.note!=null})
-            select(2f,230f,true);click("Remove highlight");marked(0)
+            select(10f,100f,true);click("Remove highlight");marked(0)
             assertEquals(2,model!!.state.value.annotations.size)
             assertTrue(model!!.state.value.annotations.any {it.note=="First independent thought"})
         }finally {

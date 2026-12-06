@@ -2246,10 +2246,12 @@ impl DesktopReader {
             annotations: self.highlights.clone(),
             settings: {
                 let mut settings = self.plugin_settings.clone();
-                settings.web_search.enabled = self
-                    .chat
-                    .web_search_enabled
-                    .unwrap_or(settings.web_search.enabled);
+                if settings.web_search.enabled {
+                    settings.web_search.enabled = self
+                        .chat
+                        .web_search_enabled
+                        .unwrap_or(true);
+                }
                 settings
             },
             history,

@@ -11,7 +11,7 @@ use crate::highlights::{HighlightRepository, HighlightResult, StoredHighlight};
 
 use super::SyncResult;
 use super::protocol::{
-    AnnotationState, BookGroupAssignment, BookGroupState, ClockOrder, DeviceBookEntry,
+    AnnotationState, BookGroupAssignment, BookGroupState, ClockOrder, DeviceBookEntry, ToReadState,
     DeviceBookState, HybridTimestamp, PROTOCOL_VERSION, ProgressState, compare_clocks,
 };
 
@@ -758,6 +758,90 @@ impl SyncStore {
         Ok(map)
     }
 
+    pub fn to_read_states(&self) -> SyncResult<Vec<ToReadState>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT book_id, enabled, updated_hlc FROM shelf_to_read ORDER BY book_id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut states = Vec::new();
+        while let Some(row) = rows.next()? {
+            states.push(ToReadState {
+                book_id: row.get(0)?,
+                enabled: row.get(1)?,
+                updated_at: HybridTimestamp::parse(&row.get::<_, String>(2)?)?,
+            });
+        }
+        Ok(states)
+    }
+
+    pub fn set_to_read(&self, book_ids: &[String], enabled: bool) -> SyncResult<()> {
+        self.write_to_read(book_ids, enabled, false)
+    }
+
+    pub fn migrate_to_read(&self, book_ids: &[String]) -> SyncResult<()> {
+        self.write_to_read(book_ids, true, true)
+    }
+
+    fn write_to_read(&self, book_ids: &[String], enabled: bool, seed: bool) -> SyncResult<()> {
+        if book_ids.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let clock = if seed {
+            // Imported preferences predate explicit edits on either device.
+            HybridTimestamp { wall_time_ms: 0, counter: 0, device_id: self.device_id.clone() }
+        } else {
+            tick(&transaction, &self.device_id, None)?
+        };
+        let clock = serde_json::to_string(&clock)?;
+        let sql = if seed {
+            "INSERT OR IGNORE INTO shelf_to_read VALUES (?1, ?2, ?3)"
+        } else {
+            "INSERT INTO shelf_to_read VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO UPDATE SET enabled = excluded.enabled,
+             updated_hlc = excluded.updated_hlc"
+        };
+        let mut changed = 0;
+        for id in book_ids {
+            changed += transaction.execute(sql, params![id, enabled, clock])?;
+        }
+        transaction.commit()?;
+        if changed > 0 {
+            self.wake.changed(super::SyncChange::Library);
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge_remote_to_read(&self, states: &[ToReadState]) -> SyncResult<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        for state in states {
+            let current: Option<String> = transaction.query_row(
+                "SELECT updated_hlc FROM shelf_to_read WHERE book_id = ?1",
+                [&state.book_id], |row| row.get(0),
+            ).optional()?;
+            if let Some(current) = current
+                && HybridTimestamp::parse(&current)? >= state.updated_at
+            {
+                continue;
+            }
+            observe_hlc(&transaction, &self.device_id, &state.updated_at)?;
+            transaction.execute(
+                "INSERT INTO shelf_to_read VALUES (?1, ?2, ?3)
+                 ON CONFLICT(book_id) DO UPDATE SET enabled = excluded.enabled,
+                 updated_hlc = excluded.updated_hlc",
+                params![state.book_id, state.enabled, serde_json::to_string(&state.updated_at)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn create_book_group(&self, name: &str) -> SyncResult<BookGroupState> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -831,6 +915,16 @@ impl SyncStore {
         }
         let mut connection = self.connection()?;
         let transaction = write_transaction(&mut connection)?;
+        if let Some(id) = group_id {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM book_groups WHERE id = ?1 AND deleted_hlc IS NULL)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "Book group no longer exists").into());
+            }
+        }
         let updated_at = tick(&transaction, &self.device_id, None)?;
         let updated_json = serde_json::to_string(&updated_at)?;
         for book_id in book_ids {
@@ -986,6 +1080,11 @@ impl SyncStore {
                 name TEXT NOT NULL,
                 updated_hlc TEXT NOT NULL,
                 deleted_hlc TEXT
+             );
+             CREATE TABLE IF NOT EXISTS shelf_to_read(
+                book_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                updated_hlc TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS book_group_assignments(
                 book_id TEXT PRIMARY KEY,

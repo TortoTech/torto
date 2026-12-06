@@ -68,6 +68,7 @@ impl DesktopReader {
 
     pub(in crate::reader) fn set_overlay(&mut self, overlay: ReaderOverlay) {
         if overlay != ReaderOverlay::None {
+            self.close_thought_popup();
             self.ui.focus_footnotes_visible = false;
             self.ui.focus_footnote_scroll_delta = 0.0;
         }

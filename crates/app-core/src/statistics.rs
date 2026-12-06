@@ -187,6 +187,32 @@ pub fn record(book: &str, kind: EventKind) {
     }
 }
 
+/// Shelf status changes use the same history and WebDAV shards as the reader.
+pub fn set_shelf_finished(ids: &[String], finished: bool) -> SyncResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    flush_checked()?;
+    let at = now_ms();
+    let day = finished.then(|| Local::now().format("%Y-%m-%d").to_string());
+    let status = if finished { Status::Finished } else { Status::Reading };
+    let events: Vec<_> = ids.iter().map(|book| Event {
+        id: Uuid::new_v4().to_string(),
+        device: service().device.clone(),
+        book: book.clone(),
+        at,
+        kind: EventKind::Status { status, finished: day.clone() },
+    }).collect();
+    insert(&mut database()?, &events)
+}
+
+pub fn finished_book_ids() -> SyncResult<Vec<String>> {
+    Ok(aggregate(&events(&database()?)?)
+        .into_iter()
+        .filter_map(|(id, book)| (book.status == Status::Finished).then_some(id))
+        .collect())
+}
+
 pub fn register_book(book: &LibraryBook) {
     record(
         &book.id,

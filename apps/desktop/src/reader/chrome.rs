@@ -161,6 +161,7 @@ pub(crate) fn sidebar_frame(floating: bool) -> egui::Frame {
         top: ((super::egui_view::TOOLBAR_HEIGHT - super::egui_view::TOOLBAR_CONTROL_SIZE) / 2.0)
             as i8
             - i8::from(floating),
+        right: 0,
         ..egui::Margin::same(8)
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -169,10 +170,14 @@ pub(crate) fn sidebar_frame(floating: bool) -> egui::Frame {
             top: ((super::egui_view::TOOLBAR_HEIGHT - super::egui_view::TOOLBAR_CONTROL_SIZE) / 2.0)
                 as i8
                 - 1,
+            right: 0,
             ..egui::Margin::same(8)
         }
     } else {
-        egui::Margin::same(8)
+        egui::Margin {
+            right: 0,
+            ..egui::Margin::same(8)
+        }
     };
     let frame = egui::Frame::new()
         .fill(crate::ui::palette().surface)
@@ -221,6 +226,7 @@ pub(crate) fn sidebar_toolbar(
             dim_loading_controls(ui);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             if mode != ReadingMode::Focus
                 && icon_button(ui, if pinned { Icon::Pin } else { Icon::PinOff })
                     .on_hover_text(if pinned {

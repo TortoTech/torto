@@ -16,6 +16,7 @@ pub mod persistence;
 pub mod plugins;
 pub mod preferences;
 pub mod search;
+pub mod shelf;
 pub mod statistics;
 pub mod sync;
 

@@ -5,6 +5,7 @@ use kurbo::{Affine, Rect as KRect};
 use peniko::{Color, Fill};
 use rebook_reader::ReaderPosition;
 use rebook_app_core::highlights::HighlightRepository;
+use rebook_app_core::highlights::selection::{HighlightMatch, has_highlight};
 use rebook_renderer::PageDisplayList;
 #[derive(Clone)]
 pub(crate) struct Slice {
@@ -263,7 +264,7 @@ pub(crate) fn selected(s: &ReaderState) -> Result<Option<SelectedText>> {
     Ok(Some(SelectedText {
         text: selected.text.clone(),
         bounds,
-        highlighted: rebook_app_core::highlights::selection::contains_highlight(&saved,&selected.ranges),
+        highlighted: has_highlight(&saved, &selected.ranges, HighlightMatch::Contains),
     }))
 }
 pub(crate) fn visible_ranges(s: &ReaderState) -> Vec<SourceRange> {
@@ -571,23 +572,29 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
             .any(|b| b.y < viewport.height as f32 && b.y + b.height > 0.0)
     });
     let saved = s.store.annotations_for_book(&s.book_id).map_err(error)?;
-    let marks = s
-        .scroll_slices
-        .iter()
-        .flat_map(|p| {
-            saved.iter().flat_map(move |a| {
-                p.page
-                    .source_rects(&a.ranges)
-                    .into_iter()
-                    .map(move |r| Rect {
-                        x: r.x0 as f32,
-                        y: r.y0 as f32 + p.top - p.origin,
-                        width: r.width() as f32,
-                        height: r.height() as f32,
+    let collect_marks = |with_note: bool| -> Vec<Rect> {
+        s.scroll_slices
+            .iter()
+            .flat_map(|p| {
+                saved
+                    .iter()
+                    .filter(move |a| a.note.is_some() == with_note)
+                    .flat_map(move |a| {
+                        p.page
+                            .source_rects(&a.ranges)
+                            .into_iter()
+                            .map(move |r| Rect {
+                                x: r.x0 as f32,
+                                y: r.y0 as f32 + p.top - p.origin,
+                                width: r.width() as f32,
+                                height: r.height() as f32,
+                            })
                     })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let marks = collect_marks(false);
+    let thought_marks = collect_marks(true);
     let index = active(s);
     s.focus_anchor = s
         .focus_units
@@ -625,7 +632,7 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
             s.scroll_offset = -top;
         }
     }
-    let mut info = finish_page_info(s, regions, marks, index, true, persist)?;
+    let mut info = finish_page_info(s, regions, marks, thought_marks, index, true, persist)?;
     info.raster_top = cache.top - delta;
     info.raster_height = cache.height;
     info.previous_focus = destination(s, index, false).map(|(_, t)| t);

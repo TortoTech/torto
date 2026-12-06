@@ -656,8 +656,10 @@ pub fn parse(source: &str) -> Vec<MarkdownBlock> {
                 is_math = true;
             }
             Event::DisplayMath(value) => {
-                flush(&mut current, &mut blocks);
-                current.kind = "formula".into();
+                if table.is_none() {
+                    flush(&mut current, &mut blocks);
+                    current.kind = "formula".into();
+                }
                 text = Some(value.to_string());
                 is_math = true;
             }
@@ -728,5 +730,20 @@ mod tests {
                 .flat_map(|b| &b.runs)
                 .all(|r| !r.link.starts_with("javascript:"))
         );
+    }
+
+    #[test]
+    fn table_cell_display_math_stays_inside_cell() {
+        let parsed = parse("|Col|\n|-|\n|前 $$x^2$$ 后|");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, "table");
+        let cell = &parsed[0].rows[1][0];
+        assert_eq!(cell.len(), 3);
+        assert_eq!(cell[0].text, "前 ");
+        assert!(!cell[0].math);
+        assert_eq!(cell[1].text, "x^2");
+        assert!(cell[1].math);
+        assert_eq!(cell[2].text, " 后");
+        assert!(!cell[2].math);
     }
 }

@@ -30,6 +30,7 @@ mod scroll;
 mod secrets;
 mod services;
 mod settings;
+mod shelf;
 mod statistics_detail;
 
 uniffi::setup_scaffolding!();
@@ -68,6 +69,9 @@ fn load_book_groups_snapshot() -> Result<BookGroupsSnapshot> {
     Ok(BookGroupsSnapshot {
         groups,
         assignments,
+        to_read_ids: store.to_read_states().map_err(error)?.into_iter()
+            .filter_map(|state| state.enabled.then_some(state.book_id)).collect(),
+        finished_ids: rebook_app_core::statistics::finished_book_ids().map_err(error)?,
     })
 }
 
@@ -97,6 +101,8 @@ pub struct BookGroup {
 pub struct BookGroupsSnapshot {
     pub groups: Vec<BookGroup>,
     pub assignments: std::collections::HashMap<String, String>,
+    pub to_read_ids: Vec<String>,
+    pub finished_ids: Vec<String>,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct BookSummary {
@@ -182,6 +188,7 @@ pub struct PageInfo {
     pub progress: f64,
     pub regions: Vec<TextRegion>,
     pub marks: Vec<Rect>,
+    pub thought_marks: Vec<Rect>,
     pub focus_bounds: Vec<Rect>,
     pub focus_fade_color: u32,
     pub focus_highlight: bool,
@@ -284,13 +291,9 @@ impl MobileCore {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            books.sort_by(|a, b| {
-                b.last_read
-                    .max(b.added_at)
-                    .cmp(&a.last_read.max(a.added_at))
-                    .then(b.added_at.cmp(&a.added_at))
-                    .then(a.id.cmp(&b.id))
-            });
+            rebook_app_core::shelf::sort_books(
+                &mut books, rebook_app_core::shelf::Order::Recent, BookSummary::shelf_order,
+            );
             Ok(books)
         })
         .await
@@ -941,11 +944,21 @@ fn page_info(s: &mut ReaderState, persist: bool) -> Result<PageInfo> {
             source: serde_json::to_string(&fragment.range).unwrap_or_default(),
         })
         .collect();
-    let marks = s
-        .store
-        .annotations_for_book(&s.book_id)
-        .map_err(error)?
+    let all_annotations = s.store.annotations_for_book(&s.book_id).map_err(error)?;
+    let marks = all_annotations
         .iter()
+        .filter(|a| a.note.is_none())
+        .flat_map(|a| display.source_rects(&a.ranges))
+        .map(|r| Rect {
+            x: r.x0 as f32,
+            y: r.y0 as f32,
+            width: r.width() as f32,
+            height: r.height() as f32,
+        })
+        .collect();
+    let thought_marks = all_annotations
+        .iter()
+        .filter(|a| a.note.is_some())
         .flat_map(|a| display.source_rects(&a.ranges))
         .map(|r| Rect {
             x: r.x0 as f32,
@@ -970,7 +983,7 @@ fn page_info(s: &mut ReaderState, persist: bool) -> Result<PageInfo> {
         .focus_units
         .get(index)
         .and_then(|u| u.ranges.first().cloned());
-    finish_page_info(s, regions, marks, index, false, persist)
+    finish_page_info(s, regions, marks, thought_marks, index, false, persist)
 }
 fn sync_locator(s:&ReaderState,index:usize,is_scroll:bool)->rebook_publication::LocatorV1 {
     let mut locator = s.session.current_locator();
@@ -1004,6 +1017,7 @@ fn finish_page_info(
     s: &mut ReaderState,
     regions: Vec<TextRegion>,
     marks: Vec<Rect>,
+    thought_marks: Vec<Rect>,
     index: usize,
     is_scroll: bool,
     persist: bool,
@@ -1048,6 +1062,7 @@ fn finish_page_info(
         progress: state.total_progression,
         regions,
         marks,
+        thought_marks,
         focus_bounds,
         focus_highlight: false,
         is_scroll,

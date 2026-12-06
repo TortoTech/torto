@@ -32,9 +32,16 @@ data class ReaderInteraction(val kind:String,val text:String,val target:String,v
 data class ReaderFrame(val bitmap: Bitmap, val info: PageInfo, val rasterId: ULong = 0uL)
 data class DocumentFrame(val id:String,val index:UInt,val total:UInt,val frame:ReaderFrame,val controls:List<ReadingControl>,val firstTextBaseline:Float?=null,val contentHeight:Float=0f)
 data class ReadingCompletion(val statistics:BookStatistics,val finishedBooks:UInt)
+data class ShelfPreferences(
+    val filter: ShelfFilter = ShelfFilter.ALL,
+    val groupId: String? = null,
+)
+
 data class ScreenState(
     val books: List<BookSummary> = emptyList(), val loaded: Boolean = false, val active: BookSummary? = null,
     val bookGroups: List<BookGroup> = emptyList(), val bookGroupAssignments: Map<String, String> = emptyMap(),
+    val toReadIds: Set<String> = emptySet(), val finishedIds: Set<String> = emptySet(),
+    val shelfPreferences: ShelfPreferences = ShelfPreferences(),
     val bookLanguages:List<String> = emptyList(),
     val cloudResume:CloudResumeOffer?=null,
     val frame: ReaderFrame? = null, val openingBook:Boolean=false, val readerContentLoading:Boolean=false, val turnCompletion:Long=0, val toc: List<TocItem> = emptyList(),
@@ -170,15 +177,18 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 val groups = runCatching { core.bookGroups() }.getOrNull()
                 missingCovers.evictAll()
                 mutable.update {
-                    it.copy(
-                        books = books,
-                        bookGroups = groups?.groups ?: it.bookGroups,
-                        bookGroupAssignments = groups?.assignments ?: it.bookGroupAssignments,
-                    )
+                    (if (groups == null) it else it.withShelfSnapshot(groups)).copy(books = books)
                 }
                 checkCloudResume()
             }
         } }
+        viewModelScope.launch(Dispatchers.IO) {
+            state.first { it.loaded }
+            val preferences = application.getSharedPreferences("shelf", 0)
+            state.map { it.shelfPreferences }.distinctUntilChanged().collect { shelf ->
+                preferences.edit().putString("filter", shelf.filter.name).putString("group", shelf.groupId).apply()
+            }
+        }
         runOperation {
         val preferences=withContext(Dispatchers.IO) { application.getSharedPreferences("reading",0).let {
             val savedSize=it.getFloat("size",20f);val size=readingFontSize(savedSize)
@@ -206,7 +216,24 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if(!migrated){ai=core.saveAiOptions(ai.copy(layoutEnabled=automatic.first&&ai.layoutEnabled));withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).edit().putBoolean("aiSettingsMigrated",true).commit()}}
         updateMonospace(reading.monospaceFont)
         mutable.update {it.copy(reading=reading,aiOptions=ai,autoLayout=ai.layoutEnabled,translated=reading.translated,selectionMode=selectionFor(it.focus))}
-        val books = core.books(); val services = runCatching { core.serviceSettings() }.getOrNull(); val groupsSnapshot = runCatching { core.bookGroups() }.getOrNull(); mutable.update { it.copy(books = books,bookGroups=groupsSnapshot?.groups?:it.bookGroups,bookGroupAssignments=groupsSnapshot?.assignments?:it.bookGroupAssignments,services=services,loaded=true,fontSize=preferences.first,unified=preferences.second,dark=preferences.third) }
+        val shelf = withContext(Dispatchers.IO) {
+            application.getSharedPreferences("shelf", 0).let { saved ->
+                ShelfPreferences(
+                    filter = ShelfFilter.entries.firstOrNull { it.name == saved.getString("filter", null) } ?: ShelfFilter.ALL,
+                    groupId = saved.getString("group", null),
+                )
+            }
+        }
+        val books = core.books()
+        val services = runCatching { core.serviceSettings() }.getOrNull()
+        val groups = runCatching { core.bookGroups() }.getOrNull()
+        mutable.update { previous ->
+            val updated = groups?.let { previous.withShelfSnapshot(it) } ?: previous
+            updated.copy(
+                books = books, services = services, loaded = true, fontSize = preferences.first,
+                unified = preferences.second, dark = preferences.third, shelfPreferences = shelf,
+            )
+        }
         if (previewOnboardingRequested) {
             previewOnboardingRequested = false
             preferredFocus = true
@@ -793,18 +820,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun focusHighlightGesture(add:Boolean){
         val current=state.value
         if(!current.focus||current.busy||current.chatWorking)return
-        val bounds=current.frame?.info?.focusBounds?.takeIf {it.isNotEmpty()} ?: return
-        val first=bounds.first();val last=bounds.last()
+        if (current.frame?.info?.focusBounds.isNullOrEmpty()) return
         val token=generation
         runOperation(quietUpdate=true) {
             if(token!=generation)return@runOperation
             reader?.let { r ->
-                val sel=r.select(first.x+2f,first.y+first.height/2f,last.x+last.width-2f,last.y+last.height/2f)
-                if(sel!=null&&sel.highlighted!=add){
-                    val notes=r.toggleSelectionHighlight(!add)
-                    if(token==generation)mutable.update {it.copy(annotations=notes)}
-                }
-                r.clearSelection()
+                val notes = r.setFocusHighlight(add) ?: return@let
+                if (token == generation) mutable.update { it.copy(annotations = notes) }
                 publish(r.page(),token)
             }
         }
@@ -1088,36 +1110,76 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
             it.copy(active = null, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
         }
-        runOperation { reader?.shutdown(); reader?.close(); reader = null; readerBook = null; val books=core.books(); mutable.update { it.copy(books=books) } }
+        runOperation {
+            reader?.shutdown()
+            reader?.close()
+            reader = null
+            readerBook = null
+            val books = core.books()
+            val shelf = runCatching { core.bookGroups() }.getOrNull()
+            mutable.update { (if (shelf == null) it else it.withShelfSnapshot(shelf)).copy(books = books) }
+        }
     }
     fun interfaceSettings(theme: String, language: String) = runOperation {
         withContext(Dispatchers.IO) { check(getApplication<Application>().getSharedPreferences("interface",0).edit().putString("theme",theme).putString("language",language).commit()) }
         mutable.update { it.copy(appTheme=theme,language=language) }
     }
-    fun removeBook(book: BookSummary) = runOperation { core.removeBook(book.id);CloudRuntime.libraryChanged(); covers.remove(book.id); missingCovers.remove(book.id); val books=core.books(); mutable.update { it.copy(books=books) } }
-    fun removeBooks(ids: List<String>) = runOperation {
-        for (id in ids) { core.removeBook(id); covers.remove(id); missingCovers.remove(id) }
-        CloudRuntime.libraryChanged()
+    fun setShelfPreferences(preferences: ShelfPreferences) {
+        mutable.update { it.copy(shelfPreferences = preferences) }
+    }
+
+    fun removeBooks(ids: List<String>, completed: (Set<String>) -> Unit = {}) = runOperation {
+        val removed = mutableSetOf<String>()
+        val failures = mutableListOf<Exception>()
+        for (id in ids) {
+            try {
+                core.removeBook(id)
+                covers.remove(id)
+                missingCovers.remove(id)
+                removed.add(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures.add(e)
+            }
+        }
         val books = core.books()
-        val groups = runCatching { core.bookGroups() }.getOrNull()
-        mutable.update { it.copy(books=books, bookGroups=groups?.groups?:it.bookGroups, bookGroupAssignments=groups?.assignments?:it.bookGroupAssignments) }
+        mutable.update { it.copy(books = books) }
+        if (removed.isNotEmpty()) CloudRuntime.libraryChanged()
+        completed(removed)
+        if (failures.isNotEmpty()) {
+            val message = if (state.value.language == "en")
+                "Removed ${removed.size} of ${ids.size} books"
+            else "已移除 ${removed.size} / ${ids.size} 本书"
+            throw IllegalStateException("$message\n${failures.first().message}", failures.first())
+        }
     }
-    fun createBookGroup(name: String) = runOperation {
-        val snapshot = core.createBookGroup(name); CloudRuntime.libraryChanged()
-        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
-    }
-    fun renameBookGroup(id: String, name: String) = runOperation {
-        val snapshot = core.renameBookGroup(id, name); CloudRuntime.libraryChanged()
-        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
-    }
-    fun deleteBookGroup(id: String) = runOperation {
-        val snapshot = core.deleteBookGroup(id); CloudRuntime.libraryChanged()
-        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
-    }
-    fun setBooksGroup(bookIds: List<String>, groupId: String?) = runOperation {
-        val snapshot = core.setBooksGroup(bookIds, groupId); CloudRuntime.libraryChanged()
-        mutable.update { it.copy(bookGroups=snapshot.groups, bookGroupAssignments=snapshot.assignments) }
-    }
+
+    private fun ScreenState.withShelfSnapshot(snapshot: BookGroupsSnapshot) = copy(
+        bookGroups = snapshot.groups,
+        bookGroupAssignments = snapshot.assignments,
+        toReadIds = snapshot.toReadIds.toSet(),
+        finishedIds = snapshot.finishedIds.toSet(),
+    )
+
+    private fun updateShelf(completed: () -> Unit = {}, action: suspend () -> BookGroupsSnapshot) =
+        runOperation {
+            val snapshot = action()
+            mutable.update { it.withShelfSnapshot(snapshot) }
+            CloudRuntime.libraryChanged()
+            completed()
+        }
+
+    fun createBookGroup(name: String) = updateShelf { core.createBookGroup(name) }
+    fun renameBookGroup(id: String, name: String) = updateShelf { core.renameBookGroup(id, name) }
+    fun deleteBookGroup(id: String) = updateShelf { core.deleteBookGroup(id) }
+    fun setBooksGroup(ids: List<String>, groupId: String?, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setBooksGroup(ids, groupId) }
+    fun setShelfToRead(ids: List<String>, enabled: Boolean, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setShelfToRead(ids, enabled) }
+    fun setShelfFinished(ids: List<String>, finished: Boolean, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setShelfFinished(ids, finished) }
+
     fun loadStatistics() = runOperation(quietUpdate=true) { val statistics=core.statistics(); mutable.update { it.copy(statistics=statistics) } }
     fun loadAnnotations() {
         val token=generation

@@ -922,6 +922,7 @@ pub(super) struct DesktopReader {
     media_preview: media_preview::MediaPreviewController,
     annotation_note_draft: Option<AnnotationDraft>,
     selected_highlight_id: Option<String>,
+    thought_popup: Option<interaction::ThoughtPopup>,
     focused_mark: Option<FocusedMark>,
     plugin_settings: PluginSettings,
     language: AppLanguage,
@@ -1123,15 +1124,6 @@ fn merge_focus_list_descendant(root: &mut FocusUnit, descendant: FocusUnit) {
 
 fn focus_list_descendant_root(active_root: Option<(usize, u8)>, depth: u8) -> Option<usize> {
     active_root.and_then(|(root_index, root_depth)| (depth > root_depth).then_some(root_index))
-}
-
-fn focus_unit_matches_highlight_ranges(unit: &FocusUnit, ranges: &[SourceRange]) -> bool {
-    ranges == unit.paint_ranges
-        || (ranges.len() == 1
-            && unit
-                .paint_ranges
-                .first()
-                .is_some_and(|root| root == &ranges[0]))
 }
 
 fn focus_unit_contains_source_range(unit: &FocusUnit, range: &SourceRange) -> bool {
@@ -2980,6 +2972,7 @@ impl DesktopReader {
         }
         self.focus_units = units;
         self.focus_units_ready = true;
+        self.refresh_thought_popup(None);
         self.sync_focus_chat_session();
         self.sync_focus_selected_image();
         self.bump_scene_revision();
@@ -3142,6 +3135,7 @@ impl DesktopReader {
             self.sync_focus_selected_image();
             return;
         }
+        self.close_thought_popup();
         self.ui.focus_footnotes_visible = false;
         self.ui.focus_footnote_scroll_delta = 0.0;
         self.focus_toc_override = None;
@@ -3333,6 +3327,21 @@ impl DesktopReader {
             (previous.offset_y - viewport.offset_y).abs() > offset_tolerance
                 || previous.size != viewport.size
         });
+        let sidebar_jump = self.thought_popup.as_mut().is_some_and(|popup| {
+            if let interaction::ThoughtPopupOrigin::Sidebar { jumping } = &mut popup.origin {
+                std::mem::take(jumping)
+            } else {
+                false
+            }
+        });
+        if !self.is_focus_mode()
+            && !sidebar_jump
+            && previous_viewport.is_some_and(|previous| {
+                (previous.offset_y - viewport.offset_y).abs() > offset_tolerance
+            })
+        {
+            self.close_thought_popup();
+        }
         self.scroll_viewport = Some(viewport);
         if changed {
             self.bump_scene_revision();
@@ -4507,6 +4516,7 @@ impl DesktopReader {
             media_preview: media_preview::MediaPreviewController::with_links(media_source),
             annotation_note_draft: None,
             selected_highlight_id: None,
+            thought_popup: None,
             focused_mark: None,
             search,
             chat: ChatUiState::default(),
@@ -4956,7 +4966,7 @@ mod tests {
         focus_navigation_destination, focus_offset_after_viewport_resize, focus_reading_window,
         focus_scroll_content_height, focus_scroll_duration, focus_scroll_target,
         focus_unit_contains_source_range, focus_unit_geometry_ranges,
-        focus_unit_matches_highlight_ranges, focus_unit_screen_center_y,
+        focus_unit_screen_center_y,
         focus_unit_target_offset_for_rect, focus_viewport_height_changed,
         legacy_translated_paragraph_range, logical_dimension, merge_focus_list_descendant,
         merge_inferred_caption_focus_unit, ordered_focus_selection_bounds,
@@ -6808,14 +6818,6 @@ mod tests {
         assert_eq!(root.footnotes.len(), 1);
         assert_eq!(root.footnotes[0].text, "列表子项脚注");
         assert!(focus_unit_contains_source_range(&root, &child_range));
-        assert!(focus_unit_matches_highlight_ranges(
-            &root,
-            &root.paint_ranges
-        ));
-        assert!(focus_unit_matches_highlight_ranges(
-            &root,
-            std::slice::from_ref(&root.paint_ranges[0])
-        ));
     }
 
     #[test]

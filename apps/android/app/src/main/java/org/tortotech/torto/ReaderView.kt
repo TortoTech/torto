@@ -5,6 +5,9 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -29,6 +32,17 @@ import kotlin.math.roundToInt
 
 /** Touch previews translate retained content; committed focus stops update native state. */
 class ReaderView(context: Context) : View(context) {
+    private var thoughtBlurRadiusPx = 0f
+
+    internal fun setThoughtBlurRadius(radiusPx: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || thoughtBlurRadiusPx == radiusPx) return
+        thoughtBlurRadiusPx = radiusPx
+        setRenderEffect(
+            if (radiusPx > 0f) RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+            else null,
+        )
+    }
+
     var animateOpening=false
     var embeddedInScrollContainer=false
     var onMotion: ((Boolean) -> Unit)? = null
@@ -74,6 +88,15 @@ class ReaderView(context: Context) : View(context) {
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF448967.toInt() }
     private val focusShade = Paint()
     private val savedHighlight = Paint().apply { color = 0x55D8B86A }
+    private val thoughtUnderline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF8C8C8E.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * resources.displayMetrics.density
+        pathEffect = android.graphics.DashPathEffect(
+            floatArrayOf(3f * resources.displayMetrics.density, 2f * resources.displayMetrics.density),
+            0f,
+        )
+    }
     private val referencePaint=Paint(Paint.ANTI_ALIAS_FLAG)
     private var referenceIndicator:org.tortotech.torto.core.Rect?=null
     private var frame: ReaderFrame? = null
@@ -87,6 +110,13 @@ class ReaderView(context: Context) : View(context) {
             highlightPath.addRect((r.x - padX) * density, (r.y + shiftY - padY) * density, (r.x + r.width + padX) * density, (r.y + shiftY + r.height + padY) * density, Path.Direction.CW)
         }
         canvas.drawPath(highlightPath, paint)
+    }
+    private fun drawThoughtUnderlines(canvas: Canvas, rects: List<org.tortotech.torto.core.Rect>) {
+        if (rects.isEmpty()) return
+        rects.forEach { r ->
+            val y = (r.y + r.height) * density
+            canvas.drawLine(r.x * density, y, (r.x + r.width) * density, y, thoughtUnderline)
+        }
     }
     private val density get() = resources.displayMetrics.density
     private var anchorX = 0f; private var anchorY = 0f
@@ -532,6 +562,7 @@ class ReaderView(context: Context) : View(context) {
         }
         canvas.save(); canvas.translate(0f, -pendingOffset)
         drawMergedRects(canvas, current.info.marks, savedHighlight)
+        drawThoughtUnderlines(canvas, current.info.thoughtMarks)
         val focusShift = focusPreview?.let { (it.first - current.info.scrollDistance).toFloat() } ?: 0f
         (focusPreview?.second ?: current.info.focusBounds).takeIf { it.isNotEmpty() }?.let { bounds ->
             if (current.info.focusHighlight) {
@@ -599,6 +630,7 @@ class ReaderView(context: Context) : View(context) {
                     canvas.translate(0f,-shift)
                 }else canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
                 drawMergedRects(canvas, f.info.marks, savedHighlight)
+                drawThoughtUnderlines(canvas, f.info.thoughtMarks)
                 if(f.info.focusBounds.isNotEmpty()){
                     if(f.info.focusHighlight)drawMergedRects(canvas, f.info.focusBounds, highlight, padX = 4f, padY = 2f)
                     else {val fade=canvas.save();f.info.focusBounds.forEach {r->canvas.clipOutRect((r.x-8)*density,(r.y-2)*density,(r.x+r.width+8)*density,(r.y+r.height+2)*density)}

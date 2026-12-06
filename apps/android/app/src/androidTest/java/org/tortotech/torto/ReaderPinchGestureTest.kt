@@ -26,7 +26,7 @@ class ReaderPinchGestureTest {
             instrumentation.runOnMainSync {
                 val density=view.resources.displayMetrics.density;val height=view.height/density
                 bitmap=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
-                val info=PageInfo(section=0u,sectionCount=2u,page=0u,pageCount=1u,progress=0.0,regions=emptyList(),marks=emptyList(),
+                val info=PageInfo(section=0u,sectionCount=2u,page=0u,pageCount=1u,progress=0.0,regions=emptyList(),marks=emptyList(),thoughtMarks=emptyList(),
                     focusBounds=emptyList(),focusFadeColor=0u,focusHighlight=false,isScroll=true,scrollDistance=0.0,scrollContext=1uL,
                     rasterTop=0f,rasterHeight=height,previousFocus=null,nextFocus=null,
                     controls=listOf(ReadingControl("sentences","focused-source",false)),activeTocId=null,activeTocPath=emptyList(),focusIndex=0u,focusCount=1u,canGoBack=false,focusChatKey="",focusChatBadges=emptyList())

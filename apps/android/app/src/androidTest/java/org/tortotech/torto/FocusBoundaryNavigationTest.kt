@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class FocusBoundaryNavigationTest {
     private val instrumentation get()=InstrumentationRegistry.getInstrumentation()
     private fun info(boundary:Boolean,height:Float=640f)=PageInfo(section=0u,sectionCount=3u,page=0u,pageCount=1u,progress=0.0,
-        regions=emptyList(),marks=emptyList(),focusBounds=emptyList(),focusFadeColor=0u,focusHighlight=false,isScroll=true,
+        regions=emptyList(),marks=emptyList(),thoughtMarks=emptyList(),focusBounds=emptyList(),focusFadeColor=0u,focusHighlight=false,isScroll=true,
         scrollDistance=0.0,scrollContext=333uL,rasterTop=-160f,rasterHeight=height+320f,
         previousFocus=FocusTarget(-32f,emptyList()),nextFocus=if(boundary)null else FocusTarget(32f,emptyList()),
         controls=emptyList(),activeTocId="one",activeTocPath=emptyList(),focusIndex=0u,focusCount=3u,canGoBack=false,focusChatKey="",focusChatBadges=emptyList())

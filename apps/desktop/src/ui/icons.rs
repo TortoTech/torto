@@ -29,6 +29,7 @@ pub(crate) enum Icon {
     Cloud,
     Copy,
     ExternalLink,
+    FolderMove,
     Globe,
     Highlighter,
     SelectionCopy,
@@ -78,7 +79,7 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 62] = [
+    const ALL: [Self; 63] = [
         Self::Chart,
         Self::ChartFilled,
         Self::Table,
@@ -97,6 +98,7 @@ impl Icon {
         Self::Cloud,
         Self::Copy,
         Self::ExternalLink,
+        Self::FolderMove,
         Self::Globe,
         Self::Highlighter,
         Self::SelectionCopy,
@@ -167,6 +169,7 @@ impl Icon {
             Self::Cloud => asset!("cloud"),
             Self::Copy => asset!("copy"),
             Self::ExternalLink => asset!("external-link"),
+            Self::FolderMove => asset!("folder-move"),
             Self::Globe => asset!("globe"),
             Self::Highlighter => asset!("highlighter"),
             Self::Info => asset!("info"),
@@ -271,13 +274,8 @@ pub(crate) fn paint_icon_rotated(ui: &Ui, rect: Rect, glyph: Icon, color: Color3
     let mut image = egui::Image::from_bytes(format!("bytes://lucide/{name}.svg"), bytes)
         .fit_to_exact_size(rect.size())
         .texture_options(egui::TextureOptions::LINEAR)
-        .show_loading_spinner(false);
-    if !matches!(
-        glyph,
-        Icon::SelectionHighlight | Icon::SelectionRemoveHighlight
-    ) {
-        image = image.tint(color);
-    }
+        .show_loading_spinner(false)
+        .tint(color);
     if angle != 0.0 {
         image = image.rotate(angle, egui::Vec2::splat(0.5));
     }

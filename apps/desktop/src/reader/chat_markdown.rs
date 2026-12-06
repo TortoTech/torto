@@ -302,15 +302,27 @@ impl ChatMarkdownState {
 
     fn prepare_markdown_math(&mut self, markdown: &str) -> HashMap<AssetKey, AssetStatus> {
         let mut keys = Vec::new();
-        for event in Parser::new_ext(markdown, markdown_options()) {
-            let key = match event {
-                Event::InlineMath(tex) => Some(AssetKey::formula(&tex, true)),
-                Event::DisplayMath(tex) => Some(AssetKey::formula(&tex, false)),
-                _ => None,
-            };
-            if let Some(key) = key {
-                let _ = self.queue_asset(key.clone());
-                keys.push(key);
+        let mut collect_keys = |source: &str| {
+            for event in Parser::new_ext(source, markdown_options()) {
+                let key = match event {
+                    Event::InlineMath(tex) => Some(AssetKey::formula(&tex, true)),
+                    Event::DisplayMath(tex) => Some(AssetKey::formula(&tex, false)),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    let _ = self.queue_asset(key.clone());
+                    keys.push(key);
+                }
+            }
+        };
+        collect_keys(markdown);
+        for block in split_markdown_layout_blocks(markdown) {
+            if let MarkdownLayoutBlock::Table(table) = block {
+                for row in table.rows {
+                    for cell in row {
+                        collect_keys(&cell);
+                    }
+                }
             }
         }
         keys.into_iter()
@@ -471,7 +483,7 @@ fn show_markdown_table(
         apply_markdown_text_visuals(ui);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         for (row_index, row) in table.rows.iter().enumerate() {
-            let row_height = markdown_table_row_height(ui, row, column_count, cell_width);
+            let row_height = markdown_table_row_height(ui, row, column_count, cell_width, formula_assets);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 for column_index in 0..column_count {
@@ -513,8 +525,8 @@ fn show_markdown_table(
                     );
                     cell_ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
                     let markdown = row.get(column_index).map_or("", String::as_str);
-                    let text = markdown_plain_text(markdown);
-                    if citation_locators(markdown).is_empty() {
+                    if citation_locators(markdown).is_empty() && !markdown_has_math(markdown) {
+                        let text = markdown_plain_text(markdown);
                         let mut text = RichText::new(text)
                             .size(markdown_font_size())
                             .color(palette().text);
@@ -541,21 +553,23 @@ fn markdown_table_row_height(
     row: &[String],
     column_count: usize,
     cell_width: f32,
+    formula_assets: &Arc<HashMap<AssetKey, AssetStatus>>,
 ) -> f32 {
     let content_width = (cell_width - 12.0).max(1.0);
     let font_id = FontId::new(markdown_font_size(), FontFamily::Proportional);
     let text_color = palette().text;
     let content_height = (0..column_count)
         .map(|column_index| {
-            let text = row
-                .get(column_index)
-                .map_or_else(String::new, |cell| markdown_plain_text(cell));
-            ui.fonts_mut(|fonts| {
+            let cell = row.get(column_index).map_or("", String::as_str);
+            let text = markdown_plain_text(cell);
+            let text_height = ui.fonts_mut(|fonts| {
                 fonts
                     .layout(text, font_id.clone(), text_color, content_width)
                     .size()
                     .y
-            })
+            });
+            let math_height = cell_max_formula_height(cell, formula_assets);
+            text_height.max(math_height)
         })
         .fold(0.0, f32::max);
     content_height.max(ui.text_style_height(&TextStyle::Body)) + 10.0
@@ -1252,6 +1266,36 @@ fn split_markdown_table_row(line: &str) -> Vec<String> {
     cells
 }
 
+fn markdown_has_math(source: &str) -> bool {
+    Parser::new_ext(source, markdown_options())
+        .any(|event| matches!(event, Event::InlineMath(_) | Event::DisplayMath(_)))
+}
+
+fn cell_max_formula_height(
+    source: &str,
+    formula_assets: &Arc<HashMap<AssetKey, AssetStatus>>,
+) -> f32 {
+    let mut max_height: f32 = 0.0;
+    for event in Parser::new_ext(source, markdown_options()) {
+        let (key, inline) = match event {
+            Event::InlineMath(tex) => (Some(AssetKey::formula(&tex, true)), true),
+            Event::DisplayMath(tex) => (Some(AssetKey::formula(&tex, false)), false),
+            _ => (None, false),
+        };
+        if let Some(key) = key
+            && let Some(AssetStatus::Ready(asset)) = formula_assets.get(&key)
+        {
+            let height = if inline {
+                asset.source_size[1].min(22.0)
+            } else {
+                asset.source_size[1]
+            };
+            max_height = max_height.max(height);
+        }
+    }
+    max_height
+}
+
 fn markdown_plain_text(source: &str) -> String {
     let mut text = String::new();
     for event in Parser::new_ext(source, markdown_options()) {
@@ -1668,6 +1712,7 @@ flowchart LR
         ctx.set_fonts(egui::FontDefinitions::default());
         let mut short_height = 0.0;
         let mut wrapped_height = 0.0;
+        let assets = Arc::new(HashMap::new());
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let short = vec!["Short".to_owned(), "Cell".to_owned()];
             let wrapped = vec![
@@ -1675,8 +1720,8 @@ flowchart LR
                 "A much longer table cell that must wrap across several lines".to_owned(),
             ];
 
-            short_height = markdown_table_row_height(ui, &short, 2, 100.0);
-            wrapped_height = markdown_table_row_height(ui, &wrapped, 2, 100.0);
+            short_height = markdown_table_row_height(ui, &short, 2, 100.0, &assets);
+            wrapped_height = markdown_table_row_height(ui, &wrapped, 2, 100.0, &assets);
         })
         .drop_without_applying_deltas();
         assert!(

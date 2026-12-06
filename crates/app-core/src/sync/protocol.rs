@@ -116,6 +116,13 @@ pub struct BookGroupAssignment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToReadState {
+    pub book_id: String,
+    pub enabled: bool,
+    pub updated_at: HybridTimestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLibrary {
     pub version: u32,
     pub device_id: String,
@@ -126,6 +133,8 @@ pub struct DeviceLibrary {
     pub groups: Vec<BookGroupState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub book_groups: Vec<BookGroupAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_read: Vec<ToReadState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

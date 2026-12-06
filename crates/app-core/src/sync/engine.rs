@@ -595,9 +595,10 @@ where
         completed: 0,
         total: 0,
     });
-    let (remote_book_ids, mut devices, remote_groups, remote_assignments) =
+    let (remote_book_ids, mut devices, remote_groups, remote_assignments, remote_to_read) =
         discover_remote_books(&webdav).await?;
     store.merge_remote_book_groups(&remote_groups, &remote_assignments)?;
+    store.merge_remote_to_read(&remote_to_read)?;
     devices.insert(settings.device_id.clone());
     let mut all_book_ids = remote_book_ids.clone();
     all_book_ids.extend(local_by_id.keys().cloned());
@@ -812,6 +813,7 @@ async fn publish_device_library(
     let books = store.membership_entries(&local_ids)?;
     let groups = store.all_book_group_states()?;
     let book_groups = store.book_group_assignments()?;
+    let to_read = store.to_read_states()?;
     if let Some(remote) = webdav.get_optional(&path).await? {
         let previous: DeviceLibrary = serde_json::from_slice(&remote.bytes)?;
         if previous.version == PROTOCOL_VERSION
@@ -820,6 +822,7 @@ async fn publish_device_library(
             && previous.books == books
             && previous.groups == groups
             && previous.book_groups == book_groups
+            && previous.to_read == to_read
         {
             return Ok(());
         }
@@ -832,6 +835,7 @@ async fn publish_device_library(
         books,
         groups,
         book_groups,
+        to_read,
     };
     webdav.put_mutable_json(&path, &library).await
 }
@@ -1242,11 +1246,13 @@ async fn discover_remote_books(
     BTreeSet<String>,
     Vec<super::protocol::BookGroupState>,
     Vec<super::protocol::BookGroupAssignment>,
+    Vec<super::protocol::ToReadState>,
 )> {
     let mut books = BTreeSet::new();
     let mut devices = BTreeSet::new();
     let mut groups = Vec::new();
     let mut assignments = Vec::new();
+    let mut to_read = Vec::new();
     for file_name in webdav.list_json_files("library/devices/").await? {
         let Some(object) = webdav
             .get_optional(&format!("library/devices/{file_name}"))
@@ -1271,8 +1277,9 @@ async fn discover_remote_books(
         }
         groups.extend(library.groups);
         assignments.extend(library.book_groups);
+        to_read.extend(library.to_read);
     }
-    Ok((books, devices, groups, assignments))
+    Ok((books, devices, groups, assignments, to_read))
 }
 
 async fn download_manifest(webdav: &WebDavClient, book_id: &str) -> SyncResult<BookManifest> {
@@ -1599,6 +1606,7 @@ pub mod tests {
                 .collect(),
             groups: Vec::new(),
             book_groups: Vec::new(),
+            to_read: Vec::new(),
         };
         server.objects.lock().unwrap().insert(
             format!("/dav/Rebook/v1/library/devices/{peer}.json"),
@@ -2700,6 +2708,46 @@ pub mod tests {
                 .contains_key(&format!("/dav/Rebook/v1/{state}"))
         );
         server.stop();
+    }
+
+    #[test]
+    fn shelf_metadata_round_trips_and_legacy_to_read_cannot_revive_a_remote_removal() {
+        let server = FakeWebDav::start();
+        let first_settings = test_settings(server.base_url(), "Desktop");
+        let second_settings = test_settings(server.base_url(), "Phone");
+        let directory = test_download_cache("shelf-metadata");
+        fs::create_dir_all(&directory).unwrap();
+        let first = SyncStore::open_at(directory.join("desktop.db"), first_settings.device_id.clone()).unwrap();
+        let second = SyncStore::open_at(directory.join("phone.db"), second_settings.device_id.clone()).unwrap();
+        let first_client = WebDavClient::new(&first_settings, "secret".into()).unwrap()
+            .with_store(first.clone(), super::super::account_key(&first_settings));
+        let second_client = WebDavClient::new(&second_settings, "secret".into()).unwrap()
+            .with_store(second.clone(), super::super::account_key(&second_settings));
+        let book = "a".repeat(64);
+        let ids = [book.clone()];
+        let group = first.create_book_group("Work").unwrap();
+        first.set_books_group(&ids, Some(&group.id)).unwrap();
+        first.migrate_to_read(&ids).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            first_client.ensure_base_layout().await.unwrap();
+            publish_device_library(&first_client, &first, &first_settings, &BTreeMap::new()).await.unwrap();
+            let (_, _, groups, assignments, to_read) = discover_remote_books(&second_client).await.unwrap();
+            second.merge_remote_book_groups(&groups, &assignments).unwrap();
+            second.merge_remote_to_read(&to_read).unwrap();
+            assert_eq!(second.book_group_map().unwrap()[&book], group.id);
+            assert!(second.to_read_states().unwrap()[0].enabled);
+
+            second.set_to_read(&ids, false).unwrap();
+            publish_device_library(&second_client, &second, &second_settings, &BTreeMap::new()).await.unwrap();
+            let (_, _, _, _, mut to_read) = discover_remote_books(&first_client).await.unwrap();
+            to_read.reverse();
+            first.merge_remote_to_read(&to_read).unwrap();
+            first.migrate_to_read(&ids).unwrap();
+            assert!(!first.to_read_states().unwrap()[0].enabled);
+            assert_eq!(first.to_read_states().unwrap(), second.to_read_states().unwrap());
+        });
+        server.stop();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn test_settings(base_url: String, device_name: &str) -> SyncSettings {

@@ -17,6 +17,7 @@ use thiserror::Error;
 
 mod font_size;
 mod drop_caps;
+mod mathml;
 mod page_markers;
 mod offscreen;
 mod recognized_tables;
@@ -395,6 +396,7 @@ pub fn parse_section_with_resource_metadata(
         footnote_links,
         &mut is_decorative_separator_image,
     );
+    parser.enable_math_delimiters = document_enables_math_delimiters(&document);
     if !hints.note_section {
         parser.inferred_lists = paragraph_lists::detect(
             root,
@@ -501,6 +503,7 @@ struct ReadingIrParser<'a> {
     inside_quote: bool,
     inside_nested_media: bool,
     inside_note_definition: bool,
+    enable_math_delimiters: bool,
     is_decorative_separator_image: &'a mut dyn FnMut(&PublicationUrl) -> bool,
 }
 
@@ -542,6 +545,7 @@ impl<'a> ReadingIrParser<'a> {
             inside_quote: false,
             inside_nested_media: false,
             inside_note_definition: false,
+            enable_math_delimiters: false,
             is_decorative_separator_image,
         }
     }
@@ -860,7 +864,8 @@ impl<'a> ReadingIrParser<'a> {
                 inherited_link.as_ref(),
                 &InlineParseContext::new(&self.section_href, &self.styles, &self.footnote_links)
                     .with_inline_images(inline_caption)
-                    .with_hidden_content(self.inside_hidden_content || self.inside_note_definition),
+                    .with_hidden_content(self.inside_hidden_content || self.inside_note_definition)
+                    .with_math_delimiters(self.enable_math_delimiters),
                 &mut collector,
             );
             index += 1;
@@ -1136,7 +1141,20 @@ impl<'a> ReadingIrParser<'a> {
 
     fn parse_node(&mut self, node: Node<'_, '_>) -> Result<(), HtmlError> {
         let name = node.tag_name().name().to_ascii_lowercase();
-        if matches!(name.as_str(), "script" | "style" | "head") {
+        if matches!(name.as_str(), "style" | "head")
+            || (name == "script" && math_tex_script_mode(node).is_none())
+        {
+            return Ok(());
+        }
+        if name == "math" || (name == "script" && math_tex_script_mode(node).is_some()) {
+            self.queue_node_anchors(node);
+            let mut style = self.styles.block_style(node, BlockStyle::default());
+            if is_display_math_element(node) {
+                style.align = TextAlignment::Center;
+                style.margin_before = style.margin_before.max(12.0);
+                style.margin_after = style.margin_after.max(12.0);
+            }
+            self.push_text_block(node, TextBlockKind::Paragraph, style)?;
             return Ok(());
         }
         if !self.inside_hidden_content && !self.inside_note_definition
@@ -2010,7 +2028,8 @@ impl<'a> ReadingIrParser<'a> {
                         &self.footnote_links,
                     )
                     .with_table_cell_images()
-                    .with_hidden_content(self.inside_hidden_content || self.inside_note_definition),
+                    .with_hidden_content(self.inside_hidden_content || self.inside_note_definition)
+                    .with_math_delimiters(self.enable_math_delimiters),
                     &mut collector,
                 );
                 collector.finish();
@@ -2217,15 +2236,28 @@ impl<'a> ReadingIrParser<'a> {
         let inherited_link = nested_media::ancestor_link(node, &self.section_href);
         let inline_images = node_has_visible_text(node);
         let mut collector = InlineCollector::new(matches!(kind, TextBlockKind::Preformatted));
-        collect_inline(
-            node,
-            self.styles.text_style_for_block(node, kind),
-            inherited_link.as_ref(),
-            &InlineParseContext::new(&self.section_href, &self.styles, &self.footnote_links)
-                .with_inline_images(inline_images)
-                    .with_hidden_content(self.inside_hidden_content || self.inside_note_definition),
-            &mut collector,
-        );
+        let inline_context = InlineParseContext::new(&self.section_href, &self.styles, &self.footnote_links)
+            .with_inline_images(inline_images)
+            .with_hidden_content(self.inside_hidden_content || self.inside_note_definition)
+            .with_math_delimiters(self.enable_math_delimiters);
+        if is_math_element(node) {
+            collect_inline_node_with_block_boundaries(
+                node,
+                self.styles.text_style_for_block(node, kind),
+                inherited_link.as_ref(),
+                &inline_context,
+                &mut collector,
+                false,
+            );
+        } else {
+            collect_inline(
+                node,
+                self.styles.text_style_for_block(node, kind),
+                inherited_link.as_ref(),
+                &inline_context,
+                &mut collector,
+            );
+        }
         collector.finish();
         if kind == TextBlockKind::Paragraph {
             self.styles.apply_first_letter(node, &mut collector.content);
@@ -3043,6 +3075,8 @@ struct InlineParseContext<'a> {
     table_cell_images: bool,
     include_hidden: bool,
     skip_lists: bool,
+    enable_math_delimiters: bool,
+    inside_code: bool,
 }
 
 impl<'a> InlineParseContext<'a> {
@@ -3059,6 +3093,8 @@ impl<'a> InlineParseContext<'a> {
             table_cell_images: false,
             include_hidden: false,
             skip_lists: false,
+            enable_math_delimiters: false,
+            inside_code: false,
         }
     }
 
@@ -3069,6 +3105,16 @@ impl<'a> InlineParseContext<'a> {
 
     const fn with_hidden_content(mut self, enabled: bool) -> Self {
         self.include_hidden = enabled;
+        self
+    }
+
+    const fn with_math_delimiters(mut self, enabled: bool) -> Self {
+        self.enable_math_delimiters = enabled;
+        self
+    }
+
+    const fn with_inside_code(mut self, enabled: bool) -> Self {
+        self.inside_code = enabled;
         self
     }
 
@@ -3225,7 +3271,12 @@ fn collect_inline_node_with_block_boundaries(
     preserve_block_boundaries: bool,
 ) {
     if node.is_text() {
-        collector.push_text(node.text().unwrap_or_default(), inherited, link.cloned());
+        let text = node.text().unwrap_or_default();
+        if context.enable_math_delimiters && !context.inside_code && !collector.preserve_whitespace {
+            push_text_with_math_delimiters(text, inherited, link, collector);
+        } else {
+            collector.push_text(text, inherited, link.cloned());
+        }
         return;
     }
     if !node.is_element() {
@@ -3290,7 +3341,26 @@ fn collect_inline_node_with_block_boundaries(
         }
         return;
     }
-    if matches!(name.as_str(), "script" | "style") {
+    if name == "math" {
+        if let Some(extracted) = mathml::extract_mathml(node) {
+            collector.push_math(&extracted.latex, extracted.display, inherited.size_scale);
+        } else if let Some(fallback) = mathml::mathml_fallback_text(node) {
+            collector.push_text(&fallback, inherited, link.cloned());
+        }
+        return;
+    }
+    if name == "script" {
+        if let Some(display) = math_tex_script_mode(node) {
+            let latex = node
+                .children()
+                .filter(Node::is_text)
+                .filter_map(|text| text.text())
+                .collect::<String>();
+            collector.push_math(&latex, display, inherited.size_scale);
+        }
+        return;
+    }
+    if name == "style" {
         return;
     }
     if preserve_block_boundaries && is_block_boundary(name.as_str())
@@ -3359,7 +3429,7 @@ fn collect_inline_node_with_block_boundaries(
         }
         let is_math = classes
             .split_ascii_whitespace()
-            .any(|class| class == "math");
+            .any(|class| matches!(class, "math" | "math-display"));
         if is_math {
             let display = classes
                 .split_ascii_whitespace()
@@ -3373,6 +3443,11 @@ fn collect_inline_node_with_block_boundaries(
             return;
         }
     }
+    let child_context = if matches!(name.as_str(), "code" | "pre" | "kbd" | "samp" | "var") {
+        context.with_inside_code(true)
+    } else {
+        *context
+    };
     if name == "a" {
         let resolved = attribute_local(node, "href").and_then(|href| {
             PublicationUrl::website(href).or_else(|| context.base.resolve(href).ok())
@@ -3386,7 +3461,7 @@ fn collect_inline_node_with_block_boundaries(
             node,
             style,
             resolved.as_ref().or(link),
-            context,
+            &child_context,
             collector,
             preserve_block_boundaries,
         );
@@ -3395,7 +3470,7 @@ fn collect_inline_node_with_block_boundaries(
             node,
             style,
             link,
-            context,
+            &child_context,
             collector,
             preserve_block_boundaries,
         );
@@ -3714,38 +3789,209 @@ fn strip_authored_list_marker(content: &mut Vec<Inline>) {
     }
 }
 
-fn contains_display_math(node: Node<'_, '_>) -> bool {
-    node.descendants().skip(1).any(|descendant| {
-        descendant.is_element()
-            && descendant.tag_name().name().eq_ignore_ascii_case("span")
-            && attribute_local(descendant, "class").is_some_and(|classes| {
-                classes
-                    .split_ascii_whitespace()
-                    .any(|class| class == "math-display")
-            })
+fn document_enables_math_delimiters(document: &Document<'_>) -> bool {
+    document.descendants().any(|node| {
+        if !node.is_element() {
+            return false;
+        }
+        let name = node.tag_name().name();
+        if name.eq_ignore_ascii_case("math") {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("script") {
+            return attribute_local(node, "type").is_some_and(|t| {
+                t.split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/x-mathjax-config"))
+            });
+        }
+        false
     })
 }
 
-fn has_only_math_content(node: Node<'_, '_>) -> bool {
-    node.descendants().skip(1).all(|descendant| {
-        if descendant.is_text() {
-            return descendant.text().is_none_or(|text| text.trim().is_empty())
-                || descendant.parent().is_some_and(|parent| {
-                    attribute_local(parent, "class").is_some_and(|classes| {
-                        classes
-                            .split_ascii_whitespace()
-                            .any(|class| class == "math-display")
-                    })
-                });
+fn math_tex_script_mode(node: Node<'_, '_>) -> Option<bool> {
+    if !node.is_element() || !node.tag_name().name().eq_ignore_ascii_case("script") {
+        return None;
+    }
+    let ty = attribute_local(node, "type")?;
+    let mut parts = ty.split(';');
+    let mime = parts.next()?.trim();
+    if !mime.eq_ignore_ascii_case("math/tex") {
+        return None;
+    }
+    let display = parts.any(|param| {
+        let mut kv = param.splitn(2, '=');
+        let key = kv.next().map(str::trim).unwrap_or_default();
+        let val = kv.next().map(str::trim).unwrap_or_default();
+        key.eq_ignore_ascii_case("mode") && val.eq_ignore_ascii_case("display")
+    });
+    Some(display)
+}
+
+fn is_math_element(node: Node<'_, '_>) -> bool {
+    if !node.is_element() {
+        return false;
+    }
+    let name = node.tag_name().name();
+    if name.eq_ignore_ascii_case("math") {
+        return true;
+    }
+    if math_tex_script_mode(node).is_some() {
+        return true;
+    }
+    name.eq_ignore_ascii_case("span")
+        && attribute_local(node, "class").is_some_and(|classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|class| matches!(class, "math" | "math-display"))
+        })
+}
+
+fn is_display_math_element(node: Node<'_, '_>) -> bool {
+    if !node.is_element() {
+        return false;
+    }
+    let name = node.tag_name().name();
+    if name.eq_ignore_ascii_case("math") {
+        return mathml::is_display_mathml(node);
+    }
+    if let Some(display) = math_tex_script_mode(node) {
+        return display;
+    }
+    name.eq_ignore_ascii_case("span")
+        && attribute_local(node, "class").is_some_and(|classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|class| class == "math-display")
+        })
+}
+
+fn push_text_with_math_delimiters(
+    text: &str,
+    inherited: TextStyle,
+    link: Option<&PublicationUrl>,
+    collector: &mut InlineCollector,
+) {
+    let mut cursor = 0;
+    let bytes = text.as_bytes();
+    // Track closing delimiters already proven absent in the remainder of `text`
+    // so repeated unclosed openers stay linear-time.
+    let mut missing_paren = false;
+    let mut missing_bracket = false;
+    let mut missing_dollar = false;
+    while cursor < bytes.len() {
+        let Some((rel_start, open_len, close_delim, display)) =
+            find_next_math_delimiter(&text[cursor..])
+        else {
+            collector.push_text(&text[cursor..], inherited, link.cloned());
+            return;
+        };
+        let start = cursor + rel_start;
+        let content_start = start + open_len;
+        let already_missing = match close_delim {
+            r"\)" => missing_paren,
+            r"\]" => missing_bracket,
+            "$$" => missing_dollar,
+            _ => false,
+        };
+        if !already_missing {
+            if let Some(rel_end) = find_unescaped_delimiter(&text[content_start..], close_delim) {
+                let content = &text[content_start..content_start + rel_end];
+                if !content.trim().is_empty() {
+                    if start > cursor {
+                        collector.push_text(&text[cursor..start], inherited, link.cloned());
+                    }
+                    collector.push_math(content, display, inherited.size_scale);
+                    cursor = content_start + rel_end + close_delim.len();
+                    continue;
+                }
+            } else {
+                match close_delim {
+                    r"\)" => missing_paren = true,
+                    r"\]" => missing_bracket = true,
+                    "$$" => missing_dollar = true,
+                    _ => {}
+                }
+            }
         }
-        !descendant.is_element()
-            || (descendant.tag_name().name().eq_ignore_ascii_case("span")
-                && attribute_local(descendant, "class").is_some_and(|classes| {
-                    classes
-                        .split_ascii_whitespace()
-                        .any(|class| matches!(class, "math" | "math-display"))
-                }))
-    })
+        // Unclosed or empty delimiter: emit up through the opening delimiter as plain text.
+        collector.push_text(&text[cursor..content_start], inherited, link.cloned());
+        cursor = content_start;
+    }
+}
+
+fn find_next_math_delimiter(s: &str) -> Option<(usize, usize, &'static str, bool)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'(' => return Some((i, 2, r"\)", false)),
+                b'[' => return Some((i, 2, r"\]", true)),
+                b'\\' | b'$' => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            return Some((i, 2, "$$", true));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_unescaped_delimiter(s: &str, close: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(pos) = s[offset..].find(close) {
+        let abs = offset + pos;
+        let backslashes = s[..abs].bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 0 {
+            return Some(abs);
+        }
+        offset = abs + 1;
+    }
+    None
+}
+
+fn contains_display_math(node: Node<'_, '_>) -> bool {
+    node.descendants()
+        .skip(1)
+        .any(is_display_math_element)
+}
+
+fn has_only_math_content(node: Node<'_, '_>) -> bool {
+    fn visit(parent: Node<'_, '_>, seen_math: &mut bool) -> bool {
+        for child in parent.children() {
+            if child.is_text() {
+                if child.text().is_some_and(|t| !t.trim().is_empty()) {
+                    return false;
+                }
+            } else if child.is_element() {
+                if is_math_element(child) {
+                    *seen_math = true;
+                    continue;
+                }
+                let name = child.tag_name().name();
+                if name.eq_ignore_ascii_case("span")
+                    || name.eq_ignore_ascii_case("em")
+                    || name.eq_ignore_ascii_case("i")
+                    || name.eq_ignore_ascii_case("b")
+                    || name.eq_ignore_ascii_case("strong")
+                {
+                    if !visit(child, seen_math) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    let mut seen_math = false;
+    visit(node, &mut seen_math) && seen_math
 }
 
 // A complete paragraph wrapper may be the publisher's default typeface.

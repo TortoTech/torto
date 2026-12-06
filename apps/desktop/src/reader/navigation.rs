@@ -13,6 +13,7 @@ pub(super) const fn snapshot_reanchors_focus(effects: SnapshotEffects) -> bool {
 
 impl DesktopReader {
     pub(in crate::reader) fn go_to_toc(&mut self, id: &str, target: &PublicationUrl) {
+        self.close_thought_popup();
         self.clear_chat_selection();
         self.completion = None;
         self.ui.focus_footnotes_visible = false;
@@ -114,6 +115,7 @@ impl DesktopReader {
     }
 
     pub(in crate::reader) fn go_to_adjacent_section(&mut self, direction: PageDirection) {
+        self.close_thought_popup();
         if self.pending_reading_unit_turn.is_some() {
             return;
         }
@@ -255,6 +257,7 @@ impl DesktopReader {
     ) {
         self.focus_toc_override = None;
         if snapshot_reanchors_focus(effects) {
+            self.close_thought_popup();
             self.clear_chat_selection();
             self.focus_reflow_anchor = None;
             self.semantic_layout.viewport_anchor = None;

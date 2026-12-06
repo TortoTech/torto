@@ -30,7 +30,7 @@ class ReaderSelectionRenderingTest {
                 paper.eraseColor(Color.WHITE)
                 val frame = ReaderFrame(paper, PageInfo(
                     section = 0u, sectionCount = 1u, page = 0u, pageCount = 1u, progress = 0.0,
-                    regions = emptyList(), marks = emptyList(), focusBounds = emptyList(),
+                    regions = emptyList(), marks = emptyList(), thoughtMarks = emptyList(), focusBounds = emptyList(),
                     focusFadeColor = 0u, focusHighlight = false, isScroll = false,
                     scrollDistance = 0.0, scrollContext = 0uL, rasterTop = 0f, rasterHeight = 110f,
                     previousFocus = null, nextFocus = null, controls = emptyList(),

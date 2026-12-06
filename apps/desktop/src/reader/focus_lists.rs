@@ -167,6 +167,20 @@ mod tests {
     }
 
     #[test]
+    fn focus_highlight_payload_excludes_the_heading_above_the_paragraph() {
+        let reader = reader(
+            "<html><body><h1>Chapter heading</h1><p>Only the paragraph is highlighted.</p></body></html>",
+            800.0,
+        );
+        let unit = &reader.focus_units[reader.focus_unit_index];
+        assert!(unit.heading_rect.is_some());
+
+        let (ranges, quote) = reader.focus_annotation_payload().unwrap();
+        assert_eq!(ranges, vec![unit.range.clone()]);
+        assert_eq!(quote, "Only the paragraph is highlighted.");
+    }
+
+    #[test]
     fn paragraph_container_focus_includes_all_members_and_titles_but_not_adjacent_prose() {
         let mut r=reader("<html><body><p>Before.</p><h2>Title</h2><h3>Subtitle</h3><div><p>One.</p><p style='text-align:center'>Two.</p><p style='text-align:right'>Three.</p></div><p>After.</p></body></html>",2000.0);
         assert_eq!(r.focus_units.len(),3);

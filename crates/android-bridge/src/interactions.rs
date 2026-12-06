@@ -350,6 +350,7 @@ pub(crate) fn preview_page(width: u32, height: u32, pixels: Vec<u8>) -> Arc<Mobi
             progress: 0.0,
             regions: vec![],
             marks: vec![],
+            thought_marks: vec![],
             focus_bounds: vec![],
             focus_fade_color: 0,
             focus_highlight: false,
@@ -474,16 +475,29 @@ impl MobileReader {
                             marker:String::new(),indicator:None,
                         });
                     }
-                    let notes = s.store.annotations_for_book(&s.book_id).map_err(error)?;
-                    if let Some(note) = notes.iter().find(|a| {
-                        a.ranges
-                            .iter()
-                            .any(|r| text::source_range_contains_anchor(r, &range.start))
+                    let notes = rebook_app_core::highlights::HighlightStore::from_repository(
+                        s.store.clone(),
+                    )
+                    .for_book(&s.book_id);
+                    if let Some(thought) = notes.iter().find(|a| {
+                        a.note.as_deref().is_some_and(|note| !note.trim().is_empty())
+                            && a.ranges
+                                .iter()
+                                .any(|r| text::source_range_contains_anchor(r, &range.start))
                     }) {
+                        let cluster = rebook_app_core::highlights::selection::overlapping_thought_cluster(
+                            &notes,
+                            &thought.id,
+                        );
+                        let ids = cluster
+                            .iter()
+                            .map(|item| item.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
                         return Ok(TouchAction::new(
                             "annotation",
-                            note.quote.clone(),
-                            note.id.clone(),
+                            thought.quote.clone(),
+                            ids,
                         ));
                     }
                 }

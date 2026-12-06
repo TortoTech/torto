@@ -349,7 +349,9 @@ impl DesktopReader {
             }
         };
         for highlight in &self.highlights {
-            paint(&highlight.ranges, ANNOTATION_MARK_COLOR, false, false, true);
+            if highlight.note.is_none() {
+                paint(&highlight.ranges, ANNOTATION_MARK_COLOR, false, false, true);
+            }
         }
         if let Some(mark) = &self.focused_mark {
             paint(&mark.ranges, mark.color(), false, false, true);
@@ -372,6 +374,36 @@ impl DesktopReader {
                 unit.is_image,
                 false,
             );
+        }
+        let thought_stroke = vello::kurbo::Stroke::new(1.0).with_dashes(0.0, [3.0, 2.0]);
+        let thought_color = Color::from_rgba8(0x8c, 0x8c, 0x8e, 0xff);
+        for highlight in &self.highlights {
+            if highlight.note.is_none() {
+                continue;
+            }
+            for index in layout.geometry_pages(&highlight.ranges) {
+                let top = layout.page_tops[index] + padding;
+                if top + layout.page_heights[index] <= viewport.offset_y
+                    || top >= viewport.offset_y + viewport.size.y
+                {
+                    continue;
+                }
+                let page = &layout.pages[index].page;
+                let origin = layout.page_origins[index];
+                let clip_top = f64::from(origin);
+                let clip_bottom = f64::from(origin + layout.page_heights[index]);
+                let dy = f64::from(top - viewport.offset_y - origin);
+                for r in page.source_rects(&page.source_mark_text_ranges(&highlight.ranges)) {
+                    if r.y1 <= clip_top || r.y0 >= clip_bottom {
+                        continue;
+                    }
+                    let y = r.y1 + dy;
+                    let line = vello::kurbo::Line::new((r.x0, y), (r.x1, y));
+                    let line_rect = Rect::new(r.x0, y - 1.0, r.x1, y + 1.0);
+                    bounds = Some(bounds.map_or(line_rect, |prev| prev.union(line_rect)));
+                    scene.stroke(&thought_stroke, Affine::IDENTITY, thought_color, None, &line);
+                }
+            }
         }
         bounds.unwrap_or(Rect::ZERO)
     }
@@ -656,8 +688,21 @@ impl DesktopReader {
                 offset_x,
             );
         }
+        use anyrender::PaintScene as _;
+        let thought_stroke = vello::kurbo::Stroke::new(1.0).with_dashes(0.0, [3.0, 2.0]);
+        let thought_color = Color::from_rgba8(0x8c, 0x8c, 0x8e, 0xff);
         for highlight in &self.highlights {
-            page.paint_source_ranges(scene, &page.source_mark_text_ranges(&highlight.ranges), ANNOTATION_MARK_COLOR, offset_x);
+            if highlight.note.is_some() {
+                for r in page.source_rects(&page.source_mark_text_ranges(&highlight.ranges)) {
+                    let line = vello::kurbo::Line::new(
+                        (r.x0 + f64::from(offset_x), r.y1),
+                        (r.x1 + f64::from(offset_x), r.y1),
+                    );
+                    scene.stroke(&thought_stroke, Affine::IDENTITY, thought_color, None, &line);
+                }
+            } else {
+                page.paint_source_ranges(scene, &page.source_mark_text_ranges(&highlight.ranges), ANNOTATION_MARK_COLOR, offset_x);
+            }
         }
         if let Some(mark) = &self.focused_mark {
             page.paint_source_ranges(scene, &page.source_mark_text_ranges(&mark.ranges), mark.color(), offset_x);

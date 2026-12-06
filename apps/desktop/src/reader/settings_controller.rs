@@ -336,6 +336,7 @@ impl DesktopReader {
         if !self.is_focus_mode() {
             return;
         }
+        self.close_thought_popup();
         self.reading_mode = crate::preferences::ReadingMode::Classic;
         self.restore_book_chat_session();
         self.invalidate_focus_units();
@@ -412,6 +413,7 @@ impl DesktopReader {
         };
         let mode_changed = self.reading_mode != reading_mode;
         if mode_changed {
+            self.close_thought_popup();
             self.ui.classic_sidebar = self.classic_sidebar_state();
         }
         self.reading_mode = reading_mode;

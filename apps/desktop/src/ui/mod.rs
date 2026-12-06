@@ -615,8 +615,10 @@ pub(crate) fn selectable_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -
     painted_icon_button(ui, glyph, selected)
 }
 
+pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;
+
 fn painted_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -> Response {
-    painted_icon_button_sized(ui, glyph, selected, 32.0, 18.0)
+    painted_icon_button_sized(ui, glyph, selected, ICON_BUTTON_SIZE, 18.0)
 }
 
 fn painted_icon_button_sized(
@@ -650,9 +652,14 @@ fn painted_icon_button_sized(
         if fill != Color32::TRANSPARENT {
             paint_compact_rounded_background(ui, rect, 6.0, fill);
         }
+        let mut icon_center = rect.center();
+        if glyph == Icon::Send {
+            // The plane's ink is concentrated above the SVG's midpoint.
+            icon_center.y += icon_size * (1.4 / 18.0);
+        }
         paint_icon(
             ui,
-            Rect::from_center_size(rect.center(), Vec2::splat(icon_size)),
+            Rect::from_center_size(icon_center, Vec2::splat(icon_size)),
             glyph,
             foreground,
         );
@@ -745,7 +752,7 @@ pub(crate) fn navigation_button(ui: &mut Ui, glyph: Icon, label: &str, selected:
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Full-width navigation/menu row with a left-aligned label and no icon slot.
+/// Full-width navigation/menu row with a left-aligned, single-line label.
 pub(crate) fn navigation_text_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let desired_size = Vec2::new(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -767,13 +774,21 @@ pub(crate) fn navigation_text_button(ui: &mut Ui, label: &str, selected: bool) -
 
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, 6.0, fill);
-        ui.painter().text(
-            egui::pos2(rect.left() + 10.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            TextStyle::Body.resolve(ui.style()),
-            foreground,
-        );
+        let content = rect.shrink2(Vec2::new(10.0, 0.0));
+        if content.is_positive() && ui.is_rect_visible(content) {
+            let mut job = egui::text::LayoutJob::simple(
+                label.to_owned(),
+                TextStyle::Body.resolve(ui.style()),
+                foreground,
+                content.width(),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(content.width());
+            job.round_output_to_gui = false;
+            let painter = ui.painter_at(content);
+            let galley = painter.layout_job(job);
+            let text_rect = Align2::LEFT_CENTER.align_size_within_rect(galley.size(), content);
+            painter.galley(text_rect.min, galley, foreground);
+        }
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)

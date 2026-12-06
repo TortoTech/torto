@@ -75,40 +75,8 @@ import org.tortotech.torto.core.SelectedText
 @Composable private fun SelectionAction(icon:String,title:String,action:()->Unit,label:String=title){
     Column(Modifier.width(68.dp).height(64.dp).clickable(role=Role.Button,onClick=action).semantics(mergeDescendants=true){contentDescription=title},
         horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
-        if (icon == "underline" || icon == "remove-underline") {
-            HighlightActionIcon(remove = icon == "remove-underline")
-        } else {
-            AppIcon(icon,size=24.dp,tint=Color.White)
-        }
+        AppIcon(icon,size=24.dp,tint=Color.White)
         Spacer(Modifier.height(5.dp))
         Text(label,Modifier.fillMaxWidth(),fontSize=12.sp,lineHeight=16.sp,color=Color.White,maxLines=1,textAlign=TextAlign.Center,overflow=TextOverflow.Ellipsis)
-    }
-}
-
-@Composable private fun HighlightActionIcon(remove: Boolean) {
-    Box(
-        Modifier
-            .size(22.dp)
-            .background(Color(0xFF60A5FA), RoundedCornerShape(4.dp)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            "A",
-            color = Color(0xFF2B2B2B),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 14.sp,
-        )
-        if (remove) {
-            Canvas(Modifier.matchParentSize()) {
-                drawLine(
-                    color = Color(0xFF2B2B2B),
-                    start = Offset(size.width * 0.14f, size.height * 0.14f),
-                    end = Offset(size.width * 0.86f, size.height * 0.86f),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
-            }
-        }
     }
 }

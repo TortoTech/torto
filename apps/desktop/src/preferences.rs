@@ -66,17 +66,12 @@ pub(crate) fn load_shelf_ui_state() -> ShelfUiState {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_shelf_ui_state(state: &ShelfUiState) {
+pub(crate) fn save_shelf_ui_state(state: &ShelfUiState) -> std::io::Result<()> {
     let Some(project) = crate::smoke::project_dirs() else {
-        return;
+        return Ok(());
     };
     let path = project.config_dir().join("shelf-ui-state.json");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(&path, json);
-    }
+    rebook_app_core::persistence::write_json_atomic(&path, state)
 }
 
 pub(crate) fn load_window_size() -> Option<(f64, f64)> {
