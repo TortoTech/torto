@@ -100,6 +100,65 @@ impl MobileReader {
         })
         .await
     }
+    pub async fn select_focus_unit(self: Arc<Self>) -> Result<Option<SelectedText>> {
+        work(move || {
+            self.with(|s| {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                    return Ok(None);
+                };
+                let source = s.pipeline.rewrite.as_ref();
+                let (ranges, text) =
+                    selection::resolve_text_quote(source, &unit.ranges).map_err(error)?;
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                s.selected = Some(rebook_reader::ReaderSelection {
+                    ranges,
+                    text,
+                    rects: Vec::new(),
+                });
+                scroll::selected(s)
+            })
+        })
+        .await
+    }
+    pub async fn focus_thought_ids(self: Arc<Self>) -> Result<Vec<String>> {
+        work(move || {
+            self.with(|s| {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                    return Ok(Vec::new());
+                };
+                let source = s.pipeline.rewrite.as_ref();
+                let (ranges, quote) =
+                    selection::resolve_text_quote(source, &unit.ranges).map_err(error)?;
+                if quote.trim().is_empty() {
+                    return Ok(Vec::new());
+                }
+                let rows = s.store.highlights_for_book(&s.book_id).map_err(error)?;
+                Ok(rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.note.as_ref().is_some_and(|n| !n.trim().is_empty())
+                            && selection::intersects(&row.ranges, &ranges)
+                    })
+                    .map(|row| row.id)
+                    .collect())
+            })
+        })
+        .await
+    }
+    pub async fn delete_annotations(self: Arc<Self>, ids: Vec<String>) -> Result<Vec<Annotation>> {
+        work(move || {
+            self.with(|s| {
+                for id in &ids {
+                    s.store.delete_annotation(id).map_err(error)?;
+                }
+                clear_selection_state(s);
+                list(s)
+            })
+        })
+        .await
+    }
     pub async fn edit_annotation(
         self: Arc<Self>,
         id: String,

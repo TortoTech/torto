@@ -831,34 +831,36 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    fun focusNoteGesture(add:Boolean,openComposer:()->Unit){
+    fun focusNoteGesture(
+        add:Boolean,
+        openComposer:()->Unit,
+        confirmDelete:(List<String>)->Unit={},
+    ){
         val current=state.value
         if(!current.focus||current.busy||current.chatWorking)return
-        val bounds=current.frame?.info?.focusBounds?.takeIf {it.isNotEmpty()} ?: return
-        val first=bounds.first();val last=bounds.last()
+        if(current.frame?.info?.focusBounds.isNullOrEmpty())return
         val token=generation
         runOperation(quietUpdate=true) {
             if(token!=generation)return@runOperation
             reader?.let { r ->
-                val sel=r.select(first.x+2f,first.y+first.height/2f,last.x+last.width-2f,last.y+last.height/2f)
-                if(sel!=null){
-                    if(add){
-                        if(token==generation){
-                            mutable.update {it.copy(selected=sel,chromeVisible=false)}
-                            openComposer()
-                        }
-                    } else {
-                        val existing=state.value.annotations.find {it.quote.trim()==sel.text.trim()&&!it.note.isNullOrBlank()}
-                        if(existing!=null){
-                            val notes=r.editAnnotation(existing.id,null)
-                            if(token==generation)mutable.update {it.copy(annotations=notes)}
-                        }
-                        r.clearSelection()
-                        publish(r.page(),token)
+                if(add){
+                    val sel=r.selectFocusUnit() ?: return@let
+                    if(token==generation){
+                        mutable.update {it.copy(selected=sel,chromeVisible=false)}
+                        openComposer()
+                    }
+                } else {
+                    val ids=r.focusThoughtIds()
+                    if(token==generation&&ids.isNotEmpty()){
+                        confirmDelete(ids)
                     }
                 }
             }
         }
+    }
+    fun deleteAnnotations(ids:List<String>,done:()->Unit={}){
+        if(ids.isEmpty())return
+        annotationOperation(done) { it.deleteAnnotations(ids) }
     }
     suspend fun documentPage(interaction:ReaderInteraction,index:UInt,width:UInt,height:UInt,scale:Float,foreground:UInt,background:UInt,firstLineIndent:Float=0f):DocumentFrame? {
         val token=generation;val documentToken=documentGeneration

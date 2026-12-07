@@ -94,6 +94,7 @@ class MainActivity : ComponentActivity() {
     var panel by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<Annotation?>(null) }
     var thoughtClusterIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingDeleteThoughtIds by remember { mutableStateOf<List<String>>(emptyList()) }
     val thoughtDragProgress = remember { mutableFloatStateOf(0f) }
     fun closeThoughtCluster() {
         thoughtClusterIds = emptyList()
@@ -335,7 +336,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 Box(Modifier.fillMaxSize().onSizeChanged { readerHeightPx = it.height }) {
-                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add){panel="note"}};onFocusChatGesture={model.toggleFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage&&!thoughtOverlayVisible;it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage||thoughtOverlayVisible)android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
+                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add,{panel="note"},{ids->pendingDeleteThoughtIds=ids})};onFocusChatGesture={model.toggleFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage&&!thoughtOverlayVisible&&pendingDeleteThoughtIds.isEmpty();it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage||thoughtOverlayVisible||pendingDeleteThoughtIds.isNotEmpty())android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
                                     if (state.focusChatKey != null && inlineSplitYDp >= 0f && panel == null && !state.completionPage) {
                                         FocusChatInline(
                                             state = state,
@@ -526,6 +527,31 @@ class MainActivity : ComponentActivity() {
         state.interaction?.let {interaction->
             if(interaction.kind in listOf("image","formula"))MediaPreview(interaction,model::dismissInteraction)
             else if(interaction.kind in listOf("note","reference"))ReadingReferenceSheet(interaction,state.fontSize,state.dark,model,state)
+        }
+        if(pendingDeleteThoughtIds.isNotEmpty()){
+            val count = pendingDeleteThoughtIds.size
+            AlertDialog(
+                onDismissRequest = { pendingDeleteThoughtIds = emptyList() },
+                title = { Text(tr("删除想法", "Delete thoughts")) },
+                text = {
+                    Text(
+                        if (count == 1) tr("确定要删除当前段落的这条想法吗？", "Delete this thought on the current paragraph?")
+                        else tr("确定要删除当前段落的 $count 条想法吗？", "Delete $count thoughts on the current paragraph?")
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val ids = pendingDeleteThoughtIds
+                        pendingDeleteThoughtIds = emptyList()
+                        model.deleteAnnotations(ids)
+                    }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteThoughtIds = emptyList() }) {
+                        Text(tr("取消", "Cancel"))
+                    }
+                },
+            )
         }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}
         }

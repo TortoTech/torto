@@ -79,6 +79,13 @@ class ReaderView(context: Context) : View(context) {
     private var multiEndY=0f
     private var multiStartTime=0L
     private var multiMoved=false
+    private val threeFingerIds=IntArray(3){-1}
+    private val threeFingerStartX=FloatArray(3)
+    private val threeFingerStartY=FloatArray(3)
+    private var threeFingerPeakDx=0f
+    private var threeFingerPeakDy=0f
+    private var threeFingerFrozen=false
+    private var threeFingerCanceled=false
     private var pinchSource:String?=null
     var onHandleStart: ((Boolean) -> Unit)? = null
     var onHandleMove: ((Float, Float) -> Unit)? = null
@@ -713,6 +720,14 @@ class ReaderView(context: Context) : View(context) {
                 setPosition(frame?.info?.scrollDistance ?: 0.0)
                 velocity?.recycle();velocity=null
                 pinchConsuming=true;focusMultiEligible=focusOk;pinchSource=source
+                threeFingerIds.fill(-1);threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerFrozen=false;threeFingerCanceled=false
+                if(event.pointerCount==3){
+                    for(i in 0 until 3){
+                        threeFingerIds[i]=event.getPointerId(i)
+                        threeFingerStartX[i]=event.getX(i)
+                        threeFingerStartY[i]=event.getY(i)
+                    }
+                }
                 if(focusMultiEligible)onReadingGesture?.invoke()
                 parent?.requestDisallowInterceptTouchEvent(true);reportMotion()
             }
@@ -720,8 +735,43 @@ class ReaderView(context: Context) : View(context) {
                 multiMaxPointers=event.pointerCount
                 val (cx,cy)=centroid(event)
                 multiStartX=cx;multiStartY=cy;multiEndX=cx;multiEndY=cy
+                if(event.pointerCount==3&&!threeFingerFrozen){
+                    if(!focusMultiEligible){
+                        focusMultiEligible=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true
+                    }
+                    for(i in 0 until 3){
+                        threeFingerIds[i]=event.getPointerId(i)
+                        threeFingerStartX[i]=event.getX(i)
+                        threeFingerStartY[i]=event.getY(i)
+                    }
+                    threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerCanceled=false
+                }
             }
-            if(event.pointerCount==multiMaxPointers&&event.actionMasked==MotionEvent.ACTION_MOVE){
+            if(multiMaxPointers==3&&!threeFingerFrozen&&!threeFingerCanceled&&threeFingerIds[0]!=-1&&(event.actionMasked==MotionEvent.ACTION_MOVE||event.actionMasked==MotionEvent.ACTION_POINTER_UP)){
+                if(event.actionMasked==MotionEvent.ACTION_POINTER_UP&&(event.flags and MotionEvent.FLAG_CANCELED)!=0){
+                    threeFingerCanceled=true
+                } else {
+                    var sumDx=0f;var sumDy=0f;var matched=0
+                    for(i in 0 until 3){
+                        val idx=event.findPointerIndex(threeFingerIds[i])
+                        if(idx>=0){
+                            sumDx+=event.getX(idx)-threeFingerStartX[i]
+                            sumDy+=event.getY(idx)-threeFingerStartY[i]
+                            matched++
+                        }
+                    }
+                    if(matched>0){
+                        val avgDx=sumDx/matched;val avgDy=sumDy/matched
+                        if(abs(avgDx)>=abs(threeFingerPeakDx)){
+                            threeFingerPeakDx=avgDx;threeFingerPeakDy=avgDy
+                        }
+                        if(hypot(avgDx,avgDy)>=touchSlop)multiMoved=true
+                    }
+                    if(event.actionMasked==MotionEvent.ACTION_POINTER_UP){
+                        threeFingerFrozen=true
+                    }
+                }
+            } else if(event.pointerCount==multiMaxPointers&&event.actionMasked==MotionEvent.ACTION_MOVE){
                 val (cx,cy)=centroid(event)
                 multiEndX=cx;multiEndY=cy
                 if(hypot(cx-multiStartX,cy-multiStartY)>=touchSlop)multiMoved=true
@@ -734,14 +784,16 @@ class ReaderView(context: Context) : View(context) {
                 val maxP=multiMaxPointers
                 val tapOk=isUp&&maxP==2&&!multiMoved&&(event.eventTime-multiStartTime)<=350L
                 val src=pinchSource
+                val threeDx=threeFingerPeakDx;val threeDy=threeFingerPeakDy;val threeCanceled=threeFingerCanceled
                 pinchConsuming=false;focusMultiEligible=false;pinchSource=null
+                threeFingerIds.fill(-1);threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerFrozen=false;threeFingerCanceled=false
                 if(tapOk){
                     onFocusChatGesture?.invoke()
                 } else if(isUp&&maxP==2&&dist>=touchSlop*3){
                     if(abs(dx)>abs(dy)*1.2f)onFocusHighlightGesture?.invoke(dx>0f)
                     else if(abs(dy)>abs(dx)*1.2f)src?.let {onSentenceGesture?.invoke(dy>0f,it)}
-                } else if(isUp&&maxP==3&&abs(dx)>=touchSlop*3&&abs(dx)>abs(dy)*1.2f){
-                    onFocusNoteGesture?.invoke(dx>0f)
+                } else if(isUp&&maxP==3&&!threeCanceled&&abs(threeDx)>=touchSlop*2f&&abs(threeDx)>abs(threeDy)*1.15f){
+                    onFocusNoteGesture?.invoke(threeDx>0f)
                 }
                 parent?.requestDisallowInterceptTouchEvent(false);reportMotion();invalidate()
             }
