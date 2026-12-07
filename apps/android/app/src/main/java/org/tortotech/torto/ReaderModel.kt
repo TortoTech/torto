@@ -32,8 +32,16 @@ data class ReaderInteraction(val kind:String,val text:String,val target:String,v
 data class ReaderFrame(val bitmap: Bitmap, val info: PageInfo, val rasterId: ULong = 0uL)
 data class DocumentFrame(val id:String,val index:UInt,val total:UInt,val frame:ReaderFrame,val controls:List<ReadingControl>,val firstTextBaseline:Float?=null,val contentHeight:Float=0f)
 data class ReadingCompletion(val statistics:BookStatistics,val finishedBooks:UInt)
+data class ShelfPreferences(
+    val filter: ShelfFilter = ShelfFilter.ALL,
+    val groupId: String? = null,
+)
+
 data class ScreenState(
     val books: List<BookSummary> = emptyList(), val loaded: Boolean = false, val active: BookSummary? = null,
+    val bookGroups: List<BookGroup> = emptyList(), val bookGroupAssignments: Map<String, String> = emptyMap(),
+    val toReadIds: Set<String> = emptySet(), val finishedIds: Set<String> = emptySet(),
+    val shelfPreferences: ShelfPreferences = ShelfPreferences(),
     val bookLanguages:List<String> = emptyList(),
     val cloudResume:CloudResumeOffer?=null,
     val frame: ReaderFrame? = null, val openingBook:Boolean=false, val readerContentLoading:Boolean=false, val turnCompletion:Long=0, val toc: List<TocItem> = emptyList(),
@@ -58,7 +66,8 @@ data class ScreenState(
     val chatDraft:String="",val draftImages:List<ChatAttachment> = emptyList(),val sendingImages:List<ChatAttachment> = emptyList(),
     val chatContent: String = "", val chatReasoning: String = "", val chatActivity: String = "", val chatQuestion: String = "",
     val focusChatKey: String? = null, val focusChatMessages: List<ChatMessage> = emptyList(),
-    val focusChatDraft: String = "", val focusChatWorking: Boolean = false, val focusChatWorkingKey: String? = null,
+    val focusChatDraft: String = "", val focusChatDrafts: Map<String, String> = emptyMap(),
+    val focusChatWorking: Boolean = false, val focusChatWorkingKey: String? = null,
     val focusChatQuestion: String = "", val focusChatContent: String = "",
     val focusChatReasoning: String = "", val focusChatActivity: String = "",
     val changes: List<ChatChange> = emptyList(), val translated: Boolean = false,
@@ -165,11 +174,21 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { CloudRuntime.state.map { it.revision }.distinctUntilChanged().drop(1).collectLatest {
             delay(250)
             runCatching { core.books() }.onSuccess { books ->
+                val groups = runCatching { core.bookGroups() }.getOrNull()
                 missingCovers.evictAll()
-                mutable.update { it.copy(books = books) }
+                mutable.update {
+                    (if (groups == null) it else it.withShelfSnapshot(groups)).copy(books = books)
+                }
                 checkCloudResume()
             }
         } }
+        viewModelScope.launch(Dispatchers.IO) {
+            state.first { it.loaded }
+            val preferences = application.getSharedPreferences("shelf", 0)
+            state.map { it.shelfPreferences }.distinctUntilChanged().collect { shelf ->
+                preferences.edit().putString("filter", shelf.filter.name).putString("group", shelf.groupId).apply()
+            }
+        }
         runOperation {
         val preferences=withContext(Dispatchers.IO) { application.getSharedPreferences("reading",0).let {
             val savedSize=it.getFloat("size",20f);val size=readingFontSize(savedSize)
@@ -197,7 +216,24 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if(!migrated){ai=core.saveAiOptions(ai.copy(layoutEnabled=automatic.first&&ai.layoutEnabled));withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).edit().putBoolean("aiSettingsMigrated",true).commit()}}
         updateMonospace(reading.monospaceFont)
         mutable.update {it.copy(reading=reading,aiOptions=ai,autoLayout=ai.layoutEnabled,translated=reading.translated,selectionMode=selectionFor(it.focus))}
-        val books = core.books(); val services = runCatching { core.serviceSettings() }.getOrNull(); mutable.update { it.copy(books = books,services=services,loaded=true,fontSize=preferences.first,unified=preferences.second,dark=preferences.third) }
+        val shelf = withContext(Dispatchers.IO) {
+            application.getSharedPreferences("shelf", 0).let { saved ->
+                ShelfPreferences(
+                    filter = ShelfFilter.entries.firstOrNull { it.name == saved.getString("filter", null) } ?: ShelfFilter.ALL,
+                    groupId = saved.getString("group", null),
+                )
+            }
+        }
+        val books = core.books()
+        val services = runCatching { core.serviceSettings() }.getOrNull()
+        val groups = runCatching { core.bookGroups() }.getOrNull()
+        mutable.update { previous ->
+            val updated = groups?.let { previous.withShelfSnapshot(it) } ?: previous
+            updated.copy(
+                books = books, services = services, loaded = true, fontSize = preferences.first,
+                unified = preferences.second, dark = preferences.third, shelfPreferences = shelf,
+            )
+        }
         if (previewOnboardingRequested) {
             previewOnboardingRequested = false
             preferredFocus = true
@@ -545,28 +581,65 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     // Caller runs on the I/O dispatcher; provider metadata is never queried by painting.
     private fun documentName(uri:Uri,fallback:String):String = getApplication<Application>().contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {cursor->if(cursor.moveToFirst())cursor.getString(0) else null}?.takeIf {it.isNotBlank()} ?: fallback
-    fun importBook(uri: Uri) = runOperation {
+    fun importBook(uri: Uri) = importBooks(listOf(uri))
+    fun importBooks(uris: List<Uri>) = runOperation {
+        if (uris.isEmpty()) return@runOperation
         val app = getApplication<Application>()
-        val imported = withContext(Dispatchers.IO) {
-            val name = documentName(uri,"book.epub")
-            val dir = File(app.cacheDir, "imports").apply { mkdirs() }
-            val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+        var addedCount = 0
+        var skippedCount = 0
+        var lastError: String? = null
+        var latestBooks: List<BookSummary>? = null
+        for (uri in uris) {
+            val imported = try {
+                withContext(Dispatchers.IO) {
+                    val name = documentName(uri, "book.epub")
+                    val dir = File(app.cacheDir, "imports").apply { mkdirs() }
+                    val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+                    try {
+                        app.contentResolver.openInputStream(uri).use { input ->
+                            requireNotNull(input) { "无法读取文件" }
+                            file.outputStream().use { out ->
+                                val buffer = ByteArray(64 * 1024); var total = 0L
+                                while (true) {
+                                    val n = input.read(buffer); if (n < 0) break
+                                    total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
+                                    out.write(buffer, 0, n)
+                                }
+                            }
+                        }; file
+                    } catch (e: Exception) { file.delete(); throw e }
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "导入失败"
+                continue
+            }
             try {
-                app.contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "无法读取文件" }
-                    file.outputStream().use { out ->
-                        val buffer = ByteArray(64 * 1024); var total = 0L
-                        while (true) {
-                            val n = input.read(buffer); if (n < 0) break
-                            total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
-                            out.write(buffer, 0, n)
-                        }
-                    }
-                }; file
-            } catch (e: Exception) { file.delete(); throw e }
+                val outcome = core.importBookOutcome(imported.absolutePath)
+                latestBooks = outcome.books
+                if (outcome.added) addedCount++ else skippedCount++
+            } catch (e: Exception) {
+                lastError = e.message ?: "导入失败"
+            } finally {
+                withContext(Dispatchers.IO) { imported.delete() }
+            }
         }
-        try { val books = core.importBook(imported.absolutePath); mutable.update { it.copy(books = books) };CloudRuntime.libraryChanged() }
-        finally { withContext(Dispatchers.IO) { imported.delete() } }
+        latestBooks?.let { books ->
+            mutable.update { it.copy(books = books) }
+            if (addedCount > 0) {
+                CloudRuntime.libraryChanged()
+            }
+        }
+        if (lastError != null) {
+            val failed = uris.size - addedCount - skippedCount
+            if (uris.size == 1) throw IllegalStateException(lastError)
+            val parts = buildList {
+                if (addedCount > 0) add("已导入 $addedCount 本")
+                if (skippedCount > 0) add("$skippedCount 本已在书架")
+                add("$failed 本失败：$lastError")
+            }
+            val message = if (addedCount > 0 || skippedCount > 0) parts.joinToString("，") else lastError
+            mutable.update { it.copy(error = message) }
+        }
     }
     private suspend fun checkCloudResume(){
         val session=reader ?: return;val token=generation
@@ -747,50 +820,47 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun focusHighlightGesture(add:Boolean){
         val current=state.value
         if(!current.focus||current.busy||current.chatWorking)return
-        val bounds=current.frame?.info?.focusBounds?.takeIf {it.isNotEmpty()} ?: return
-        val first=bounds.first();val last=bounds.last()
+        if (current.frame?.info?.focusBounds.isNullOrEmpty()) return
         val token=generation
         runOperation(quietUpdate=true) {
             if(token!=generation)return@runOperation
             reader?.let { r ->
-                val sel=r.select(first.x+2f,first.y+first.height/2f,last.x+last.width-2f,last.y+last.height/2f)
-                if(sel!=null&&sel.highlighted!=add){
-                    val notes=r.toggleSelectionHighlight(!add)
-                    if(token==generation)mutable.update {it.copy(annotations=notes)}
-                }
-                r.clearSelection()
+                val notes = r.setFocusHighlight(add) ?: return@let
+                if (token == generation) mutable.update { it.copy(annotations = notes) }
                 publish(r.page(),token)
             }
         }
     }
-    fun focusNoteGesture(add:Boolean,openComposer:()->Unit){
+    fun focusNoteGesture(
+        add:Boolean,
+        openComposer:()->Unit,
+        confirmDelete:(List<String>)->Unit={},
+    ){
         val current=state.value
         if(!current.focus||current.busy||current.chatWorking)return
-        val bounds=current.frame?.info?.focusBounds?.takeIf {it.isNotEmpty()} ?: return
-        val first=bounds.first();val last=bounds.last()
+        if(current.frame?.info?.focusBounds.isNullOrEmpty())return
         val token=generation
         runOperation(quietUpdate=true) {
             if(token!=generation)return@runOperation
             reader?.let { r ->
-                val sel=r.select(first.x+2f,first.y+first.height/2f,last.x+last.width-2f,last.y+last.height/2f)
-                if(sel!=null){
-                    if(add){
-                        if(token==generation){
-                            mutable.update {it.copy(selected=sel,chromeVisible=false)}
-                            openComposer()
-                        }
-                    } else {
-                        val existing=state.value.annotations.find {it.quote.trim()==sel.text.trim()&&!it.note.isNullOrBlank()}
-                        if(existing!=null){
-                            val notes=r.editAnnotation(existing.id,null)
-                            if(token==generation)mutable.update {it.copy(annotations=notes)}
-                        }
-                        r.clearSelection()
-                        publish(r.page(),token)
+                if(add){
+                    val sel=r.selectFocusUnit() ?: return@let
+                    if(token==generation){
+                        mutable.update {it.copy(selected=sel,chromeVisible=false)}
+                        openComposer()
+                    }
+                } else {
+                    val ids=r.focusThoughtIds()
+                    if(token==generation&&ids.isNotEmpty()){
+                        confirmDelete(ids)
                     }
                 }
             }
         }
+    }
+    fun deleteAnnotations(ids:List<String>,done:()->Unit={}){
+        if(ids.isEmpty())return
+        annotationOperation(done) { it.deleteAnnotations(ids) }
     }
     suspend fun documentPage(interaction:ReaderInteraction,index:UInt,width:UInt,height:UInt,scale:Float,foreground:UInt,background:UInt,firstLineIndent:Float=0f):DocumentFrame? {
         val token=generation;val documentToken=documentGeneration
@@ -1042,13 +1112,76 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
             it.copy(active = null, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
         }
-        runOperation { reader?.shutdown(); reader?.close(); reader = null; readerBook = null; val books=core.books(); mutable.update { it.copy(books=books) } }
+        runOperation {
+            reader?.shutdown()
+            reader?.close()
+            reader = null
+            readerBook = null
+            val books = core.books()
+            val shelf = runCatching { core.bookGroups() }.getOrNull()
+            mutable.update { (if (shelf == null) it else it.withShelfSnapshot(shelf)).copy(books = books) }
+        }
     }
     fun interfaceSettings(theme: String, language: String) = runOperation {
         withContext(Dispatchers.IO) { check(getApplication<Application>().getSharedPreferences("interface",0).edit().putString("theme",theme).putString("language",language).commit()) }
         mutable.update { it.copy(appTheme=theme,language=language) }
     }
-    fun removeBook(book: BookSummary) = runOperation { core.removeBook(book.id);CloudRuntime.libraryChanged(); covers.remove(book.id); missingCovers.remove(book.id); val books=core.books(); mutable.update { it.copy(books=books) } }
+    fun setShelfPreferences(preferences: ShelfPreferences) {
+        mutable.update { it.copy(shelfPreferences = preferences) }
+    }
+
+    fun removeBooks(ids: List<String>, completed: (Set<String>) -> Unit = {}) = runOperation {
+        val removed = mutableSetOf<String>()
+        val failures = mutableListOf<Exception>()
+        for (id in ids) {
+            try {
+                core.removeBook(id)
+                covers.remove(id)
+                missingCovers.remove(id)
+                removed.add(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures.add(e)
+            }
+        }
+        val books = core.books()
+        mutable.update { it.copy(books = books) }
+        if (removed.isNotEmpty()) CloudRuntime.libraryChanged()
+        completed(removed)
+        if (failures.isNotEmpty()) {
+            val message = if (state.value.language == "en")
+                "Removed ${removed.size} of ${ids.size} books"
+            else "已移除 ${removed.size} / ${ids.size} 本书"
+            throw IllegalStateException("$message\n${failures.first().message}", failures.first())
+        }
+    }
+
+    private fun ScreenState.withShelfSnapshot(snapshot: BookGroupsSnapshot) = copy(
+        bookGroups = snapshot.groups,
+        bookGroupAssignments = snapshot.assignments,
+        toReadIds = snapshot.toReadIds.toSet(),
+        finishedIds = snapshot.finishedIds.toSet(),
+    )
+
+    private fun updateShelf(completed: () -> Unit = {}, action: suspend () -> BookGroupsSnapshot) =
+        runOperation {
+            val snapshot = action()
+            mutable.update { it.withShelfSnapshot(snapshot) }
+            CloudRuntime.libraryChanged()
+            completed()
+        }
+
+    fun createBookGroup(name: String) = updateShelf { core.createBookGroup(name) }
+    fun renameBookGroup(id: String, name: String) = updateShelf { core.renameBookGroup(id, name) }
+    fun deleteBookGroup(id: String) = updateShelf { core.deleteBookGroup(id) }
+    fun setBooksGroup(ids: List<String>, groupId: String?, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setBooksGroup(ids, groupId) }
+    fun setShelfToRead(ids: List<String>, enabled: Boolean, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setShelfToRead(ids, enabled) }
+    fun setShelfFinished(ids: List<String>, finished: Boolean, completed: () -> Unit = {}) =
+        updateShelf(completed) { core.setShelfFinished(ids, finished) }
+
     fun loadStatistics() = runOperation(quietUpdate=true) { val statistics=core.statistics(); mutable.update { it.copy(statistics=statistics) } }
     fun loadAnnotations() {
         val token=generation
@@ -1190,6 +1323,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val token=generation
         runOperation { if(token==generation) { reader?.clearChat();if(token==generation)mutable.update { it.copy(messages=emptyList(),changes=emptyList(),draftImages=emptyList(),sendingImages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet()) } } }
     }
+    fun toggleFocusChat() {
+        if (state.value.focusChatKey != null) {
+            closeFocusChat()
+        } else {
+            openFocusChat()
+        }
+    }
     fun openFocusChat(key: String? = null) {
         val target = key ?: state.value.frame?.info?.focusChatKey ?: return
         cancelAi()
@@ -1197,7 +1337,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update {
             it.copy(
                 focusChatKey = target,
-                focusChatDraft = "",
+                focusChatDraft = it.focusChatDrafts[target].orEmpty(),
                 focusChatMessages = if (it.focusChatKey == target) it.focusChatMessages else emptyList(),
                 chromeVisible = false,
                 selected = null,
@@ -1214,14 +1354,25 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     fun closeFocusChat() {
         mutable.update {
+            val nextDrafts = it.focusChatKey?.let { key ->
+                if (it.focusChatDraft.isNotBlank()) it.focusChatDrafts + (key to it.focusChatDraft)
+                else it.focusChatDrafts - key
+            } ?: it.focusChatDrafts
             it.copy(
                 focusChatKey = null,
                 focusChatDraft = "",
+                focusChatDrafts = nextDrafts,
             )
         }
     }
     fun editFocusChatDraft(text: String) {
-        mutable.update { it.copy(focusChatDraft = text) }
+        mutable.update {
+            val nextDrafts = it.focusChatKey?.let { key ->
+                if (text.isNotBlank()) it.focusChatDrafts + (key to text)
+                else it.focusChatDrafts - key
+            } ?: it.focusChatDrafts
+            it.copy(focusChatDraft = text, focusChatDrafts = nextDrafts)
+        }
     }
     fun cancelFocusChat() {
         focusChatRequest?.cancel()
@@ -1259,6 +1410,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 focusChatReasoning = "",
                 focusChatActivity = "",
                 focusChatDraft = "",
+                focusChatDrafts = it.focusChatDrafts - key,
             )
         }
         focusChatJob = viewModelScope.launch {
@@ -1291,8 +1443,10 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 if (token == generation) {
                     mutable.update {
+                        val restored = it.focusChatDrafts[key].orEmpty().ifBlank { trimmed }
                         it.copy(
-                            focusChatDraft = it.focusChatDraft.ifBlank { trimmed },
+                            focusChatDraft = if (it.focusChatKey == key) it.focusChatDraft.ifBlank { restored } else it.focusChatDraft,
+                            focusChatDrafts = it.focusChatDrafts + (key to restored),
                             error = if (e.message.orEmpty().contains("已停止")) it.error else e.message,
                         )
                     }

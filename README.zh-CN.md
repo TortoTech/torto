@@ -111,6 +111,8 @@ Torto（中文名“小龟阅读”）是一款围绕**专注模式**设计、�
 | Android，ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 或更高版本 |
 | Android，x86_64 | `Torto-*-android-x86_64.apk` | Android 8 或更高版本 |
 
+如果现有 GitHub macOS 版使用旧 Bundle ID，请[手动安装一次新 DMG](docs/mac-app-store.md)，之后即可继续使用应用内更新。
+
 macOS 也支持[便携模式](docs/macos-portable.md)，直接使用普通应用：在可写文件夹中，
 于 `.app` 旁创建 `torto-portable-data`。移动整个文件夹即可携带书库和设置，外层文件夹可任意命名。
 
@@ -165,7 +167,7 @@ cargo run --locked -p rebook-desktop --example generate_macos_icons
 
 单元测试使用内存凭据存储，不会读写系统钥匙串；正式构建共用本地明文凭据文件，仅迁移旧凭据时访问系统存储。
 
-macOS 打包工作流支持配置 `MACOS_SIGNING_IDENTITY`、`MACOS_CERTIFICATE_P12_BASE64` 与 `MACOS_CERTIFICATE_PASSWORD`（Bundle ID 为 `io.github.l-chris.torto`）。
+macOS 打包工作流支持配置 `MACOS_SIGNING_IDENTITY`、`MACOS_CERTIFICATE_P12_BASE64` 与 `MACOS_CERTIFICATE_PASSWORD`（Bundle ID 为 `org.tortotech.torto`）。
 
 ### 桌面端反馈服务
 

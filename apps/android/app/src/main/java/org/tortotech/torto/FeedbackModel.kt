@@ -19,6 +19,7 @@ import java.io.File
 internal data class FeedbackUiState(
     val visible:Boolean=false,val loading:Boolean=false,val working:Boolean=false,val sending:Boolean=false,
     val kind:String="bug",val description:String="",val count:UInt=0u,val valid:Boolean=false,val locked:Boolean=false,
+    val hasSectionArchive:Boolean=false,val includeSectionArchive:Boolean=false,
     val images:List<FeedbackImage> = emptyList(),val context:String="",val status:String="editing",val error:String?=null,
     val retryUntil:ULong=0u,val issueUrl:String?=null,val issueNumber:ULong?=null,val preview:Bitmap?=null,
 )
@@ -56,10 +57,21 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
             kind=if(restore||result.locked)result.kind else old.kind,description=if(restore||result.locked)result.description else old.description,
             count=if(restore||result.locked)result.count else old.count,
             valid=if(restore||result.locked)result.valid else old.valid,locked=result.locked,
+            hasSectionArchive=result.hasSectionArchive,
+            includeSectionArchive=if(restore||result.locked)result.includeSectionArchive else old.includeSectionArchive,
             images=if(!restore&&old.images.size==result.images.size)old.images else result.images,
             context=result.context,status=result.status,error=result.error,retryUntil=result.retryUntil,
             issueUrl=result.issueUrl,issueNumber=result.issueNumber)
         }
+    }
+    fun setIncludeSectionArchive(include:Boolean){
+        if(state.value.loading||state.value.locked||state.value.working||state.value.sending)return
+        mutable.update {it.copy(includeSectionArchive=include,error=null)}
+        viewModelScope.launch {operations.withLock {
+            val current=session ?: return@withLock
+            try {withContext(NonCancellable){apply(current.setIncludeSectionArchive(include),restore=true)}}
+            catch(e:CancellationException){throw e}catch(_:Exception){mutable.update {it.copy(error="storage")}}
+        }}
     }
     fun edit(kind:String=state.value.kind,description:String=state.value.description){
         if(state.value.loading||state.value.locked||state.value.working||state.value.sending)return

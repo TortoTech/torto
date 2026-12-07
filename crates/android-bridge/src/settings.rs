@@ -204,6 +204,12 @@ pub struct AiOptions {
     pub image_provider: String,
     pub image_model: String,
     pub image_reasoning: String,
+    pub web_search_enabled: bool,
+    pub web_search_mode: String,
+    pub web_search_kind: String,
+    pub web_search_endpoint: String,
+    pub web_search_api_key: String,
+    pub web_search_official: bool,
 }
 fn wire<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
@@ -218,6 +224,16 @@ fn kind(v: &str) -> Result<AiProviderKind> {
     serde_json::from_value(serde_json::Value::String(v.into())).map_err(error)
 }
 fn dto(s: &PluginSettings) -> AiOptions {
+    let chat_provider = s.providers.iter().find(|p| p.id == s.chat_provider);
+    let official = chat_provider
+        .is_some_and(|p| plugins::web_search::supports_official(p, &s.chat_model));
+    let mut web_search = s.web_search.clone();
+    web_search.prepare_selection(official, false);
+    let selected_service = web_search
+        .selected()
+        .cloned()
+        .or_else(|| web_search.services.first().cloned())
+        .unwrap_or_default();
     AiOptions {
         layout_enabled: s.semantic_layout.enabled,
         layout_provider: s.semantic_layout.provider.clone(),
@@ -238,7 +254,24 @@ fn dto(s: &PluginSettings) -> AiOptions {
         chat_reasoning: wire(&s.chat_reasoning_effort),
         chat_steps: plugins::DEFAULT_CHAT_MAX_TOOL_STEPS,
         chat_history: plugins::DEFAULT_CHAT_HISTORY_TURNS,
+        web_search_enabled: web_search.enabled,
+        web_search_mode: wire(&web_search.mode),
+        web_search_kind: wire(&selected_service.kind),
+        web_search_endpoint: selected_service.endpoint,
+        web_search_api_key: selected_service.api_key,
+        web_search_official: official,
     }
+}
+#[uniffi::export]
+pub fn ai_web_search_supports_official(provider_kind: String, model: String) -> bool {
+    let Ok(provider_kind) = kind(&provider_kind) else {
+        return false;
+    };
+    let probe = plugins::AiProvider {
+        kind: provider_kind,
+        ..Default::default()
+    };
+    plugins::web_search::supports_official(&probe, &model)
 }
 fn validate_url(url: &str) -> Result<()> {
     rebook_app_core::provider_models::validate_provider_url(url).map_err(error)
@@ -520,6 +553,20 @@ impl MobileCore {
             s.chat_provider = options.chat_provider;
             s.chat_model = options.chat_model;
             s.chat_reasoning_effort = effort(&options.chat_reasoning)?;
+            s.web_search.enabled = options.web_search_enabled;
+            let search_mode: plugins::web_search::SearchMode =
+                serde_json::from_value(serde_json::Value::String(options.web_search_mode))
+                    .unwrap_or(plugins::web_search::SearchMode::Auto);
+            s.web_search.mode = search_mode;
+            if search_mode == plugins::web_search::SearchMode::External {
+                let search_kind: plugins::web_search::SearchKind =
+                    serde_json::from_value(serde_json::Value::String(options.web_search_kind))
+                        .unwrap_or(plugins::web_search::SearchKind::Tavily);
+                s.web_search.select_service(search_kind);
+                let service = s.web_search.ensure_service();
+                service.endpoint = options.web_search_endpoint;
+                service.api_key = options.web_search_api_key;
+            }
             s.save_default().map_err(error)?;
             Ok(dto(&s))
         })

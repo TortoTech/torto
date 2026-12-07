@@ -96,11 +96,13 @@ const KEYS: &[(&str, &str)] = &[
     ("value", "vl"),
     ("emphasis", "em"),
     ("from", "fr"),
+    ("ordered", "or"),
 ];
 
 const ENUMS: &[(&str, &str)] = &[
     ("code", "cd"),
     ("code_or_quote", "cqk"),
+    ("list", "ls"),
     ("authored_quote", "aq"),
     ("authored_preformatted", "ap"),
     ("recognized_image_text", "itx"),

@@ -42,7 +42,7 @@ fn table_chart_action_tracks_focused_table_and_shortcut_ignores_repeats() {
     reader.select_focus_unit(reader.focus_units.iter().position(|u| u.range.start.node == range.start.node).unwrap());
     assert_eq!(reader.current_focus_chart_control().unwrap().1, false);
     let ctx = egui::Context::default();
-    let binding = reader.shortcuts.focus_table_chart;
+    let binding = reader.shortcuts.focus_table_chart.primary().unwrap();
     let press = |repeat| egui::RawInput {
         events: vec![egui::Event::Key {
             key: binding.logical_key, physical_key: None, pressed: true, repeat,
@@ -137,7 +137,7 @@ fn key_event(key: egui::Key, pressed: bool, repeat: bool) -> egui::Event {
 fn paragraphs_and_the_book_keep_independent_sessions_and_hidden_streams() {
     let mut reader = reader();
     let ctx = egui::Context::default();
-    let panel = reader.shortcuts.focus_chat;
+    let panel = reader.shortcuts.focus_chat.primary().unwrap();
     shortcut(&mut reader, &ctx, panel);
     assert!(reader.focus_assistant_popup_visible());
     assert!(reader.focus_chat_session_key.is_some());
@@ -195,7 +195,7 @@ fn chat_shortcut_from_body_focuses_open_sidebar_input_and_keeps_book_session() {
     reader.chat.input = "Book draft".into();
     let session = reader.chat.session_id;
     let ctx = egui::Context::default();
-    let binding = reader.shortcuts.focus_chat;
+    let binding = reader.shortcuts.focus_chat.primary().unwrap();
     for frame in 0..4 {
         reader.advance_frame(Instant::now() + Duration::from_millis(200));
         if frame == 1 {
@@ -659,7 +659,7 @@ fn keyboard_navigation_belongs_to_the_active_area() {
         display_content: None,
     });
     let ctx = egui::Context::default();
-    let next = reader.shortcuts.next_page_or_paragraph;
+    let next = reader.shortcuts.next_page_or_paragraph.primary().unwrap();
     let initial = reader.focus_unit_index;
     shortcut(&mut reader, &ctx, next);
     assert_eq!(reader.focus_unit_index, initial);
@@ -949,7 +949,7 @@ fn classic_reader() -> DesktopReader {
 fn classic_tab_opens_the_chat_panel_without_touching_the_context() {
     let mut reader = classic_reader();
     let ctx = egui::Context::default();
-    let binding = reader.shortcuts.focus_chat;
+    let binding = reader.shortcuts.focus_chat.primary().unwrap();
     shortcut(&mut reader, &ctx, binding);
     assert!(reader.assistant_panel_is_open());
     assert_eq!(reader.ui.assistant_panel, Some(AssistantPanel::Chat));
@@ -998,7 +998,7 @@ fn classic_tab_quotes_active_selection_and_opens_chat_sidebar() {
     reader.selection_toolbar_visible = true;
     assert!(!reader.assistant_panel_is_open());
 
-    let binding = reader.shortcuts.focus_chat;
+    let binding = reader.shortcuts.focus_chat.primary().unwrap();
     shortcut(&mut reader, &ctx, binding);
     assert!(reader.assistant_panel_is_open());
     assert!(reader.selection.is_none());

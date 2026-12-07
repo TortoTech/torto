@@ -88,7 +88,7 @@ private val paragraphActionGestures = listOf(
     ),
     GestureSpec(
         kind = GestureDemoKind.ParagraphNote,
-        titleZh = "添加笔记：三指左右滑动",
+        titleZh = "添加想法：三指左右滑动",
         titleEn = "Add note: 3-finger swipe left / right",
         descZh = "右滑添加，左滑还原",
         descEn = "Swipe right to add, swipe left to restore",

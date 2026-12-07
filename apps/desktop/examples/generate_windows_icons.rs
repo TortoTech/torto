@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut frames = Vec::with_capacity(ICON_SIZES.len());
     for size in ICON_SIZES {
-        let resized = source.render(size)?;
+        let resized = source.render_tile(size)?;
         let mut png = Vec::new();
         PngEncoder::new(&mut png).write_image(
             resized.as_raw(),
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for (name, size) in STORE_ASSETS {
-        let resized = source.render(size)?;
+        let resized = source.render_tile(size)?;
         let mut png = Vec::new();
         PngEncoder::new(&mut png).write_image(
             resized.as_raw(),

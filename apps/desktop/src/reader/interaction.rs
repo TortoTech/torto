@@ -1,14 +1,55 @@
 use crate::highlights::StoredHighlight;
+use rebook_app_core::highlights::selection::{
+    HighlightMatch, SelectionAction, has_highlight, intersects, overlapping_thought_cluster,
+    overlapping_thoughts_for_ranges,
+};
 use rebook_publication::{SourceAnchor, SourceRange};
 use rebook_reader::{
     NavigationAttempt, NavigationOutcome, PageDirection, ReaderPosition, SelectionGranularity,
 };
 
 use super::{
-    DesktopReader, FocusFootnote, FollowUp, MarkRetention, ProgressChange, SidebarTab,
-    SnapshotEffects, focus_anchor_block_index, focus_unit_contains_source_range,
-    focus_unit_matches_highlight_ranges,
+    AnnotationDraft, DesktopReader, FocusFootnote, FollowUp, MarkRetention, ProgressChange,
+    SidebarTab, SnapshotEffects, focus_anchor_block_index, focus_unit_contains_source_range,
 };
+
+pub(super) enum ThoughtPopupOrigin {
+    Focus,
+    ClassicPoint { x: f32, y: f32 },
+    Sidebar { jumping: bool },
+}
+
+pub(super) struct ThoughtPopup {
+    pub(super) origin: ThoughtPopupOrigin,
+    pub(super) ids: Vec<String>,
+    pub(super) focus_index: Option<usize>,
+    pub(super) editing: Option<(String, AnnotationDraft)>,
+    pub(super) adding: Option<AnnotationDraft>,
+    pub(super) reveal_active: bool,
+}
+
+impl ThoughtPopup {
+    pub(super) fn active_id(&self) -> Option<&str> {
+        self.ids.get(self.focus_index?).map(String::as_str)
+    }
+
+    pub(super) fn add_focused(&self) -> bool {
+        self.focus_index == Some(self.ids.len())
+    }
+
+    pub(super) fn start_adding(&mut self) {
+        self.activate(self.ids.len());
+        self.adding = Some(AnnotationDraft {
+            note: String::new(),
+            focus_pending: true,
+        });
+    }
+
+    pub(super) fn activate(&mut self, index: usize) {
+        self.focus_index = Some(index);
+        self.reveal_active = true;
+    }
+}
 
 impl DesktopReader {
     fn focus_unit_at_canvas(&mut self, x: f32, y: f32) -> Option<usize> {
@@ -41,51 +82,207 @@ impl DesktopReader {
             .is_some_and(|unit| unit.is_image)
     }
 
-    pub(in crate::reader) fn current_focus_note(&self) -> Option<String> {
-        if self.selection.is_some() && self.focus_selection_anchor.is_some() {
-            let (ranges, _) = self.focus_annotation_payload()?;
-            return self
-                .highlights
-                .iter()
-                .find(|highlight| highlight.ranges == ranges)
-                .and_then(|highlight| highlight.note.clone())
-                .filter(|note| !note.trim().is_empty());
-        }
-        self.focus_note_at(self.focus_unit_index)
+    fn focus_thought_ranges(&self, index: usize) -> &[SourceRange] {
+        self.focus_units.get(index).map_or(&[], |unit| {
+            if unit.paint_ranges.is_empty() {
+                std::slice::from_ref(&unit.range)
+            } else {
+                &unit.paint_ranges
+            }
+        })
     }
 
-    pub(in crate::reader) fn focus_note_at(&self, index: usize) -> Option<String> {
-        let unit = self.focus_units.get(index)?;
+    pub(super) fn focus_has_thoughts_at(&self, index: usize) -> bool {
+        let ranges = self.focus_thought_ranges(index);
         self.highlights
             .iter()
-            .filter(|highlight| focus_unit_matches_highlight_ranges(unit, &highlight.ranges))
-            .find_map(|highlight| highlight.note.clone())
-            .filter(|note| !note.trim().is_empty())
+            .any(|row| row.note.is_some() && intersects(&row.ranges, ranges))
     }
 
-    pub(in crate::reader) fn toggle_focus_highlight(&mut self) {
-        if let Some((ranges,text))=self.focus_annotation_payload(){
-            self.save_selection_annotation(ranges,text,None,rebook_app_core::highlights::selection::SelectionAction::Toggle,false);
+    pub(super) fn focus_thoughts_at(&self, index: usize) -> Vec<StoredHighlight> {
+        let ranges = self.focus_thought_ranges(index);
+        let mut thoughts: Vec<_> = self
+            .highlights
+            .iter()
+            .filter(|row| row.note.is_some() && intersects(&row.ranges, ranges))
+            .cloned()
+            .collect();
+        thoughts.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        thoughts
+    }
+
+    pub(super) fn close_thought_popup(&mut self) {
+        if self.thought_popup.take().is_some() {
+            self.detach_thought_edit();
         }
     }
-    pub(in crate::reader) fn create_focus_highlight(&mut self,note:Option<String>) {
-        if let Some((ranges,text))=self.focus_annotation_payload(){
-            self.save_selection_annotation(ranges,text,note,rebook_app_core::highlights::selection::SelectionAction::Add,false);
+
+    fn open_thought_popup(
+        &mut self,
+        origin: ThoughtPopupOrigin,
+        thoughts: Vec<StoredHighlight>,
+        focus_index: Option<usize>,
+    ) {
+        self.close_thought_popup();
+        if !thoughts.is_empty() {
+            self.thought_popup = Some(ThoughtPopup {
+                origin,
+                ids: thoughts.into_iter().map(|thought| thought.id).collect(),
+                focus_index,
+                editing: None,
+                adding: None,
+                reveal_active: focus_index.is_some(),
+            });
+        }
+    }
+
+    pub(super) fn open_sidebar_thoughts(&mut self, id: &str) {
+        let thoughts = overlapping_thought_cluster(&self.highlights, id);
+        let origin = if self.is_focus_mode() {
+            ThoughtPopupOrigin::Focus
+        } else {
+            ThoughtPopupOrigin::Sidebar { jumping: true }
+        };
+        let active = if self.is_focus_mode() {
+            thoughts.iter().position(|row| row.id == id)
+        } else {
+            None
+        };
+        self.open_thought_popup(origin, thoughts, active);
+    }
+
+    pub(super) fn refresh_thought_popup(&mut self, preferred: Option<&str>) {
+        let Some(popup) = &self.thought_popup else {
+            return;
+        };
+        let thoughts = match popup.origin {
+            ThoughtPopupOrigin::Focus if self.focus_units_ready => {
+                self.focus_thoughts_at(self.focus_unit_index)
+            }
+            ThoughtPopupOrigin::ClassicPoint { x, y } => self.classic_thoughts_at(x, y).0,
+            _ => {
+                let seed = popup
+                    .active_id()
+                    .filter(|id| self.highlights.iter().any(|row| row.id == *id))
+                    .or_else(|| {
+                        popup
+                            .ids
+                            .iter()
+                            .find(|id| self.highlights.iter().any(|row| row.id == **id))
+                            .map(String::as_str)
+                    });
+                seed.map_or_else(Vec::new, |id| {
+                    overlapping_thought_cluster(&self.highlights, id)
+                })
+            }
+        };
+        if thoughts.is_empty() {
+            self.close_thought_popup();
+            return;
+        }
+        let popup = self.thought_popup.as_mut().unwrap();
+        let active = preferred.or_else(|| popup.active_id());
+        let index = active
+            .and_then(|id| thoughts.iter().position(|row| row.id == id))
+            .or_else(|| {
+                if popup.add_focused() {
+                    Some(thoughts.len())
+                } else {
+                    popup.focus_index.map(|index| index.min(thoughts.len() - 1))
+                }
+            });
+        let next_active = index
+            .and_then(|index| thoughts.get(index))
+            .map(|thought| thought.id.as_str());
+        popup.reveal_active |= popup.focus_index != index || popup.active_id() != next_active;
+        popup.ids = thoughts.into_iter().map(|row| row.id).collect();
+        if popup
+            .editing
+            .as_ref()
+            .is_some_and(|(id, _)| !popup.ids.contains(id))
+        {
+            popup.editing = None;
+        }
+        popup.focus_index = index;
+    }
+
+    pub(super) fn open_focus_thoughts_or_editor(&mut self) {
+        // An explicit multi-block selection is the target of a new thought.
+        let thoughts = if self.focus_selection_anchor.is_some() && self.selection.is_some() {
+            Vec::new()
+        } else {
+            self.focus_thoughts_at(self.focus_unit_index)
+        };
+        if thoughts.is_empty() {
+            self.close_thought_popup();
+            self.ui.focus_actions_visible = true;
+            self.annotation_note_draft = Some(AnnotationDraft {
+                note: String::new(),
+                focus_pending: true,
+            });
+        } else {
+            self.ui.focus_actions_visible = false;
+            self.annotation_note_draft = None;
+            self.open_thought_popup(ThoughtPopupOrigin::Focus, thoughts, Some(0));
+        }
+    }
+
+    pub(super) fn toggle_focus_highlight(&mut self) {
+        if let Some((ranges, text)) = self.focus_annotation_payload() {
+            self.save_selection_annotation(
+                ranges,
+                text,
+                None,
+                SelectionAction::Toggle,
+                false,
+            );
+        }
+    }
+
+    pub(super) fn focus_has_highlight(&self) -> bool {
+        self.focus_annotation_payload().is_some_and(|(ranges, _)| {
+            has_highlight(&self.highlights, &ranges, HighlightMatch::Contains)
+        })
+    }
+
+    pub(super) fn create_focus_highlight(&mut self, note: String) {
+        if let Some((ranges, text)) = self.focus_annotation_payload() {
+            self.save_selection_annotation(ranges, text, Some(note), SelectionAction::Add, false);
+        }
+    }
+
+    pub(super) fn add_popup_thought(&mut self, note: String) {
+        if let Some(unit) = self
+            .focus_units
+            .get(self.focus_unit_index)
+            .filter(|unit| !unit.is_image)
+        {
+            let ranges = self.focus_thought_ranges(self.focus_unit_index).to_vec();
+            self.save_popup_thought(ranges, unit.text.trim().to_owned(), note);
         }
     }
 
     pub(super) fn focus_annotation_payload(&self) -> Option<(Vec<SourceRange>, String)> {
-        let units = self
-            .focus_action_units()
-            .iter()
-            .filter(|unit| !unit.is_image)
-            .collect::<Vec<_>>();
+        let units = self.focus_action_units();
         let ranges = units
             .iter()
-            .flat_map(|unit| unit.paint_ranges.iter().cloned())
+            .filter(|unit| !unit.is_image)
+            .flat_map(|unit| {
+                if unit.paint_ranges.is_empty() {
+                    std::slice::from_ref(&unit.range)
+                } else {
+                    &unit.paint_ranges
+                }
+            })
+            .cloned()
             .collect::<Vec<_>>();
         let text = units
             .iter()
+            .filter(|unit| !unit.is_image)
             .map(|unit| unit.text.trim())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
@@ -319,7 +516,41 @@ impl DesktopReader {
         }
     }
 
+    fn classic_thoughts_at(&mut self, x: f32, y: f32) -> (Vec<StoredHighlight>, Option<String>) {
+        let candidates = self
+            .highlights
+            .iter()
+            .map(|row| (row.id.clone(), row.note.is_some(), row.ranges.clone()))
+            .collect::<Vec<_>>();
+        let mut plain = None;
+        for (id, has_note, ranges) in candidates {
+            let hit = self
+                .source_ranges_contain_canvas_point(&ranges, x, y)
+                .unwrap_or(false);
+            // A thought's underline straddles the bottom edge of the text hitbox.
+            if hit
+                || has_note
+                    && self
+                        .source_ranges_contain_canvas_point(&ranges, x, y - 2.0)
+                        .unwrap_or(false)
+            {
+                if has_note {
+                    return (overlapping_thought_cluster(&self.highlights, &id), Some(id));
+                }
+                plain.get_or_insert((id, ranges));
+            }
+        }
+        if let Some((id, ranges)) = plain {
+            return (
+                overlapping_thoughts_for_ranges(&self.highlights, &ranges),
+                Some(id),
+            );
+        }
+        (Vec::new(), None)
+    }
+
     pub(in crate::reader) fn finish_text_selection(&mut self, x: f32, y: f32, moved: bool) {
+        self.close_thought_popup();
         if moved {
             self.update_text_selection(x, y);
             if self.selection.is_none() {
@@ -329,7 +560,8 @@ impl DesktopReader {
             return;
         }
 
-        if self.selection_granularity != SelectionGranularity::Free {
+        let (thoughts, hit_id) = self.classic_thoughts_at(x, y);
+        if thoughts.is_empty() && self.selection_granularity != SelectionGranularity::Free {
             match self.hit_test_canvas(x, y, true).and_then(|hit| {
                 hit.map_or(Ok(None), |hit| {
                     self.reader
@@ -360,23 +592,12 @@ impl DesktopReader {
         self.focus_selection_anchor = None;
         self.selection = None;
         self.bump_scene_revision();
-        let candidates = self
-            .highlights
-            .iter()
-            .map(|highlight| (highlight.id.clone(), highlight.ranges.clone()))
-            .collect::<Vec<_>>();
-        let activated = candidates.into_iter().find_map(|(id, ranges)| {
-            self.source_ranges_contain_canvas_point(&ranges, x, y)
-                .ok()
-                .filter(|contains| *contains)
-                .map(|_| id)
-        });
-        if let Some(id) = activated {
-            self.selected_highlight_id = Some(id);
+        self.selected_highlight_id = hit_id;
+        if !thoughts.is_empty() {
+            self.open_thought_popup(ThoughtPopupOrigin::ClassicPoint { x, y }, thoughts, None);
+        } else if self.selected_highlight_id.is_some() {
             self.ui.sidebar_tab = SidebarTab::Highlights;
             self.set_sidebar_open(true);
-        } else {
-            self.selected_highlight_id = None;
         }
     }
 
@@ -393,21 +614,6 @@ impl DesktopReader {
     pub(in crate::reader) fn create_highlight(&mut self,note:Option<String>) {
         if let Some(selection)=&self.selection {
             self.save_selection_annotation(selection.ranges.clone(),selection.text.clone(),note,rebook_app_core::highlights::selection::SelectionAction::Add,true);
-        }
-    }
-
-    pub(in crate::reader) fn remove_highlight(&mut self, id: &str) {
-        match self.highlight_store.remove(id) {
-            Ok(true) => {
-                self.highlights.retain(|highlight| highlight.id != id);
-                if self.selected_highlight_id.as_deref() == Some(id) {
-                    self.selected_highlight_id = None;
-                }
-                self.bump_scene_revision();
-                self.error = None;
-            }
-            Ok(false) => {}
-            Err(error) => self.error = Some(format!("删除高亮失败：{error}")),
         }
     }
 
@@ -479,6 +685,7 @@ impl DesktopReader {
         if self.pending_page_turn.is_some() {
             return;
         }
+        self.close_thought_popup();
         self.clear_chat_selection();
         self.pending_page_turn = Some(direction);
         self.retry_pending_page_turn();

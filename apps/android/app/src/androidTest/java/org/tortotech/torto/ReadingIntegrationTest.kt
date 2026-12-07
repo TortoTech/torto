@@ -202,7 +202,7 @@ class ReadingIntegrationTest {
             val bitmap=Bitmap.createBitmap(width,(960*density).toInt(),Bitmap.Config.ARGB_8888)
             val output=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
             val view=ReaderView(context);view.layout(0,0,width,height)
-            var info=PageInfo(section=0u,sectionCount=1u,page=0u,pageCount=1u,progress=0.0,regions=emptyList(),marks=emptyList(),focusBounds=emptyList(),
+            var info=PageInfo(section=0u,sectionCount=1u,page=0u,pageCount=1u,progress=0.0,regions=emptyList(),marks=emptyList(),thoughtMarks=emptyList(),focusBounds=emptyList(),
                 focusFadeColor=0u,focusHighlight=false,isScroll=true,scrollDistance=0.0,scrollContext=9200uL,rasterTop=-pad,rasterHeight=960f,
                 previousFocus=FocusTarget(-32f,emptyList()),nextFocus=FocusTarget(32f,emptyList()),controls=emptyList(),activeTocId=null,activeTocPath=emptyList(),focusIndex=1u,focusCount=3u,canGoBack=false,focusChatKey="",focusChatBadges=emptyList())
             var turns=0
@@ -265,7 +265,7 @@ class ReadingIntegrationTest {
                 val pad=160f
                 bitmap=Bitmap.createBitmap(view.width,view.height+(2*pad*density).toInt(),Bitmap.Config.ARGB_8888).apply {eraseColor(android.graphics.Color.rgb(40,80,120))}
                 info=PageInfo(section=0u,sectionCount=1u,page=0u,pageCount=1u,progress=0.0,
-                    regions=emptyList(),marks=emptyList(),focusBounds=listOf(Rect(20f,200f,200f,60f)),
+                    regions=emptyList(),marks=emptyList(),thoughtMarks=emptyList(),focusBounds=listOf(Rect(20f,200f,200f,60f)),
                     focusFadeColor=0x8CFFFFFFu,focusHighlight=false,isScroll=true,scrollDistance=0.0,
                     scrollContext=9001uL,controls=emptyList(),activeTocId=null,activeTocPath=emptyList(),rasterTop=-pad,rasterHeight=height+2*pad,
                     previousFocus=FocusTarget(-120f,listOf(Rect(20f,80f,200f,60f))),
@@ -605,6 +605,98 @@ class ReadingIntegrationTest {
         fixture.delete()
         Unit
     }
+    @Test fun highlightTapsAndFocusGesturesUseAuthoredText(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val fixture = File.createTempFile("highlight-tap-", ".fb2", context.cacheDir)
+        val title = fixture.nameWithoutExtension
+        fixture.writeText("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+              <description><title-info><book-title>$title</book-title><lang>en</lang></title-info></description>
+              <body><section>
+                <title><p>Focus chapter heading</p></title>
+                <p>A highlight can exist on its own or overlap a written thought.</p>
+                <p>A second paragraph can share a highlight with the first paragraph.</p>
+              </section></body>
+            </FictionBook>
+        """.trimIndent())
+        try {
+            MobileCore(File(context.filesDir, "core").absolutePath).use { core ->
+                val book = core.importBook(fixture.absolutePath).single { it.title == title }
+                try {
+                    core.openBook(book.id, Viewport(360u, 640u, 2f)).use { reader ->
+                        try {
+                            val rect = reader.focusMode(false).use { page ->
+                                page.info().regions.first { it.text.contains("A highlight") }.bounds.first()
+                            }
+                            val y = rect.y + rect.height / 2
+                            val x = rect.x + 20
+                            assertNotNull(reader.select(rect.x + 2, y, rect.x + 70, y))
+                            val highlight = reader.toggleSelectionHighlight(false).single { it.note == null }
+                            assertEquals("none", reader.activate(x, y).kind)
+
+                            assertNotNull(reader.select(rect.x + 2, y, rect.x + 70, y))
+                            val thought = reader.saveAnnotation("A written thought").single { it.note == "A written thought" }
+                            val action = reader.activate(x, y)
+                            assertEquals("annotation", action.kind)
+                            assertEquals(thought.id, action.target)
+
+                            assertTrue(reader.deleteAnnotation(thought.id).any { it.note == null })
+                            assertEquals("none", reader.activate(x, y).kind)
+                            reader.deleteAnnotation(highlight.id)
+
+                            val next = reader.page().use { page ->
+                                page.info().regions.first { it.text.contains("A second paragraph") }.bounds.first()
+                            }
+                            suspend fun addCrossParagraphHighlight() {
+                                assertNotNull(reader.select(
+                                    rect.x + rect.width * .28f, y,
+                                    next.x + next.width * .65f, next.y + next.height / 2,
+                                ))
+                                val mark = reader.toggleSelectionHighlight(false).single()
+                                assertTrue("One partial highlight crosses both paragraphs: ${mark.quote}",
+                                    mark.quote.contains("written thought.") &&
+                                        mark.quote.contains("A second") && !mark.quote.startsWith("A highlight"))
+                            }
+                            reader.selectionMode("free")
+                            addCrossParagraphHighlight()
+                            val inside = checkNotNull(reader.select(rect.x + rect.width * .45f, y, rect.x + rect.width * .60f, y))
+                            assertTrue("Classic selection inside a highlight offers removal", inside.highlighted)
+                            assertTrue("Removal clears both paragraphs in the stored highlight",
+                                reader.toggleSelectionHighlight(true).isEmpty())
+
+                            addCrossParagraphHighlight()
+                            reader.focusMode(true).use { page ->
+                                val info = page.info()
+                                fun inFocus(text: String): Boolean {
+                                    val bounds = info.regions.first { it.text.contains(text) }.bounds.first()
+                                    val centerY = bounds.y + bounds.height / 2
+                                    return info.focusBounds.any { centerY in it.y..(it.y + it.height) }
+                                }
+                                assertTrue("The heading is shown with the focused paragraph", inFocus("Focus chapter heading"))
+                                assertTrue(inFocus("A highlight can exist"))
+                            }
+                            reader.selectionMode("word")
+                            assertTrue("A left swipe removes the full record when focus overlaps its range",
+                                checkNotNull(reader.setFocusHighlight(false)).isEmpty())
+                            assertNull(reader.setFocusHighlight(false))
+                            val focusMark = checkNotNull(reader.setFocusHighlight(true)).single()
+                            assertEquals("A highlight can exist on its own or overlap a written thought.", focusMark.quote.trim())
+                            assertNull("Repeated right swipes keep a single highlight", reader.setFocusHighlight(true))
+                            assertTrue("A left swipe removes the paragraph highlight", checkNotNull(reader.setFocusHighlight(false)).isEmpty())
+                        } finally {
+                            reader.shutdown()
+                        }
+                    }
+                } finally {
+                    core.removeBook(book.id)
+                }
+            }
+        } finally {
+            fixture.delete()
+        }
+    }
+
     @Test fun sharedCoreRendersSearchesSelectsAndRestores() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = File(context.cacheDir,"android-integration.fb2")

@@ -159,6 +159,11 @@ enum Proposal {
         #[serde(default)]
         alignment: Option<QuoteAlignment>,
     },
+    List {
+        items: Vec<usize>,
+        #[serde(default)]
+        ordered: bool,
+    },
     Figure {
         images: Vec<usize>,
         captions: Vec<usize>,
@@ -245,6 +250,11 @@ enum Annotation {
         attribution: Option<SourceRange>,
         #[serde(default)]
         alignment: Option<QuoteAlignment>,
+    },
+    List {
+        items: Vec<SourceRange>,
+        #[serde(default)]
+        ordered: bool,
     },
     Figure {
         images: Vec<SourceRange>,
@@ -1381,6 +1391,10 @@ fn load_recognition_inner(
                         None => None,
                     },
                 },
+                Annotation::List { items, ordered } => Proposal::List {
+                    items: items.iter().map(locate).collect::<Option<Vec<_>>>()?,
+                    ordered: *ordered,
+                },
                 Annotation::Figure {
                     images,
                     captions,
@@ -1722,9 +1736,6 @@ async fn recognize_windows(
     let mut used = HashSet::new();
     let mut start = target.start;
     let decision = decisions::selected_endpoint(provider, model);
-    if code_only && decision.is_some() {
-        return Ok((Vec::new(), 0));
-    }
     let mut vision_supported = true;
     while start < target.end {
         let end = if fixed_target {
@@ -1808,32 +1819,26 @@ async fn recognize_windows(
                 }
             } else {
                 let groups = if let Some(endpoint) = &decision {
-                    if decisions::citation_only(section, start..end, lo..hi, &citation_candidates) {
-                        let citations = decisions::resolve(
-                            endpoint, book_id, fingerprint, section, &citation_candidates,
-                        ).await;
-                        WindowResult {
-                            skipped_groups: usize::from(citations.is_none()),
-                            citations: citations.unwrap_or_default(),
-                            ..WindowResult::default()
-                        }
-                    } else if config.captions && decisions::supports_images(endpoint) {
-                        let evidence = book_source.map_or_else(Vec::new, |source| {
+                    let evidence = if config.captions && decisions::supports_images(endpoint) {
+                        book_source.map_or_else(Vec::new, |source| {
                             figure_captions::evidence(source, section, start..end, lo..hi)
-                        });
-                        let groups = if evidence.is_empty() {
-                            Some(Vec::new())
-                        } else {
-                            decisions::resolve_figures(endpoint, section, start..end, lo..hi, &evidence).await
-                        };
-                        WindowResult {
-                            skipped_groups: usize::from(groups.is_none()),
-                            groups: groups.unwrap_or_default(),
-                            ..WindowResult::default()
-                        }
+                        })
                     } else {
-                        WindowResult::default()
-                    }
+                        Vec::new()
+                    };
+                    decisions::resolve_window(
+                        endpoint,
+                        book_id,
+                        fingerprint,
+                        section,
+                        config,
+                        start..end,
+                        lo..hi,
+                        code_only,
+                        &citation_candidates,
+                        &evidence,
+                    )
+                    .await
                 } else {
                     let endpoint = (provider, model, settings.semantic_layout.reasoning_effort);
                     let evidence = if config.captions && vision_supported {
@@ -2227,6 +2232,7 @@ fn proposal_ids(group: &Proposal) -> Vec<usize> {
             .copied()
             .chain(attribution.iter().copied())
             .collect::<Vec<_>>(),
+        Proposal::List { items, .. } => items.clone(),
         Proposal::Figure { images, captions } => images.iter().chain(captions).copied().collect(),
         Proposal::QuoteAttribution {
             quote, attribution, ..
@@ -2347,6 +2353,14 @@ fn validate_window(
                             .iter()
                             .any(|group| group.clone().eq(body.iter().copied())),
                     }
+            }
+            Proposal::List { items, .. } => {
+                items.len() >= 2
+                    && consecutive(items)
+                    && items.iter().all(|id| {
+                        paragraph(&section.blocks[*id]).is_some()
+                            || unattributed_quote_body(&section.blocks[*id]).is_some()
+                    })
             }
             Proposal::Figure { images, captions } => {
                 config.captions
@@ -2478,6 +2492,18 @@ fn annotation(group: &Proposal, section: &Section) -> Annotation {
             attribution: attribution.as_ref().map(range),
             alignment: *alignment,
         },
+        Proposal::List { items, ordered } => Annotation::List {
+            items: items
+                .iter()
+                .map(|id| {
+                    source(&section.blocks[*id])
+                        .or_else(|| quote_anchor(&section.blocks[*id]))
+                        .expect("validated list item source")
+                        .clone()
+                })
+                .collect(),
+            ordered: *ordered,
+        },
         Proposal::Figure { images, captions } => Annotation::Figure {
             images: images.iter().map(range).collect(),
             captions: captions.iter().map(range).collect(),
@@ -2575,6 +2601,10 @@ fn compose(blocks: &mut Vec<Block>, annotation: &Annotation) {
     if !heading_policy::annotation_supported(annotation) {
         return;
     }
+    if let Annotation::List { items, ordered } = annotation {
+        compose_list(blocks, items, *ordered);
+        return;
+    }
     if let Annotation::QuoteAttribution {
         quote,
         attribution,
@@ -2600,6 +2630,7 @@ fn compose(blocks: &mut Vec<Block>, annotation: &Annotation) {
             }
         }
         Annotation::CodeOrQuote { .. }
+        | Annotation::List { .. }
         | Annotation::QuoteAttribution { .. }
         | Annotation::SectionHeading { .. }
         | Annotation::QuoteBefore { .. }
@@ -2692,6 +2723,7 @@ fn compose(blocks: &mut Vec<Block>, annotation: &Annotation) {
         }
         Annotation::Figure { before, .. } => compose_figure(selected, *before, spanning),
         Annotation::CodeOrQuote { .. }
+        | Annotation::List { .. }
         | Annotation::QuoteAttribution { .. }
         | Annotation::SectionHeading { .. }
         | Annotation::QuoteBefore { .. }
@@ -2707,6 +2739,52 @@ fn compose(blocks: &mut Vec<Block>, annotation: &Annotation) {
         | Annotation::UnreadableFormula { .. } => unreachable!(),
     };
     blocks.splice(start..end, [replacement]);
+}
+
+fn compose_list(blocks: &mut Vec<Block>, items: &[SourceRange], ordered: bool) {
+    let mut ordinal = 0_u32;
+    for range in items {
+        let Some(pos) = blocks.iter().position(|block| {
+            source(block) == Some(range) || quote_anchor(block) == Some(range)
+        }) else {
+            continue;
+        };
+        let make_item = |mut text: TextBlock, ord: u32| -> Block {
+            let plain = text_block_text(&text);
+            let trimmed = plain.trim_start();
+            let has_prefix = trimmed.starts_with(['•', '▪', '▫', '◦', '‣', '–', '—', '-', '*'])
+                || trimmed
+                    .split_once(['.', ')', '、'])
+                    .is_some_and(|(head, _)| {
+                        !head.is_empty() && head.len() <= 4 && head.chars().all(|c| c.is_ascii_digit())
+                    });
+            text.kind = TextBlockKind::ListItem {
+                ordered,
+                ordinal: ord,
+                depth: 0,
+                marker_visible: !has_prefix,
+            };
+            Block::Text(text)
+        };
+        match &blocks[pos] {
+            Block::Text(_) => {
+                ordinal += 1;
+                if let Block::Text(text) = blocks[pos].clone() {
+                    blocks[pos] = make_item(text, ordinal);
+                }
+            }
+            Block::Quote(q) if q.attribution.is_none() => {
+                let body = q.body.clone();
+                let mut replacement = Vec::with_capacity(body.len());
+                for text in body {
+                    ordinal += 1;
+                    replacement.push(make_item(text, ordinal));
+                }
+                blocks.splice(pos..pos + 1, replacement);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn compose_figure(selected: Vec<Block>, before: bool, source: Option<SourceRange>) -> Block {

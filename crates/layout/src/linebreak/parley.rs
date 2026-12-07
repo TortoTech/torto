@@ -405,9 +405,6 @@ fn measured_prose_clusters(layout: &mut Layout<TextBrush>, explicit: bool) -> Op
     let mut clusters = Vec::new();
     for line in layout.lines() {
     for run in line.runs() {
-        if run.is_rtl() {
-            return None;
-        }
         let em = run.font_size();
         for cluster in run.clusters() {
             if !explicit && cluster.is_hard_line_break() {
@@ -425,6 +422,7 @@ fn measured_prose_clusters(layout: &mut Layout<TextBrush>, explicit: bool) -> Op
         }
     }
     }
+    clusters.sort_by_key(|c| c.range.start);
 
     Some(clusters)
 }
@@ -1074,12 +1072,22 @@ pub(crate) fn is_cjk(character: char) -> bool {
 }
 
 fn is_supported_ltr_prose(text: &str) -> bool {
-    text.chars().all(|character| {
-        !matches!(character, '\n' | '\r' | '\t')
-            && !is_rtl_codepoint(character)
-            && (!character.is_control()
-                || matches!(character, '\u{00ad}' | '\u{200b}' | '\u{2060}'))
-    })
+    let mut rtl_count = 0usize;
+    let mut ltr_count = 0usize;
+    for character in text.chars() {
+        if matches!(character, '\n' | '\r' | '\t')
+            || (character.is_control()
+                && !matches!(character, '\u{00ad}' | '\u{200b}' | '\u{2060}'))
+        {
+            return false;
+        }
+        if is_rtl_codepoint(character) {
+            rtl_count += 1;
+        } else if character.is_alphabetic() || is_cjk(character) {
+            ltr_count += 1;
+        }
+    }
+    rtl_count == 0 || rtl_count * 2 < rtl_count + ltr_count
 }
 
 fn is_rtl_codepoint(character: char) -> bool {

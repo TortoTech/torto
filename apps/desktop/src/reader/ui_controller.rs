@@ -68,6 +68,7 @@ impl DesktopReader {
 
     pub(in crate::reader) fn set_overlay(&mut self, overlay: ReaderOverlay) {
         if overlay != ReaderOverlay::None {
+            self.close_thought_popup();
             self.ui.focus_footnotes_visible = false;
             self.ui.focus_footnote_scroll_delta = 0.0;
         }
@@ -196,6 +197,45 @@ impl DesktopReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_scroll_reversal_starts_at_the_painted_offset_and_redraws_the_endpoint() {
+        use crate::reader::ScrollViewportState;
+
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        let ctx = egui::Context::default();
+        let viewport = |offset_y| ScrollViewportState {
+            offset_y,
+            size: egui::vec2(800.0, 600.0),
+        };
+        let start = 100.375;
+        reader.update_scroll_viewport(&ctx, viewport(start));
+        reader.animate_focus_scroll_to(start + 200.0);
+        let tick = reader.ui.last_motion_tick.unwrap();
+        reader.advance_motion(tick + Duration::from_millis(71));
+        let motion = reader.ui.focus_scroll_motion.unwrap();
+        let painted = motion.focus_scroll_offset(1.0);
+        assert_ne!(painted, motion.value);
+        reader.update_scroll_viewport(&ctx, viewport(painted));
+
+        let target = start - 0.0625;
+        reader.animate_focus_scroll_to(target);
+        assert_eq!(reader.ui.focus_scroll_motion.unwrap().start, painted);
+        let tick = reader.ui.last_motion_tick.unwrap();
+        reader.advance_motion(tick + Duration::from_millis(156));
+        let last_sample = reader.ui.focus_scroll_motion.unwrap().focus_scroll_offset(1.0);
+        assert_eq!(last_sample, start);
+        reader.update_scroll_viewport(&ctx, viewport(last_sample));
+        let revision = reader.scene_revision;
+        reader.advance_motion(tick + Duration::from_millis(160));
+        assert!(reader.ui.focus_scroll_motion.is_none());
+        assert_eq!(reader.focus_target_offset.take(), Some(target));
+        reader.update_scroll_viewport(&ctx, viewport(target));
+        assert!(reader.scene_revision > revision);
+        let settled_revision = reader.scene_revision;
+        reader.update_scroll_viewport(&ctx, viewport(target));
+        assert_eq!(reader.scene_revision, settled_revision);
+    }
 
     #[test]
     fn scroll_hit_testing_waits_for_placeholder_materialization() {

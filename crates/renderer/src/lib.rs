@@ -424,11 +424,10 @@ impl PageDisplayList {
                     && let Some(data) = image.paint_ready(scene, transform)
                 {
                     images.push(data);
-                    if let Some((data, bounds, background)) = patch
+                    if let Some((data, bounds, _background)) = patch
                         && image.bounds.inflate(0.5, 0.5).contains_rect(bounds)
                     {
                         scene.push_clip_layer(Fill::NonZero, transform, &image.bounds);
-                        scene.fill(Fill::NonZero, transform, background, None, &bounds);
                         scene.draw_image(
                             ImageBrush::new(data.clone()).as_ref(),
                             transform

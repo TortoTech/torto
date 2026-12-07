@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -42,7 +43,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.*
 import org.tortotech.torto.core.Annotation
-import org.tortotech.torto.core.BookSummary
 import org.tortotech.torto.core.Provider
 
 class MainActivity : ComponentActivity() {
@@ -86,14 +86,24 @@ class MainActivity : ComponentActivity() {
     val showBusy=loadingVisible(state.busy,state.quietUpdate)
     val choicePages=remember{ChoicePages()}
     val assistantUi=rememberAssistantUiState(state.active?.id)
-    LaunchedEffect(state.active?.id){choicePages.close()}
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val shelfSavedState = rememberSaveableStateHolder()
+    var shelfMode by rememberSaveable { mutableStateOf(ShelfMode.Browse) }
+    var shelfSelection by remember { mutableStateOf(emptySet<String>()) }
     val routes=remember { mutableStateListOf<String>() }
     var panel by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<Annotation?>(null) }
+    var thoughtClusterIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingDeleteThoughtIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    val thoughtDragProgress = remember { mutableFloatStateOf(0f) }
+    fun closeThoughtCluster() {
+        thoughtClusterIds = emptyList()
+    }
+    LaunchedEffect(state.active?.id) {
+        choicePages.close()
+        closeThoughtCluster()
+    }
     var editingProvider by remember { mutableStateOf<Provider?>(null) }
-    var bookActions by remember { mutableStateOf<BookSummary?>(null) }
-    var deleteBook by remember { mutableStateOf<BookSummary?>(null) }
     val snackbar=remember { SnackbarHostState() }
     val context=LocalContext.current
     val view=LocalView.current
@@ -129,7 +139,7 @@ class MainActivity : ComponentActivity() {
         if(!choicePages.isOpen&&!feedbackState.visible&&state.active!=null&&!state.completionPage&&(state.annotationPreviewId!=null||!state.chromeVisible||readingBottomPanel(panel)))systemBars?.hide(WindowInsetsCompat.Type.systemBars())
         else systemBars?.show(WindowInsetsCompat.Type.systemBars())
     }
-    val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(model::importBook)}
+    val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){uris->if(uris.isNotEmpty())model.importBooks(uris)}
     val fontPicker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){it?.let(model::importCustomFont)}
     fun open(route:String){ if(route=="ai")editingProvider=null;routes.add(route);if(route in listOf("ai","translation","assistant","sync","layout"))model.loadServices() }
     fun editProvider(provider:Provider){editingProvider=provider;open("provider")}
@@ -145,7 +155,7 @@ class MainActivity : ComponentActivity() {
         panel=name
     }
     fun exitReading(){closePanel();model.back()}
-    fun back(){when{choicePages.isOpen->choicePages.close();state.completionPage->exitReading();readingTypographyParent(panel)!=null->panel=readingTypographyParent(panel);panel=="marks-search"->panel="marks";panel=="note"&&editing!=null->{editing=null;panel="marks"};panel!=null->closePanel();state.annotationPreviewId!=null->{model.loadAnnotations();panel="marks"};state.active!=null->exitReading();routes.lastOrNull()=="provider"->{if(!state.busy)closeProvider()};routes.isNotEmpty()->routes.removeAt(routes.lastIndex);tab!=0->tab=0}}
+    fun back(){when{choicePages.isOpen->choicePages.close();panel==null&&thoughtClusterIds.isNotEmpty()->closeThoughtCluster();state.completionPage->exitReading();readingTypographyParent(panel)!=null->panel=readingTypographyParent(panel);panel=="marks-search"->panel="marks";panel=="note"&&editing!=null->{editing=null;panel="marks"};panel!=null->closePanel();state.annotationPreviewId!=null->{model.loadAnnotations();panel="marks"};state.active!=null->exitReading();routes.lastOrNull()=="provider"->{if(!state.busy)closeProvider()};routes.isNotEmpty()->routes.removeAt(routes.lastIndex);tab!=0->tab=0}}
     BackHandler(panel!=null||state.active!=null||routes.isNotEmpty()||tab!=0){back()}
     LaunchedEffect(state.interaction){
         state.interaction?.let {interaction->when(interaction.kind){
@@ -154,7 +164,16 @@ class MainActivity : ComponentActivity() {
                 if(uri.scheme in listOf("https","http"))try{context.startActivity(Intent(Intent.ACTION_VIEW,uri))}catch(_:android.content.ActivityNotFoundException){}
                 model.dismissInteraction()
             }
-            "annotation"->{editing=state.annotations.firstOrNull {it.id==interaction.target};if(editing!=null)panel="note";model.dismissInteraction()}
+            "annotation"->{
+                val ids=interaction.target.split(",").filter {it.isNotBlank()}
+                val matched=ids.mapNotNull {id->state.annotations.firstOrNull {it.id==id}}
+                val thoughts=matched.filter {!it.note.isNullOrBlank()}
+                if(thoughts.isNotEmpty()){
+                    thoughtDragProgress.floatValue = 0f
+                    thoughtClusterIds=thoughts.map {it.id}
+                }
+                model.dismissInteraction()
+            }
         }}
     }
     LaunchedEffect(state.active?.id,state.frame?.info?.section,state.frame?.info?.page,state.frame?.info?.regions?.map {it.source},state.autoLayout,state.translated,state.fontSize,state.unified,state.aiOptions,state.reading,state.settingsRevision,state.selected,state.annotationPreviewId,state.completionPage,panel,choicePages.isOpen,feedbackState.visible,state.interaction?.kind,state.chatWorking,state.readerMoving,state.busy,lifecycleState){
@@ -236,22 +255,30 @@ class MainActivity : ComponentActivity() {
                 if (target == "reader") {
                     Box(Modifier.fillMaxSize().background(readerPaperColor(state))) {
                         if (state.active != null) {
+                            val activeThoughts = remember(thoughtClusterIds, state.annotations) {
+                                thoughtClusterIds.mapNotNull { id ->
+                                    state.annotations.firstOrNull { it.id == id && !it.note.isNullOrBlank() }
+                                }
+                            }
+                            val thoughtOverlayVisible = activeThoughts.isNotEmpty() && panel == null && !state.completionPage
+                            var readerViewRef by remember { mutableStateOf<ReaderView?>(null) }
                             Box(Modifier.fillMaxSize().padding(readerContentPadding(state.focus))) {
                                 var inlineGapPx by remember(state.focusChatKey) { mutableFloatStateOf(0f) }
                                 var inlineUnconstrainedHeightPx by remember(state.focusChatKey) { mutableFloatStateOf(0f) }
                                 val inlineDragOffsetPx = remember { mutableFloatStateOf(0f) }
                                 LaunchedEffect(state.focusChatKey, state.frame?.rasterId) { inlineDragOffsetPx.floatValue = 0f }
-                                var readerViewRef by remember { mutableStateOf<ReaderView?>(null) }
                                 var readerHeightPx by remember { mutableIntStateOf(0) }
                                 val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
                                 val localDensity = LocalDensity.current
-                                val effectiveFocusBadges = remember(state.frame, state.focusChatWorking, state.focusChatWorkingKey) {
+                                val effectiveFocusBadges = remember(state.frame, state.focusChatWorking, state.focusChatWorkingKey, state.focusChatDrafts) {
                                     val info = state.frame?.info
                                     val existing = info?.focusChatBadges.orEmpty()
-                                    val workingKey = state.focusChatWorkingKey
-                                    if (state.focusChatWorking && workingKey != null && existing.none { it.key == workingKey } && info?.focusChatKey == workingKey) {
+                                    val currentKey = info?.focusChatKey
+                                    val needsWorkingBadge = state.focusChatWorking && state.focusChatWorkingKey != null && state.focusChatWorkingKey == currentKey
+                                    val needsDraftBadge = currentKey != null && state.focusChatDrafts[currentKey]?.isNotBlank() == true
+                                    if (currentKey != null && (needsWorkingBadge || needsDraftBadge) && existing.none { it.key == currentKey }) {
                                         val maxBottom = info.focusBounds.maxOfOrNull { it.y + it.height }
-                                        if (maxBottom != null) existing + org.tortotech.torto.core.FocusChatBadge(workingKey, org.tortotech.torto.core.Rect(0f, maxBottom, 0f, 0f), 1u)
+                                        if (maxBottom != null) existing + org.tortotech.torto.core.FocusChatBadge(currentKey, org.tortotech.torto.core.Rect(0f, maxBottom, 0f, 0f), 1u)
                                         else existing
                                     } else existing
                                 }
@@ -308,8 +335,8 @@ class MainActivity : ComponentActivity() {
                                         (splitPx + effectiveExpandedGapPx - inlineAvailableBottomPx).coerceIn(0f, maxShift)
                                     }
                                 }
-                                Box(Modifier.fillMaxSize().onSizeChanged { readerHeightPx = it.height }){
-                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add){panel="note"}};onFocusChatGesture={model.openFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage;it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage)android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
+                                Box(Modifier.fillMaxSize().onSizeChanged { readerHeightPx = it.height }) {
+                                    AndroidView(factory={ReaderView(it).apply {readerViewRef=this;animateOpening=true;onSize=model::measure;onMotion=model::readerMotion;onContentLoading=model::readerContentLoading;onReadingGesture=model::hideChrome;onTap={x,y->if(model.state.value.focusChatKey!=null)model.closeFocusChat()else model.tap(x,y)};onTurn=model::turn;onUnitTurn=model::turnUnit;onScroll=model::scroll;onSentenceGesture=model::sentenceGesture;onFocusHighlightGesture=model::focusHighlightGesture;onFocusNoteGesture={add->model.focusNoteGesture(add,{panel="note"},{ids->pendingDeleteThoughtIds=ids})};onFocusChatGesture={model.toggleFocusChat()};onFocusBadgeTap={key->model.openFocusChat(key)};onInlineOffsetChange={offset->inlineDragOffsetPx.floatValue=offset};onHandleStart=model::beginHandle;onHandleMove=model::dragHandle;onHandleEnd=model::endHandle;onSelect={x,y,ex,ey->if(!model.state.value.chatWorking&&model.state.value.annotationPreviewId==null&&model.state.value.focusChatKey==null)model.select(x,y,ex,ey)}}},update={it.isEnabled=!state.chatWorking&&!feedbackState.visible&&panel==null&&!choicePages.isOpen&&!state.completionPage&&!thoughtOverlayVisible&&pendingDeleteThoughtIds.isEmpty();it.importantForAccessibility=if(panel!=null||choicePages.isOpen||feedbackState.visible||state.completionPage||thoughtOverlayVisible||pendingDeleteThoughtIds.isNotEmpty())android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO;if(state.error!=null)it.cancelPendingNavigation();it.present(state.frame,state.selected,state.previousPage,state.nextPage,state.turnCompletion);it.presentReference(state.interaction?.indicator,org.tortotech.torto.core.referenceColor(state.dark));it.presentInlineGaps(inlineGaps,inlineShiftPx)},modifier=Modifier.fillMaxSize())
                                     if (state.focusChatKey != null && inlineSplitYDp >= 0f && panel == null && !state.completionPage) {
                                         FocusChatInline(
                                             state = state,
@@ -396,6 +423,22 @@ class MainActivity : ComponentActivity() {
                             if(!state.completionPage&&state.interaction?.kind !in listOf("note","reference"))ReaderAiNotice(state,Modifier.align(Alignment.TopCenter).padding(top=safe.calculateTopPadding()+12.dp))
                             if(state.completionPage)ReadingCompletionPage(state,model::closeCompletionPage,::exitReading,model::loadCompletion,model::markCompletionFinished)
                             if(state.gestureOnboardingPending&&state.frame!=null&&!state.openingBook&&state.focus&&!state.completionPage)GestureOnboardingDialog(model::dismissGestureOnboarding)
+                            ThoughtClusterOverlay(
+                                thoughts = if (thoughtOverlayVisible) activeThoughts else emptyList(),
+                                safe = safe,
+                                dragProgress = thoughtDragProgress,
+                                reader = readerViewRef,
+                                onEdit = { item ->
+                                    closeThoughtCluster()
+                                    editing = item
+                                    panel = "note"
+                                },
+                                onDelete = { id ->
+                                    model.deleteAnnotation(id)
+                                    thoughtClusterIds = thoughtClusterIds.filterNot { it == id }
+                                },
+                                onClose = ::closeThoughtCluster,
+                            )
                         }
                     }
                 } else {
@@ -410,8 +453,10 @@ class MainActivity : ComponentActivity() {
                         "sync" -> tr("云同步", "Cloud sync"); "about" -> tr("关于", "About"); "statistics" -> tr("阅读统计", "Reading statistics"); "book-statistics" -> tr("阅读详情", "Reading details")
                         else -> if (pageTab == 0) tr("书架", "Library") else tr("我", "Me")
                     }
+                    val showingGroup = isRoot && pageTab == 0 && state.shelfPreferences.groupId != null
                     Scaffold(
                         containerColor = if (target == "about") MaterialTheme.colorScheme.surfaceContainerLowest
+                            else if (showingGroup) MaterialTheme.colorScheme.surface
                             else if (isRoot) MaterialTheme.colorScheme.background
                             else MaterialTheme.colorScheme.surfaceContainerLow,
                         topBar = {
@@ -420,19 +465,20 @@ class MainActivity : ComponentActivity() {
                                 navigationIcon = { ActionIcon("back", tr("返回", "Back"), target != "provider" || !state.busy) { back() } },
                                 actions = { if (target == "ai") ActionIcon("add", tr("添加提供商", "Add provider"), !state.busy) { editProvider(Provider("", "custom", "", "", emptyList(), false)) } },
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = if (target == "about") MaterialTheme.colorScheme.surfaceContainerLowest else MaterialTheme.colorScheme.surfaceContainerLow)
-                            ) else TopAppBar(
-                                title = { if (pageTab != 1) Text(pageTitle, fontSize = 20.sp) },
-                                navigationIcon = { if (pageTab == 1) ActionIcon("feedback", tr("反馈问题", "Report an issue"), onClick = ::reportIssue) },
-                                actions = {
-                                    if (pageTab == 0) ActionIcon("add", tr("导入书籍", "Import book"), !state.busy) { picker.launch(arrayOf("*/*")) }
-                                    else ActionIcon("settings", tr("设置", "Settings")) { open("settings") }
-                                },
+                            ) else if (pageTab == 1) TopAppBar(
+                                title = {},
+                                navigationIcon = { ActionIcon("feedback", tr("反馈问题", "Report an issue"), onClick = ::reportIssue) },
+                                actions = { ActionIcon("settings", tr("设置", "Settings")) { open("settings") } },
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
                             )
                         },
-                        bottomBar = { if (isRoot) CompactHomeBar(tab) { tab = it; if (it == 1) model.loadStatistics() } }
+                        bottomBar = {
+                            if (isRoot && !showingGroup && (pageTab != 0 || shelfMode == ShelfMode.Browse)) {
+                                CompactHomeBar(tab) { tab = it; if (it == 1) model.loadStatistics() }
+                            }
+                        }
                     ) { padding ->
-                        Box(Modifier.fillMaxSize().padding(padding)) {
+                        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                             when (target) {
                                 "settings" -> SettingsScreen(state, ::open)
                                 "gestures" -> GestureGuideScreen()
@@ -444,7 +490,14 @@ class MainActivity : ComponentActivity() {
                                 "statistics" -> StatisticsScreen(state, model) { id -> model.selectStatisticsBook(id); open("book-statistics") }
                                 "book-statistics" -> BookStatisticsScreen(state, model)
                                 "about" -> AboutScreen(state, model)
-                                else -> if (pageTab == 0) ShelfScreen(state, model) { bookActions = it } else ProfileScreen(state) { open("statistics") }
+                                else -> if (pageTab == 0) shelfSavedState.SaveableStateProvider("shelf") {
+                                    ShelfScreen(
+                                        state, model, shelfMode, { shelfMode = it },
+                                        shelfSelection, { shelfSelection = it },
+                                        onImport = { picker.launch(arrayOf("*/*")) },
+                                        acceptBack = navTarget == target,
+                                    )
+                                } else ProfileScreen(state) { open("statistics") }
                             }
                         }
                     }
@@ -475,14 +528,31 @@ class MainActivity : ComponentActivity() {
             if(interaction.kind in listOf("image","formula"))MediaPreview(interaction,model::dismissInteraction)
             else if(interaction.kind in listOf("note","reference"))ReadingReferenceSheet(interaction,state.fontSize,state.dark,model,state)
         }
-        bookActions?.let {book->ModalBottomSheet(onDismissRequest={bookActions=null}){
-            Text(book.title,Modifier.padding(20.dp),style=MaterialTheme.typography.titleLarge)
-            ListItem(headlineContent={Text(tr("阅读","Read"))},leadingContent={AppIcon("book")},modifier=Modifier.clickable{model.open(book);bookActions=null})
-            ListItem(headlineContent={Text(tr("阅读详情","Reading details"))},leadingContent={AppIcon("stats")},modifier=Modifier.clickable {model.selectStatisticsBook(book.id);bookActions=null;open("book-statistics")})
-            ListItem(headlineContent={Text(tr("删除书籍","Delete book"))},leadingContent={AppIcon("delete")},modifier=Modifier.clickable{deleteBook=book;bookActions=null})
-            Spacer(Modifier.navigationBarsPadding())
-        }}
-        deleteBook?.let {book->AlertDialog(onDismissRequest={deleteBook=null},title={Text(tr("删除书籍？","Delete book?"))},text={Text(book.title)},confirmButton={TextButton(onClick={model.removeBook(book);deleteBook=null}){Text(tr("删除","Delete"))}},dismissButton={TextButton(onClick={deleteBook=null}){Text(tr("取消","Cancel"))}})}
+        if(pendingDeleteThoughtIds.isNotEmpty()){
+            val count = pendingDeleteThoughtIds.size
+            AlertDialog(
+                onDismissRequest = { pendingDeleteThoughtIds = emptyList() },
+                title = { Text(tr("删除想法", "Delete thoughts")) },
+                text = {
+                    Text(
+                        if (count == 1) tr("确定要删除当前段落的这条想法吗？", "Delete this thought on the current paragraph?")
+                        else tr("确定要删除当前段落的 $count 条想法吗？", "Delete $count thoughts on the current paragraph?")
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val ids = pendingDeleteThoughtIds
+                        pendingDeleteThoughtIds = emptyList()
+                        model.deleteAnnotations(ids)
+                    }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteThoughtIds = emptyList() }) {
+                        Text(tr("取消", "Cancel"))
+                    }
+                },
+            )
+        }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}
         }
     }

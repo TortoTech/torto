@@ -72,6 +72,24 @@ import org.json.JSONObject
                         if(state.images.size<3&&!state.locked)OutlinedButton(onClick={picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))},enabled=!disabled){AppIcon("image",size=IconSizes.Compact);Spacer(Modifier.width(8.dp));Text(tr("添加截图","Add screenshots"))}
                     }
                     if(state.working)LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if(state.kind=="bug"&&state.hasSectionArchive){
+                        Row(
+                            Modifier.fillMaxWidth().clickable(enabled=!disabled){model.setIncludeSectionArchive(!state.includeSectionArchive)}.padding(vertical=4.dp),
+                            verticalAlignment=Alignment.CenterVertically,
+                            horizontalArrangement=Arrangement.spacedBy(8.dp),
+                        ){
+                            Checkbox(
+                                checked=state.includeSectionArchive,
+                                onCheckedChange={model.setIncludeSectionArchive(it)},
+                                enabled=!disabled,
+                            )
+                            Text(
+                                tr("上传当前小节内容辅助排查","Upload current section content to help diagnose"),
+                                fontSize=14.sp,
+                                color=if(disabled)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                     var expanded by rememberSaveable {mutableStateOf(false)}
                     SettingsGroup {
                         SettingsItem(tr("附带信息","Included information"),value=if(expanded)tr("收起","Hide")else tr("展开","Show")){expanded=!expanded}

@@ -16,6 +16,7 @@ pub mod persistence;
 pub mod plugins;
 pub mod preferences;
 pub mod search;
+pub mod shelf;
 pub mod statistics;
 pub mod sync;
 
@@ -23,6 +24,7 @@ pub mod reading;
 pub mod reading_ai;
 
 pub mod reading_text;
+pub mod title_translations;
 
 pub mod translation_cache;
 

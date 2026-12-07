@@ -16,8 +16,12 @@ fn paragraph_groups(blocks: &[&Block], lists: &[Range<usize>]) -> Vec<Range<usiz
     }
     let paragraph = |i: usize| match blocks[i] {
         Block::Text(t)
-            if t.kind == TextBlockKind::Paragraph
-                && !claimed[i]
+            if matches!(
+                t.kind,
+                TextBlockKind::Paragraph
+                    | TextBlockKind::Heading(_)
+                    | TextBlockKind::HeadingOrdinal(_)
+            ) && !claimed[i]
                 && !super::is_display_formula(t) =>
         {
             t.style.paragraph_group.map(|id| (id, t))

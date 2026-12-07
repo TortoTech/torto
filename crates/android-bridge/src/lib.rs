@@ -30,9 +30,16 @@ mod scroll;
 mod secrets;
 mod services;
 mod settings;
+mod shelf;
 mod statistics_detail;
 
 uniffi::setup_scaffolding!();
+
+#[derive(Clone, uniffi::Record)]
+pub struct BookImportOutcome {
+    pub books: Vec<BookSummary>,
+    pub added: bool,
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
@@ -46,6 +53,26 @@ fn error(e: impl std::fmt::Display) -> CoreError {
     CoreError::Operation {
         detail: e.to_string(),
     }
+}
+fn load_book_groups_snapshot() -> Result<BookGroupsSnapshot> {
+    let store = services::store()?;
+    let groups = store
+        .list_book_groups()
+        .map_err(error)?
+        .into_iter()
+        .map(|g| BookGroup {
+            id: g.id,
+            name: g.name,
+        })
+        .collect();
+    let assignments = store.book_group_map().map_err(error)?;
+    Ok(BookGroupsSnapshot {
+        groups,
+        assignments,
+        to_read_ids: store.to_read_states().map_err(error)?.into_iter()
+            .filter_map(|state| state.enabled.then_some(state.book_id)).collect(),
+        finished_ids: rebook_app_core::statistics::finished_book_ids().map_err(error)?,
+    })
 }
 
 // UniFFI futures do not implicitly enter a Tokio runtime. All work is explicitly
@@ -65,6 +92,18 @@ async fn work<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static)
     runtime().spawn_blocking(f).await.map_err(error)?
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct BookGroup {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Clone, uniffi::Record)]
+pub struct BookGroupsSnapshot {
+    pub groups: Vec<BookGroup>,
+    pub assignments: std::collections::HashMap<String, String>,
+    pub to_read_ids: Vec<String>,
+    pub finished_ids: Vec<String>,
+}
 #[derive(Clone, uniffi::Record)]
 pub struct BookSummary {
     pub progress: f64,
@@ -149,6 +188,7 @@ pub struct PageInfo {
     pub progress: f64,
     pub regions: Vec<TextRegion>,
     pub marks: Vec<Rect>,
+    pub thought_marks: Vec<Rect>,
     pub focus_bounds: Vec<Rect>,
     pub focus_fade_color: u32,
     pub focus_highlight: bool,
@@ -251,13 +291,9 @@ impl MobileCore {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            books.sort_by(|a, b| {
-                b.last_read
-                    .max(b.added_at)
-                    .cmp(&a.last_read.max(a.added_at))
-                    .then(b.added_at.cmp(&a.added_at))
-                    .then(a.id.cmp(&b.id))
-            });
+            rebook_app_core::shelf::sort_books(
+                &mut books, rebook_app_core::shelf::Order::Recent, BookSummary::shelf_order,
+            );
             Ok(books)
         })
         .await
@@ -311,24 +347,32 @@ impl MobileCore {
         .await
     }
     pub async fn import_book(self: Arc<Self>, path: String) -> Result<Vec<BookSummary>> {
+        Ok(self.import_book_outcome(path).await?.books)
+    }
+    pub async fn import_book_outcome(self: Arc<Self>, path: String) -> Result<BookImportOutcome> {
         let owner = self.clone();
-        work(move || {
+        let added = work(move || {
             let path = PathBuf::from(path);
             if std::fs::metadata(&path).map_err(error)?.len() > 256 * 1024 * 1024 {
                 return Err(error("Book exceeds 256 MiB import limit"));
             }
             let _guard = owner.library_lock.lock().map_err(error)?;
             let mut library = LocalLibrary::load_from(owner.root.join("library")).map_err(error)?;
+            let before_count = library.books().len();
             library.import_files(&[path]).map_err(error)?;
             let store = services::store()?;
             for book in library.books() {
                 store.register_book_if_missing(&book.id).map_err(error)?;
             }
-            cloud::library_changed(&owner)?;
-            Ok(())
+            let added = library.books().len() > before_count;
+            if added {
+                cloud::library_changed(&owner)?;
+            }
+            Ok(added)
         })
         .await?;
-        self.books().await
+        let books = self.books().await?;
+        Ok(BookImportOutcome { books, added })
     }
     pub async fn remove_book(self: Arc<Self>, id: String) -> Result<()> {
         work(move || {
@@ -341,6 +385,53 @@ impl MobileCore {
                 .set_book_present(&id, false)
                 .map_err(error)?;
             cloud::library_changed(&self)
+        })
+        .await
+    }
+    pub async fn book_groups(self: Arc<Self>) -> Result<BookGroupsSnapshot> {
+        work(move || load_book_groups_snapshot()).await
+    }
+    pub async fn create_book_group(self: Arc<Self>, name: String) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?.create_book_group(&name).map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn rename_book_group(
+        self: Arc<Self>,
+        id: String,
+        name: String,
+    ) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?
+                .rename_book_group(&id, &name)
+                .map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn delete_book_group(self: Arc<Self>, id: String) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?.delete_book_group(&id).map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
+        })
+        .await
+    }
+    pub async fn set_books_group(
+        self: Arc<Self>,
+        book_ids: Vec<String>,
+        group_id: Option<String>,
+    ) -> Result<BookGroupsSnapshot> {
+        work(move || {
+            services::store()?
+                .set_books_group(&book_ids, group_id.as_deref())
+                .map_err(error)?;
+            cloud::library_changed(&self)?;
+            load_book_groups_snapshot()
         })
         .await
     }
@@ -853,11 +944,21 @@ fn page_info(s: &mut ReaderState, persist: bool) -> Result<PageInfo> {
             source: serde_json::to_string(&fragment.range).unwrap_or_default(),
         })
         .collect();
-    let marks = s
-        .store
-        .annotations_for_book(&s.book_id)
-        .map_err(error)?
+    let all_annotations = s.store.annotations_for_book(&s.book_id).map_err(error)?;
+    let marks = all_annotations
         .iter()
+        .filter(|a| a.note.is_none())
+        .flat_map(|a| display.source_rects(&a.ranges))
+        .map(|r| Rect {
+            x: r.x0 as f32,
+            y: r.y0 as f32,
+            width: r.width() as f32,
+            height: r.height() as f32,
+        })
+        .collect();
+    let thought_marks = all_annotations
+        .iter()
+        .filter(|a| a.note.is_some())
         .flat_map(|a| display.source_rects(&a.ranges))
         .map(|r| Rect {
             x: r.x0 as f32,
@@ -882,7 +983,7 @@ fn page_info(s: &mut ReaderState, persist: bool) -> Result<PageInfo> {
         .focus_units
         .get(index)
         .and_then(|u| u.ranges.first().cloned());
-    finish_page_info(s, regions, marks, index, false, persist)
+    finish_page_info(s, regions, marks, thought_marks, index, false, persist)
 }
 fn sync_locator(s:&ReaderState,index:usize,is_scroll:bool)->rebook_publication::LocatorV1 {
     let mut locator = s.session.current_locator();
@@ -916,6 +1017,7 @@ fn finish_page_info(
     s: &mut ReaderState,
     regions: Vec<TextRegion>,
     marks: Vec<Rect>,
+    thought_marks: Vec<Rect>,
     index: usize,
     is_scroll: bool,
     persist: bool,
@@ -960,6 +1062,7 @@ fn finish_page_info(
         progress: state.total_progression,
         regions,
         marks,
+        thought_marks,
         focus_bounds,
         focus_highlight: false,
         is_scroll,

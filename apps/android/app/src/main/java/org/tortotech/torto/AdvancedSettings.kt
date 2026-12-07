@@ -190,6 +190,51 @@ import org.tortotech.torto.core.*
             SettingToggle(tr("提取术语表","Extract glossary"),draft.expertTranslation,!state.busy){enabled->changeOptions {it.copy(expertTranslation=enabled)}}
             }
         }
+        if(!layout&&!translation){
+            val official=remember(selected?.kind,selectedModel){runCatching{aiWebSearchSupportsOfficial(selected?.kind ?: "custom",selectedModel)}.getOrDefault(draft.webSearchOfficial)}
+            val searchEndpoints=mapOf(
+                "tavily" to "https://api.tavily.com/search",
+                "brave" to "https://api.search.brave.com/res/v1/web/search",
+                "exa" to "https://api.exa.ai/search",
+                "searxng" to "",
+            )
+            val searchChoices=buildList {
+                if(official)add("native" to tr("官方服务","Official service"))
+                add("tavily" to "Tavily")
+                add("brave" to "Brave Search")
+                add("exa" to "Exa")
+                add("searxng" to "SearXNG")
+            }
+            val currentSearchChoice=if(draft.webSearchMode=="native"&&official)"native"else draft.webSearchKind.ifBlank{"tavily"}
+            SettingsGroup {
+                SettingToggle(tr("联网搜索","Web search"),draft.webSearchEnabled,!state.busy){enabled->
+                    changeOptions {
+                        val mode=if(enabled&&it.webSearchMode=="auto"){if(official)"native"else"external"}else it.webSearchMode
+                        val kind=it.webSearchKind.ifBlank{"tavily"}
+                        val endpoint=it.webSearchEndpoint.ifBlank{searchEndpoints[kind].orEmpty()}
+                        it.copy(webSearchEnabled=enabled,webSearchMode=mode,webSearchKind=kind,webSearchEndpoint=endpoint)
+                    }
+                }
+                if(draft.webSearchEnabled){
+                    SettingChoice(tr("搜索提供商","Search provider"),currentSearchChoice,searchChoices,!state.busy){choice->
+                        changeOptions {
+                            if(choice=="native"){
+                                it.copy(webSearchMode="native")
+                            }else{
+                                val nextEndpoint=if(it.webSearchKind!=choice||it.webSearchEndpoint.isBlank())searchEndpoints[choice].orEmpty()else it.webSearchEndpoint
+                                it.copy(webSearchMode="external",webSearchKind=choice,webSearchEndpoint=nextEndpoint)
+                            }
+                        }
+                    }
+                    if(currentSearchChoice!="native"){
+                        Column(Modifier.padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                            OutlinedTextField(draft.webSearchEndpoint,{value->changeOptions {it.copy(webSearchEndpoint=value.trim().take(2048))}},label={Text(tr("接口地址","Endpoint"))},modifier=Modifier.fillMaxWidth(),singleLine=true)
+                            OutlinedTextField(draft.webSearchApiKey,{value->changeOptions {it.copy(webSearchApiKey=value)}},label={Text("API Key")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth(),singleLine=true)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -217,5 +262,10 @@ internal fun mergeAiRoleDraft(latest:AiOptions,original:AiOptions,edited:AiOptio
         chatProvider=if(edited.chatProvider!=original.chatProvider)edited.chatProvider else latest.chatProvider,
         chatModel=if(edited.chatModel!=original.chatModel)edited.chatModel else latest.chatModel,
         chatReasoning=if(edited.chatReasoning!=original.chatReasoning)edited.chatReasoning else latest.chatReasoning,
+        webSearchEnabled=if(edited.webSearchEnabled!=original.webSearchEnabled)edited.webSearchEnabled else latest.webSearchEnabled,
+        webSearchMode=if(edited.webSearchMode!=original.webSearchMode)edited.webSearchMode else latest.webSearchMode,
+        webSearchKind=if(edited.webSearchKind!=original.webSearchKind)edited.webSearchKind else latest.webSearchKind,
+        webSearchEndpoint=if(edited.webSearchEndpoint!=original.webSearchEndpoint)edited.webSearchEndpoint else latest.webSearchEndpoint,
+        webSearchApiKey=if(edited.webSearchApiKey!=original.webSearchApiKey)edited.webSearchApiKey else latest.webSearchApiKey,
     )
 }

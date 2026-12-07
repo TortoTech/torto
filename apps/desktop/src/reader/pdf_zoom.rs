@@ -584,24 +584,33 @@ impl DesktopReader {
         let anchor = (self.pdf_zoom.canvas * 0.5).into();
         let percentage = self.pdf_zoom.percentage();
         let mut factor = None;
-        egui::Area::new(egui::Id::unique("pdf-zoom-controls"))
+        let area_id = egui::Id::unique("pdf-zoom-controls");
+        let hovered_id = egui::Id::unique("pdf-zoom-controls-hovered");
+        let was_hovered = ctx.data(|d| d.get_temp::<bool>(hovered_id).unwrap_or(false));
+        let opacity = 0.42 + 0.58 * ctx.animate_bool_with_time(
+            egui::Id::unique("pdf-zoom-controls-hover-anim"),
+            was_hovered,
+            0.16,
+        );
+        let area_resp = egui::Area::new(area_id)
             .order(egui::Order::Middle)
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(page_rect.right_bottom() - egui::vec2(20., 20.))
             .movable(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(page_rect);
+                ui.multiply_opacity(opacity);
                 let colors = crate::ui::palette();
                 egui::Frame::new()
-                    .fill(colors.surface)
-                    .stroke(egui::Stroke::new(1., colors.border))
+                    .fill(colors.surface.gamma_multiply(opacity))
+                    .stroke(egui::Stroke::new(1., colors.border.gamma_multiply(opacity)))
                     .corner_radius(12)
                     .inner_margin(4)
                     .shadow(egui::Shadow {
                         offset: [0, 2],
                         blur: 10,
                         spread: 0,
-                        color: egui::Color32::from_black_alpha(20),
+                        color: egui::Color32::from_black_alpha((20.0 * opacity) as u8),
                     })
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 2.;
@@ -638,6 +647,12 @@ impl DesktopReader {
                         });
                     });
             });
+        let is_hovered = ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|pos| area_resp.response.rect.contains(pos))
+        });
+        ctx.data_mut(|d| d.insert_temp(hovered_id, is_hovered));
         if let Some(factor) = factor {
             self.set_pdf_mode(
                 Mode::Manual((percentage * factor).clamp(25., 400.)),

@@ -1,5 +1,7 @@
 package org.tortotech.torto
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -8,9 +10,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -50,7 +55,7 @@ import org.tortotech.torto.core.SelectedText
             Surface(modifier.width(width).semantics {paneTitle=title},shape=RoundedCornerShape(18.dp),color=Color(0xFF3D3D3D),contentColor=Color.White,shadowElevation=6.dp){
                 Row(Modifier.padding(horizontal=6.dp)){
                     SelectionAction("copy",tr("复制","Copy"),onCopy)
-                    onHighlight?.let {SelectionAction(if(selection.highlighted)"remove-underline"else"underline",if(selection.highlighted)tr("删除划线","Remove highlight")else tr("划线","Highlight"),it,label=if(selection.highlighted)tr("删除划线","Remove")else tr("划线","Highlight"))}
+                    onHighlight?.let {SelectionAction(if(selection.highlighted)"remove-underline"else"underline",if(selection.highlighted)tr("删除高亮","Remove highlight")else tr("高亮","Highlight"),it,label=if(selection.highlighted)tr("删除高亮","Remove")else tr("高亮","Highlight"))}
                     onNote?.let {SelectionAction("thought",tr("写想法","Note"),it)}
                 }
             }

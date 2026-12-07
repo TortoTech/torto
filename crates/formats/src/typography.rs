@@ -199,6 +199,300 @@ fn recover_headings(section: &mut Section, bold_baseline: bool) {
     }
 }
 
+fn is_chapter_heading_text(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("chapter ")
+        || lower.starts_with("part ")
+        || trimmed
+            .strip_prefix('第')
+            .is_some_and(|rest| rest.chars().take(12).any(|c| "章篇部卷回".contains(c)))
+        || trimmed.split_whitespace().take(2).any(|tok| tok == "章")
+}
+
+fn is_section_heading_text(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("section ")
+        || trimmed
+            .strip_prefix('第')
+            .is_some_and(|rest| rest.chars().take(12).any(|c| c == '节' || c == '節'))
+        || trimmed.split_whitespace().take(2).any(|tok| tok == "节" || tok == "節")
+    {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or_default();
+    let prefix = first.trim_end_matches(['.', ')', ':', '．', '）', '、', '：']);
+    prefix.contains('.')
+        && prefix.split('.').count() >= 2
+        && prefix.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::TocEntry]) {
+    fn collect_toc_depths(
+        entries: &[rebook_publication::TocEntry],
+        section_url: &PublicationUrl,
+        depth: u8,
+        by_anchor: &mut HashMap<String, u8>,
+        by_label: &mut HashMap<String, u8>,
+    ) {
+        for entry in entries {
+            if let Some(href) = &entry.href
+                && &href.resource_url() == section_url
+            {
+                let level = depth.clamp(1, 6);
+                if let Some(fragment) = href.fragment() {
+                    by_anchor.entry(fragment.to_owned()).or_insert(level);
+                }
+                let norm = entry.label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                if !norm.is_empty() {
+                    by_label.entry(norm).or_insert(level);
+                }
+            }
+            collect_toc_depths(
+                &entry.children,
+                section_url,
+                depth.saturating_add(1),
+                by_anchor,
+                by_label,
+            );
+        }
+    }
+
+    let section_url = section.href.resource_url();
+    let mut by_anchor = HashMap::new();
+    let mut by_label = HashMap::new();
+    collect_toc_depths(toc, &section_url, 1, &mut by_anchor, &mut by_label);
+    let section_toc_depth = toc
+        .iter()
+        .find_map(|entry| {
+            fn find_section(
+                entry: &rebook_publication::TocEntry,
+                url: &rebook_publication::PublicationUrl,
+                depth: u8,
+            ) -> Option<u8> {
+                if let Some(href) = &entry.href
+                    && href.resource_url() == *url
+                    && href.fragment().is_none()
+                {
+                    return Some(depth);
+                }
+                for child in &entry.children {
+                    if let Some(d) = find_section(child, url, depth.saturating_add(1).min(6)) {
+                        return Some(d);
+                    }
+                }
+                None
+            }
+            find_section(entry, &section_url, 1)
+        });
+    // Also index TOC labels with leading chapter/number ordinals stripped (e.g. "1 Past sounds" -> "past sounds").
+    let extra_labels: Vec<(String, u8)> = by_label
+        .iter()
+        .filter_map(|(label, &depth)| {
+            let trimmed = label
+                .trim_start_matches(|c: char| c.is_ascii_digit() || ".:-–— ".contains(c))
+                .trim();
+            (!trimmed.is_empty() && trimmed != label).then(|| (trimmed.to_owned(), depth))
+        })
+        .collect();
+    for (k, d) in extra_labels {
+        by_label.entry(k).or_insert(d);
+    }
+
+    // Promote leading TOC-matched <p> blocks (e.g. <p>1</p><p>The Faces of English</p><p>Subtitle</p>)
+    // when the section has no authored Heading in its opening blocks (#160).
+    let has_opening_heading = section
+        .blocks
+        .iter()
+        .take(6)
+        .any(|b| matches!(b, Block::Text(t) if matches!(t.kind, TextBlockKind::Heading(_))));
+    if !has_opening_heading {
+        let norm_alnum = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let alnum_toc: HashMap<String, u8> = by_label
+            .iter()
+            .map(|(k, &d)| (norm_alnum(k), d))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        // First try matching a contiguous 2-3 paragraph opening run concatenated against TOC
+        // (e.g. "1" + "The Faces of English" + "Words Get Personal" == "1. The Faces of English: Words Get Personal").
+        let mut matched_multi = false;
+        let max_start = section.blocks.len().min(4);
+        'outer: for start in 0..max_start {
+            for len in [3_usize, 2] {
+                if start + len > section.blocks.len() {
+                    continue;
+                }
+                let mut combined = String::new();
+                let mut all_short_p = true;
+                for block in &section.blocks[start..start + len] {
+                    if let Block::Text(t) = block
+                        && t.kind == TextBlockKind::Paragraph
+                    {
+                        let raw = text(t);
+                        if raw.chars().count() > 100 {
+                            all_short_p = false;
+                            break;
+                        }
+                        combined.push_str(&norm_alnum(&raw));
+                    } else {
+                        all_short_p = false;
+                        break;
+                    }
+                }
+                if !all_short_p || combined.is_empty() {
+                    continue;
+                }
+                if let Some(&depth) = alnum_toc.get(&combined) {
+                    let first_raw = match &section.blocks[start] {
+                        Block::Text(t) => text(t),
+                        _ => String::new(),
+                    };
+                    let first_trim = first_raw.trim();
+                    let first_is_ordinal = !first_trim.is_empty()
+                        && first_trim.len() <= 24
+                        && (first_trim
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || "ivxlcdmIVXLCDM.".contains(c))
+                            || is_chapter_heading_text(first_trim));
+                    if first_is_ordinal {
+                        if let Block::Text(t) = &mut section.blocks[start] {
+                            t.kind = TextBlockKind::HeadingOrdinal(depth);
+                        }
+                        if let Block::Text(t) = &mut section.blocks[start + 1] {
+                            t.kind = TextBlockKind::Heading(depth);
+                        }
+                        if len == 3
+                            && let Block::Text(t) = &mut section.blocks[start + 2]
+                        {
+                            t.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                        }
+                    } else {
+                        if let Block::Text(t) = &mut section.blocks[start] {
+                            t.kind = TextBlockKind::Heading(depth);
+                        }
+                        for offset in 1..len {
+                            if let Block::Text(t) = &mut section.blocks[start + offset] {
+                                t.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                            }
+                        }
+                    }
+                    matched_multi = true;
+                    break 'outer;
+                }
+            }
+        }
+        let mut promoted_idx: Option<(usize, u8)> = None;
+        if !matched_multi {
+            for (i, block) in section.blocks.iter_mut().take(5).enumerate() {
+                let Block::Text(t) = block else { continue };
+                if t.kind != TextBlockKind::Paragraph {
+                    continue;
+                }
+                let raw = text(t);
+                let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                if let Some(&depth) = by_label.get(&norm) {
+                    t.kind = TextBlockKind::Heading(depth);
+                    promoted_idx = Some((i, depth));
+                    break;
+                }
+            }
+        }
+        if let Some((idx, depth)) = promoted_idx {
+            // If immediately preceded by a short ordinal paragraph (e.g. "1" or "Chapter 1"), mark it HeadingOrdinal.
+            if idx > 0
+                && let Some(Block::Text(prev)) = section.blocks.get_mut(idx - 1)
+                && prev.kind == TextBlockKind::Paragraph
+            {
+                let prev_text = text(prev);
+                let prev_trim = prev_text.trim();
+                if !prev_trim.is_empty()
+                    && prev_trim.len() <= 24
+                    && (prev_trim.chars().all(|c| c.is_ascii_digit() || "ivxlcdmIVXLCDM.".contains(c))
+                        || is_chapter_heading_text(prev_trim))
+                {
+                    prev.kind = TextBlockKind::HeadingOrdinal(depth);
+                }
+            }
+            // If immediately followed by a short title-like subtitle paragraph (no trailing sentence period), mark Heading(depth + 1).
+            if let Some(Block::Text(next)) = section.blocks.get_mut(idx + 1)
+                && next.kind == TextBlockKind::Paragraph
+            {
+                let next_text = text(next);
+                let next_trim = next_text.trim();
+                if !next_trim.is_empty()
+                    && next_trim.chars().count() <= 80
+                    && !next_trim.ends_with(['.', '。', '!', '！', '?', '？'])
+                {
+                    next.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                }
+            }
+        }
+    }
+
+    let mut anchor_by_node: HashMap<String, u8> = HashMap::new();
+    for anchor in &section.anchors {
+        if let Some(&depth) = by_anchor.get(&anchor.fragment) {
+            anchor_by_node.entry(anchor.source.node.to_string()).or_insert(depth);
+        }
+    }
+
+    let mut seen_chapter_heading = false;
+    let mut seen_any_heading = false;
+    let mut seen_body_prose = false;
+    for block in &mut section.blocks {
+        let Block::Text(t) = block else { continue };
+        let current_level = match t.kind {
+            TextBlockKind::Heading(level) => level,
+            TextBlockKind::HeadingOrdinal(_) => {
+                // An ordinal precedes its chapter heading; do not mark seen_chapter_heading yet.
+                continue;
+            }
+            TextBlockKind::Paragraph if counts(t).0 >= 40 => {
+                seen_body_prose = true;
+                continue;
+            }
+            _ => continue,
+        };
+        let raw = text(t);
+        let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let toc_level = t
+            .source
+            .as_ref()
+            .and_then(|src| anchor_by_node.get(&src.start.node.to_string()).copied())
+            .or_else(|| by_label.get(&norm).copied())
+            .or_else(|| {
+                (!seen_any_heading && !seen_body_prose && current_level <= 2)
+                    .then_some(section_toc_depth)
+                    .flatten()
+            });
+        seen_any_heading = true;
+
+        let resolved = if let Some(level) = toc_level {
+            level
+        } else if is_chapter_heading_text(&raw) {
+            1
+        } else if is_section_heading_text(&raw) {
+            current_level.max(2)
+        } else if current_level == 1 && (seen_body_prose || seen_chapter_heading) {
+            // Non-TOC body h1 after the opening chapter heading is a section heading.
+            2
+        } else {
+            current_level
+        };
+
+        if resolved == 1 {
+            seen_chapter_heading = true;
+        }
+        t.kind = TextBlockKind::Heading(resolved);
+    }
+}
+
 pub(super) fn wrap(inner: Arc<dyn BookSource>) -> Arc<dyn BookSource> {
     if inner.book().metadata.layout != rebook_publication::RenditionLayout::Reflowable
         || inner.body_bold_profile().is_some()
@@ -354,6 +648,7 @@ impl TypographySource {
         if !frontmatter(&self.inner.book().table_of_contents, &section.href) {
             recover_headings(&mut section, self.normalize);
             uppercase_headings::recover(&mut section, self.normalize);
+            normalize_heading_levels(&mut section, &self.inner.book().table_of_contents);
         }
         for block in &mut section.blocks {
             let Block::Text(t) = block else { continue };
@@ -581,9 +876,16 @@ mod tests {
         let parsed = wrap(raw).parse_section(0).unwrap();
         let titles = texts(&parsed).into_iter().filter(|t| t.kind == TextBlockKind::Heading(2))
             .map(text).collect::<Vec<_>>();
-        assert_eq!(titles, ["THE POWER OF POCKET MONEY", "SELFISHNESS OR SELF-SUFFICIENCY?"]);
+        assert_eq!(
+            titles,
+            [
+                "THE POWER OF POCKET MONEY",
+                "SELFISHNESS OR SELF-SUFFICIENCY?",
+                "AN ISOLATED LINE",
+            ]
+        );
         assert_eq!(before.anchors, parsed.anchors);
-        assert!(texts(&parsed).iter().any(|t| text(t) == "AN ISOLATED LINE" && !t.kind.is_heading()));
+        assert!(texts(&parsed).iter().any(|t| text(t) == "CHILDREN IN THE CLASSROOM" && !t.kind.is_heading()));
     }
     #[test]
     fn sampling_reads_at_most_five_sections_and_only_the_first_24_body_paragraphs() {

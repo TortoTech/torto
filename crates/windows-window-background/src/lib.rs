@@ -100,6 +100,34 @@ mod windows {
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
+    /// Returns the monitor work area `(left, top, width, height)` excluding the taskbar.
+    pub fn monitor_work_area(hmonitor: isize) -> Option<(i32, i32, u32, u32)> {
+        #[repr(C)]
+        struct MonitorInfo {
+            cb_size: u32,
+            rc_monitor: RECT,
+            rc_work: RECT,
+            dw_flags: u32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        }
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: RECT::default(),
+            rc_work: RECT::default(),
+            dw_flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+            let w = (info.rc_work.right - info.rc_work.left).max(1) as u32;
+            let h = (info.rc_work.bottom - info.rc_work.top).max(1) as u32;
+            Some((info.rc_work.left, info.rc_work.top, w, h))
+        } else {
+            None
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::colorref;
@@ -112,7 +140,7 @@ mod windows {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows::WindowBackground;
+pub use windows::{WindowBackground, monitor_work_area};
 
 #[cfg(target_os = "windows")]
 mod frame;

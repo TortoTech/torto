@@ -54,6 +54,25 @@ impl Page {
         self.error = snapshot.error;
     }
 
+    pub(crate) fn go_back(&mut self) {
+        if self.selected.take().is_none() {
+            self.open = false;
+        }
+    }
+
+    pub(crate) fn status(&self, id: &str) -> Status {
+        match self.books.get(id) {
+            Some(book) => book.status,
+            None => {
+                if self.progress.get(id).copied().unwrap_or(0.0) > 0.0 {
+                    Status::Reading
+                } else {
+                    Status::NotStarted
+                }
+            }
+        }
+    }
+
     pub(crate) fn badge(&self, id: &str, language: AppLanguage) -> String {
         // A stored locator can already name a mid-book position while every
         // statistics session is still under the 30s "started reading" threshold,
@@ -167,17 +186,20 @@ impl Page {
         root: &mut egui::Ui,
         language: AppLanguage,
         blocked: bool,
-        return_to_shelf: egui::KeyboardShortcut,
+        return_to_shelf: &crate::preferences::ShortcutBindings,
         cover_texture: &mut CoverTexture<'_>,
     ) {
         use crate::ui::{Icon, icon_button, palette};
         if !blocked
             && root
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&return_to_shelf))
+                .input_mut(|input| return_to_shelf.consume(input))
         {
-            self.selected = None;
-            self.open = false;
+            if self.selected.is_some() {
+                self.selected = None;
+            } else {
+                self.open = false;
+            }
             root.ctx().request_repaint();
             return;
         }
@@ -190,69 +212,20 @@ impl Page {
                 self.open = false;
             }
         }
-        egui::Panel::top("statistics-header")
-            .exact_size(44.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(palette().background))
-            .show(root, |ui| {
-                let header = ui.max_rect();
-                let content = header.shrink2(egui::vec2(16.0, 0.0));
-                #[cfg(target_os = "macos")]
-                let content = egui::Rect::from_min_max(egui::pos2(content.left().max(crate::app::window_chrome::left_edge(ui.ctx())), content.top()), content.max);
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                let content = {
-                    crate::app::window_chrome::header(ui.ctx(), header);
-                    let right = (content.right()
-                        - crate::app::window_chrome::reserve_width(ui.ctx()))
-                    .max(content.left() + 1.0);
-                    egui::Rect::from_min_max(content.min, egui::pos2(right, content.bottom()))
-                };
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(content)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(content));
-                        ui.add_enabled_ui(!blocked, |ui| {
-                            let detail = self.selected.is_some();
-                            let back =
-                                icon_button(ui, Icon::ChevronLeft).on_hover_text(if detail {
-                                    language.text("返回概览", "Back to overview")
-                                } else {
-                                    language.text("返回书架", "Back to library")
-                                });
-                            #[cfg(any(target_os = "windows", target_os = "macos"))]
-                            crate::app::window_chrome::exclude(ui.ctx(), back.rect);
-                            if back.clicked() {
-                                if detail {
-                                    self.selected = None;
-                                } else {
-                                    self.open = false;
-                                }
-                            }
-                            if detail {
-                                let library = icon_button(ui, Icon::Library)
-                                    .on_hover_text(language.text("返回书架", "Back to library"));
-                                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                crate::app::window_chrome::exclude(ui.ctx(), library.rect);
-                                if library.clicked() {
-                                    self.selected = None;
-                                    self.open = false;
-                                }
-                            }
-                        });
-                    },
-                );
-            });
+        let is_dark = palette().background.r() < 128;
+        let main_bg = if is_dark {
+            palette().background
+        } else {
+            egui::Color32::from_rgb(255, 255, 255)
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette().background)
+                    .fill(main_bg)
                     .inner_margin(egui::Margin {
                         left: 24,
                         right: 24,
-                        top: 28,
+                        top: 12,
                         bottom: 0,
                     }),
             )
@@ -1398,7 +1371,7 @@ mod tests {
                             root,
                             AppLanguage::English,
                             false,
-                            crate::preferences::ShortcutPreferences::default().return_to_shelf,
+                            &crate::preferences::ShortcutPreferences::default().return_to_shelf,
                             &mut |_, _, _| None,
                         );
                     },

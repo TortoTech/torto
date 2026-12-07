@@ -36,6 +36,7 @@ pub fn new_draft(context: Context) -> Result<Draft, String> {
             kind: Kind::Bug,
             description: String::new(),
             screenshots: vec![],
+            section_archive: None,
             context,
         },
     })
@@ -58,7 +59,7 @@ pub fn validate(draft: &Draft, submitted: bool) -> Result<(), String> {
 pub fn load(path: &Path, submitted: bool) -> Result<Option<Draft>, String> {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.len() <= 9 * 1024 * 1024 => {}
+        Ok(m) if m.len() <= 12 * 1024 * 1024 => {}
         _ => return Err("storage".into()),
     }
     let draft = serde_json::from_slice(&std::fs::read(path).map_err(|_| "storage")?)

@@ -99,12 +99,42 @@ pub struct DeviceBookEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookGroupState {
+    pub id: String,
+    pub name: String,
+    pub updated_at: HybridTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<HybridTimestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookGroupAssignment {
+    pub book_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub updated_at: HybridTimestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToReadState {
+    pub book_id: String,
+    pub enabled: bool,
+    pub updated_at: HybridTimestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLibrary {
     pub version: u32,
     pub device_id: String,
     pub device_name: String,
     pub updated_at: HybridTimestamp,
     pub books: Vec<DeviceBookEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<BookGroupState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub book_groups: Vec<BookGroupAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_read: Vec<ToReadState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

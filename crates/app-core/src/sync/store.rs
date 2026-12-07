@@ -11,8 +11,8 @@ use crate::highlights::{HighlightRepository, HighlightResult, StoredHighlight};
 
 use super::SyncResult;
 use super::protocol::{
-    AnnotationState, ClockOrder, DeviceBookEntry, DeviceBookState, HybridTimestamp,
-    PROTOCOL_VERSION, ProgressState, compare_clocks,
+    AnnotationState, BookGroupAssignment, BookGroupState, ClockOrder, DeviceBookEntry, ToReadState,
+    DeviceBookState, HybridTimestamp, PROTOCOL_VERSION, ProgressState, compare_clocks,
 };
 
 mod annotation_merge;
@@ -677,6 +677,342 @@ impl SyncStore {
         Ok(())
     }
 
+    pub fn list_book_groups(&self) -> SyncResult<Vec<BookGroupState>> {
+        let mut groups = self
+            .all_book_group_states()?
+            .into_iter()
+            .filter(|group| group.deleted_at.is_none())
+            .collect::<Vec<_>>();
+        groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        Ok(groups)
+    }
+
+    pub fn all_book_group_states(&self) -> SyncResult<Vec<BookGroupState>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, updated_hlc, deleted_hlc FROM book_groups ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let updated_json: String = row.get(2)?;
+            let deleted_json: Option<String> = row.get(3)?;
+            Ok((id, name, updated_json, deleted_json))
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (id, name, updated_json, deleted_json) = row?;
+            let updated_at = HybridTimestamp::parse(&updated_json)?;
+            let deleted_at = deleted_json
+                .as_deref()
+                .map(HybridTimestamp::parse)
+                .transpose()?;
+            groups.push(BookGroupState {
+                id,
+                name,
+                updated_at,
+                deleted_at,
+            });
+        }
+        Ok(groups)
+    }
+
+    pub fn book_group_assignments(&self) -> SyncResult<Vec<BookGroupAssignment>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT book_id, group_id, updated_hlc FROM book_group_assignments ORDER BY book_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let book_id: String = row.get(0)?;
+            let group_id: Option<String> = row.get(1)?;
+            let updated_json: String = row.get(2)?;
+            Ok((book_id, group_id, updated_json))
+        })?;
+        let mut assignments = Vec::new();
+        for row in rows {
+            let (book_id, group_id, updated_json) = row?;
+            let updated_at = HybridTimestamp::parse(&updated_json)?;
+            assignments.push(BookGroupAssignment {
+                book_id,
+                group_id,
+                updated_at,
+            });
+        }
+        Ok(assignments)
+    }
+
+    pub fn book_group_map(&self) -> SyncResult<HashMap<String, String>> {
+        let active_ids: std::collections::HashSet<String> = self
+            .list_book_groups()?
+            .into_iter()
+            .map(|group| group.id)
+            .collect();
+        let mut map = HashMap::new();
+        for assignment in self.book_group_assignments()? {
+            if let Some(group_id) = assignment.group_id
+                && active_ids.contains(&group_id)
+            {
+                map.insert(assignment.book_id, group_id);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn to_read_states(&self) -> SyncResult<Vec<ToReadState>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT book_id, enabled, updated_hlc FROM shelf_to_read ORDER BY book_id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut states = Vec::new();
+        while let Some(row) = rows.next()? {
+            states.push(ToReadState {
+                book_id: row.get(0)?,
+                enabled: row.get(1)?,
+                updated_at: HybridTimestamp::parse(&row.get::<_, String>(2)?)?,
+            });
+        }
+        Ok(states)
+    }
+
+    pub fn set_to_read(&self, book_ids: &[String], enabled: bool) -> SyncResult<()> {
+        self.write_to_read(book_ids, enabled, false)
+    }
+
+    pub fn migrate_to_read(&self, book_ids: &[String]) -> SyncResult<()> {
+        self.write_to_read(book_ids, true, true)
+    }
+
+    fn write_to_read(&self, book_ids: &[String], enabled: bool, seed: bool) -> SyncResult<()> {
+        if book_ids.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let clock = if seed {
+            // Imported preferences predate explicit edits on either device.
+            HybridTimestamp { wall_time_ms: 0, counter: 0, device_id: self.device_id.clone() }
+        } else {
+            tick(&transaction, &self.device_id, None)?
+        };
+        let clock = serde_json::to_string(&clock)?;
+        let sql = if seed {
+            "INSERT OR IGNORE INTO shelf_to_read VALUES (?1, ?2, ?3)"
+        } else {
+            "INSERT INTO shelf_to_read VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO UPDATE SET enabled = excluded.enabled,
+             updated_hlc = excluded.updated_hlc"
+        };
+        let mut changed = 0;
+        for id in book_ids {
+            changed += transaction.execute(sql, params![id, enabled, clock])?;
+        }
+        transaction.commit()?;
+        if changed > 0 {
+            self.wake.changed(super::SyncChange::Library);
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge_remote_to_read(&self, states: &[ToReadState]) -> SyncResult<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        for state in states {
+            let current: Option<String> = transaction.query_row(
+                "SELECT updated_hlc FROM shelf_to_read WHERE book_id = ?1",
+                [&state.book_id], |row| row.get(0),
+            ).optional()?;
+            if let Some(current) = current
+                && HybridTimestamp::parse(&current)? >= state.updated_at
+            {
+                continue;
+            }
+            observe_hlc(&transaction, &self.device_id, &state.updated_at)?;
+            transaction.execute(
+                "INSERT INTO shelf_to_read VALUES (?1, ?2, ?3)
+                 ON CONFLICT(book_id) DO UPDATE SET enabled = excluded.enabled,
+                 updated_hlc = excluded.updated_hlc",
+                params![state.book_id, state.enabled, serde_json::to_string(&state.updated_at)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn create_book_group(&self, name: &str) -> SyncResult<BookGroupState> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "分组名称不能为空").into());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let updated_at = tick(&transaction, &self.device_id, None)?;
+        let id = format!(
+            "grp-{}-{}-{}",
+            updated_at.wall_time_ms, updated_at.counter, self.device_id
+        );
+        let updated_json = serde_json::to_string(&updated_at)?;
+        transaction.execute(
+            "INSERT INTO book_groups(id, name, updated_hlc, deleted_hlc) VALUES (?1, ?2, ?3, NULL)",
+            params![id, trimmed, updated_json],
+        )?;
+        transaction.commit()?;
+        self.wake.changed(super::SyncChange::Library);
+        Ok(BookGroupState {
+            id,
+            name: trimmed.to_owned(),
+            updated_at,
+            deleted_at: None,
+        })
+    }
+
+    pub fn rename_book_group(&self, id: &str, name: &str) -> SyncResult<bool> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "分组名称不能为空").into());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let updated_at = tick(&transaction, &self.device_id, None)?;
+        let updated_json = serde_json::to_string(&updated_at)?;
+        let changed = transaction.execute(
+            "UPDATE book_groups SET name = ?2, updated_hlc = ?3, deleted_hlc = NULL WHERE id = ?1",
+            params![id, trimmed, updated_json],
+        )?;
+        transaction.commit()?;
+        if changed > 0 {
+            self.wake.changed(super::SyncChange::Library);
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn delete_book_group(&self, id: &str) -> SyncResult<bool> {
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let updated_at = tick(&transaction, &self.device_id, None)?;
+        let updated_json = serde_json::to_string(&updated_at)?;
+        let changed = transaction.execute(
+            "UPDATE book_groups SET updated_hlc = ?2, deleted_hlc = ?2 WHERE id = ?1",
+            params![id, updated_json],
+        )?;
+        transaction.execute(
+            "UPDATE book_group_assignments SET group_id = NULL, updated_hlc = ?2 WHERE group_id = ?1",
+            params![id, updated_json],
+        )?;
+        transaction.commit()?;
+        if changed > 0 {
+            self.wake.changed(super::SyncChange::Library);
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn set_books_group(&self, book_ids: &[String], group_id: Option<&str>) -> SyncResult<()> {
+        if book_ids.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        if let Some(id) = group_id {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM book_groups WHERE id = ?1 AND deleted_hlc IS NULL)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "Book group no longer exists").into());
+            }
+        }
+        let updated_at = tick(&transaction, &self.device_id, None)?;
+        let updated_json = serde_json::to_string(&updated_at)?;
+        for book_id in book_ids {
+            transaction.execute(
+                "INSERT INTO book_group_assignments(book_id, group_id, updated_hlc)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(book_id) DO UPDATE SET group_id = excluded.group_id, updated_hlc = excluded.updated_hlc",
+                params![book_id, group_id, updated_json],
+            )?;
+        }
+        transaction.commit()?;
+        self.wake.changed(super::SyncChange::Library);
+        Ok(())
+    }
+
+    pub fn merge_remote_book_groups(
+        &self,
+        groups: &[BookGroupState],
+        assignments: &[BookGroupAssignment],
+    ) -> SyncResult<bool> {
+        if groups.is_empty() && assignments.is_empty() {
+            return Ok(false);
+        }
+        let mut connection = self.connection()?;
+        let transaction = write_transaction(&mut connection)?;
+        let mut changed = false;
+        for remote in groups {
+            let local_hlc: Option<String> = transaction
+                .query_row(
+                    "SELECT updated_hlc FROM book_groups WHERE id = ?1",
+                    [&remote.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let should_apply = match local_hlc {
+                None => true,
+                Some(text) => remote.updated_at > HybridTimestamp::parse(&text)?,
+            };
+            if should_apply {
+                observe_hlc(&transaction, &self.device_id, &remote.updated_at)?;
+                let updated_json = serde_json::to_string(&remote.updated_at)?;
+                let deleted_json = remote
+                    .deleted_at
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                transaction.execute(
+                    "INSERT INTO book_groups(id, name, updated_hlc, deleted_hlc)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        updated_hlc = excluded.updated_hlc,
+                        deleted_hlc = excluded.deleted_hlc",
+                    params![remote.id, remote.name, updated_json, deleted_json],
+                )?;
+                changed = true;
+            }
+        }
+        for remote in assignments {
+            let local_hlc: Option<String> = transaction
+                .query_row(
+                    "SELECT updated_hlc FROM book_group_assignments WHERE book_id = ?1",
+                    [&remote.book_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let should_apply = match local_hlc {
+                None => true,
+                Some(text) => remote.updated_at > HybridTimestamp::parse(&text)?,
+            };
+            if should_apply {
+                observe_hlc(&transaction, &self.device_id, &remote.updated_at)?;
+                let updated_json = serde_json::to_string(&remote.updated_at)?;
+                transaction.execute(
+                    "INSERT INTO book_group_assignments(book_id, group_id, updated_hlc)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(book_id) DO UPDATE SET
+                        group_id = excluded.group_id,
+                        updated_hlc = excluded.updated_hlc",
+                    params![remote.book_id, remote.group_id, updated_json],
+                )?;
+                changed = true;
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     fn initialize(&self) -> SyncResult<()> {
         let connection = self.connection()?;
         let had_change_table: bool = connection.query_row(
@@ -738,7 +1074,23 @@ impl SyncStore {
                 PRIMARY KEY(account, book_id));
              CREATE TABLE IF NOT EXISTS transfer_cache(
                 account TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
-                PRIMARY KEY(account, key));",
+                PRIMARY KEY(account, key));
+             CREATE TABLE IF NOT EXISTS book_groups(
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                updated_hlc TEXT NOT NULL,
+                deleted_hlc TEXT
+             );
+             CREATE TABLE IF NOT EXISTS shelf_to_read(
+                book_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                updated_hlc TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS book_group_assignments(
+                book_id TEXT PRIMARY KEY,
+                group_id TEXT,
+                updated_hlc TEXT NOT NULL
+             );",
         )?;
         // Additive migration: retain existing progress and annotations, and publish them once per account.
         let seed_key = format!("reading-change-seed:{}", self.device_id);
@@ -983,6 +1335,44 @@ fn tick(
         [serde_json::to_string(&timestamp)?],
     )?;
     Ok(timestamp)
+}
+
+fn observe_hlc(
+    transaction: &Transaction<'_>,
+    device_id: &str,
+    remote: &HybridTimestamp,
+) -> SyncResult<()> {
+    let previous = transaction
+        .query_row("SELECT value FROM sync_meta WHERE key = 'hlc'", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .map(|value| HybridTimestamp::parse(&value))
+        .transpose()?;
+    let now = unix_timestamp_millis();
+    let prev_wall = previous.as_ref().map_or(0, |v| v.wall_time_ms);
+    let prev_counter = previous.as_ref().map_or(0, |v| v.counter);
+    let wall_time_ms = now.max(prev_wall).max(remote.wall_time_ms);
+    let counter = if wall_time_ms == prev_wall && wall_time_ms == remote.wall_time_ms {
+        prev_counter.max(remote.counter).saturating_add(1)
+    } else if wall_time_ms == prev_wall {
+        prev_counter.saturating_add(1)
+    } else if wall_time_ms == remote.wall_time_ms {
+        remote.counter.saturating_add(1)
+    } else {
+        0
+    };
+    let merged = HybridTimestamp {
+        wall_time_ms,
+        counter,
+        device_id: device_id.to_owned(),
+    };
+    transaction.execute(
+        "INSERT INTO sync_meta(key, value) VALUES ('hlc', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [serde_json::to_string(&merged)?],
+    )?;
+    Ok(())
 }
 
 fn read_annotation(transaction: &Transaction<'_>, id: &str) -> SyncResult<Option<AnnotationState>> {

@@ -1,44 +1,21 @@
 package org.tortotech.torto
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.tortotech.torto.core.*
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable fun ShelfScreen(state: ScreenState,model: ReaderModel,onActions:(BookSummary)->Unit) {
-    if(!state.loaded) { Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){CircularProgressIndicator()};return }
-    if(state.books.isEmpty()) { Box(Modifier.fillMaxSize().padding(24.dp),contentAlignment=Alignment.Center) {
-        Text(tr("书架还是空的。\n点击 + 导入 EPUB、PDF、TXT、LIT 等电子书。","No books yet.\nTap + to import EPUB, PDF, TXT, LIT, and other e-books."),textAlign=TextAlign.Center)
-    };return }
-    LazyVerticalGrid(columns=GridCells.Fixed(3),contentPadding=PaddingValues(start=18.dp,end=18.dp,top=20.dp,bottom=32.dp),horizontalArrangement=Arrangement.spacedBy(14.dp),verticalArrangement=Arrangement.spacedBy(22.dp)) {
-        items(state.books,key={it.id}) { book ->
-            val cover by produceState<Bitmap?>(model.cachedCover(book.id),book.id,state.cloudStatus.coverRevision){value=model.cover(book.id)}
-            Column(Modifier.combinedClickable(onClick={model.open(book)},onLongClick={onActions(book)})) {
-                Box(Modifier.fillMaxWidth().aspectRatio(.7f).shadow(3.dp,RoundedCornerShape(6.dp)).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest),contentAlignment=Alignment.Center) {
-                    cover?.let { Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop) } ?: AppIcon("book",size=40.dp,tint=defaultIconColor())
-                }
-                Spacer(Modifier.height(8.dp));Text(book.title,style=MaterialTheme.typography.titleSmall,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-            }
-        }
-    }
-}
 @Composable fun SettingsRow(icon:String,title:String,subtitle:String?=null,onClick:()->Unit) {
     SettingsItem(title,description=subtitle,icon=icon,onClick=onClick)
 }

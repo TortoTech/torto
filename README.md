@@ -111,6 +111,8 @@ Download the latest build from [GitHub Releases](https://github.com/TortoTech/to
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 
+If your existing GitHub macOS installation uses the previous bundle ID, [install the new DMG once](docs/mac-app-store.md) to resume in-app updates.
+
 macOS also supports [portable mode](docs/macos-portable.md) using the same app:
 create `torto-portable-data` beside the `.app` in a writable folder. Move the
 whole folder to carry its library and settings; the outer folder can have any name.
@@ -168,7 +170,7 @@ cargo run --locked -p rebook-desktop --example generate_macos_icons
 
 Unit tests use in-memory credentials and never touch the system Keychain. Production builds use the shared local plaintext credential file; the OS credential store is accessed only to migrate older saved credentials.
 
-The macOS installer workflow supports `MACOS_SIGNING_IDENTITY`, `MACOS_CERTIFICATE_P12_BASE64`, and `MACOS_CERTIFICATE_PASSWORD` with bundle identifier `io.github.l-chris.torto`.
+The macOS installer workflow supports `MACOS_SIGNING_IDENTITY`, `MACOS_CERTIFICATE_P12_BASE64`, and `MACOS_CERTIFICATE_PASSWORD` with bundle ID `org.tortotech.torto`.
 
 ### Desktop feedback service
 

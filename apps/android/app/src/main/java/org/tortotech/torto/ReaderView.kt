@@ -5,6 +5,9 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -29,6 +32,17 @@ import kotlin.math.roundToInt
 
 /** Touch previews translate retained content; committed focus stops update native state. */
 class ReaderView(context: Context) : View(context) {
+    private var thoughtBlurRadiusPx = 0f
+
+    internal fun setThoughtBlurRadius(radiusPx: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || thoughtBlurRadiusPx == radiusPx) return
+        thoughtBlurRadiusPx = radiusPx
+        setRenderEffect(
+            if (radiusPx > 0f) RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+            else null,
+        )
+    }
+
     var animateOpening=false
     var embeddedInScrollContainer=false
     var onMotion: ((Boolean) -> Unit)? = null
@@ -65,6 +79,13 @@ class ReaderView(context: Context) : View(context) {
     private var multiEndY=0f
     private var multiStartTime=0L
     private var multiMoved=false
+    private val threeFingerIds=IntArray(3){-1}
+    private val threeFingerStartX=FloatArray(3)
+    private val threeFingerStartY=FloatArray(3)
+    private var threeFingerPeakDx=0f
+    private var threeFingerPeakDy=0f
+    private var threeFingerFrozen=false
+    private var threeFingerCanceled=false
     private var pinchSource:String?=null
     var onHandleStart: ((Boolean) -> Unit)? = null
     var onHandleMove: ((Float, Float) -> Unit)? = null
@@ -74,6 +95,15 @@ class ReaderView(context: Context) : View(context) {
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF448967.toInt() }
     private val focusShade = Paint()
     private val savedHighlight = Paint().apply { color = 0x55D8B86A }
+    private val thoughtUnderline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF8C8C8E.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * resources.displayMetrics.density
+        pathEffect = android.graphics.DashPathEffect(
+            floatArrayOf(3f * resources.displayMetrics.density, 2f * resources.displayMetrics.density),
+            0f,
+        )
+    }
     private val referencePaint=Paint(Paint.ANTI_ALIAS_FLAG)
     private var referenceIndicator:org.tortotech.torto.core.Rect?=null
     private var frame: ReaderFrame? = null
@@ -87,6 +117,13 @@ class ReaderView(context: Context) : View(context) {
             highlightPath.addRect((r.x - padX) * density, (r.y + shiftY - padY) * density, (r.x + r.width + padX) * density, (r.y + shiftY + r.height + padY) * density, Path.Direction.CW)
         }
         canvas.drawPath(highlightPath, paint)
+    }
+    private fun drawThoughtUnderlines(canvas: Canvas, rects: List<org.tortotech.torto.core.Rect>) {
+        if (rects.isEmpty()) return
+        rects.forEach { r ->
+            val y = (r.y + r.height) * density
+            canvas.drawLine(r.x * density, y, (r.x + r.width) * density, y, thoughtUnderline)
+        }
     }
     private val density get() = resources.displayMetrics.density
     private var anchorX = 0f; private var anchorY = 0f
@@ -532,6 +569,7 @@ class ReaderView(context: Context) : View(context) {
         }
         canvas.save(); canvas.translate(0f, -pendingOffset)
         drawMergedRects(canvas, current.info.marks, savedHighlight)
+        drawThoughtUnderlines(canvas, current.info.thoughtMarks)
         val focusShift = focusPreview?.let { (it.first - current.info.scrollDistance).toFloat() } ?: 0f
         (focusPreview?.second ?: current.info.focusBounds).takeIf { it.isNotEmpty() }?.let { bounds ->
             if (current.info.focusHighlight) {
@@ -599,6 +637,7 @@ class ReaderView(context: Context) : View(context) {
                     canvas.translate(0f,-shift)
                 }else canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
                 drawMergedRects(canvas, f.info.marks, savedHighlight)
+                drawThoughtUnderlines(canvas, f.info.thoughtMarks)
                 if(f.info.focusBounds.isNotEmpty()){
                     if(f.info.focusHighlight)drawMergedRects(canvas, f.info.focusBounds, highlight, padX = 4f, padY = 2f)
                     else {val fade=canvas.save();f.info.focusBounds.forEach {r->canvas.clipOutRect((r.x-8)*density,(r.y-2)*density,(r.x+r.width+8)*density,(r.y+r.height+2)*density)}
@@ -681,6 +720,14 @@ class ReaderView(context: Context) : View(context) {
                 setPosition(frame?.info?.scrollDistance ?: 0.0)
                 velocity?.recycle();velocity=null
                 pinchConsuming=true;focusMultiEligible=focusOk;pinchSource=source
+                threeFingerIds.fill(-1);threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerFrozen=false;threeFingerCanceled=false
+                if(event.pointerCount==3){
+                    for(i in 0 until 3){
+                        threeFingerIds[i]=event.getPointerId(i)
+                        threeFingerStartX[i]=event.getX(i)
+                        threeFingerStartY[i]=event.getY(i)
+                    }
+                }
                 if(focusMultiEligible)onReadingGesture?.invoke()
                 parent?.requestDisallowInterceptTouchEvent(true);reportMotion()
             }
@@ -688,8 +735,43 @@ class ReaderView(context: Context) : View(context) {
                 multiMaxPointers=event.pointerCount
                 val (cx,cy)=centroid(event)
                 multiStartX=cx;multiStartY=cy;multiEndX=cx;multiEndY=cy
+                if(event.pointerCount==3&&!threeFingerFrozen){
+                    if(!focusMultiEligible){
+                        focusMultiEligible=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true
+                    }
+                    for(i in 0 until 3){
+                        threeFingerIds[i]=event.getPointerId(i)
+                        threeFingerStartX[i]=event.getX(i)
+                        threeFingerStartY[i]=event.getY(i)
+                    }
+                    threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerCanceled=false
+                }
             }
-            if(event.pointerCount==multiMaxPointers&&event.actionMasked==MotionEvent.ACTION_MOVE){
+            if(multiMaxPointers==3&&!threeFingerFrozen&&!threeFingerCanceled&&threeFingerIds[0]!=-1&&(event.actionMasked==MotionEvent.ACTION_MOVE||event.actionMasked==MotionEvent.ACTION_POINTER_UP)){
+                if(event.actionMasked==MotionEvent.ACTION_POINTER_UP&&(event.flags and MotionEvent.FLAG_CANCELED)!=0){
+                    threeFingerCanceled=true
+                } else {
+                    var sumDx=0f;var sumDy=0f;var matched=0
+                    for(i in 0 until 3){
+                        val idx=event.findPointerIndex(threeFingerIds[i])
+                        if(idx>=0){
+                            sumDx+=event.getX(idx)-threeFingerStartX[i]
+                            sumDy+=event.getY(idx)-threeFingerStartY[i]
+                            matched++
+                        }
+                    }
+                    if(matched>0){
+                        val avgDx=sumDx/matched;val avgDy=sumDy/matched
+                        if(abs(avgDx)>=abs(threeFingerPeakDx)){
+                            threeFingerPeakDx=avgDx;threeFingerPeakDy=avgDy
+                        }
+                        if(hypot(avgDx,avgDy)>=touchSlop)multiMoved=true
+                    }
+                    if(event.actionMasked==MotionEvent.ACTION_POINTER_UP){
+                        threeFingerFrozen=true
+                    }
+                }
+            } else if(event.pointerCount==multiMaxPointers&&event.actionMasked==MotionEvent.ACTION_MOVE){
                 val (cx,cy)=centroid(event)
                 multiEndX=cx;multiEndY=cy
                 if(hypot(cx-multiStartX,cy-multiStartY)>=touchSlop)multiMoved=true
@@ -702,14 +784,16 @@ class ReaderView(context: Context) : View(context) {
                 val maxP=multiMaxPointers
                 val tapOk=isUp&&maxP==2&&!multiMoved&&(event.eventTime-multiStartTime)<=350L
                 val src=pinchSource
+                val threeDx=threeFingerPeakDx;val threeDy=threeFingerPeakDy;val threeCanceled=threeFingerCanceled
                 pinchConsuming=false;focusMultiEligible=false;pinchSource=null
+                threeFingerIds.fill(-1);threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerFrozen=false;threeFingerCanceled=false
                 if(tapOk){
                     onFocusChatGesture?.invoke()
                 } else if(isUp&&maxP==2&&dist>=touchSlop*3){
                     if(abs(dx)>abs(dy)*1.2f)onFocusHighlightGesture?.invoke(dx>0f)
                     else if(abs(dy)>abs(dx)*1.2f)src?.let {onSentenceGesture?.invoke(dy>0f,it)}
-                } else if(isUp&&maxP==3&&abs(dx)>=touchSlop*3&&abs(dx)>abs(dy)*1.2f){
-                    onFocusNoteGesture?.invoke(dx>0f)
+                } else if(isUp&&maxP==3&&!threeCanceled&&abs(threeDx)>=touchSlop*2f&&abs(threeDx)>abs(threeDy)*1.15f){
+                    onFocusNoteGesture?.invoke(threeDx>0f)
                 }
                 parent?.requestDisallowInterceptTouchEvent(false);reportMotion();invalidate()
             }

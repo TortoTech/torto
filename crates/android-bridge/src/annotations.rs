@@ -1,5 +1,6 @@
 use crate::*;
-use rebook_app_core::highlights::StoredHighlight;
+use rebook_app_core::highlights::selection::{self, HighlightMatch, SelectionAction};
+use rebook_app_core::highlights::{HighlightRepository, HighlightStore, StoredHighlight};
 
 #[derive(Clone, uniffi::Record)]
 pub struct Annotation {
@@ -57,7 +58,106 @@ impl MobileReader {
         work(move || self.with(|s| save_selection(s,note,rebook_app_core::highlights::selection::SelectionAction::Add))).await
     }
     pub async fn toggle_selection_highlight(self: Arc<Self>, remove: bool) -> Result<Vec<Annotation>> {
-        work(move || self.with(|s| save_selection(s,None,if remove {rebook_app_core::highlights::selection::SelectionAction::Remove}else{rebook_app_core::highlights::selection::SelectionAction::Add}))).await
+        let action = if remove {
+            SelectionAction::Remove(HighlightMatch::Contains)
+        } else {
+            SelectionAction::Add
+        };
+        work(move || self.with(|s| save_selection(s, None, action))).await
+    }
+    pub async fn set_focus_highlight(
+        self: Arc<Self>,
+        enabled: bool,
+    ) -> Result<Option<Vec<Annotation>>> {
+        work(move || {
+            self.with(|s| {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                    return Ok(None);
+                };
+                let source = s.pipeline.rewrite.as_ref();
+                let (ranges, quote) =
+                    selection::resolve_text_quote(source, &unit.ranges).map_err(error)?;
+                if quote.trim().is_empty() {
+                    return Ok(None);
+                }
+                let rows = s.store.highlights_for_book(&s.book_id).map_err(error)?;
+                let (matching, action) = if enabled {
+                    (HighlightMatch::Contains, SelectionAction::Add)
+                } else {
+                    let matching = HighlightMatch::Overlaps;
+                    (matching, SelectionAction::Remove(matching))
+                };
+                if selection::has_highlight(&rows, &ranges, matching) == enabled {
+                    return Ok(None);
+                }
+                let requested = StoredHighlight::with_note(s.book_id.clone(), ranges, quote, None);
+                HighlightStore::from_repository(s.store.clone())
+                    .save_selection(source, requested, action)
+                    .map_err(error)?;
+                clear_selection_state(s);
+                list(s).map(Some)
+            })
+        })
+        .await
+    }
+    pub async fn select_focus_unit(self: Arc<Self>) -> Result<Option<SelectedText>> {
+        work(move || {
+            self.with(|s| {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                    return Ok(None);
+                };
+                let source = s.pipeline.rewrite.as_ref();
+                let (ranges, text) =
+                    selection::resolve_text_quote(source, &unit.ranges).map_err(error)?;
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                s.selected = Some(rebook_reader::ReaderSelection {
+                    ranges,
+                    text,
+                    rects: Vec::new(),
+                });
+                scroll::selected(s)
+            })
+        })
+        .await
+    }
+    pub async fn focus_thought_ids(self: Arc<Self>) -> Result<Vec<String>> {
+        work(move || {
+            self.with(|s| {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                    return Ok(Vec::new());
+                };
+                let source = s.pipeline.rewrite.as_ref();
+                let (ranges, quote) =
+                    selection::resolve_text_quote(source, &unit.ranges).map_err(error)?;
+                if quote.trim().is_empty() {
+                    return Ok(Vec::new());
+                }
+                let rows = s.store.highlights_for_book(&s.book_id).map_err(error)?;
+                Ok(rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.note.as_ref().is_some_and(|n| !n.trim().is_empty())
+                            && selection::intersects(&row.ranges, &ranges)
+                    })
+                    .map(|row| row.id)
+                    .collect())
+            })
+        })
+        .await
+    }
+    pub async fn delete_annotations(self: Arc<Self>, ids: Vec<String>) -> Result<Vec<Annotation>> {
+        work(move || {
+            self.with(|s| {
+                for id in &ids {
+                    s.store.delete_annotation(id).map_err(error)?;
+                }
+                clear_selection_state(s);
+                list(s)
+            })
+        })
+        .await
     }
     pub async fn edit_annotation(
         self: Arc<Self>,
@@ -72,7 +172,7 @@ impl MobileReader {
                     // A thought attached to a highlight is independently editable;
                     // removing that highlight must never erase the user's note.
                     let requested=StoredHighlight::with_note(s.book_id.clone(),old.ranges.clone(),old.quote.clone(),note);
-                    rebook_app_core::highlights::HighlightStore::from_repository(s.store.clone())
+                    HighlightStore::from_repository(s.store.clone())
                         .save_selection(s.pipeline.rewrite.as_ref(),requested,rebook_app_core::highlights::selection::SelectionAction::Add).map_err(error)?;
                 } else {s.store.update_annotation_note(&id, note).map_err(error)?;}
                 list(s)
@@ -93,6 +193,7 @@ impl MobileReader {
                     return Err(error("Annotation not found"));
                 }
                 s.store.delete_annotation(&id).map_err(error)?;
+                clear_selection_state(s);
                 list(s)
             })
         })
@@ -103,7 +204,7 @@ impl MobileReader {
 fn save_selection(s:&mut ReaderState,note:Option<String>,action:rebook_app_core::highlights::selection::SelectionAction)->Result<Vec<Annotation>> {
     let selected=s.selected.as_ref().ok_or_else(||error("请先选择正文"))?;
     let requested=StoredHighlight::with_note(s.book_id.clone(),selected.ranges.clone(),selected.text.clone(),note);
-    let store=rebook_app_core::highlights::HighlightStore::from_repository(s.store.clone());
+    let store=HighlightStore::from_repository(s.store.clone());
     store.save_selection(s.pipeline.rewrite.as_ref(),requested,action).map_err(error)?;
     clear_selection_state(s);
     list(s)

@@ -70,6 +70,147 @@ impl DesktopReader {
             .sections
             .get(self.snapshot.location.section_index)
             .map(|s| &s.href);
+        if let Some(href) = href
+            && let Ok(section) = self.source.parse_section(self.snapshot.location.section_index)
+        {
+            let toc_items = self.reader.toc_items();
+            let active_pos = active.and_then(|item| toc_items.iter().position(|t| t.id == item.id));
+            let block_matches_node = |b: &rebook_publication::Block, node: &str| match b {
+                rebook_publication::Block::Text(t) => t.source.as_ref().is_some_and(|s| s.start.node == node),
+                rebook_publication::Block::Quote(q) => q.source.as_ref().is_some_and(|s| s.start.node == node),
+                rebook_publication::Block::Table(t) => t.source.as_ref().is_some_and(|s| s.start.node == node),
+                rebook_publication::Block::Image(i) => i.source.as_ref().is_some_and(|s| s.start.node == node),
+                rebook_publication::Block::Figure(f) => f.source.as_ref().is_some_and(|s| s.start.node == node),
+                rebook_publication::Block::Note(n) => n.source.as_ref().is_some_and(|s| s.start.node == node),
+                _ => false,
+            };
+            let active_frag = active
+                .and_then(|item| item.target.as_ref())
+                .filter(|item_href| item_href.path() == href.path())
+                .and_then(|item_href| item_href.fragment());
+            let start_anchor = active_frag
+                .and_then(|frag| section.anchors.iter().find(|a| a.fragment == frag));
+            let prev_target = active_pos.and_then(|pos| {
+                toc_items[..pos]
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.target.as_ref())
+                    .find(|item_href| item_href.path() == href.path())
+            });
+            let prev_bound = prev_target.map(|item_href| {
+                if let Some(frag) = item_href.fragment() {
+                    section
+                        .anchors
+                        .iter()
+                        .find(|a| a.fragment == frag)
+                        .and_then(|a| {
+                            section
+                                .blocks
+                                .iter()
+                                .position(|b| block_matches_node(b, &a.source.node))
+                                .map(|idx| (idx, a.source.text_offset as usize))
+                        })
+                } else {
+                    Some((0, 0))
+                }
+            });
+            let next_frag = active_pos.and_then(|pos| {
+                toc_items[pos + 1..]
+                    .iter()
+                    .filter_map(|item| item.target.as_ref())
+                    .find(|item_href| item_href.path() == href.path() && item_href.fragment().is_some())
+                    .and_then(|item_href| item_href.fragment())
+            });
+            let end_anchor = next_frag
+                .and_then(|frag| section.anchors.iter().find(|a| a.fragment == frag));
+            let start_idx = if let Some(anchor) = start_anchor {
+                section.blocks.iter().position(|b| block_matches_node(b, &anchor.source.node))
+            } else if active_frag.is_some() {
+                None
+            } else {
+                Some(0)
+            };
+            let end_idx = if let Some(anchor) = end_anchor {
+                section.blocks.iter().position(|b| block_matches_node(b, &anchor.source.node))
+            } else if next_frag.is_some() {
+                None
+            } else {
+                Some(section.blocks.len())
+            };
+            if let (Some(start_idx), Some(end_idx)) = (start_idx, end_idx) {
+                let start_offset = start_anchor.map_or(0, |a| a.source.text_offset as usize);
+                let end_offset = end_anchor.map(|a| a.source.text_offset as usize);
+                let collides_with_prev = prev_bound.is_some_and(|bound| match bound {
+                    Some((prev_idx, prev_offset)) => {
+                        prev_idx == start_idx && start_offset <= prev_offset
+                    }
+                    None => true,
+                });
+                let is_pure_text = |block: &rebook_publication::Block| {
+                    matches!(block, rebook_publication::Block::Text(t) if t.content.iter().all(|i| matches!(i, rebook_publication::Inline::Text(_))))
+                };
+                let slice_blocks = if collides_with_prev {
+                    None
+                } else if end_idx > start_idx {
+                    if start_offset > 0 && !is_pure_text(&section.blocks[start_idx]) {
+                        None
+                    } else {
+                        Some(section.blocks[start_idx..end_idx].to_vec())
+                    }
+                } else if end_idx == start_idx
+                    && let Some(end_off) = end_offset
+                    && end_off > start_offset
+                    && is_pure_text(&section.blocks[start_idx])
+                {
+                    let mut single = vec![section.blocks[start_idx].clone()];
+                    if let Some(rebook_publication::Block::Text(text)) = single.first_mut() {
+                        let mut remaining = end_off;
+                        for inline in &mut text.content {
+                            if let rebook_publication::Inline::Text(run) = inline {
+                                let chars = run.text.chars().count();
+                                if remaining == 0 {
+                                    run.text.clear();
+                                } else if chars > remaining {
+                                    run.text = run.text.chars().take(remaining).collect();
+                                    remaining = 0;
+                                } else {
+                                    remaining -= chars;
+                                }
+                            }
+                        }
+                    }
+                    Some(single)
+                } else {
+                    None
+                };
+                if let Some(mut blocks) = slice_blocks {
+                    if start_offset > 0
+                        && let Some(rebook_publication::Block::Text(text)) = blocks.first_mut()
+                    {
+                        let mut skip = start_offset;
+                        for inline in &mut text.content {
+                            if skip == 0 {
+                                break;
+                            }
+                            if let rebook_publication::Inline::Text(run) = inline {
+                                let chars = run.text.chars().count();
+                                if skip >= chars {
+                                    run.text.clear();
+                                    skip -= chars;
+                                } else {
+                                    run.text = run.text.chars().skip(skip).collect();
+                                    skip = 0;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(&blocks) {
+                        let stem = href.path().rsplit('/').next().unwrap_or("section");
+                        seed.section_payload = Some((format!("{stem}.subsection.json"), bytes));
+                    }
+                }
+            }
+        }
         let focus_unit = self.focus_units.get(self.focus_unit_index).filter(|unit| {
             self.is_focus_mode()
                 && self.focus_units_ready
@@ -187,17 +328,6 @@ impl DesktopReader {
         self.settings_change_requested.take()
     }
 
-    pub(in crate::reader) fn toggle_focus_cursor_visibility(&mut self) {
-        if !self.is_focus_mode() {
-            return;
-        }
-        let hidden = super::resolved_focus_cursor_hidden(
-            self.hide_cursor_in_focus_mode,
-            self.focus_cursor_hidden_override,
-        );
-        self.focus_cursor_hidden_override = Some(!hidden);
-    }
-
     pub(crate) fn report_settings_error(&mut self, error: String) {
         self.error = Some(error);
     }
@@ -206,6 +336,7 @@ impl DesktopReader {
         if !self.is_focus_mode() {
             return;
         }
+        self.close_thought_popup();
         self.reading_mode = crate::preferences::ReadingMode::Classic;
         self.restore_book_chat_session();
         self.invalidate_focus_units();
@@ -282,6 +413,7 @@ impl DesktopReader {
         };
         let mode_changed = self.reading_mode != reading_mode;
         if mode_changed {
+            self.close_thought_popup();
             self.ui.classic_sidebar = self.classic_sidebar_state();
         }
         self.reading_mode = reading_mode;
@@ -331,7 +463,7 @@ impl DesktopReader {
                     self.bump_scene_revision();
                 }
                 if self.hide_cursor_in_focus_mode != settings.hide_cursor_in_focus_mode {
-                    self.focus_cursor_hidden_override = None;
+                    self.cursor_last_activity = std::time::Instant::now();
                 }
                 self.hide_cursor_in_focus_mode = settings.hide_cursor_in_focus_mode;
                 self.shortcuts.clone_from(&settings.shortcuts);

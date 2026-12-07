@@ -44,7 +44,7 @@ class ReaderFadeTransitionTest {
         val height=view.height/view.resources.displayMetrics.density
         val bitmap=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888).apply {eraseColor(color);images.add(this)}
         return ReaderFrame(bitmap,PageInfo(section=context.toUInt(),sectionCount=10u,page=0u,pageCount=1u,progress=0.0,
-            regions=emptyList(),marks=emptyList(),focusBounds=emptyList(),focusFadeColor=0u,focusHighlight=false,
+            regions=emptyList(),marks=emptyList(),thoughtMarks=emptyList(),focusBounds=emptyList(),focusFadeColor=0u,focusHighlight=false,
             isScroll=true,scrollDistance=0.0,scrollContext=context,rasterTop=0f,rasterHeight=height,
             previousFocus=null,nextFocus=null,controls=emptyList(),activeTocId=null,activeTocPath=emptyList(),focusIndex=0u,focusCount=1u,canGoBack=false,focusChatKey="",focusChatBadges=emptyList()),context)
     }

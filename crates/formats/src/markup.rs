@@ -69,7 +69,7 @@ fn normalize(
         .next()
         .ok_or("recovery produced no body")?;
     if !allow_empty && !body.descendants().any(|node| match node.value() {
-        Node::Text(text) => !text.trim().is_empty() && !node.ancestors().any(|ancestor| matches!(ancestor.value(), Node::Element(element) if matches!(element.name(), "script" | "style"))),
+        Node::Text(text) => !text.trim().is_empty() && !node.ancestors().any(|ancestor| matches!(ancestor.value(), Node::Element(element) if matches!(element.name(), "script" | "style") && !is_math_tex_script(element))),
         Node::Element(element) => matches!(element.name(), "img" | "svg" | "math" | "hr"),
         _ => false,
     }) { return Err("HTML recovery produced no readable content".into()); }
@@ -77,6 +77,16 @@ fn normalize(
     valid_xml(&repaired, limits)?;
     eprintln!("publication markup: recovered malformed HTML using HTML5 parsing");
     Ok(Cow::Owned(repaired))
+}
+
+fn is_math_tex_script(element: &scraper::node::Element) -> bool {
+    element.name().eq_ignore_ascii_case("script")
+        && element.attr("type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("math/tex"))
+        })
 }
 
 // Check before building a DOM, including when tokenization itself fails.

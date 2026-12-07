@@ -11,6 +11,8 @@ pub struct Payload {
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screenshots: Vec<Screenshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_archive: Option<SectionArchive>,
     pub context: Context,
 }
 
@@ -18,6 +20,45 @@ pub struct Payload {
 #[serde(deny_unknown_fields)]
 pub struct Screenshot {
     pub data: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionArchive {
+    pub filename: String,
+    pub data: String,
+}
+
+/// Packages section source bytes into a deflated ZIP archive (up to 2 MiB) for bug feedback.
+pub fn pack_section_archive(entry_name: &str, content: &[u8]) -> Option<SectionArchive> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    if content.is_empty() {
+        return None;
+    }
+    let clean_name = entry_name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("section.xhtml");
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(clean_name, options).ok()?;
+        writer.write_all(content).ok()?;
+        writer.finish().ok()?;
+    }
+    let zip_bytes = cursor.into_inner();
+    if zip_bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let filename = format!("{clean_name}.zip");
+    Some(SectionArchive {
+        filename,
+        data: base64::engine::general_purpose::STANDARD.encode(zip_bytes),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

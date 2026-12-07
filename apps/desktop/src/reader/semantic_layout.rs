@@ -304,6 +304,9 @@ impl DesktopReader {
     }
     pub(super) fn stage_translation_batch(&mut self, index: usize, batch: Vec<BlockTranslation>) {
         self.semantic_layout.next_poll = None;
+        if !batch.is_empty() {
+            self.footnote_loader.invalidate_cache();
+        }
         for mut translation in batch {
             self.canonicalize_title_translation(index, &mut translation);
             self.semantic_layout.translations.insert(
@@ -797,6 +800,57 @@ impl DesktopReader {
                     .filter(|(key, _)| key.0 == index)
                     .map(|(_, input)| input.clone())
                     .collect::<Vec<_>>();
+                // Avoid sending a standalone LLM request for a single heading while
+                // adjacent body blocks in the same section are still awaiting AI layout.
+                let lone_heading_waiting_on_layout = semantic
+                    && inputs.len() == 1
+                    && self
+                        .semantic_layout
+                        .originals
+                        .get(&index)
+                        .and_then(|section| section.blocks.get(inputs[0].block_index))
+                        .is_some_and(|block| {
+                            matches!(block, rebook_publication::Block::Text(t) if t.kind.is_heading())
+                        })
+                    && missing
+                        .iter()
+                        .any(|(key, _)| key.0 == index && !self.translation_semantics_ready(key.0, key.1));
+                if lone_heading_waiting_on_layout {
+                    if self.commit_ready_content(&demand, semantic) {
+                        let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
+                    }
+                    return;
+                }
+                let focused_blocks: Vec<usize> = self
+                    .focus_units
+                    .get(self.focus_unit_index)
+                    .and_then(|unit| {
+                        let section = self.semantic_layout.originals.get(&index)?;
+                        Some(
+                            section
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, block)| {
+                                    crate::plugins::semantic_layout::block_ranges(block)
+                                        .into_iter()
+                                        .any(|r| {
+                                            unit.structure_ranges.iter().any(|f| {
+                                                rebook_app_core::reading_ai::overlap(&r, f)
+                                            })
+                                        })
+                                })
+                                .map(|(bi, _)| bi)
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let visible_blocks: Vec<usize> = inputs.iter().map(|i| i.block_index).collect();
+                let inputs = rebook_app_core::reading_ai::order_translation_inputs(
+                    inputs,
+                    &focused_blocks,
+                    &visible_blocks,
+                );
                 if let Some(blocks) = crate::plugins::translation_batches(
                     inputs,
                     rebook_app_core::reading_ai::TRANSLATION_BATCH_CHARS,
@@ -1069,6 +1123,7 @@ impl DesktopReader {
                 if !has_translations && !has_semantic {
                     continue;
                 }
+                let mut committed_translations = false;
                 let committed = self.semantic_source.try_commit_together(|| {
                     // Do not consume staged content until the transaction is acquired.
                     let translations = needed
@@ -1086,6 +1141,7 @@ impl DesktopReader {
                             .translation_source
                             .store_batch(group.index, &translations);
                         changed = true;
+                        committed_translations = true;
                     }
                     if let Some(result) = group.result.take() {
                         changed |= self.semantic_source.install_prepared_scope(
@@ -1097,6 +1153,9 @@ impl DesktopReader {
                         );
                     }
                 });
+                if committed_translations {
+                    self.footnote_loader.invalidate_cache();
+                }
                 if committed.is_none() {
                     retained.push(group);
                 }
@@ -1322,7 +1381,8 @@ impl DesktopReader {
     ) -> bool {
         match result {
             Ok(mut prepared)
-                if version == self.semantic_layout.reflow_version
+                if (version == self.semantic_layout.reflow_version
+                    || self.semantic_layout.pending_viewport.is_some())
                     && unit == self.reader.reading_unit_location().index
                     && style == self.reader.style()
                     && prepared.viewport()
@@ -1335,13 +1395,22 @@ impl DesktopReader {
                     .or_else(|| self.reader.current_locator().source);
                 let chat_selection = self.pending_chat_selection_ranges().is_some();
                 let chat_spread_prepared = chat_selection && !self.is_scroll_mode();
-                if !chat_spread_prepared && scroll_source
-                    .as_ref()
-                    .is_some_and(|range| !prepared.restore_cached_anchor(&range.start))
+                let viewport_resize = self.semantic_layout.pending_viewport.is_some();
+                if !chat_spread_prepared
+                    && !viewport_resize
+                    && scroll_source
+                        .as_ref()
+                        .is_some_and(|range| !prepared.restore_cached_anchor(&range.start))
                 {
                     runtime.spawn_blocking(move || drop(prepared));
                     self.semantic_layout.reflow_dirty = true;
                 } else {
+                    if !chat_spread_prepared
+                        && viewport_resize
+                        && let Some(range) = scroll_source.as_ref()
+                    {
+                        let _ = prepared.restore_cached_anchor(&range.start);
+                    }
                     let presentation_anchor = self.semantic_layout.presentation_anchor.take();
                     let viewport_changed = self.semantic_layout.pending_viewport.take().is_some();
                     if chat_selection

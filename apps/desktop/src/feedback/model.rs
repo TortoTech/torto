@@ -5,6 +5,8 @@ pub(crate) struct OpenContext {
     pub context: Context,
     // Used only by the preparation worker to determine PDF text source. Never uploaded.
     pub pdf_id: Option<String>,
+    // Raw current sub-section payload (filename, bytes) compressed asynchronously by the worker.
+    pub section_payload: Option<(String, Vec<u8>)>,
 }
 
 impl OpenContext {
@@ -32,6 +34,7 @@ impl OpenContext {
                 reader: None,
             },
             pdf_id: None,
+            section_payload: None,
         }
     }
 }

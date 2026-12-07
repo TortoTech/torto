@@ -515,11 +515,19 @@ pub(crate) fn reset_schedule(core: &MobileCore) -> Result<()> {
     Ok(())
 }
 pub(crate) fn library_changed(core: &MobileCore) -> Result<()> {
+    schedule_library_change(core, false)
+}
+
+pub(crate) fn reading_status_changed(core: &MobileCore) -> Result<()> {
+    schedule_library_change(core, true)
+}
+
+fn schedule_library_change(core: &MobileCore, force_statistics: bool) -> Result<()> {
     let settings = SyncSettings::load_default().map_err(error)?;
     if settings.enabled {
         let mut schedule = load_schedule(core, &settings, Instant::now())?;
         schedule.request(SyncMode::Full {
-            force_statistics: false,
+            force_statistics,
         });
         save_schedule(core, &settings, &schedule)?;
     }

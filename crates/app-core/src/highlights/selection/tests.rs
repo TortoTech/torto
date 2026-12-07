@@ -145,13 +145,13 @@ fn overlap_union_is_atomic_keeps_old_id_and_sync_tombstones_prevent_resurrection
     );
     assert!(
         store
-            .save_selection(&source, rows[0].clone(), SelectionAction::Remove)
+            .save_selection(&source, rows[0].clone(), SelectionAction::Remove(HighlightMatch::Contains))
             .unwrap()
             .is_empty()
     );
     assert!(
         store
-            .save_selection(&source, rows[0].clone(), SelectionAction::Remove)
+            .save_selection(&source, rows[0].clone(), SelectionAction::Remove(HighlightMatch::Contains))
             .unwrap()
             .is_empty(),
         "stale Remove never creates a new highlight"
@@ -223,6 +223,69 @@ fn cross_paragraph_union_keeps_source_order_and_unicode_offsets() {
         rows[0].quote,
         "23456789abcdefghijklmnopqrstuv\n\n甲乙丙丁戊"
     );
+    let inside = highlight("selection", vec![range("p2", 28, 32), range("p10", 0, 2)], 3, None);
+    assert!(has_highlight(&rows, &inside.ranges, HighlightMatch::Contains));
+    assert!(store.save_selection(&source, inside, SelectionAction::Remove(HighlightMatch::Contains))
+        .unwrap().is_empty());
+}
+
+#[test]
+fn containment_requires_one_plain_highlight_to_cover_the_entire_selection() {
+    let rows = vec![
+        highlight("first", vec![range("p2", 0, 5), range("p2", 5, 10)], 1, None),
+        highlight("second", vec![range("p2", 10, 15)], 2, None),
+        highlight("thought", vec![range("p2", 0, 20)], 3, Some("A thought")),
+    ];
+    assert!(has_highlight(&rows, &[range("p2", 2, 8)], HighlightMatch::Contains));
+    assert!(!has_highlight(&rows, &[range("p2", 8, 12)], HighlightMatch::Contains));
+    assert!(!has_highlight(&rows, &[range("p2", 8, 10), range("p2", 10, 12)], HighlightMatch::Contains));
+    assert!(!has_highlight(&rows, &[range("p2", 16, 19)], HighlightMatch::Contains));
+    assert!(!has_highlight(&rows, &[], HighlightMatch::Contains));
+}
+
+#[test]
+fn overlap_removal_deletes_complete_records_and_keeps_unrelated_highlights_and_thoughts() {
+    let db = Db::new("a");
+    let source = source();
+    let store = HighlightStore::from_repository(db.store.clone());
+    let cross_ranges = vec![range("p2", 15, 32), range("p10", 0, 5)];
+    for row in [
+        highlight("cross", cross_ranges.clone(), 1, None),
+        highlight("another", vec![range("p10", 10, 15)], 2, None),
+        highlight("outside", vec![range("p2", 5, 15)], 3, None),
+        highlight("touching", vec![range("p10", 18, 20)], 4, None),
+        highlight("thought", cross_ranges, 5, Some("A thought")),
+    ] {
+        db.store.insert_highlight(&row).unwrap();
+    }
+    let focus = highlight("focus", vec![range("p10", 0, 18)], 6, None);
+    let before = db.store.highlights_for_book("book").unwrap();
+    assert!(has_highlight(&before, &focus.ranges, HighlightMatch::Overlaps));
+    assert!(!has_highlight(&before, &focus.ranges, HighlightMatch::Contains));
+    let remaining = store
+        .save_selection(&source, focus, SelectionAction::Remove(HighlightMatch::Overlaps))
+        .unwrap();
+    assert_eq!(remaining.len(), 3);
+    for id in ["outside", "touching", "thought"] {
+        assert!(remaining.iter().any(|row| row.id == id));
+    }
+}
+
+#[test]
+fn focus_toggle_merges_partial_highlights_then_removes_the_entire_merged_record() {
+    let db = Db::new("a");
+    let source = source();
+    let store = HighlightStore::from_repository(db.store.clone());
+    db.store
+        .insert_highlight(&highlight("cross", vec![range("p2", 15, 32), range("p10", 0, 5)], 1, None))
+        .unwrap();
+    let focus = highlight("focus", vec![range("p10", 0, 20)], 2, None);
+    let merged = store.save_selection(&source, focus.clone(), SelectionAction::Toggle).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].id, "cross");
+    assert_eq!(merged[0].ranges, vec![range("p2", 15, 32), range("p10", 0, 20)]);
+    assert!(has_highlight(&merged, &focus.ranges, HighlightMatch::Contains));
+    assert!(store.save_selection(&source, focus, SelectionAction::Toggle).unwrap().is_empty());
 }
 
 #[test]
@@ -254,7 +317,7 @@ fn note_records_and_concurrent_edits_are_never_lost() {
         "a stale editor cannot remove a concurrent note edit"
     );
     let rows = store
-        .save_selection(&source, a, SelectionAction::Remove)
+        .save_selection(&source, a, SelectionAction::Remove(HighlightMatch::Contains))
         .unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|a| a.note.is_some()));
@@ -304,4 +367,42 @@ fn generated_math_does_not_shift_source_offsets_when_expanding_a_highlight() {
         .unwrap();
     assert_eq!(rows[0].ranges, vec![range("p2", 12, 22)]);
     assert_eq!(rows[0].quote, "cdefghijkl");
+}
+
+#[test]
+fn thought_clusters_follow_transitive_overlap_and_split_after_removal() {
+    let left = highlight("left", vec![range("p2", 0, 6)], 2, Some("Left"));
+    let bridge = highlight(
+        "bridge",
+        vec![range("p2", 4, 9), range("p10", 1, 6)],
+        1,
+        Some("Across paragraphs"),
+    );
+    let right = highlight("right", vec![range("p10", 5, 10)], 2, Some("Right"));
+    let adjacent = highlight("adjacent", vec![range("p10", 10, 15)], 0, Some("Adjacent"));
+    let underline = highlight("underline", vec![range("p10", 0, 20)], 0, None);
+    let mut rows = vec![
+        adjacent.clone(),
+        underline,
+        right.clone(),
+        left.clone(),
+        bridge.clone(),
+    ];
+
+    assert_eq!(
+        overlapping_thought_cluster(&rows, "left"),
+        vec![bridge.clone(), left.clone(), right.clone()]
+    );
+    assert_eq!(
+        overlapping_thoughts_for_ranges(&rows, &[range("p10", 2, 3)]),
+        vec![bridge, left.clone(), right.clone()]
+    );
+    assert!(overlapping_thoughts_for_ranges(&rows, &[]).is_empty());
+
+    rows.retain(|row| row.id != "bridge");
+    assert_eq!(overlapping_thought_cluster(&rows, "left"), vec![left]);
+    assert_eq!(
+        overlapping_thoughts_for_ranges(&rows, &[range("p10", 7, 12)]),
+        vec![adjacent, right]
+    );
 }

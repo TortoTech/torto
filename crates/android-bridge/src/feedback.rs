@@ -38,6 +38,8 @@ pub struct FeedbackState {
     pub count: u32,
     pub valid: bool,
     pub locked: bool,
+    pub has_section_archive: bool,
+    pub include_section_archive: bool,
     pub images: Vec<FeedbackImage>,
     pub context: String,
     pub status: String,
@@ -48,6 +50,8 @@ pub struct FeedbackState {
 }
 struct State {
     draft: data::Draft,
+    available_section_archive: Option<data::SectionArchive>,
+    include_section_archive: bool,
     thumbnails: Vec<Vec<u8>>,
     locked: bool,
     busy: bool,
@@ -94,6 +98,8 @@ fn record(s: &State) -> FeedbackState {
         count: count as u32,
         valid,
         locked: s.locked,
+        has_section_archive: s.available_section_archive.is_some(),
+        include_section_archive: s.include_section_archive,
         images: s
             .thumbnails
             .iter()
@@ -115,7 +121,10 @@ fn record(s: &State) -> FeedbackState {
         issue_number: s.issue.as_ref().map(|i| i.number),
     }
 }
-fn context(reader: Option<&MobileReader>, env: FeedbackEnvironment) -> Result<data::Context> {
+fn context(
+    reader: Option<&MobileReader>,
+    env: FeedbackEnvironment,
+) -> Result<(data::Context, Option<data::SectionArchive>)> {
     if !env.scale.is_finite()
         || !(0.1..=20.).contains(&env.scale)
         || env.width == 0
@@ -144,6 +153,7 @@ fn context(reader: Option<&MobileReader>, env: FeedbackEnvironment) -> Result<da
         location: None,
         reader: None,
     };
+    let mut section_archive = None;
     if let Some(reader) = reader {
         reader.with(|s| {
             let book = s.pipeline.rewrite.book();
@@ -204,6 +214,14 @@ fn context(reader: Option<&MobileReader>, env: FeedbackEnvironment) -> Result<da
             let section = anchor
                 .and_then(|r| book.sections.iter().find(|p| p.id == r.start.spine))
                 .or_else(|| book.sections.get(snapshot.location.section_index));
+            if let Some(sec_item) = section
+                && let Ok(parsed) = s.source.parse_section(snapshot.location.section_index)
+                && let Ok(bytes) = serde_json::to_vec(&parsed.blocks)
+            {
+                let stem = sec_item.href.path().rsplit('/').next().unwrap_or("section");
+                section_archive =
+                    data::pack_section_archive(&format!("{stem}.subsection.json"), &bytes);
+            }
             let document = section.and_then(|p| data::book_document(p.href.path()));
             let item = snapshot
                 .active_toc_id
@@ -249,7 +267,7 @@ fn context(reader: Option<&MobileReader>, env: FeedbackEnvironment) -> Result<da
             Ok(())
         })?;
     }
-    Ok(context)
+    Ok((context, section_archive))
 }
 #[uniffi::export]
 impl MobileCore {
@@ -259,7 +277,7 @@ impl MobileCore {
         environment: FeedbackEnvironment,
     ) -> Result<Arc<MobileFeedback>> {
         work(move || {
-            let context = context(reader.as_deref(), environment)?;
+            let (context, available_section_archive) = context(reader.as_deref(), environment)?;
             let root = self.root.join("feedback");
             let pending = store::load(&root.join("draft.json"), true).map_err(error)?;
             let locked = pending.is_some();
@@ -270,8 +288,19 @@ impl MobileCore {
                     .map_err(error)?
                     .unwrap_or(store::new_draft(context.clone()).map_err(error)?)
             };
+            let include_section_archive = if locked {
+                draft.payload.section_archive.is_some()
+            } else {
+                available_section_archive.is_some()
+            };
             if !locked {
                 draft.payload.context = context;
+                draft.payload.section_archive =
+                    if draft.payload.kind == data::Kind::Bug && include_section_archive {
+                        available_section_archive.clone()
+                    } else {
+                        None
+                    };
             }
             let thumbnails = draft
                 .payload
@@ -283,6 +312,8 @@ impl MobileCore {
                 root,
                 state: Mutex::new(State {
                     draft,
+                    available_section_archive,
+                    include_section_archive,
                     thumbnails,
                     locked,
                     busy: false,
@@ -300,6 +331,29 @@ impl MobileFeedback {
     pub async fn snapshot(self: Arc<Self>) -> Result<FeedbackState> {
         work(move || Ok(record(&*self.state.lock().map_err(error)?))).await
     }
+    pub async fn set_include_section_archive(
+        self: Arc<Self>,
+        include: bool,
+    ) -> Result<FeedbackState> {
+        work(move || {
+            let mut state = self.state.lock().map_err(error)?;
+            if !state.locked && !state.busy && state.issue.is_none() {
+                state.include_section_archive =
+                    include && state.available_section_archive.is_some();
+                state.draft.payload.section_archive = if state.draft.payload.kind == data::Kind::Bug
+                    && state.include_section_archive
+                {
+                    state.available_section_archive.clone()
+                } else {
+                    None
+                };
+                state.error = None;
+                store::save(&self.root.join("editor.json"), &state.draft).map_err(error)?;
+            }
+            Ok(record(&state))
+        })
+        .await
+    }
     pub async fn edit(self: Arc<Self>, kind: String, description: String) -> Result<FeedbackState> {
         work(move || {
             if description.encode_utf16().count() > 10000 {
@@ -313,6 +367,13 @@ impl MobileFeedback {
                     _ => return Err(error("invalid")),
                 };
                 state.draft.payload.description = description;
+                state.draft.payload.section_archive = if state.draft.payload.kind == data::Kind::Bug
+                    && state.include_section_archive
+                {
+                    state.available_section_archive.clone()
+                } else {
+                    None
+                };
                 state.error = None;
                 store::save(&self.root.join("editor.json"), &state.draft).map_err(error)?;
             }

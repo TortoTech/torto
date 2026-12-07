@@ -922,13 +922,15 @@ pub(super) struct DesktopReader {
     media_preview: media_preview::MediaPreviewController,
     annotation_note_draft: Option<AnnotationDraft>,
     selected_highlight_id: Option<String>,
+    thought_popup: Option<interaction::ThoughtPopup>,
     focused_mark: Option<FocusedMark>,
     plugin_settings: PluginSettings,
     language: AppLanguage,
     reading_mode: ReadingMode,
     focus_style: FocusStyle,
     hide_cursor_in_focus_mode: bool,
-    focus_cursor_hidden_override: Option<bool>,
+    cursor_last_pos: Option<egui::Pos2>,
+    cursor_last_activity: Instant,
     shortcuts: ShortcutPreferences,
     sync_settings: SyncSettings,
     sync_password: String,
@@ -957,6 +959,7 @@ pub(super) struct DesktopReader {
     classic_footnotes: Vec<FocusFootnote>,
     footnote_loader: footnotes::FootnoteLoader,
     citation_popup_target: Option<(SourceRange, u32)>,
+    anchor_preview: Option<rebook_app_core::media::AnchorPreview>,
     active_footnote_reference: Option<(SourceRange, u32)>,
     classic_footnote_anchor_y: Option<f32>,
     classic_footnote_overlay_rect: Option<egui::Rect>,
@@ -1121,15 +1124,6 @@ fn merge_focus_list_descendant(root: &mut FocusUnit, descendant: FocusUnit) {
 
 fn focus_list_descendant_root(active_root: Option<(usize, u8)>, depth: u8) -> Option<usize> {
     active_root.and_then(|(root_index, root_depth)| (depth > root_depth).then_some(root_index))
-}
-
-fn focus_unit_matches_highlight_ranges(unit: &FocusUnit, ranges: &[SourceRange]) -> bool {
-    ranges == unit.paint_ranges
-        || (ranges.len() == 1
-            && unit
-                .paint_ranges
-                .first()
-                .is_some_and(|root| root == &ranges[0]))
 }
 
 fn focus_unit_contains_source_range(unit: &FocusUnit, range: &SourceRange) -> bool {
@@ -2978,6 +2972,7 @@ impl DesktopReader {
         }
         self.focus_units = units;
         self.focus_units_ready = true;
+        self.refresh_thought_popup(None);
         self.sync_focus_chat_session();
         self.sync_focus_selected_image();
         self.bump_scene_revision();
@@ -3001,13 +2996,9 @@ impl DesktopReader {
     }
 
     fn animate_focus_scroll_to(&mut self, target: f32) {
-        let current = self.ui.focus_scroll_motion.map_or_else(
-            || {
-                self.scroll_viewport
-                    .map_or(target, |viewport| viewport.offset_y)
-            },
-            |motion| motion.value,
-        );
+        // A second navigation input can arrive before the next motion sample
+        // is displayed. Start from the offset the reader actually painted.
+        let current = self.scroll_viewport.map_or(target, |viewport| viewport.offset_y);
         let mut motion = Motion::settled_with_curve(
             current,
             focus_scroll_duration(target - current),
@@ -3144,6 +3135,7 @@ impl DesktopReader {
             self.sync_focus_selected_image();
             return;
         }
+        self.close_thought_popup();
         self.ui.focus_footnotes_visible = false;
         self.ui.focus_footnote_scroll_delta = 0.0;
         self.focus_toc_override = None;
@@ -3328,9 +3320,28 @@ impl DesktopReader {
         let previous_viewport = self.scroll_viewport;
         let height_changed = previous_viewport
             .is_some_and(|previous| focus_viewport_height_changed(previous.size, viewport.size));
+        // The exact focus stop can be a fraction of a pixel past the last
+        // snapped frame. Render it once, even for a very small correction.
+        let offset_tolerance = if self.is_focus_mode() { 0.0 } else { 0.1 };
         let changed = previous_viewport.is_none_or(|previous| {
-            (previous.offset_y - viewport.offset_y).abs() > 0.1 || previous.size != viewport.size
+            (previous.offset_y - viewport.offset_y).abs() > offset_tolerance
+                || previous.size != viewport.size
         });
+        let sidebar_jump = self.thought_popup.as_mut().is_some_and(|popup| {
+            if let interaction::ThoughtPopupOrigin::Sidebar { jumping } = &mut popup.origin {
+                std::mem::take(jumping)
+            } else {
+                false
+            }
+        });
+        if !self.is_focus_mode()
+            && !sidebar_jump
+            && previous_viewport.is_some_and(|previous| {
+                (previous.offset_y - viewport.offset_y).abs() > offset_tolerance
+            })
+        {
+            self.close_thought_popup();
+        }
         self.scroll_viewport = Some(viewport);
         if changed {
             self.bump_scene_revision();
@@ -4206,6 +4217,14 @@ impl Motion {
         (self.value - self.target).abs() > MOTION_EPSILON
     }
 
+    fn focus_scroll_offset(self, pixels_per_point: f32) -> f32 {
+        // Keep glyphs at their starting subpixel phase so the renderer can
+        // move the cached strips throughout the animation.
+        let pixels = ((self.value - self.start) * pixels_per_point).round();
+        (self.start + pixels / pixels_per_point)
+            .clamp(self.start.min(self.target), self.start.max(self.target))
+    }
+
     fn is_visible(self) -> bool {
         self.value > MOTION_EPSILON
     }
@@ -4497,6 +4516,7 @@ impl DesktopReader {
             media_preview: media_preview::MediaPreviewController::with_links(media_source),
             annotation_note_draft: None,
             selected_highlight_id: None,
+            thought_popup: None,
             focused_mark: None,
             search,
             chat: ChatUiState::default(),
@@ -4552,7 +4572,8 @@ impl DesktopReader {
             reading_mode,
             focus_style,
             hide_cursor_in_focus_mode,
-            focus_cursor_hidden_override: None,
+            cursor_last_pos: None,
+            cursor_last_activity: Instant::now(),
             shortcuts,
             sync_settings,
             sync_password,
@@ -4570,6 +4591,7 @@ impl DesktopReader {
             classic_footnotes: Vec::new(),
             footnote_loader: footnotes::FootnoteLoader::default(),
             citation_popup_target: None,
+            anchor_preview: None,
             active_footnote_reference: None,
             classic_footnote_anchor_y: None,
             classic_footnote_overlay_rect: None,
@@ -4944,7 +4966,7 @@ mod tests {
         focus_navigation_destination, focus_offset_after_viewport_resize, focus_reading_window,
         focus_scroll_content_height, focus_scroll_duration, focus_scroll_target,
         focus_unit_contains_source_range, focus_unit_geometry_ranges,
-        focus_unit_matches_highlight_ranges, focus_unit_screen_center_y,
+        focus_unit_screen_center_y,
         focus_unit_target_offset_for_rect, focus_viewport_height_changed,
         legacy_translated_paragraph_range, logical_dimension, merge_focus_list_descendant,
         merge_inferred_caption_focus_unit, ordered_focus_selection_bounds,
@@ -6796,14 +6818,6 @@ mod tests {
         assert_eq!(root.footnotes.len(), 1);
         assert_eq!(root.footnotes[0].text, "列表子项脚注");
         assert!(focus_unit_contains_source_range(&root, &child_range));
-        assert!(focus_unit_matches_highlight_ranges(
-            &root,
-            &root.paint_ranges
-        ));
-        assert!(focus_unit_matches_highlight_ranges(
-            &root,
-            std::slice::from_ref(&root.paint_ranges[0])
-        ));
     }
 
     #[test]
@@ -7216,6 +7230,30 @@ mod tests {
         assert!(motion.value > 75.0);
         motion.advance(Duration::from_millis(50));
         assert!((motion.value - 100.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn focus_scroll_preserves_raster_phase_and_stops_at_the_exact_target() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (start, target) in [(100.375, 321.1875), (321.1875, 100.375)] {
+                let duration = Duration::from_millis(256);
+                let mut motion = Motion::settled_with_curve(start, duration, MotionCurve::EaseInOut);
+                motion.animate_to(target);
+                let mut previous = start;
+                for _ in 0..32 {
+                    motion.advance(Duration::from_millis(8));
+                    let offset = motion.focus_scroll_offset(scale);
+                    assert!((offset - previous) * (target - start) >= 0.0);
+                    assert!((offset - motion.value).abs() * scale <= 0.501);
+                    if offset != target {
+                        let pixels = (offset - start) * scale;
+                        assert!((pixels - pixels.round()).abs() < 0.001);
+                    }
+                    previous = offset;
+                }
+                assert_eq!(previous, target);
+            }
+        }
     }
 
     #[test]

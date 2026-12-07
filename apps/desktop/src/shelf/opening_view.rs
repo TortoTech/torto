@@ -115,7 +115,7 @@ impl OpeningShell {
             && !root.ctx().text_edit_focused()
             && root
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&shortcuts.return_to_shelf))
+                .input_mut(|input| shortcuts.return_to_shelf.consume(input))
         {
             action = Some(Action::Back);
         }
@@ -124,7 +124,7 @@ impl OpeningShell {
             && !root.ctx().text_edit_focused()
             && root
                 .ctx()
-                .input_mut(|input| input.consume_shortcut(&shortcuts.toggle_left_sidebar))
+                .input_mut(|input| shortcuts.toggle_left_sidebar.consume(input))
         {
             self.sidebar.open = !self.sidebar.open;
             self.sidebar_touched = true;
@@ -165,7 +165,14 @@ impl OpeningShell {
                 let title_center = header.center().x;
                 #[cfg(target_os = "macos")]
                 let header = egui::Rect::from_min_max(
-                    egui::pos2(header.left().max(crate::app::window_chrome::left_edge(ui.ctx())), header.top()),
+                    egui::pos2(
+                        if header.left() <= crate::app::window_chrome::left_edge(ui.ctx()) + 1.0 {
+                            (crate::app::window_chrome::left_edge(ui.ctx()) - 2.0).max(0.0)
+                        } else {
+                            header.left() + 8.0
+                        },
+                        header.top(),
+                    ),
                     header.max,
                 );
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -190,26 +197,106 @@ impl OpeningShell {
                             ui.disable();
                         }
                         crate::reader::chrome::dim_loading_controls(ui);
+                        let skeleton_circle_btn =
+                            |ui: &mut egui::Ui, ic: Icon, tooltip: &str| -> egui::Response {
+                                let is_dark = palette().background.r() < 128;
+                                let default_icon_color = if is_dark {
+                                    egui::Color32::from_rgb(148, 148, 156)
+                                } else {
+                                    egui::Color32::from_rgb(138, 138, 146)
+                                };
+                                let hover_circle_bg = if is_dark {
+                                    egui::Color32::from_white_alpha(20)
+                                } else {
+                                    egui::Color32::from_black_alpha(15)
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::splat(32.0),
+                                    egui::Sense::click(),
+                                );
+                                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                                crate::app::window_chrome::exclude(ui.ctx(), rect);
+                                let hovered = !blocked && resp.hovered();
+                                if hovered {
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        15.0,
+                                        hover_circle_bg,
+                                    );
+                                }
+                                crate::ui::paint_icon(
+                                    ui,
+                                    egui::Rect::from_center_size(
+                                        rect.center(),
+                                        Vec2::splat(16.0),
+                                    ),
+                                    ic,
+                                    if hovered {
+                                        palette().text
+                                    } else {
+                                        default_icon_color
+                                    },
+                                );
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tooltip)
+                            };
+                        #[cfg(not(target_os = "macos"))]
                         ui.add_space(8.0);
-                        if icon_button(ui, Icon::PanelLeft)
-                            .on_hover_text(language.text("目录", "Contents"))
-                            .clicked()
+                        if skeleton_circle_btn(
+                            ui,
+                            Icon::PanelLeft,
+                            language.text("目录", "Contents"),
+                        )
+                        .clicked()
                         {
                             self.sidebar.open = !self.sidebar.open;
                             self.sidebar_touched = true;
                         }
-                        if icon_button(ui, Icon::Library)
-                            .on_hover_text(language.text("返回书架", "Back to library"))
-                            .clicked()
+                        #[cfg(target_os = "macos")]
+                        ui.add_space(2.0);
+                        #[cfg(not(target_os = "macos"))]
+                        ui.add_space(12.0);
+                        if skeleton_circle_btn(
+                            ui,
+                            Icon::ChevronLeft,
+                            &crate::preferences::tooltip_with_shortcut(
+                                language.text("返回", "Back"),
+                                &shortcuts.return_to_shelf,
+                            ),
+                        )
+                        .clicked()
                         {
                             action = Some(Action::Back);
                         }
-                        ui.add_enabled_ui(false, |ui| {
-                            icon_button(ui, Icon::Languages).on_disabled_hover_text(language.text(
-                                "正文加载后可使用翻译",
-                                "Translation is available after the text loads",
-                            ));
-                        });
+                    },
+                );
+                // Keep the same control positions while reader-dependent actions prepare.
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                let menu_left = header.right();
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let menu_left = header.right() - 44.0;
+                let right_sidebar_left =
+                    crate::reader::chrome::right_sidebar_button_left(screen.right(), menu_left);
+                let text_settings_left = right_sidebar_left - 32.0;
+                let is_focus = self.mode == crate::preferences::ReadingMode::Focus;
+                let extra_right_edge = if is_focus {
+                    text_settings_left
+                } else {
+                    text_settings_left - 32.0
+                };
+                let extra_count = 1.0 + crate::reader::chrome::pdf_toolbar_control_count(format);
+                let extra_rect = egui::Rect::from_min_size(
+                    egui::pos2(extra_right_edge - 32.0 * extra_count, header.top() + 6.0),
+                    Vec2::new(32.0 * extra_count, 32.0),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(extra_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(extra_rect));
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        crate::reader::chrome::dim_loading_controls(ui);
                         if format == Some(rebook_formats::BookFormat::Pdf) {
                             ui.add_enabled_ui(false, |ui| {
                                 icon_button(ui, Icon::BookOpen).on_disabled_hover_text(
@@ -227,17 +314,37 @@ impl OpeningShell {
                                 false,
                             );
                         }
+                        ui.add_enabled_ui(false, |ui| {
+                            icon_button(ui, Icon::Languages).on_disabled_hover_text(language.text(
+                                "正文加载后可使用翻译",
+                                "Translation is available after the text loads",
+                            ));
+                        });
                     },
                 );
-                // Keep the same control positions while reader-dependent actions prepare.
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                let menu_left = header.right();
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let menu_left = header.right() - 44.0;
-                for (glyph, left, hint) in [
+                let mut right_placeholders = Vec::with_capacity(4);
+                if !is_focus {
+                    right_placeholders.push((
+                        Icon::TextSelect,
+                        text_settings_left - 32.0,
+                        language.text(
+                            "正文加载后可使用文字选择",
+                            "Text selection is available after the text loads",
+                        ),
+                    ));
+                }
+                right_placeholders.extend([
+                    (
+                        Icon::FontSettings,
+                        text_settings_left,
+                        language.text(
+                            "正文加载后可调整字体设置",
+                            "Font settings are available after the text loads",
+                        ),
+                    ),
                     (
                         Icon::PanelRight,
-                        crate::reader::chrome::right_sidebar_button_left(screen.right(), menu_left),
+                        right_sidebar_left,
                         language.text(
                             "正文加载后可展开右侧栏",
                             "The right sidebar is available after the text loads",
@@ -251,7 +358,8 @@ impl OpeningShell {
                             "The menu is available after the text loads",
                         ),
                     ),
-                ] {
+                ]);
+                for (glyph, left, hint) in right_placeholders {
                     let rect = egui::Rect::from_min_size(
                         egui::pos2(left, header.top() + 6.0),
                         Vec2::splat(32.0),
@@ -313,7 +421,8 @@ impl OpeningShell {
                 let ui = &mut sidebar_ui;
                 ui.set_min_size(sidebar.size());
                 ui.set_max_size(sidebar.size());
-                let frame = crate::reader::chrome::sidebar_frame(!pinned);
+                let mut frame = crate::reader::chrome::sidebar_frame(!pinned);
+                frame.inner_margin.right = crate::reader::chrome::SIDEBAR_CONTENT_RIGHT_PADDING;
                 let inset = frame.total_margin().sum();
                 frame.show(ui, |ui| {
                     ui.set_min_size(sidebar.size() - inset);
@@ -599,22 +708,30 @@ mod tests {
                                 shell.ui(ui, &mut covers, AppLanguage::English, &Default::default(), false);
                                 window_chrome::paint_controls(ui.ctx());
                             });
+                            output.textures_delta.clear();
                             let left = shell.sidebar.reserved_width(mode);
                             let right = width - window_chrome::reserve_width(&ctx) - 44.0;
                             let expected_center = (left + width) * 0.5;
-                            let (shape, title) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                            let title_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
                                 egui::Shape::Text(text) if text.pos.y < 44.0 && Some(text.galley.text()) == shell.header_title.as_deref() => Some((shape, text)),
                                 _ => None,
-                            }).expect("opening header title is painted in the first frame");
-                            let center = title.pos.x + title.galley.size().x * 0.5;
-                            assert!((center - expected_center).abs() < 1.0, "frame={frame} width={width} mode={mode:?} title center={center} expected={expected_center}");
-                            assert!(shape.clip_rect.left() >= left && shape.clip_rect.right() <= right);
+                            });
                             let geometry = window_chrome::geometry(&ctx);
-                            for control_center_x in [left + 24.0, left + 56.0, left + 88.0, right - 16.0, right + 16.0] {
-                                assert!(geometry.excluded.iter().any(|rect| (rect.center().x - control_center_x).abs() < 1.0 && (rect.center().y - 22.0).abs() < 1.0), "all five loading header controls are present from frame={frame}");
+                            let controls = [left + 24.0, left + 68.0, right - 80.0, right - 48.0, right - 16.0, right + 16.0];
+                            let classic_translate = (mode == ReadingMode::Classic).then_some(right - 112.0);
+                            for control_center_x in controls.into_iter().chain(classic_translate) {
+                                assert!(geometry.excluded.iter().any(|rect| (rect.center().x - control_center_x).abs() < 1.0 && (rect.center().y - 22.0).abs() < 1.0), "loading control at x={control_center_x} is present on frame={frame}, width={width}, mode={mode:?}");
                             }
-                            assert!(geometry.excluded.iter().filter(|rect| rect.right() <= right).all(|rect| !rect.intersects(shape.clip_rect)), "title cannot overlap action buttons");
-                            output.textures_delta.clear();
+                            let first_right_control = if mode == ReadingMode::Classic { right - 112.0 } else { right - 80.0 };
+                            if expected_center >= first_right_control - 16.0 - 8.0 {
+                                assert!(title_shape.is_none(), "no centered title fits between the action groups");
+                            } else {
+                                let (shape, title) = title_shape.unwrap_or_else(|| panic!("title is missing on frame={frame}, width={width}, mode={mode:?}, sidebar_open={sidebar_open}, fullscreen={fullscreen}"));
+                                let center = title.pos.x + title.galley.size().x * 0.5;
+                                assert!((center - expected_center).abs() < 1.0, "frame={frame} width={width} mode={mode:?} title center={center} expected={expected_center}");
+                                assert!(shape.clip_rect.left() >= left && shape.clip_rect.right() <= right);
+                                assert!(geometry.excluded.iter().filter(|rect| rect.right() <= right).all(|rect| !rect.intersects(shape.clip_rect)), "title cannot overlap action buttons");
+                            }
                         }
                     }
                 }
@@ -667,11 +784,11 @@ mod tests {
                         vec![]
                     } else {
                         vec![egui::Event::Key {
-                            key: shortcuts.toggle_left_sidebar.logical_key,
+                            key: shortcuts.toggle_left_sidebar.primary().unwrap().logical_key,
                             physical_key: None,
                             pressed: true,
                             repeat: false,
-                            modifiers: shortcuts.toggle_left_sidebar.modifiers,
+                            modifiers: shortcuts.toggle_left_sidebar.primary().unwrap().modifiers,
                         }]
                     },
                     ..Default::default()

@@ -284,7 +284,9 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         assert_eq!(notes.len(), 1);
         let annotation = notes[0].clone();
         assert_eq!(annotation.quote, selected.text);
-        assert!(!reader.clone().page().await.unwrap().info().marks.is_empty());
+        let saved_page = reader.clone().page().await.unwrap();
+        assert!(!saved_page.info().thought_marks.is_empty());
+        assert!(saved_page.info().marks.is_empty());
         let notes = reader
             .clone()
             .edit_annotation(annotation.id.clone(), Some("edited".into()))
@@ -305,7 +307,8 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
             .go_to_source(annotation.source.clone())
             .await
             .unwrap();
-        assert!(!marked.info().marks.is_empty());
+        assert!(!marked.info().thought_marks.is_empty());
+        assert!(marked.info().marks.is_empty());
         reader.clone().clear_selection().await.unwrap();
         assert!(reader.clone().save_annotation(None).await.is_err());
 

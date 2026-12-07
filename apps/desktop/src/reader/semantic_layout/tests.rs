@@ -311,8 +311,8 @@ impl BookSource for Fixture {
     fn parse_section(&self, _: usize) -> Result<Section, PublicationError> {
         Ok(self.section.clone())
     }
-    fn resource(&self, _: &PublicationUrl) -> Result<Resource, PublicationError> {
-        unreachable!()
+    fn resource(&self, href: &PublicationUrl) -> Result<Resource, PublicationError> {
+        Err(PublicationError::InvalidPublicationUrl(href.to_string()))
     }
     fn raster_resource(
         &self,

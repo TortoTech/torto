@@ -27,13 +27,4 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             }
         });
     }
-    if state.font_apply_available {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(language.text("默认字体下载完成", "Default fonts downloaded"));
-            if ui.small_button(language.text("应用", "Apply")).clicked() {
-                state.font_apply_requested = true;
-            }
-        });
-    }
 }

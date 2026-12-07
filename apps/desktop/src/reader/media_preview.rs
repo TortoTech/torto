@@ -741,7 +741,7 @@ impl super::DesktopReader {
         if active.motion.is_closing() {
             return true;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&self.shortcuts.copy)) {
+        if ctx.input_mut(|i| self.shortcuts.copy.consume(i)) {
             ctx.copy_text(
                 active
                     .formula
@@ -1013,7 +1013,7 @@ impl super::DesktopReader {
         }
         if ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-            || i.consume_shortcut(&self.shortcuts.focus_image_preview)
+                || self.shortcuts.focus_image_preview.consume(i)
         }) {
             self.close_media_preview(ctx);
             return true;
@@ -1158,11 +1158,15 @@ impl super::DesktopReader {
             .as_ref()
             .and_then(|a| a.table.as_ref())
             .and_then(|s| self.semantic_source.chart_control(s));
-        let chart_shortcut = self.shortcuts.focus_table_chart;
-        let mut switch_chart = chart.is_some() && !ctx.text_edit_focused() && ctx.input_mut(|input| {
-            let fresh = super::egui_view::shortcut_has_fresh_press(input, &chart_shortcut);
-            input.consume_shortcut(&chart_shortcut) && fresh
-        });
+        let chart_shortcut = self.shortcuts.focus_table_chart.clone();
+        let mut switch_chart = chart.is_some()
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|input| {
+                chart_shortcut.iter().any(|shortcut| {
+                    let fresh = super::egui_view::shortcut_has_fresh_press(input, shortcut);
+                    crate::preferences::consume_exact_shortcut(input, shortcut) && fresh
+                })
+            });
         self.accept_media_preview_completion(ctx);
         let language = self.language;
         let Some(active) = &mut self.media_preview.active else {
@@ -1371,7 +1375,7 @@ impl super::DesktopReader {
                         )),
                         |ui| {
                             let toggle = super::egui_view::table_chart_toggle_button(
-                                ui, language, *selected, Some(&chart_shortcut),
+                                ui, language, *selected, chart_shortcut.primary().as_ref(),
                             );
                             switch_chart |= toggle.clicked();
                             over_navigation |= toggle.hovered() || switch_chart;

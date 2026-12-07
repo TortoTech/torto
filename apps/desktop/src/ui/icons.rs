@@ -12,6 +12,7 @@ macro_rules! asset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
     Chart,
+    ChartFilled,
     Table,
     AlertCircle,
     AtSign,
@@ -20,6 +21,7 @@ pub(crate) enum Icon {
     Bot,
     BrainCircuit,
     CheckCircle,
+    CircleArrowRight,
     CircleHelp,
     ChevronDown,
     ChevronLeft,
@@ -27,6 +29,7 @@ pub(crate) enum Icon {
     Cloud,
     Copy,
     ExternalLink,
+    FolderMove,
     Globe,
     Highlighter,
     SelectionCopy,
@@ -39,6 +42,7 @@ pub(crate) enum Icon {
     Keyboard,
     Languages,
     Library,
+    LibraryFilled,
     ListTree,
     Mail,
     Maximize2,
@@ -69,13 +73,15 @@ pub(crate) enum Icon {
     TextSelect,
     Trash2,
     Type,
+    FontSettings,
     X,
 }
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 63] = [
         Self::Chart,
+        Self::ChartFilled,
         Self::Table,
         Self::AlertCircle,
         Self::AtSign,
@@ -84,6 +90,7 @@ impl Icon {
         Self::Bot,
         Self::BrainCircuit,
         Self::CheckCircle,
+        Self::CircleArrowRight,
         Self::CircleHelp,
         Self::ChevronDown,
         Self::ChevronLeft,
@@ -91,6 +98,7 @@ impl Icon {
         Self::Cloud,
         Self::Copy,
         Self::ExternalLink,
+        Self::FolderMove,
         Self::Globe,
         Self::Highlighter,
         Self::SelectionCopy,
@@ -103,6 +111,7 @@ impl Icon {
         Self::Keyboard,
         Self::Languages,
         Self::Library,
+        Self::LibraryFilled,
         Self::ListTree,
         Self::Mail,
         Self::Maximize2,
@@ -133,6 +142,7 @@ impl Icon {
         Self::TextSelect,
         Self::Trash2,
         Self::Type,
+        Self::FontSettings,
         Self::X,
     ];
 
@@ -151,6 +161,7 @@ impl Icon {
             Self::Bot => asset!("bot"),
             Self::BrainCircuit => asset!("brain-circuit"),
             Self::CheckCircle => asset!("check-circle"),
+            Self::CircleArrowRight => asset!("circle-arrow-right"),
             Self::CircleHelp => asset!("circle-help"),
             Self::ChevronDown => asset!("chevron-down"),
             Self::ChevronLeft => asset!("chevron-left"),
@@ -158,15 +169,18 @@ impl Icon {
             Self::Cloud => asset!("cloud"),
             Self::Copy => asset!("copy"),
             Self::ExternalLink => asset!("external-link"),
+            Self::FolderMove => asset!("folder-move"),
             Self::Globe => asset!("globe"),
             Self::Highlighter => asset!("highlighter"),
             Self::Info => asset!("info"),
             Self::Keyboard => asset!("keyboard"),
             Self::Languages => asset!("languages"),
             Self::Library => asset!("library"),
+            Self::LibraryFilled => asset!("library-filled"),
             Self::ListTree => asset!("list-tree"),
             Self::Mail => asset!("mail"),
             Self::Chart => asset!("chart-column"),
+            Self::ChartFilled => asset!("chart-filled"),
             Self::Table => asset!("table"),
             Self::Maximize2 => asset!("maximize-2"),
             Self::Menu => asset!("menu"),
@@ -196,6 +210,7 @@ impl Icon {
             Self::TextSelect => asset!("text-select"),
             Self::Trash2 => asset!("trash-2"),
             Self::Type => asset!("type"),
+            Self::FontSettings => asset!("font-settings"),
             Self::X => asset!("x"),
         }
     }
@@ -259,8 +274,8 @@ pub(crate) fn paint_icon_rotated(ui: &Ui, rect: Rect, glyph: Icon, color: Color3
     let mut image = egui::Image::from_bytes(format!("bytes://lucide/{name}.svg"), bytes)
         .fit_to_exact_size(rect.size())
         .texture_options(egui::TextureOptions::LINEAR)
-        .tint(color)
-        .show_loading_spinner(false);
+        .show_loading_spinner(false)
+        .tint(color);
     if angle != 0.0 {
         image = image.rotate(angle, egui::Vec2::splat(0.5));
     }

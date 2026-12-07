@@ -7,7 +7,36 @@ use rebook_publication::{BookSource, SourceRange};
 pub enum SelectionAction {
     Add,
     Toggle,
-    Remove,
+    Remove(HighlightMatch),
+}
+
+#[derive(Clone, Copy)]
+pub enum HighlightMatch {
+    Contains,
+    Overlaps,
+}
+
+impl HighlightMatch {
+    fn matches(self, row: &StoredHighlight, ranges: &[SourceRange]) -> bool {
+        if row.note.is_some() || ranges.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Contains => {
+                let stored = normalize(&row.ranges);
+                ranges.iter().all(|range| {
+                    stored.iter().any(|part| {
+                        part == range
+                            || same_text_node(part, range)
+                                && part.start.text_offset <= range.start.text_offset
+                                && range.start.text_offset < range.end.text_offset
+                                && range.end.text_offset <= part.end.text_offset
+                    })
+                })
+            }
+            Self::Overlaps => intersects(&row.ranges, ranges),
+        }
+    }
 }
 
 pub fn normalize(ranges: &[SourceRange]) -> Vec<SourceRange> {
@@ -49,29 +78,101 @@ pub fn normalize(ranges: &[SourceRange]) -> Vec<SourceRange> {
 pub fn same_ranges(left: &[SourceRange], right: &[SourceRange]) -> bool {
     normalize(left) == normalize(right)
 }
+
+fn same_text_node(left: &SourceRange, right: &SourceRange) -> bool {
+    left.start.spine == right.start.spine
+        && left.start.node == right.start.node
+        && left.end.spine == left.start.spine
+        && left.end.node == left.start.node
+        && right.end.spine == right.start.spine
+        && right.end.node == right.start.node
+}
+
 pub fn intersects(left: &[SourceRange], right: &[SourceRange]) -> bool {
     left.iter().any(|a| {
         right.iter().any(|b| {
             a == b
-                || a.start.spine == b.start.spine
-                    && a.end.spine == a.start.spine
-                    && b.end.spine == b.start.spine
-                    && a.start.node == a.end.node
-                    && b.start.node == b.end.node
-                    && a.start.node == b.start.node
+                || same_text_node(a, b)
                     && a.start.text_offset < b.end.text_offset
                     && b.start.text_offset < a.end.text_offset
         })
     })
 }
-pub fn contains_highlight(rows: &[StoredHighlight], ranges: &[SourceRange]) -> bool {
-    rows.iter()
-        .any(|a| a.note.is_none() && same_ranges(&a.ranges, ranges))
+pub fn has_highlight(
+    rows: &[StoredHighlight],
+    ranges: &[SourceRange],
+    matching: HighlightMatch,
+) -> bool {
+    rows.iter().any(|row| matching.matches(row, ranges))
+}
+
+/// Returns all thought records (`note.is_some()`) in the connected component of
+/// overlapping ranges containing `seed_id`, sorted by `created_at` ascending.
+/// This is purely for hit-testing / popup display; records are never merged.
+pub fn overlapping_thought_cluster(
+    rows: &[StoredHighlight],
+    seed_id: &str,
+) -> Vec<StoredHighlight> {
+    thought_clusters(rows, |thought| thought.id == seed_id)
+}
+
+/// Returns the connected components of thoughts that intersect the target,
+/// ordered by creation time and ID. The source ranges are left untouched.
+pub fn overlapping_thoughts_for_ranges(
+    rows: &[StoredHighlight],
+    target_ranges: &[SourceRange],
+) -> Vec<StoredHighlight> {
+    thought_clusters(rows, |thought| intersects(&thought.ranges, target_ranges))
+}
+
+fn thought_clusters(
+    rows: &[StoredHighlight],
+    is_seed: impl Fn(&StoredHighlight) -> bool,
+) -> Vec<StoredHighlight> {
+    let thoughts: Vec<_> = rows.iter().filter(|row| row.note.is_some()).collect();
+    let mut visited: Vec<_> = thoughts.iter().map(|thought| is_seed(thought)).collect();
+    let mut stack: Vec<_> = visited
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &seed)| seed.then_some(index))
+        .collect();
+    while let Some(index) = stack.pop() {
+        for (other_index, other) in thoughts.iter().enumerate() {
+            if !visited[other_index] && intersects(&thoughts[index].ranges, &other.ranges) {
+                visited[other_index] = true;
+                stack.push(other_index);
+            }
+        }
+    }
+    let mut cluster: Vec<_> = thoughts
+        .into_iter()
+        .zip(visited)
+        .filter(|(_, visited)| *visited)
+        .map(|(thought, _)| thought.clone())
+        .collect();
+    cluster.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    cluster
 }
 
 /// Rebuild the complete union quote in document order, parsing only touched
 /// spine items. Do not concatenate overlapping quotes or compare node IDs as order.
 fn resolve_quote(
+    source: &dyn BookSource,
+    ranges: &[SourceRange],
+) -> HighlightResult<(Vec<SourceRange>, String)> {
+    let (resolved, quote) = resolve_text_quote(source, ranges)?;
+    if !same_ranges(&resolved, ranges) {
+        return Err(std::io::Error::other("Cannot resolve the complete highlight range").into());
+    }
+    Ok((resolved, quote))
+}
+
+/// Extract the authored text in document order, excluding non-text focus ranges.
+pub fn resolve_text_quote(
     source: &dyn BookSource,
     ranges: &[SourceRange],
 ) -> HighlightResult<(Vec<SourceRange>, String)> {
@@ -146,9 +247,6 @@ fn resolve_quote(
             }
         }
     }
-    if !same_ranges(&resolved, ranges) {
-        return Err(std::io::Error::other("Cannot resolve the complete highlight range").into());
-    }
     Ok((resolved, quotes.join("\n\n")))
 }
 
@@ -166,7 +264,7 @@ impl HighlightStore {
             let mut remove = Vec::new();
             let mut replacement = requested.clone();
             if requested.note.is_some() {
-                // Editing/adding a note at the same location is not another highlight.
+                // An existing ID edits that thought. A new ID adds a separate thought.
                 if let Some(existing) = rows
                     .iter()
                     .find(|a| a.id == requested.id && a.note.is_some())
@@ -176,23 +274,28 @@ impl HighlightStore {
                     replacement.ranges.clone_from(&existing.ranges);
                     replacement.quote.clone_from(&existing.quote);
                 }
-            } else if matches!(action, SelectionAction::Remove)
-                || matches!(action, SelectionAction::Toggle)
-                    && contains_highlight(&rows, &replacement.ranges)
-            {
-                remove = rows
-                    .iter()
-                    .filter(|a| a.note.is_none() && same_ranges(&a.ranges, &replacement.ranges))
-                    .map(|a| a.id.clone())
-                    .collect();
-                if self
-                    .repository
-                    .apply_selection_edit(&requested.book_id, &rows, &remove, None)?
-                {
-                    return self.repository.highlights_for_book(&requested.book_id);
-                }
-                continue;
             } else {
+                let matching = match action {
+                    SelectionAction::Add => None,
+                    SelectionAction::Toggle => Some(HighlightMatch::Contains),
+                    SelectionAction::Remove(matching) => Some(matching),
+                };
+                if let Some(matching) = matching {
+                    remove.extend(
+                        rows.iter()
+                            .filter(|row| matching.matches(row, &replacement.ranges))
+                            .map(|row| row.id.clone()),
+                    );
+                    if matches!(action, SelectionAction::Remove(_)) || !remove.is_empty() {
+                        if self
+                            .repository
+                            .apply_selection_edit(&requested.book_id, &rows, &remove, None)?
+                        {
+                            return self.repository.highlights_for_book(&requested.book_id);
+                        }
+                        continue;
+                    }
+                }
                 // A new range may bridge two old ones. Close the whole overlap
                 // component; merely adjacent, nonoverlapping highlights stay separate.
                 loop {
