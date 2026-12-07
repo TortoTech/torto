@@ -1091,17 +1091,7 @@ fn reader_layout_settings(
                     ui.end_row();
                 }
 
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    settings_row_label(ui, language.text("自动隐藏光标", "Auto-hide cursor"));
-                    ui.label(
-                        egui::RichText::new(
-                            language.text("静止片刻后隐藏", "Hide after a moment of inactivity"),
-                        )
-                        .size(12.0)
-                        .color(palette().muted),
-                    );
-                });
+                settings_row_label(ui, language.text("自动隐藏光标", "Auto-hide cursor"));
                 settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
                     toggle_switch(ui, hide_cursor_in_focus_mode);
                 });

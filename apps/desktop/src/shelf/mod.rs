@@ -1321,15 +1321,10 @@ impl ShelfFeature {
         } else {
             Color32::from_rgb(255, 255, 255)
         };
-        let drawer_expanded = !self.statistics.open && self.shelf.sidebar_expanded;
-        // Match ChatGPT macOS desktop sidebar feel:
-        // ~0.15s crisp quadratic ease-in-out curtain reveal/collapse.
-        let drawer_t = ctx.animate_bool_with_time(
-            egui::Id::unique("shelf-drawer-slide"),
-            drawer_expanded,
-            0.15,
-        );
-        let drawer_eased = egui::emath::easing::quadratic_in_out(drawer_t);
+        // Header and body share the page selected at the start of the frame.
+        let statistics_open = self.statistics.open;
+        let drawer_eased = shelf_drawer_progress(&ctx, self.shelf.sidebar_expanded, statistics_open);
+        let drawer_top = root_ui.available_rect_before_wrap().top();
         let drawer_width = 210.0 * drawer_eased;
         let rail_collapsed_bg = if is_dark {
             palette().background
@@ -1388,10 +1383,6 @@ impl ShelfFeature {
                         ),
                     );
                     ui.painter().rect_filled(drawer_header, 0.0, drawer_bg);
-                    ui.painter().line_segment(
-                        [drawer_header.right_top(), drawer_header.right_bottom()],
-                        egui::Stroke::new(1.0, drawer_divider_color),
-                    );
                 }
                 crate::app::window_chrome::header(ui.ctx(), rect);
                 crate::app::window_chrome::set_background(ui.ctx(), main_bg);
@@ -1437,7 +1428,10 @@ impl ShelfFeature {
             divider_color,
         );
 
-        if self.statistics.open {
+        if statistics_open != self.statistics.open {
+            ctx.request_repaint();
+        }
+        if statistics_open {
             self.statistics.ui(
                 root_ui,
                 self.language,
@@ -1462,7 +1456,7 @@ impl ShelfFeature {
         }
 
         // Expandable library drawer with smooth horizontal slide animation
-        if drawer_width > 0.5 {
+        let drawer = (drawer_width > 0.5).then(|| {
             egui::Panel::left("shelf-library-drawer")
                 .exact_size(drawer_width)
                 .resizable(false)
@@ -1479,12 +1473,10 @@ impl ShelfFeature {
                         ui.set_opacity(drawer_eased.clamp(0.0, 1.0));
                         self.shelf_library_drawer(ui, interaction_blocked);
                     });
-                    ui.painter().line_segment(
-                        [panel_rect.right_top(), panel_rect.right_bottom()],
-                        egui::Stroke::new(1.0, drawer_divider_color),
-                    );
-                });
-        }
+                })
+                .response
+                .rect
+        });
 
         let focus_search = !interaction_blocked
             && ctx.input_mut(|input| self.search_shortcut.consume(input));
@@ -1507,7 +1499,7 @@ impl ShelfFeature {
             )
             .show(root_ui, |ui| {
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                self.shelf_header(ui, interaction_blocked);
+                self.shelf_header(ui, interaction_blocked, drawer_width);
                 let search_hint =
                     shelf_search_hint(self.language, self.shelf.library.books().len());
                 let search_response = egui::Frame::NONE
@@ -1628,6 +1620,13 @@ impl ShelfFeature {
                     self.shelf_batch_bar(ui, &books, interaction_blocked);
                 }
             });
+        if let Some(drawer) = drawer {
+            // A single stroke uses the body's allocated edge through the header.
+            root_ui.painter().line_segment(
+                [egui::pos2(drawer.right(), drawer_top), drawer.right_bottom()],
+                egui::Stroke::new(1.0, drawer_divider_color),
+            );
+        }
         self.cover_textures.trim();
         if !interaction_blocked {
             self.dialogs(&ctx);
@@ -2627,15 +2626,8 @@ impl ShelfFeature {
                     .painter()
                     .layout_no_wrap(title_text.to_string(), title_font, drawer_title_color);
                 let (title_rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-                // Subtle 0.45pt horizontal micro-offset ensures CJK titles render visibly bold
-                // even when the system CJK fallback face lacks a 700 weight.
                 ui.painter()
-                    .galley(title_rect.min, galley.clone(), drawer_title_color);
-                ui.painter().galley(
-                    title_rect.min + egui::vec2(0.45, 0.0),
-                    galley,
-                    drawer_title_color,
-                );
+                    .galley(title_rect.min, galley, drawer_title_color);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
@@ -3981,6 +3973,16 @@ fn cover_uv_rect(bounds_size: Vec2, image_size: Vec2) -> egui::Rect {
     }
 }
 
+fn shelf_drawer_progress(ctx: &egui::Context, expanded: bool, statistics_open: bool) -> f32 {
+    let duration = if statistics_open { 0.0 } else { 0.15 };
+    ctx.animate_bool_with_time_and_easing(
+        egui::Id::unique("shelf-drawer-slide"),
+        expanded && !statistics_open,
+        duration,
+        egui::emath::easing::quadratic_in_out,
+    )
+}
+
 fn shelf_search_hint(language: AppLanguage, book_count: usize) -> String {
     match language.resolved() {
         AppLanguage::SimplifiedChinese => "搜索书名或作者".into(),
@@ -4032,6 +4034,30 @@ fn sort_shelf_books(books: &mut [LibraryBook], read_activity: &HashMap<String, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_closes_the_drawer_in_one_frame() {
+        let ctx = egui::Context::default();
+        let frame = |time, expanded, statistics_open| {
+            let mut progress = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| progress = shelf_drawer_progress(&ctx, expanded, statistics_open),
+            );
+            output.textures_delta.clear();
+            progress
+        };
+
+        assert_eq!(frame(1.0, true, false), 1.0);
+        let manual_collapse = frame(1.01, false, false);
+        assert!(manual_collapse > 0.0 && manual_collapse < 1.0);
+        assert_eq!(frame(1.02, true, true), 0.0);
+        assert_eq!(frame(1.03, true, true), 0.0);
+        assert!(frame(1.04, true, false) > 0.0);
+    }
 
     #[test]
     fn shelf_selection_button_highlights_hover_and_releases_ink_gradually() {
