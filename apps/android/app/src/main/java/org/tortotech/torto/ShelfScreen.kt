@@ -132,6 +132,7 @@ internal fun ShelfScreen(
     onImport: () -> Unit,
     onPreferences: (ShelfPreferences) -> Unit = model::setShelfPreferences,
     acceptBack: Boolean = true,
+    onDialogVisibleChange: (Boolean) -> Unit = {},
 ) {
     val preferences = state.shelfPreferences
     val (filter, groupId) = preferences
@@ -141,6 +142,9 @@ internal fun ShelfScreen(
     var editGroup by remember { mutableStateOf<BookGroup?>(null) }
     var deleteGroup by remember { mutableStateOf<BookGroup?>(null) }
     var createGroup by remember { mutableStateOf(false) }
+    val hasLocalDialog = dialog != null || editGroup != null || deleteGroup != null || createGroup
+    LaunchedEffect(hasLocalDialog) { onDialogVisibleChange(hasLocalDialog) }
+    DisposableEffect(Unit) { onDispose { onDialogVisibleChange(false) } }
     val rootGrid = rememberLazyGridState()
     val groupGrid = key(groupId) { rememberLazyGridState() }
     val directoryGrid = rememberLazyGridState()

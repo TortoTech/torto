@@ -447,6 +447,9 @@ impl DesktopReader {
                 "translation.started",
                 serde_json::json!({}),
             );
+            let section_inputs = self
+                .translation_cache_inputs(request.payload.section_index)
+                .unwrap_or_else(|| request.payload.blocks.clone());
             let proxy = proxy.clone();
             let worker = runtime.spawn(async move {
                 let id = request.id;
@@ -458,7 +461,7 @@ impl DesktopReader {
                     &book_id,
                     payload.section_index,
                     &payload.settings,
-                    &payload.blocks,
+                    &section_inputs,
                 )
                 .ok()
                 .map(|c| std::sync::Arc::new(std::sync::Mutex::new(c)));
@@ -466,7 +469,15 @@ impl DesktopReader {
                 if let Some(cache_arc) = cache.as_ref()
                     && let Ok(cache_guard) = cache_arc.lock()
                 {
-                    let cached = cache_guard.load();
+                    let wanted: std::collections::HashSet<(usize, Option<usize>)> = remaining
+                        .iter()
+                        .map(|b| (b.block_index, b.segment_index))
+                        .collect();
+                    let cached: Vec<_> = cache_guard
+                        .load()
+                        .into_iter()
+                        .filter(|t| wanted.contains(&(t.block_index, t.segment_index)))
+                        .collect();
                     if !cached.is_empty() {
                         let cached_keys: std::collections::HashSet<(usize, Option<usize>)> = cached
                             .iter()
@@ -535,30 +546,91 @@ impl DesktopReader {
                 sources: vec![],
                 prefetch: false,
             };
+            let all_toc_inputs: Vec<TranslationBlockInput> = self
+                .reader
+                .toc_items()
+                .into_iter()
+                .enumerate()
+                .map(|(block_index, row)| TranslationBlockInput {
+                    block_index,
+                    segment_index: None,
+                    text: row.label.clone(),
+                })
+                .collect();
             let proxy = proxy.clone();
             let worker =
                 runtime.spawn(async move {
                     let id = request.id;
                     let payload = request.payload;
-                    let glossary = crate::plugins::glossary::Context::new(
-                        &book_id,
-                        &payload.settings.target_language,
-                        None,
-                    );
-                    let mut translations = Vec::new();
-                    let result = scheduler
-                        .run(
-                            task,
-                            &Default::default(),
-                            crate::plugins::translate_blocks_with_glossary(
-                                payload.settings,
-                                payload.blocks,
-                                Some(glossary),
-                                |batch| translations.extend(batch),
-                            ),
+                    let cache_inputs = if all_toc_inputs.is_empty() {
+                        &payload.blocks
+                    } else {
+                        &all_toc_inputs
+                    };
+                    let cache =
+                        rebook_app_core::translation_cache::TranslationCache::open_text_inputs(
+                            &format!("{book_id}-toc"),
+                            &payload.settings,
+                            cache_inputs,
                         )
-                        .await
-                        .map(|()| translations);
+                        .ok()
+                        .map(|c| std::sync::Arc::new(std::sync::Mutex::new(c)));
+                    let mut translations = Vec::new();
+                    let mut remaining = payload.blocks;
+                    if let Some(cache_arc) = cache.as_ref()
+                        && let Ok(cache_guard) = cache_arc.lock()
+                    {
+                        let wanted: std::collections::HashSet<(usize, Option<usize>)> = remaining
+                            .iter()
+                            .map(|b| (b.block_index, b.segment_index))
+                            .collect();
+                        let cached: Vec<_> = cache_guard
+                            .load()
+                            .into_iter()
+                            .filter(|t| wanted.contains(&(t.block_index, t.segment_index)))
+                            .collect();
+                        if !cached.is_empty() {
+                            let cached_keys: std::collections::HashSet<(usize, Option<usize>)> =
+                                cached
+                                    .iter()
+                                    .map(|t| (t.block_index, t.segment_index))
+                                    .collect();
+                            remaining.retain(|b| {
+                                !cached_keys.contains(&(b.block_index, b.segment_index))
+                            });
+                            translations.extend(cached);
+                        }
+                    }
+                    let result = if remaining.is_empty() {
+                        Ok(translations)
+                    } else {
+                        let glossary = crate::plugins::glossary::Context::new(
+                            &book_id,
+                            &payload.settings.target_language,
+                            None,
+                        );
+                        let cache_for_cb = cache.clone();
+                        scheduler
+                            .run(
+                                task,
+                                &Default::default(),
+                                crate::plugins::translate_blocks_with_glossary(
+                                    payload.settings,
+                                    remaining,
+                                    Some(glossary),
+                                    |batch| {
+                                        if let Some(cache_arc) = cache_for_cb.as_ref()
+                                            && let Ok(mut cache_guard) = cache_arc.lock()
+                                        {
+                                            let _ = cache_guard.store(&batch);
+                                        }
+                                        translations.extend(batch);
+                                    },
+                                ),
+                            )
+                            .await
+                            .map(|()| translations)
+                    };
                     let _ = proxy.send_event(UserEvent::ReaderTocTranslation(
                         TocTranslationTaskMessage { id, result },
                     ));
@@ -2631,12 +2703,11 @@ impl DesktopReader {
         }
         let mut toc_ids = Vec::new();
         let mut blocks = Vec::new();
-        for row in self.reader.toc_items() {
+        for (block_index, row) in self.reader.toc_items().into_iter().enumerate() {
+            toc_ids.push(row.id.clone());
             if row.label.trim().is_empty() || self.translation.toc_labels.contains_key(&row.id) {
                 continue;
             }
-            let block_index = toc_ids.len();
-            toc_ids.push(row.id.clone());
             blocks.push(TranslationBlockInput {
                 block_index,
                 segment_index: None,

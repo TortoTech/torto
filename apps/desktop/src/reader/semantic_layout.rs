@@ -108,7 +108,7 @@ pub(super) struct SemanticLayoutState {
     pub(super) title_links: HashMap<(usize, usize), Vec<String>>,
     batch_plans: std::cell::RefCell<HashMap<usize, std::sync::Arc<batching::SectionPlan>>>,
     hashes: HashMap<usize, String>,
-    inputs: HashMap<usize, Vec<(crate::plugins::TranslationBlockInput, SourceRange)>>,
+    pub(super) inputs: HashMap<usize, Vec<(crate::plugins::TranslationBlockInput, SourceRange)>>,
     prepared_raw: Option<Demand>,
     prepared_with_translation: bool,
     translation_input_revision: u64,
@@ -1062,6 +1062,102 @@ impl DesktopReader {
         }
         self.translation_source
             .untranslated_prepared(index, &prepared, ranges)
+    }
+
+    pub(super) fn translation_cache_inputs(
+        &self,
+        index: usize,
+    ) -> Option<Vec<crate::plugins::TranslationBlockInput>> {
+        let mut prepared: Vec<crate::plugins::TranslationBlockInput> = self
+            .semantic_layout
+            .inputs
+            .get(&index)
+            .map(|inputs| inputs.iter().map(|(input, _)| input.clone()).collect())
+            .unwrap_or_default();
+        if (self.semantic_enabled()
+            || self.reader.style().typesetting.mode == rebook_layout::TypesettingMode::Unified)
+            && let Some(original) = self.semantic_layout.originals.get(&index)
+            && let Some(hash) = self.semantic_layout.hashes.get(&index)
+        {
+            let pre_paginated = self.source.book().metadata.layout == RenditionLayout::PrePaginated;
+            for input in &mut prepared {
+                if self.semantic_enabled()
+                    && !self.translation_semantics_ready(index, input.block_index)
+                {
+                    continue;
+                }
+                let mut section = scope_section(original, input.block_index..input.block_index + 1);
+                self.semantic_source
+                    .prepare_citation_input(index, hash, &mut section);
+                for group in self
+                    .semantic_layout
+                    .groups
+                    .iter()
+                    .filter(|group| group.index == index && group.hash == *hash)
+                {
+                    if let Some(result) = &group.result {
+                        crate::plugins::semantic_layout::apply_translation_citations(
+                            &mut section,
+                            result,
+                        );
+                    }
+                }
+                if let Some((updated, _)) =
+                    crate::plugins::prepare_translation_inputs(&section, pre_paginated)
+                        .into_iter()
+                        .find(|(updated, _)| updated.segment_index == input.segment_index)
+                {
+                    input.text = updated.text;
+                }
+            }
+            if self.semantic_enabled() {
+                for (block_index, _) in original.blocks.iter().enumerate().filter(|(_, block)| {
+                    matches!(
+                        block,
+                        rebook_publication::Block::Image(_) | rebook_publication::Block::Figure(_)
+                    )
+                }) {
+                    if !self.translation_semantics_ready(index, block_index) {
+                        continue;
+                    }
+                    let mut scope = scope_section(original, block_index..block_index + 1);
+                    self.semantic_source
+                        .prepare_citation_input(index, hash, &mut scope);
+                    for group in self
+                        .semantic_layout
+                        .groups
+                        .iter()
+                        .filter(|group| group.index == index && group.hash == *hash)
+                    {
+                        if let Some(result) = &group.result {
+                            crate::plugins::semantic_layout::apply_translation_citations(
+                                &mut scope, result,
+                            );
+                        }
+                    }
+                    let converted = scope.blocks.iter().any(|block| match block {
+                        rebook_publication::Block::Table(_) => true,
+                        rebook_publication::Block::Figure(figure) => figure
+                            .body
+                            .iter()
+                            .any(|block| matches!(block, rebook_publication::Block::Table(_))),
+                        _ => false,
+                    });
+                    if !converted {
+                        continue;
+                    }
+                    prepared.retain(|input| input.block_index != block_index);
+                    for (mut input, _) in crate::plugins::prepare_translation_inputs(&scope, false) {
+                        input.block_index = block_index;
+                        prepared.push(input);
+                    }
+                }
+            }
+        }
+        if prepared.is_empty() {
+            return None;
+        }
+        Some(prepared)
     }
 
     fn translation_semantics_ready(&self, index: usize, block: usize) -> bool {

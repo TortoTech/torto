@@ -491,7 +491,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     fun cancelUpdate(){updateRequest?.cancel()}
     fun prepareInstall(context:android.content.Context){val path=state.value.downloadedUpdate ?: return
-        viewModelScope.launch {try{withContext(Dispatchers.IO){verifyDownloadedApk(context,path)};installDownloadedApk(context,path)}catch(e:Exception){mutable.update {it.copy(updateError=e.message)}}}
+        viewModelScope.launch {try{withContext(Dispatchers.IO){verifyDownloadedApk(context,path)};installDownloadedApk(context,path)}catch(e:Exception){mutable.update {it.copy(downloadedUpdate=null,updateError=e.message)}}}
     }
     fun exportDiagnostics(context:android.content.Context){viewModelScope.launch {
         try{val info=withContext(Dispatchers.IO){deviceDiagnostics(context)};val path=core.exportDiagnostics(info);mutable.update {it.copy(diagnosticFile=path)};shareDiagnostics(context,path)}catch(e:Exception){mutable.update {it.copy(error=e.message)}}

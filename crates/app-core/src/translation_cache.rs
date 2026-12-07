@@ -111,7 +111,7 @@ impl TranslationCache {
             })
             .collect::<BTreeMap<_, _>>();
         let identity =
-            serde_json::to_vec(&(1u8, book, section, &inputs, configuration_key(settings)?))
+            serde_json::to_vec(&(1u8, book, section, configuration_key(settings)?))
                 .map_err(io::Error::other)?;
         let path = root
             .join("translations/v1")

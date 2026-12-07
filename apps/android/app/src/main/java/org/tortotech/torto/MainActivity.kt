@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
     var editing by remember { mutableStateOf<Annotation?>(null) }
     var thoughtClusterIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingDeleteThoughtIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var dismissedUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
+    var shelfDialogOpen by remember { mutableStateOf(false) }
     val thoughtDragProgress = remember { mutableFloatStateOf(0f) }
     fun closeThoughtCluster() {
         thoughtClusterIds = emptyList()
@@ -496,6 +498,7 @@ class MainActivity : ComponentActivity() {
                                         shelfSelection, { shelfSelection = it },
                                         onImport = { picker.launch(arrayOf("*/*")) },
                                         acceptBack = navTarget == target,
+                                        onDialogVisibleChange = { shelfDialogOpen = it },
                                     )
                                 } else ProfileScreen(state) { open("statistics") }
                             }
@@ -551,6 +554,23 @@ class MainActivity : ComponentActivity() {
                         Text(tr("取消", "Cancel"))
                     }
                 },
+            )
+        }
+        val pendingUpdate = state.appUpdate
+        if (pendingUpdate != null &&
+            dismissedUpdateVersion != pendingUpdate.version &&
+            state.active == null &&
+            tab == 0 &&
+            routes.isEmpty() &&
+            !shelfDialogOpen &&
+            !feedbackState.visible &&
+            !choicePages.isOpen &&
+            state.error == null
+        ) {
+            UpdatePromptDialog(
+                state = state,
+                model = model,
+                onDismiss = { dismissedUpdateVersion = pendingUpdate.version },
             )
         }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}

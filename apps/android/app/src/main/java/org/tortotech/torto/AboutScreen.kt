@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -66,4 +68,76 @@ import org.tortotech.torto.core.updateReleaseNotes
             }
         }
     }
+}
+
+@Composable fun UpdatePromptDialog(state: ScreenState, model: ReaderModel, onDismiss: () -> Unit) {
+    val update = state.appUpdate ?: return
+    val context = LocalContext.current
+    val cache = remember { AssistantAssetCache() }
+    val language = tr("zh-CN", "en")
+    val notes = remember(update.notes, language) { updateReleaseNotes(update.notes, language) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("发现新版本 ${update.version}", "New version ${update.version}")) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (notes.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                            AssistantRichText(notes, cache) { url ->
+                                if (url.startsWith("https://")) {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                }
+                            }
+                        }
+                    }
+                }
+                if (state.downloadingUpdate) {
+                    LinearProgressIndicator(
+                        progress = { state.updateProgress.toFloat() / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "${state.updateProgress}%",
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Center,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                state.updateError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                state.downloadingUpdate -> TextButton(onClick = model::cancelUpdate) {
+                    Text(tr("停止下载", "Stop download"))
+                }
+                state.downloadedUpdate != null -> TextButton(onClick = { model.prepareInstall(context) }) {
+                    Text(tr("安装更新", "Install update"))
+                }
+                else -> TextButton(onClick = model::downloadUpdate) {
+                    Text(tr("下载更新", "Download update"))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    if (state.downloadingUpdate) tr("后台下载", "Hide")
+                    else tr("稍后", "Later"),
+                )
+            }
+        },
+    )
 }
