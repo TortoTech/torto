@@ -22,12 +22,13 @@ fn select(
     entries: Vec<Entry>,
     current: &str,
     target: &UpdateRelease,
+    include_prerelease: bool,
 ) -> Result<Vec<ReleaseNote>, String> {
     let current = AppVersion::parse(current)?;
     let latest = AppVersion::parse(&target.version)?;
     let mut versions = BTreeMap::new();
     for entry in entries {
-        if entry.draft || entry.prerelease {
+        if entry.draft || (!include_prerelease && entry.prerelease) {
             continue;
         }
         let Ok(version) =
@@ -35,19 +36,21 @@ fn select(
         else {
             continue;
         };
-        if version > current && version <= latest {
+        if (include_prerelease || !version.is_prerelease()) && version > current && version <= latest {
+            let note_version = version.to_string();
             versions.entry(version).or_insert(ReleaseNote {
-                version: version.to_string(),
+                version: note_version,
                 notes: entry.body.unwrap_or_default(),
             });
         }
     }
     if latest > current {
         // The validated update response is authoritative for its own notes.
+        let note_version = latest.to_string();
         versions.insert(
             latest,
             ReleaseNote {
-                version: latest.to_string(),
+                version: note_version,
                 notes: target.notes.clone(),
             },
         );
@@ -108,6 +111,7 @@ where
 pub(super) async fn fetch(
     current: &str,
     target: &UpdateRelease,
+    include_prerelease: bool,
 ) -> Result<Vec<ReleaseNote>, String> {
     let client = crate::http::builder()
         .timeout(Duration::from_secs(8))
@@ -121,7 +125,7 @@ pub(super) async fn fetch(
     )
     .await
     .map_err(|_| "Release history timed out".to_string())??;
-    select(entries, current, target)
+    select(entries, current, target, include_prerelease)
 }
 
 pub(super) fn display_notes(markdown: &str, language: AppLanguage) -> String {
@@ -173,7 +177,7 @@ mod tests {
                 size: 0,
             },
         };
-        let selected = select(entries, "0.8.0", &target).unwrap();
+        let selected = select(entries, "0.8.0", &target, false).unwrap();
         assert_eq!(
             selected
                 .iter()

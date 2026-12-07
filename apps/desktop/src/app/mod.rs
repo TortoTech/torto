@@ -83,6 +83,8 @@ impl DesktopApp {
         let settings = SettingsFeature::new(&reader_fonts);
         let mut shelf = ShelfFeature::new(library, reader_fonts);
         shelf.apply_global_settings(settings.applied());
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let updater = crate::updater::DesktopUpdater::new(settings.accepts_beta_updates());
         Self {
             fonts: crate::fonts::FontService::default(),
             font_notice_dismissed: None,
@@ -102,7 +104,7 @@ impl DesktopApp {
             memory_sample: None,
             memory_peak: 0,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            updater: crate::updater::DesktopUpdater::new(),
+            updater,
         }
     }
 
@@ -330,7 +332,7 @@ impl DesktopApp {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             if self.settings.take_update_check_request() {
-                self.updater.request_check();
+                self.updater.request_check(self.settings.accepts_beta_updates());
             }
             if self.settings.take_update_request() {
                 self.updater.request_update();

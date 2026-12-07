@@ -333,6 +333,24 @@ test('does not mirror incomplete multi-platform releases', () => {
   assert.throws(() => validateRelease({ ...release(), draft: true }));
 });
 
+test('prereleases require the full platform set and retain their artifact versions', () => {
+  const tag = 'v0.11.0-beta.2';
+  const version = tag.slice(1);
+  const source = { ...release(), tag_name: tag, name: tag, prerelease: true,
+    assets: requiredAssets(tag).map(name => ({name, size: bytes.length, digest,
+      browser_download_url: `https://github.com/TortoTech/torto/releases/download/${tag}/${name}`})) };
+  assert.equal(validateRelease(source).length, 12);
+  assert.throws(() => validateRelease({...source, prerelease: false}));
+  assert.throws(() => validateRelease({...source, draft: true}));
+  for (const name of validateRelease(source)) source.assets.push({name, size: bytes.length, digest,
+    browser_download_url: `https://github.com/TortoTech/torto/releases/download/${tag}/${name}`});
+  assert.deepEqual(validateRelease(source), []);
+  assert.equal(JSON.parse(updateManifest(source).bytes).version, version);
+  assert.equal(artifactName({name: `Torto-${version}-macos-arm64.zip.sig.json`}), `Torto-${version}-macos-arm64`);
+  assert.equal(artifactName({name: `Torto-${version}-android-arm64-v8a.apk`}), `Torto-${version}-android-arm64-v8a`);
+  assert.equal(artifactName({name: `Torto-${version}-x86_64.msi`}), `Torto-${version}-windows-x86_64`);
+});
+
 test('rejects unverified metadata and unsafe URLs or names', () => {
   for (const change of [{ digest: null }, { size: 0 }, { name: '../escape.msi' },
     { browser_download_url: 'https://example.com/installer' }]) {

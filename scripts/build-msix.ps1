@@ -12,21 +12,10 @@ if (-not $package) {
     throw "Could not find the rebook-desktop package in Cargo metadata."
 }
 
-$versionParts = $package.version.Split(".")
-if ($versionParts.Count -ne 3) {
-    throw "Expected a semantic version with three parts, got '$($package.version)'."
+$msixVersion = python (Join-Path $PSScriptRoot "release_version.py") msix
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not map '$($package.version)' to a Microsoft Store version."
 }
-$major = [int]$versionParts[0]
-$minor = [int]$versionParts[1]
-$patch = [int]$versionParts[2]
-if ($minor -ge 1000 -or $patch -ge 1000) {
-    throw "MSIX version mapping requires minor and patch versions below 1000."
-}
-$msixBuild = ($minor * 1000) + $patch
-if ($msixBuild -gt 65535 -or $major -ge 65535) {
-    throw "Version '$($package.version)' cannot be represented as an MSIX version."
-}
-$msixVersion = "1.$major.$msixBuild.0"
 
 if (-not $SkipBuild) {
     # Cargo discovers .cargo/config.toml from the working directory, including

@@ -10,7 +10,7 @@ import java.io.File
 import kotlinx.coroutines.*
 
 internal object UpdateChecks {
-    var load:suspend (org.tortotech.torto.core.MobileCore,String,String,String)->org.tortotech.torto.core.AppUpdate?={core,version,abi,source->core.checkUpdate(version,abi,source)}
+    var load:suspend (org.tortotech.torto.core.MobileCore,String,String,String,Boolean)->org.tortotech.torto.core.AppUpdate?={core,version,abi,source,beta->core.checkUpdateWithChannel(version,abi,source,beta)}
 }
 
 internal object DiagnosticLog {

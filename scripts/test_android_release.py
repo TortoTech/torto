@@ -22,7 +22,7 @@ class AndroidRelease(unittest.TestCase):
     def metadata(self):
         return {'applicationId': package.PACKAGE, 'variantName': 'release', 'elements': [
             {'filters': [{'filterType': 'ABI', 'value': abi}], 'outputFile': 'app-{}.apk'.format(abi),
-             'versionName': '0.9.0', 'versionCode': 9000} for abi in package.ABIS]}
+             'versionName': '0.9.0', 'versionCode': package.version_code('0.9.0')} for abi in package.ABIS]}
 
     def test_metadata_requires_production_version_and_complete_split_set(self):
         package.apk_outputs(self.metadata(), '0.9.0', package.ABIS)
@@ -31,7 +31,7 @@ class AndroidRelease(unittest.TestCase):
             data[field] = value
             with self.assertRaises(ValueError):
                 package.apk_outputs(data, '0.9.0', package.ABIS)
-        for field, value in [('versionName', '0.9.0-dev'), ('versionCode', 9001),
+        for field, value in [('versionName', '0.9.0-dev'), ('versionCode', 9000),
                              ('outputFile', '../escape.apk'), ('filters', []),
                              ('filters', [{'filterType': 'ABI', 'value': 'armeabi-v7a'}])]:
             data = self.metadata()
@@ -45,9 +45,9 @@ class AndroidRelease(unittest.TestCase):
                 package.apk_outputs(data, '0.9.0', package.ABIS)
 
     def test_actual_apk_manifest_and_signer_must_match(self):
-        badging = "package: name='org.tortotech.torto' versionCode='9000' versionName='0.9.0'\nnative-code: 'arm64-v8a'\n"
+        badging = "package: name='org.tortotech.torto' versionCode='{}' versionName='0.9.0'\nnative-code: 'arm64-v8a'\n".format(package.version_code('0.9.0'))
         package.verify_badging(badging, '0.9.0', 'arm64-v8a')
-        for invalid in [badging + 'application-debuggable\n', badging.replace('9000', '9001'),
+        for invalid in [badging + 'application-debuggable\n', badging.replace(str(package.version_code('0.9.0')), '9001'),
                         badging.replace('org.tortotech.torto', 'org.tortotech.torto.debug'),
                         badging.replace("'arm64-v8a'", "'arm64-v8a' 'x86_64'")]:
             with self.assertRaises(ValueError):
@@ -58,6 +58,25 @@ class AndroidRelease(unittest.TestCase):
                         signer + signer, signer + 'Signer #1 certificate DN: CN=Android Debug\n']:
             with self.assertRaises(ValueError):
                 package.verify_certificate(invalid, package.RELEASE_CERTIFICATE)
+
+    def test_beta_manifest_and_publication_keep_the_full_version(self):
+        version = '0.11.1-beta.2'
+        metadata = self.metadata()
+        for item in metadata['elements']:
+            item.update(versionName=version, versionCode=package.version_code(version))
+        self.assertEqual(len(package.apk_outputs(metadata, version, package.ABIS)), 2)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for abi in package.ABIS:
+                name = f'Torto-{version}-android-{abi}.apk'
+                data = abi.encode()
+                (directory / name).write_bytes(data)
+                (directory / (name + '.sha256')).write_text(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
+            tag = 'v' + version
+            release = {'tag_name': tag, 'name': tag, 'draft': False, 'prerelease': True, 'assets': []}
+            self.assertEqual(len(publish.publication_plan(release, tag, directory)), 4)
+            with self.assertRaises(ValueError):
+                publish.publication_plan(dict(release, prerelease=False), tag, directory)
 
     def test_publication_is_resumable_but_never_overwrites_existing_payloads(self):
         with tempfile.TemporaryDirectory() as temp:

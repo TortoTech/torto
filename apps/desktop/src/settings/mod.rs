@@ -95,9 +95,22 @@ pub(crate) struct SettingsFeature {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     update_check_requested: bool,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
+    accept_beta_updates: bool,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    update_preferences_dirty: bool,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    update_preferences_writer: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     update_requested: bool,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     update_check_status: UpdateCheckStatus,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UpdatePreferences {
+    #[serde(default)]
+    accept_beta_updates: bool,
 }
 
 impl SettingsFeature {
@@ -156,6 +169,14 @@ impl SettingsFeature {
             available_interface_font_families,
         );
         feature.credential_error = credential_error;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            feature.accept_beta_updates = Self::update_preferences_path()
+                .and_then(std::fs::read)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<UpdatePreferences>(&bytes).ok())
+                .is_some_and(|settings| settings.accept_beta_updates);
+        }
         feature
     }
 
@@ -200,6 +221,12 @@ impl SettingsFeature {
             provider_models_loading: None,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             update_check_requested: false,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            accept_beta_updates: false,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            update_preferences_dirty: false,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            update_preferences_writer: None,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             update_requested: false,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -274,6 +301,38 @@ impl SettingsFeature {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
     ) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if std::mem::take(&mut self.update_preferences_dirty) {
+            let enabled = self.accept_beta_updates;
+            let writer = self.update_preferences_writer.get_or_insert_with(|| {
+                let (writer, mut updates) = tokio::sync::watch::channel(enabled);
+                runtime.spawn(async move {
+                    loop {
+                        let accept_beta_updates = *updates.borrow_and_update();
+                        let saved = tokio::task::spawn_blocking(move || {
+                            rebook_app_core::persistence::write_json_atomic(
+                                &Self::update_preferences_path()?,
+                                &UpdatePreferences { accept_beta_updates },
+                            )
+                        }).await;
+                        match saved {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => tracing::warn!(%error, "failed to save update preferences"),
+                            Err(error) => tracing::warn!(%error, "update preferences writer failed"),
+                        }
+                        if updates.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                writer
+            });
+            writer.send_if_modified(|previous| {
+                let changed = *previous != enabled;
+                *previous = enabled;
+                changed
+            });
+        }
         if let Some(request) = self.credentials_task.take_pending() {
             let proxy = proxy.clone();
             runtime.spawn_blocking(move || {
@@ -366,6 +425,26 @@ impl SettingsFeature {
             self.provider_models_task.cancel();
             self.provider_models_loading = None;
         }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn update_preferences_path() -> std::io::Result<std::path::PathBuf> {
+        rebook_app_core::environment::paths()
+            .map(|paths| paths.config.join("update-settings.json"))
+            .ok_or_else(|| std::io::Error::other("Unable to resolve the update preferences directory"))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(crate) fn accepts_beta_updates(&self) -> bool {
+        self.accept_beta_updates
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn set_beta_updates(&mut self, accept_beta_updates: bool) {
+        self.accept_beta_updates = accept_beta_updates;
+        self.update_preferences_dirty = true;
+        self.update_check_requested = true;
+        self.update_check_status = UpdateCheckStatus::Checking;
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]

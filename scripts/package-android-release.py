@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from release_version import android_version_code as version_code, workspace_version
 import sys
 import zipfile
 
@@ -16,16 +17,6 @@ ABIS = ('arm64-v8a', 'x86_64')
 # Public certificate metadata from the original Android release signing key.
 RELEASE_CERTIFICATE = 'c46fb307beba870b610ef56995642a11b86e076126ca8173ab00aa25b13e3705'
 PACKAGE = 'org.tortotech.torto'
-
-
-def workspace_version():
-    return re.search(r'^version = "(\d+\.\d+\.\d+)"',
-                     (ROOT / 'Cargo.toml').read_text(), re.M).group(1)
-
-
-def version_code(version):
-    major, minor, patch = map(int, version.split('.'))
-    return major * 1_000_000 + minor * 1_000 + patch
 
 
 def apk_outputs(metadata, version, abis):

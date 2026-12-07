@@ -4,11 +4,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val repositoryRoot = rootDir.resolve("../..").canonicalFile
-val appVersion = Regex("""(?m)^version = ["]([0-9]+\.[0-9]+\.[0-9]+)["]""").find(repositoryRoot.resolve("Cargo.toml").readText())!!.groupValues[1]
+fun releaseVersionField(field: String) = providers.exec {
+    workingDir(repositoryRoot)
+    commandLine("python3", "scripts/release_version.py", field)
+}.standardOutput.asText.get().trim()
+val appVersion = releaseVersionField("version")
 val verifierVersion=Regex("""name = "rustls-platform-verifier-android"\s+version = ["]([^"]+)["]""").find(repositoryRoot.resolve("Cargo.lock").readText())!!.groupValues[1]
-val versionParts = appVersion.split(".").map(String::toInt)
-require(versionParts[0] <= 2000 && versionParts[1] < 1000 && versionParts[2] < 1000)
-val appVersionCode = versionParts[0] * 1_000_000 + versionParts[1] * 1_000 + versionParts[2]
+val appVersionCode = releaseVersionField("android").toInt()
 val rustAbis = providers.gradleProperty("rustAbis").orElse("arm64-v8a").get().split(",")
 require(rustAbis.isNotEmpty() && rustAbis.distinct().size == rustAbis.size && rustAbis.all { it in setOf("arm64-v8a", "x86_64") }) { "Unsupported or duplicate Android ABI" }
 // Exercise the production Rust library in the isolated, debug-signed preview.

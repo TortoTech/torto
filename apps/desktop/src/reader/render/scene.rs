@@ -18,8 +18,18 @@ static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(1);
 const PAGE_SCENE_CACHE_CAPACITY: usize = 32;
 const PDF_PAGE_SCENE_CACHE_CAPACITY: usize = 4;
 const PAGE_SCENE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
-const ANNOTATION_MARK_COLOR: Color = Color::from_rgba8(96, 165, 250, 72);
-const TEXT_SELECTION_COLOR: Color = Color::from_rgba8(68, 137, 103, 72);
+const ANNOTATION_MARK_COLOR: Color = Color::from_rgba8(
+    rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[0],
+    rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[1],
+    rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[2],
+    rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[3],
+);
+const TEXT_SELECTION_COLOR: Color = Color::from_rgba8(
+    rebook_renderer::TEXT_SELECTION_COLOR[0],
+    rebook_renderer::TEXT_SELECTION_COLOR[1],
+    rebook_renderer::TEXT_SELECTION_COLOR[2],
+    rebook_renderer::TEXT_SELECTION_COLOR[3],
+);
 
 fn focus_list_group_color() -> Color {
     if crate::ui::palette().dark {

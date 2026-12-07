@@ -118,12 +118,16 @@ fn plist(app: &Path, key: &str) -> Result<String, String> {
         ],
     )
 }
+fn bundle_version(app: &Path) -> Result<String, String> {
+    plist(app, "TortoVersion").or_else(|_| plist(app, "CFBundleShortVersionString"))
+}
+
 fn verify_bundle(app: &Path, version: Option<&str>) -> Result<(), String> {
     if plist(app, "CFBundleIdentifier")? != ID || plist(app, "CFBundleExecutable")? != "torto" {
         return Err("The update is not a Torto application".into());
     }
     if let Some(v) = version {
-        if plist(app, "CFBundleShortVersionString")? != v {
+        if bundle_version(app)? != v {
             return Err("Update bundle version mismatch".into());
         }
     }
@@ -386,7 +390,7 @@ pub(crate) fn helper(dir: &Path) -> Result<(), String> {
     let result: Result<(), String> = (|| {
         verify_installer_file(&job.update)?;
         validate_target(&job.target)?;
-        let old_version = plist(&job.target, "CFBundleShortVersionString")?;
+        let old_version = bundle_version(&job.target)?;
         if AppVersion::parse(&job.update.release.version)? <= AppVersion::parse(&old_version)? {
             return Err("Refusing an update downgrade".into());
         }

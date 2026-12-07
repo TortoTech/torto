@@ -8,7 +8,7 @@ on:
     branches:
       - main
     tags:
-      - "*"
+      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -51,6 +51,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Restore Cargo registry cache
         uses: actions/cache@v5
@@ -78,24 +80,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag" >&2
-            exit 1
-          fi
+          package_version="$(python3 scripts/release_version.py version --tag "$RELEASE_TAG")"
           git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null
-          tag_version="${RELEASE_TAG#v}"
-          package_version="$({ cargo metadata --no-deps --format-version 1; } | jq -r '.packages[] | select(.name == "rebook-desktop") | .version')"
-
-          if [[ -z "$package_version" || "$package_version" == "null" ]]; then
-            echo "Could not find the rebook-desktop package in Cargo metadata." >&2
-            exit 1
-          fi
-
-          if [[ "$tag_version" != "$package_version" ]]; then
-            echo "Tag '$RELEASE_TAG' does not match rebook-desktop version '$package_version'. Use tag 'v$package_version'." >&2
-            exit 1
-          fi
-
           echo "TORTO_VERSION=$package_version" >> "$GITHUB_ENV"
           echo "version=$package_version" >> "$GITHUB_OUTPUT"
 
@@ -163,6 +149,7 @@ jobs:
             --output-partial-info-plist "$RUNNER_TEMP/assetcatalog_generated_info.plist" \
             assets/macos/AppIcon.xcassets
           test -f "$app_bundle/Contents/Resources/Assets.car"
+          python3 scripts/release_version.py macos --plist "$app_bundle/Contents/Info.plist"
           plutil -lint "$app_bundle/Contents/Info.plist"
           bash scripts/prepare-macos-symbols.sh "$executable" "dist/symbols/macos-$ARCH" "target/$TARGET/release/torto.dSYM"
           bash scripts/macos-signing.sh sign "$app_bundle"
@@ -318,6 +305,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: ${{ inputs.release_tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.release_tag || github.ref_name, '-') }}
+          make_latest: ${{ contains(inputs.release_tag || github.ref_name, '-') && 'false' || 'legacy' }}
           files: |
             dist/*.dmg
             dist/*.zip

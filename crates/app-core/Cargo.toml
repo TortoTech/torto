@@ -21,6 +21,7 @@ rebook-renderer = { path = "../renderer" }
 rebook-math = { path = "../math" }
 rebook-html = { path = "../html" }
 base64.workspace = true
+semver = "1.0"
 ring = "0.17.14"
 blake3.workspace = true
 bytes.workspace = true

@@ -2,10 +2,11 @@
 use crate::{http::github, persistence::write_bytes_atomic, preferences::AppLanguage};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::{cmp::Ordering, path::PathBuf};
 use std::time::Duration;
 pub const GITEE_RELEASE_URL: &str =
     "https://gitee.com/api/v5/repos/TortoTech/torto/releases/latest";
+const GITEE_RELEASES_URL: &str = "https://gitee.com/api/v5/repos/TortoTech/torto/releases";
 pub const RELEASE_DOWNLOAD_PREFIX: &str = "/TortoTech/torto/releases/download/";
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const CHINESE_RELEASE_NOTES_SUMMARY: &str = "中文更新说明";
@@ -126,18 +127,28 @@ pub async fn check_release(
     platform: Platform,
     source: UpdateSource,
 ) -> Result<Option<UpdateRelease>, String> {
+    check_release_with_channel(current, platform, source, false).await
+}
+
+pub async fn check_release_with_channel(
+    current: &str,
+    platform: Platform,
+    source: UpdateSource,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    let current = AppVersion::parse(current)?;
     let client = crate::http::builder()
         .timeout(Duration::from_secs(6))
         .connect_timeout(Duration::from_secs(4))
         .build()
         .map_err(|error| error.to_string())?;
     match source {
-        UpdateSource::Github => check_github_platform(&client, current, platform).await,
-        UpdateSource::Gitee => check_gitee_platform(&client, current, platform).await,
+        UpdateSource::Github => check_github_channel(&client, &current, platform, include_prerelease).await,
+        UpdateSource::Gitee => check_gitee_channel(&client, &current, platform, include_prerelease).await,
         UpdateSource::Automatic => {
             let (a, b) = futures_util::future::join(
-                check_github_platform(&client, current, platform),
-                check_gitee_platform(&client, current, platform),
+                check_github_channel(&client, &current, platform, include_prerelease),
+                check_gitee_channel(&client, &current, platform, include_prerelease),
             )
             .await;
             select_update(a, b)
@@ -162,23 +173,105 @@ async fn read_metadata<T:serde::de::DeserializeOwned>(mut response:reqwest::Resp
     let mut bytes=Vec::new();while let Some(chunk)=response.chunk().await.map_err(|e|e.to_string())?{if bytes.len()+chunk.len()>2*1024*1024{return Err("Release metadata exceeds 2 MiB".into());}bytes.extend_from_slice(&chunk);}
     serde_json::from_slice(&bytes).map_err(|e|e.to_string())
 }
+async fn read_release_list<T: serde::de::DeserializeOwned>(
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<Vec<T>, String> {
+    const PAGE_SIZE: usize = 50;
+    // Gitee can return releases in publication order rather than newest first.
+    // Collect the bounded list before ranking by SemVer.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut releases = Vec::new();
+        for page in 1..=10 {
+            let response = request()
+                .query(&[("per_page", PAGE_SIZE), ("page", page)])
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|error| error.to_string())?;
+            let batch: Vec<T> = read_metadata(response).await?;
+            let complete = batch.len() < PAGE_SIZE;
+            releases.extend(batch);
+            if complete {
+                return Ok(releases);
+            }
+        }
+        Err("Release list exceeds the page limit".into())
+    })
+    .await
+    .map_err(|_| "Release list timed out".to_string())?
+}
+
+fn eligible_version(tag: &str, draft: bool, prerelease: bool, include_prerelease: bool) -> Option<AppVersion> {
+    if draft || (!include_prerelease && prerelease) {
+        return None;
+    }
+    let version = AppVersion::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+    (include_prerelease || !version.is_prerelease()).then_some(version)
+}
+
+fn newer_releases<T>(
+    releases: Vec<T>,
+    current: &AppVersion,
+    version: impl Fn(&T) -> Option<AppVersion>,
+) -> Vec<T> {
+    let mut candidates: Vec<_> = releases.into_iter().filter_map(|release| {
+        let version = version(&release)?;
+        (&version > current).then_some((version, release))
+    }).collect();
+    candidates.sort_by(|(a, _), (b, _)| b.cmp(a));
+    candidates.into_iter().map(|(_, release)| release).collect()
+}
+
 pub async fn check_github_platform(
     client: &reqwest::Client,
     current: &str,
     platform: Platform,
 ) -> Result<Option<UpdateRelease>, String> {
-    let response = github::json_request(client, &github::TORTO.latest_release_url())
-        .send()
-        .await
-        .map_err(|error| error.to_string())?
-        .error_for_status()
-        .map_err(|error| error.to_string())?;
-    let release: GitHubRelease = read_metadata(response).await?;
+    check_github_channel(client, &AppVersion::parse(current)?, platform, false).await
+}
+
+async fn check_github_channel(
+    client: &reqwest::Client,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    let version = |r: &GitHubRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, include_prerelease);
+    if !include_prerelease {
+        let response = github::json_request(client, &github::TORTO.latest_release_url())
+            .send().await.map_err(|error| error.to_string())?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            let release: GitHubRelease = read_metadata(response.error_for_status().map_err(|error| error.to_string())?).await?;
+            if version(&release).is_some() {
+                return github_candidate(client, release, current, platform, false).await;
+            }
+        }
+    }
+    let url = github::TORTO.releases_url();
+    let releases = read_release_list(|| github::json_request(client, &url)).await?;
+    let mut failure = None;
+    for release in newer_releases(releases, current, version) {
+        match github_candidate(client, release, current, platform, include_prerelease).await {
+            Ok(Some(update)) => return Ok(Some(update)),
+            Ok(None) => {}
+            Err(error) => { failure.get_or_insert(error); }
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+async fn github_candidate(
+    client: &reqwest::Client,
+    release: GitHubRelease,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
     let signature_name = format!("{}.sig.json", platform.name(release.tag_name.trim_start_matches('v')));
     let signature = release.assets.iter().find(|a| a.name == signature_name)
         .map(|a| (a.id, a.name.clone(), a.browser_download_url.clone(), a.size));
     let tag = release.tag_name.clone();
-    let mut update = release_from_github_platform(release, current, platform)?;
+    let mut update = release_from_github_channel(release, current, platform, include_prerelease)?;
     if let Some(u) = update.as_mut().filter(|_| platform.is_macos()) {
         let (id, name, url, size) = signature.ok_or("The release is missing its signed macOS update manifest")?;
         validate_release_url(&url, "github.com", &tag, &name)?;
@@ -200,19 +293,48 @@ pub async fn check_gitee_platform(
     current: &str,
     platform: Platform,
 ) -> Result<Option<UpdateRelease>, String> {
-    let response = client
-        .get(GITEE_RELEASE_URL)
-        .header(USER_AGENT, format!("Torto/{}", env!("CARGO_PKG_VERSION")))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?
-        .error_for_status()
-        .map_err(|error| error.to_string())?
-        ;
-    let release:GiteeRelease=read_metadata(response).await?;
-    if release.prerelease
-        || AppVersion::parse(release.tag_name.trim_start_matches('v'))?
-            <= AppVersion::parse(current)?
+    check_gitee_channel(client, &AppVersion::parse(current)?, platform, false).await
+}
+
+async fn check_gitee_channel(
+    client: &reqwest::Client,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    let version = |r: &GiteeRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, include_prerelease);
+    let request = |url: &str| client.get(url)
+        .header(USER_AGENT, concat!("Torto/", env!("CARGO_PKG_VERSION")));
+    if !include_prerelease {
+        let response = request(GITEE_RELEASE_URL).send().await.map_err(|error| error.to_string())?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            let release: GiteeRelease = read_metadata(response.error_for_status().map_err(|error| error.to_string())?).await?;
+            if version(&release).is_some() {
+                return gitee_candidate(client, release, current, platform, false).await;
+            }
+        }
+    }
+    let releases = read_release_list(|| request(GITEE_RELEASES_URL)).await?;
+    let mut failure = None;
+    for release in newer_releases(releases, current, version) {
+        match gitee_candidate(client, release, current, platform, include_prerelease).await {
+            Ok(Some(update)) => return Ok(Some(update)),
+            Ok(None) => {}
+            Err(error) => { failure.get_or_insert(error); }
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+async fn gitee_candidate(
+    client: &reqwest::Client,
+    release: GiteeRelease,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    if !eligible_version(&release.tag_name, release.draft, release.prerelease, include_prerelease)
+        .is_some_and(|version| &version > current)
     {
         return Ok(None);
     }
@@ -248,7 +370,7 @@ pub async fn check_gitee_platform(
     }
     let manifest =
         serde_json::from_slice::<GiteeManifest>(&bytes).map_err(|error| error.to_string())?;
-    release_from_gitee_platform(release, manifest, current, platform)
+    release_from_gitee_channel(release, manifest, current, platform, include_prerelease)
 }
 
 pub fn select_update(
@@ -435,14 +557,20 @@ pub fn release_from_github_platform(
     current_version: &str,
     platform: Platform,
 ) -> Result<Option<UpdateRelease>, String> {
-    if release.draft || release.prerelease {
+    release_from_github_channel(release, &AppVersion::parse(current_version)?, platform, false)
+}
+
+fn release_from_github_channel(
+    release: GitHubRelease,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    let Some(latest) = eligible_version(&release.tag_name, release.draft, release.prerelease, include_prerelease)
+        .filter(|version| version > current)
+    else {
         return Ok(None);
-    }
-    let current = AppVersion::parse(current_version)?;
-    let latest = AppVersion::parse(release.tag_name.trim_start_matches('v'))?;
-    if latest <= current {
-        return Ok(None);
-    }
+    };
     let expected_name = platform.name(&latest.to_string());
     let asset = release
         .assets
@@ -505,10 +633,21 @@ pub fn release_from_gitee_platform(
     current: &str,
     platform: Platform,
 ) -> Result<Option<UpdateRelease>, String> {
-    let version = AppVersion::parse(release.tag_name.trim_start_matches('v'))?;
-    if release.prerelease || version <= AppVersion::parse(current)? {
+    release_from_gitee_channel(release, manifest, &AppVersion::parse(current)?, platform, false)
+}
+
+fn release_from_gitee_channel(
+    release: GiteeRelease,
+    manifest: GiteeManifest,
+    current: &AppVersion,
+    platform: Platform,
+    include_prerelease: bool,
+) -> Result<Option<UpdateRelease>, String> {
+    let Some(version) = eligible_version(&release.tag_name, release.draft, release.prerelease, include_prerelease)
+        .filter(|version| version > current)
+    else {
         return Ok(None);
-    }
+    };
     if manifest.tag != release.tag_name
         || manifest.version != version.to_string()
         || manifest.asset.name != platform.name(&version.to_string())
@@ -613,6 +752,8 @@ pub fn validate_asset(asset: &UpdateAsset) -> Result<(), String> {
 #[derive(Deserialize)]
 pub struct GiteeRelease {
     pub tag_name: String,
+    #[serde(default)]
+    pub draft: bool,
     pub body: Option<String>,
     pub prerelease: bool,
     pub assets: Vec<GiteeAsset>,
@@ -658,43 +799,44 @@ pub struct GitHubAsset {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AppVersion {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-}
+#[derive(Clone, Debug)]
+pub struct AppVersion(semver::Version);
 
 impl AppVersion {
     pub fn parse(value: &str) -> Result<Self, String> {
-        let mut parts = value.split('.');
-        let major = parse_version_part(parts.next(), value)?;
-        let minor = parse_version_part(parts.next(), value)?;
-        let patch = parse_version_part(parts.next(), value)?;
-        if parts.next().is_some() {
-            return Err(format!("Unsupported application version: {value}"));
-        }
-        Ok(Self {
-            major,
-            minor,
-            patch,
-        })
+        semver::Version::parse(value).map(Self)
+            .map_err(|_| format!("Unsupported application version: {value}"))
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        !self.0.pre.is_empty()
+    }
+}
+
+impl PartialEq for AppVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for AppVersion {}
+
+impl PartialOrd for AppVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AppVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp_precedence(&other.0)
     }
 }
 
 impl std::fmt::Display for AppVersion {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}.{}.{}", self.major, self.minor, self.patch)
+        self.0.fmt(formatter)
     }
-}
-
-pub fn parse_version_part(part: Option<&str>, full: &str) -> Result<u64, String> {
-    let part = part.ok_or_else(|| format!("Unsupported application version: {full}"))?;
-    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("Unsupported application version: {full}"));
-    }
-    part.parse::<u64>()
-        .map_err(|_| format!("Unsupported application version: {full}"))
 }
 
 pub async fn check_github(
@@ -712,6 +854,92 @@ pub async fn check_gitee(
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[test]
+    fn release_list_checks_subsequent_pages_before_ranking() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/releases", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (page, releases) in [
+                (1, vec!["v0.10.0"; 50]),
+                (2, vec!["v0.11.0-beta.2"]),
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                assert!(request.contains(&format!("per_page=50&page={page}")));
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let body = serde_json::to_string(&releases).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let releases = runtime.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            read_release_list(|| client.get(&url)).await.unwrap()
+        });
+        let current = AppVersion::parse("0.10.0").unwrap();
+        let candidates = newer_releases(releases, &current, |tag: &String| eligible_version(tag, false, false, true));
+        assert_eq!(candidates, ["v0.11.0-beta.2"]);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn prereleases_follow_semver_precedence() {
+        let versions = ["0.10.0", "0.11.0-beta.1", "0.11.0-beta.2",
+            "0.11.0-beta.10", "0.11.0-rc.1", "0.11.0"];
+        for pair in versions.windows(2) {
+            assert!(AppVersion::parse(pair[0]).unwrap() < AppVersion::parse(pair[1]).unwrap());
+        }
+        assert_eq!(AppVersion::parse("0.11.0+test").unwrap(), AppVersion::parse("0.11.0").unwrap());
+        for value in ["0.11.0-beta.01", "0.11.0-", "0.11", "0.011.0"] {
+            assert!(AppVersion::parse(value).is_err());
+        }
+    }
+
+    #[test]
+    fn both_release_sources_apply_the_beta_channel_and_bind_the_full_version() {
+        let platform = Platform::AndroidArm64;
+        let current = AppVersion::parse("0.11.0-beta.2").unwrap();
+        let versions = ["0.11.0-beta.10", "0.11.0", "0.12.0-beta.1", "0.11.0-beta.1"];
+        for (index, version) in versions.into_iter().enumerate() {
+            let tag = format!("v{version}");
+            let name = platform.name(version);
+            let sha = "a".repeat(64);
+            let make = |host: &str, draft: bool, prerelease: bool| serde_json::json!({
+                "tag_name": tag, "body":"Notes", "draft":draft, "prerelease":prerelease,
+                "assets": [{"id":42, "name":name, "size":100, "digest":format!("sha256:{sha}"),
+                    "browser_download_url":format!("https://{host}{RELEASE_DOWNLOAD_PREFIX}{tag}/{name}")}]
+            });
+            let prerelease = index != 1;
+            let manifest = || GiteeManifest {
+                version: version.into(), tag: tag.clone(), macos_signature: None,
+                asset: ManifestAsset { name: name.clone(), size: 100, sha256: sha.clone() },
+            };
+            for (draft, marked_beta, include_beta) in [
+                (false, prerelease, false), (false, prerelease, true),
+                (true, prerelease, true), (false, false, false),
+            ] {
+                let expected = !draft && index != 3 && (include_beta || !prerelease);
+                let github = release_from_github_channel(
+                    serde_json::from_value(make("github.com", draft, marked_beta)).unwrap(),
+                    &current, platform, include_beta).unwrap();
+                let gitee = release_from_gitee_channel(
+                    serde_json::from_value(make("gitee.com", draft, marked_beta)).unwrap(),
+                    manifest(), &current, platform, include_beta).unwrap();
+                assert_eq!(github.as_ref().map(|r| r.version.as_str()), expected.then_some(version));
+                assert_eq!(gitee.as_ref().map(|r| r.version.as_str()), expected.then_some(version));
+            }
+        }
+        let input = ["v0.12.0-beta.9", "v0.11.0", "v0.12.0-beta.10", "not-semver"];
+        let ranked = newer_releases(input.to_vec(), &current, |tag| eligible_version(tag, false, false, true));
+        assert_eq!(ranked, ["v0.12.0-beta.10", "v0.12.0-beta.9", "v0.11.0"]);
+    }
 
     #[test]
     fn ios_selects_exact_release_asset_and_verifies_github_download() {
@@ -798,7 +1026,7 @@ mod mobile_tests {
         assert_eq!(Platform::AndroidX64.manifest(), "torto-android-x86_64-update.json");
         let markers: std::collections::HashSet<_> = Platform::ALL.iter().map(|p| p.manifest()).collect();
         assert_eq!(markers.len(), Platform::ALL.len());
-        let r=GiteeRelease{tag_name:"v0.10.0".into(),body:None,prerelease:false,assets:vec![GiteeAsset{name:"Torto-0.10.0-android-arm64-v8a.apk".into(),browser_download_url:"https://gitee.com/TortoTech/torto/releases/download/v0.10.0/Torto-0.10.0-android-arm64-v8a.apk".into()}]};
+        let r=GiteeRelease{draft:false,tag_name:"v0.10.0".into(),body:None,prerelease:false,assets:vec![GiteeAsset{name:"Torto-0.10.0-android-arm64-v8a.apk".into(),browser_download_url:"https://gitee.com/TortoTech/torto/releases/download/v0.10.0/Torto-0.10.0-android-arm64-v8a.apk".into()}]};
         let m = GiteeManifest {
             version: "0.10.0".into(),
             tag: "v0.10.0".into(),

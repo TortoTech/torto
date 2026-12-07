@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Attach the signed Android split set to an existing published stable release."""
+"""Attach the signed Android split set to a published release."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
+from release_version import ROOT, release_version
 
 REPOSITORY = 'TortoTech/torto'
 
 
 def publication_plan(release, tag, directory):
-    if (not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or release.get('tag_name') != tag or
-            release.get('name') != tag or release.get('draft') is not False or
-            release.get('prerelease') is not False):
-        raise ValueError('Expected an existing published stable release named exactly after its tag')
-    expected = ['Torto-{}-android-{}.apk'.format(tag[1:], abi) for abi in ('arm64-v8a', 'x86_64')]
+    version = release_version(tag)
+    prerelease = "-" in version
+    if (release.get('tag_name') != tag or release.get('name') != tag or
+            release.get('draft') is not False or release.get('prerelease') is not prerelease):
+        raise ValueError('Expected a published release named after its tag with the matching prerelease flag')
+    expected = ['Torto-{}-android-{}.apk'.format(version, abi) for abi in ('arm64-v8a', 'x86_64')]
     names = expected + [name + '.sha256' for name in expected]
     if {file.name for file in directory.iterdir()} != set(names):
         raise ValueError('Expected exactly two signed APKs and their checksums')
@@ -44,10 +45,22 @@ def main():
     parser.add_argument('tag')
     parser.add_argument('--directory', type=Path, default=Path('dist/android'))
     args = parser.parse_args()
-    if not re.fullmatch(r'v\d+\.\d+\.\d+', args.tag):
-        parser.error('Expected a stable vMAJOR.MINOR.PATCH tag')
-    release = json.loads(subprocess.check_output(['gh', 'api',
-        'repos/{}/releases/tags/{}'.format(REPOSITORY, args.tag)], text=True))
+    try:
+        version = release_version(args.tag)
+    except ValueError as error:
+        parser.error(str(error))
+    command = ['gh', 'api', 'repos/{}/releases/tags/{}'.format(REPOSITORY, args.tag)]
+    existing = subprocess.run(command, text=True, capture_output=True)
+    if existing.returncode and "-" in version and "(HTTP 404)" in existing.stderr:
+        notes = ROOT / "docs" / "releases" / f"{args.tag}.md"
+        options = ['--notes-file', str(notes)] if notes.is_file() else ['--notes', '']
+        # Another platform can create the same release while this one builds.
+        subprocess.run(['gh', 'release', 'create', args.tag, '--repo', REPOSITORY,
+                        '--verify-tag', '--title', args.tag, '--prerelease', '--latest=false',
+                        *options], check=False)
+        existing = subprocess.run(command, text=True, capture_output=True)
+    existing.check_returncode()
+    release = json.loads(existing.stdout)
     pending = publication_plan(release, args.tag, args.directory)
     for file in pending:
         subprocess.run(['gh', 'release', 'upload', args.tag, str(file), '--repo', REPOSITORY], check=True)

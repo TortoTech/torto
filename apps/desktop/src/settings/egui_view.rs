@@ -805,6 +805,14 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if crate::updater::manual_updates_supported() {
             ui.horizontal(|ui| {
+                field_label(ui, state.draft_language.text("接受Beta版更新", "Receive Beta updates"));
+                let mut enabled = state.accept_beta_updates;
+                if toggle_switch(ui, &mut enabled).changed() {
+                    state.set_beta_updates(enabled);
+                }
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
                 let checking = matches!(
                     state.update_check_status,
                     super::UpdateCheckStatus::Checking

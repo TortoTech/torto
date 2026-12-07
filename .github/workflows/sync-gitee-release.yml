@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to mirror (or latest)
+        description: Stable or prerelease tag to mirror (or latest stable)
         default: latest
         required: true
         type: string

@@ -161,6 +161,26 @@ pub fn reference_color(dark:bool)->u32 {
     let [r,g,b,a]=rebook_renderer::reference_color(dark);
     u32::from_be_bytes([a,r,g,b])
 }
+#[uniffi::export]
+pub fn annotation_highlight_color()->u32 {
+    let [r,g,b,a]=rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR;
+    u32::from_be_bytes([a,r,g,b])
+}
+#[uniffi::export]
+pub fn text_selection_color()->u32 {
+    let [r,g,b,a]=rebook_renderer::TEXT_SELECTION_COLOR;
+    u32::from_be_bytes([a,r,g,b])
+}
+#[uniffi::export]
+pub fn text_selection_handle_color()->u32 {
+    let [r,g,b,a]=rebook_renderer::TEXT_SELECTION_HANDLE_COLOR;
+    u32::from_be_bytes([a,r,g,b])
+}
+#[uniffi::export]
+pub fn thought_underline_color()->u32 {
+    let [r,g,b,a]=rebook_renderer::THOUGHT_UNDERLINE_COLOR;
+    u32::from_be_bytes([a,r,g,b])
+}
 fn reference_ink(s:&ReaderState)->peniko::Color {
     let [r,g,b,a]=rebook_renderer::reference_color(s.session.style().background.red<128);
     peniko::Color::from_rgba8(r,g,b,a)
@@ -207,6 +227,7 @@ pub struct PageInfo {
     pub focus_chat_key: Option<String>,
     pub focus_chat_badges: Vec<FocusChatBadge>,
     pub can_go_back: bool,
+    pub transparent_background: bool,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct Viewport {
@@ -1085,6 +1106,8 @@ fn finish_page_info(
         focus_chat_key,
         focus_chat_badges,
         can_go_back: !s.history.is_empty(),
+        transparent_background: s.session.book().metadata.layout
+            != rebook_publication::RenditionLayout::PrePaginated,
     })
 }
 fn render_page(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
@@ -1100,7 +1123,11 @@ fn render_page_with_progress(s: &mut ReaderState, persist: bool) -> Result<Arc<M
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
         |scene| {
-            display.paint_scaled(scene, viewport.raster_scale);
+            if info.transparent_background {
+                display.paint_content_scaled_at(scene, viewport.raster_scale, 0.0, 0.0);
+            } else {
+                display.paint_scaled(scene, viewport.raster_scale);
+            }
             display.paint_footnote_icons_scaled(
                 scene,
                 reference_ink(s),

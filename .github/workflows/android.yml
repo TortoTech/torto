@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing stable release tag to build signed APKs for (optional)'
+        description: 'Existing stable or prerelease tag to build signed APKs for (optional)'
         required: false
         type: string
 permissions:
@@ -33,24 +33,18 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: |
-          python3 - <<'PY'
-          import os, re, subprocess
-          from pathlib import Path
-          version = re.search(r'^version = "(\d+\.\d+\.\d+)"', Path('Cargo.toml').read_text(), re.M).group(1)
-          tag = os.environ['RELEASE_TAG']
-          if tag:
-              if tag != 'v' + version:
-                  raise SystemExit('Stable release tag must match the workspace version')
-              commit = subprocess.check_output(['git', 'rev-parse', 'refs/tags/' + tag + '^{commit}'], text=True).strip()
-              head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-              if commit != head:
-                  raise SystemExit('Build must use the exact release tag commit')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('version=' + version + '\n')
-          PY
+          set -euo pipefail
+          if [[ -n "$RELEASE_TAG" ]]; then
+            version="$(python3 scripts/release_version.py version --tag "$RELEASE_TAG")"
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          else
+            version="$(python3 scripts/release_version.py version)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Test release packaging and mirror protocol
         run: |
-          python3 -m unittest discover -s scripts -p 'test_android_release.py'
+          python3 -m unittest discover -s scripts -p 'test*release*.py'
           node --test scripts/sync-gitee-release.test.mjs
       - uses: actions/setup-java@v5
         with:

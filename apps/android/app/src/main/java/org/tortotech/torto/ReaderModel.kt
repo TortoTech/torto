@@ -52,7 +52,7 @@ data class ScreenState(
     val services: ServiceSettings? = null,
     val cloud:CloudOptions?=null,val cloudPresets:List<CloudPreset> = emptyList(),val cloudStatus:CloudStatus=CloudStatus(),
     val statsPeriod:StatisticsPeriod?=null,val statsKind:String="week",val statsOffset:Int=0,val statsLoading:Boolean=false,val bookStatistics:BookStatistics?=null,val statsBookId:String?=null,
-    val appVersion:String="",val checkingUpdate:Boolean=false,val appUpdate:AppUpdate?=null,val updateChecked:Boolean=false,val downloadingUpdate:Boolean=false,val updateProgress:UInt=0u,val updateError:String?=null,val downloadedUpdate:String?=null,val diagnosticFile:String?=null,
+    val appVersion:String="",val acceptBetaUpdates:Boolean=false,val checkingUpdate:Boolean=false,val appUpdate:AppUpdate?=null,val updateChecked:Boolean=false,val downloadingUpdate:Boolean=false,val updateProgress:UInt=0u,val updateError:String?=null,val downloadedUpdate:String?=null,val diagnosticFile:String?=null,
     val monoTypeface:android.graphics.Typeface=android.graphics.Typeface.MONOSPACE,
     val reading:ReadingOptions?=null,val fontFamilies:FontFamilies?=null,val fontCatalog:ReaderFontCatalog?=null,val downloadingFontFamily:String?=null,val downloadingFontProgress:Int=0,val activeBookIsCjk:Boolean=true,val aiOptions:AiOptions?=null,
     val fontsDownloading:Boolean=false,val fontsReady:Boolean=false,val fontsError:String?=null,val fontApplyAvailable:Boolean=false,
@@ -97,6 +97,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var updateGeneration=0L
     private var updateCheckStarted=false
     private var updateRequest:ChatRequest?=null
+    private var updateCheckJob:Job?=null
     private var reader: MobileReader? = null
     private var readerBook: String? = null
     // A book that cannot focus (for example a native PDF) must not replace the preference.
@@ -202,11 +203,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val automatic=withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).let {Triple(it.getBoolean("autoLayout",false), it.getBoolean("focus",true), !it.getBoolean("gestureOnboardingShown",false))}}
         preferredFocus=automatic.second
         mutable.update {it.copy(autoLayout=automatic.first,focus=automatic.second,gestureOnboardingPending=automatic.third)}
-        val version=withContext(Dispatchers.IO){
-            application.getSharedPreferences("interface",0).edit().remove("updateSource").apply()
-            application.packageManager.getPackageInfo(application.packageName,0).versionName.orEmpty()
+        val (version, acceptBetaUpdates) = withContext(Dispatchers.IO) {
+            val preferences = application.getSharedPreferences("interface", 0)
+            preferences.edit().remove("updateSource").apply()
+            application.packageManager.getPackageInfo(application.packageName, 0).versionName.orEmpty() to
+                preferences.getBoolean("acceptBetaUpdates", false)
         }
-        val cloud=core.cloudOptions();mutable.update {it.copy(cloud=cloud,appVersion=version)}
+        val cloud=core.cloudOptions();mutable.update {it.copy(cloud=cloud,appVersion=version,acceptBetaUpdates=acceptBetaUpdates)}
         val reading=core.readingOptions();var ai=core.aiOptions()
         withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).let {
             classicSelection=readingSelectionPreference(it.getString("selectionClassic",it.getString("selection",null)),false)
@@ -471,23 +474,40 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             catch(e:Exception){if(token==statsGeneration)mutable.update {it.copy(error=e.message)}}
             finally{if(token==statsGeneration)mutable.update {it.copy(statsLoading=false)}}}
     }
+    fun setAcceptBetaUpdates(enabled: Boolean) {
+        if (enabled == state.value.acceptBetaUpdates) return
+        getApplication<Application>().getSharedPreferences("interface", 0)
+            .edit().putBoolean("acceptBetaUpdates", enabled).apply()
+        ++updateGeneration
+        updateCheckJob?.cancel()
+        updateRequest?.cancel()
+        mutable.update {
+            it.copy(acceptBetaUpdates = enabled, checkingUpdate = false, updateChecked = false,
+                appUpdate = null, downloadedUpdate = null, downloadingUpdate = false,
+                updateProgress = 0u, updateError = null)
+        }
+        checkUpdates()
+    }
+
     fun checkUpdatesIfNeeded(){if(!updateCheckStarted)checkUpdates()}
     fun checkUpdates(){
         if(!state.value.loaded||state.value.appVersion.isBlank()||state.value.checkingUpdate||state.value.downloadingUpdate||state.value.downloadedUpdate!=null)return
         updateCheckStarted=true
         val token=++updateGeneration;val snapshot=state.value;mutable.update {it.copy(checkingUpdate=true,updateChecked=false,updateError=null,appUpdate=null,downloadedUpdate=null)}
-        viewModelScope.launch {try{val update=UpdateChecks.load(core,snapshot.appVersion,android.os.Build.SUPPORTED_ABIS.first(),"automatic");if(token==updateGeneration)mutable.update {it.copy(appUpdate=update,updateChecked=true)}}
+        updateCheckJob = viewModelScope.launch {try{val update=UpdateChecks.load(core,snapshot.appVersion,android.os.Build.SUPPORTED_ABIS.first(),"automatic",snapshot.acceptBetaUpdates);if(token==updateGeneration)mutable.update {it.copy(appUpdate=update,updateChecked=true)}}
             catch(e:CancellationException){throw e}
             catch(e:Exception){if(token==updateGeneration)mutable.update {it.copy(updateError=e.message)}}
             finally{if(token==updateGeneration)mutable.update {it.copy(checkingUpdate=false)}}}
     }
     fun downloadUpdate(){
-        val update=state.value.appUpdate ?: return;val token=updateGeneration;val request=ChatRequest();updateRequest=request
+        val snapshot=state.value
+        if(snapshot.downloadingUpdate||snapshot.downloadedUpdate!=null)return
+        val update=snapshot.appUpdate ?: return;val token=updateGeneration;val request=ChatRequest();updateRequest=request
         request.observeAi(object:AiProgressListener {override fun update(stage:String,completed:UInt,total:UInt){if(token==updateGeneration)mutable.update {it.copy(updateProgress=completed)}}})
         mutable.update {it.copy(downloadingUpdate=true,updateError=null,updateProgress=0u)}
         viewModelScope.launch {try{val path=withContext(NonCancellable){core.downloadUpdate(update.token,android.os.Build.SUPPORTED_ABIS.first(),request)};if(token==updateGeneration)mutable.update {it.copy(downloadedUpdate=path)}}
             catch(e:Exception){if(token==updateGeneration)mutable.update {it.copy(updateError=e.message)}}
-            finally{request.close();if(updateRequest===request)updateRequest=null;mutable.update {it.copy(downloadingUpdate=false)}}}
+            finally{request.close();if(updateRequest===request)updateRequest=null;if(token==updateGeneration)mutable.update {it.copy(downloadingUpdate=false)}}}
     }
     fun cancelUpdate(){updateRequest?.cancel()}
     fun prepareInstall(context:android.content.Context){val path=state.value.downloadedUpdate ?: return

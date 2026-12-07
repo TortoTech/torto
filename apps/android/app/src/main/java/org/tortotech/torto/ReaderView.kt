@@ -91,12 +91,12 @@ class ReaderView(context: Context) : View(context) {
     var onHandleMove: ((Float, Float) -> Unit)? = null
     var onHandleEnd: (() -> Unit)? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val highlight = Paint().apply { color = 0x55448967 }
-    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF448967.toInt() }
+    private val highlight = Paint().apply { color = org.tortotech.torto.core.textSelectionColor().toInt() }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = org.tortotech.torto.core.textSelectionHandleColor().toInt() }
     private val focusShade = Paint()
-    private val savedHighlight = Paint().apply { color = 0x55D8B86A }
+    private val savedHighlight = Paint().apply { color = org.tortotech.torto.core.annotationHighlightColor().toInt() }
     private val thoughtUnderline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8C8C8E.toInt()
+        color = org.tortotech.torto.core.thoughtUnderlineColor().toInt()
         style = Paint.Style.STROKE
         strokeWidth = 1f * resources.displayMetrics.density
         pathEffect = android.graphics.DashPathEffect(
@@ -560,15 +560,35 @@ class ReaderView(context: Context) : View(context) {
         // Rendered inline in the Split-Draw slot below the focused paragraph by Compose.
     }
     private fun drawStaticLayer(canvas: Canvas, current: ReaderFrame) {
-        if (current.info.isScroll) {
-            canvas.drawColor((current.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt())
-            previousFrame?.let { drawRaster(canvas, it) }
-            drawRaster(canvas, current)
+        val paperColor = (current.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt()
+        if (current.info.transparentBackground) {
+            canvas.drawColor(paperColor)
+            canvas.save(); canvas.translate(0f, -pendingOffset)
+            drawMergedRects(canvas, current.info.marks, savedHighlight)
+            if (!selectionPath.isEmpty) {
+                val layer = canvas.save()
+                canvas.scale(density, density)
+                canvas.drawPath(selectionPath, highlight)
+                canvas.restoreToCount(layer)
+            }
+            canvas.restore()
+            if (current.info.isScroll) {
+                drawRaster(canvas, current)
+            } else {
+                canvas.drawBitmap(current.bitmap, null, Rect(0, 0, width, height), paint)
+            }
+            canvas.save(); canvas.translate(0f, -pendingOffset)
         } else {
-            canvas.drawBitmap(current.bitmap, null, Rect(0, 0, width, height), paint)
+            if (current.info.isScroll) {
+                canvas.drawColor(paperColor)
+                previousFrame?.let { drawRaster(canvas, it) }
+                drawRaster(canvas, current)
+            } else {
+                canvas.drawBitmap(current.bitmap, null, Rect(0, 0, width, height), paint)
+            }
+            canvas.save(); canvas.translate(0f, -pendingOffset)
+            drawMergedRects(canvas, current.info.marks, savedHighlight)
         }
-        canvas.save(); canvas.translate(0f, -pendingOffset)
-        drawMergedRects(canvas, current.info.marks, savedHighlight)
         drawThoughtUnderlines(canvas, current.info.thoughtMarks)
         val focusShift = focusPreview?.let { (it.first - current.info.scrollDistance).toFloat() } ?: 0f
         (focusPreview?.second ?: current.info.focusBounds).takeIf { it.isNotEmpty() }?.let { bounds ->
@@ -589,7 +609,7 @@ class ReaderView(context: Context) : View(context) {
                 canvas.restore()
             }
         }
-        if (!selectionPath.isEmpty) {
+        if (!current.info.transparentBackground && !selectionPath.isEmpty) {
             val layer = canvas.save()
             canvas.scale(density, density)
             canvas.drawPath(selectionPath, highlight)
@@ -631,12 +651,26 @@ class ReaderView(context: Context) : View(context) {
                 canvas.clipRect(0,0,width,height)
                 canvas.drawColor((f.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt())
                 val shift=if(f===current)pendingOffset else 0f
-                if(f.info.isScroll){
-                    val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
-                    canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
-                    canvas.translate(0f,-shift)
-                }else canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
-                drawMergedRects(canvas, f.info.marks, savedHighlight)
+                if(f.info.transparentBackground){
+                    if(f.info.isScroll){
+                        canvas.save();canvas.translate(0f,-shift)
+                        drawMergedRects(canvas, f.info.marks, savedHighlight)
+                        canvas.restore()
+                        val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
+                        canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
+                        canvas.translate(0f,-shift)
+                    }else{
+                        drawMergedRects(canvas, f.info.marks, savedHighlight)
+                        canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
+                    }
+                }else{
+                    if(f.info.isScroll){
+                        val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
+                        canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
+                        canvas.translate(0f,-shift)
+                    }else canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
+                    drawMergedRects(canvas, f.info.marks, savedHighlight)
+                }
                 drawThoughtUnderlines(canvas, f.info.thoughtMarks)
                 if(f.info.focusBounds.isNotEmpty()){
                     if(f.info.focusHighlight)drawMergedRects(canvas, f.info.focusBounds, highlight, padX = 4f, padY = 2f)

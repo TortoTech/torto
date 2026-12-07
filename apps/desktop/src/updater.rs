@@ -80,7 +80,8 @@ pub(crate) enum ManualUpdateCheckResult {
 }
 
 pub(crate) struct DesktopUpdater {
-    check_task: TaskSlot<()>,
+    check_task: TaskSlot<bool>,
+    include_prerelease: bool,
     download_task: TaskSlot<UpdateRelease>,
     history_task: TaskSlot<UpdateRelease>,
     history: Option<(String, Result<Vec<ReleaseNote>, String>)>,
@@ -94,13 +95,14 @@ pub(crate) struct DesktopUpdater {
 }
 
 impl DesktopUpdater {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(include_prerelease: bool) -> Self {
         let mut check_task = TaskSlot::default();
         if automatic_check_enabled() {
-            check_task.begin(());
+            check_task.begin(include_prerelease);
         }
         Self {
             check_task,
+            include_prerelease,
             download_task: TaskSlot::default(),
             history_task: TaskSlot::default(),
             history: None,
@@ -126,18 +128,20 @@ impl DesktopUpdater {
     ) {
         if let Some(request) = self.check_task.take_pending() {
             let proxy = proxy.clone();
-            runtime.spawn(async move {
-                let result = check_for_update().await;
+            let worker = runtime.spawn(async move {
+                let result = check_for_update(request.payload).await;
                 let _ = proxy.send_event(UserEvent::Update(UpdateTaskMessage::Check(TaskResult {
                     id: request.id,
                     result,
                 })));
             });
+            self.check_task.attach_worker(worker);
         }
         if let Some(request) = self.history_task.take_pending() {
             let proxy = proxy.clone();
+            let include_prerelease = self.include_prerelease;
             let worker = runtime.spawn(async move {
-                let result = history::fetch(env!("CARGO_PKG_VERSION"), &request.payload).await;
+                let result = history::fetch(env!("CARGO_PKG_VERSION"), &request.payload, include_prerelease).await;
                 let _ =
                     proxy.send_event(UserEvent::Update(UpdateTaskMessage::History(TaskResult {
                         id: request.id,
@@ -148,7 +152,7 @@ impl DesktopUpdater {
         }
         if let Some(request) = self.download_task.take_pending() {
             let proxy = proxy.clone();
-            runtime.spawn(async move {
+            let worker = runtime.spawn(async move {
                 let result = download_update(request.payload).await;
                 let _ =
                     proxy.send_event(UserEvent::Update(UpdateTaskMessage::Download(TaskResult {
@@ -156,16 +160,27 @@ impl DesktopUpdater {
                         result,
                     })));
             });
+            self.download_task.attach_worker(worker);
         }
     }
 
-    pub(crate) fn request_check(&mut self) {
+    pub(crate) fn request_check(&mut self, include_prerelease: bool) {
         if !manual_updates_supported() || matches!(self.state, UpdateState::Installing) {
             return;
         }
         self.manual_check = true;
+        if self.include_prerelease != include_prerelease {
+            self.include_prerelease = include_prerelease;
+            self.check_task.cancel();
+            self.download_task.cancel();
+            self.history_task.cancel();
+            self.history = None;
+            self.state = UpdateState::Idle;
+            self.dialog_visible = false;
+            self.install_request = None;
+        }
         if !self.check_task.is_pending() {
-            self.check_task.begin(());
+            self.check_task.begin(include_prerelease);
         }
     }
 
@@ -562,14 +577,14 @@ pub(crate) fn manual_updates_supported() -> bool {
     cfg!(all(target_os = "macos", not(feature = "mac-app-store")))
 }
 
-async fn check_for_update() -> Result<Option<UpdateRelease>, String> {
+async fn check_for_update(include_prerelease: bool) -> Result<Option<UpdateRelease>, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let platform = Platform::MacosArm64;
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     let platform = Platform::MacosX64;
     #[cfg(not(target_os = "macos"))]
     let platform = if crate::profile::is_portable() { Platform::WindowsPortableX64 } else { Platform::WindowsX64 };
-    check_release(env!("CARGO_PKG_VERSION"), platform, UpdateSource::Automatic).await
+    check_release_with_channel(env!("CARGO_PKG_VERSION"), platform, UpdateSource::Automatic, include_prerelease).await
 }
 
 #[cfg(test)]
@@ -595,12 +610,31 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
+    #[test]
+    fn switching_channel_invalidates_in_flight_beta_check() {
+        let mut updater = DesktopUpdater::new(true);
+        updater.check_task.begin(true);
+        let beta = updater.check_task.take_pending().unwrap();
+        updater.request_check(false);
+        let stable = updater.check_task.take_pending().unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let release = release_from_github(github_release("v0.9.0", Some(&digest)), "0.8.3").unwrap();
+        assert!(updater.complete(UpdateTaskMessage::Check(TaskResult { id: beta.id, result: Ok(release) })).is_none());
+        assert!(matches!(updater.state, UpdateState::Idle));
+        assert!(!stable.payload);
+        assert!(matches!(
+            updater.complete(UpdateTaskMessage::Check(TaskResult { id: stable.id, result: Ok(None) })),
+            Some(ManualUpdateCheckResult::UpToDate)
+        ));
+    }
+
     #[test]
     fn semantic_versions_compare_numerically() {
         assert!(AppVersion::parse("0.10.0").unwrap() > AppVersion::parse("0.9.9").unwrap());
         assert!(AppVersion::parse("1.0.0").unwrap() > AppVersion::parse("0.99.99").unwrap());
         assert!(AppVersion::parse("1.0").is_err());
-        assert!(AppVersion::parse("1.0.0-beta").is_err());
+        assert!(AppVersion::parse("1.0.0-beta").unwrap() < AppVersion::parse("1.0.0").unwrap());
     }
 
     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
@@ -610,7 +644,7 @@ mod tests {
         let release = release_from_github(github_release("v0.9.0", Some(&digest)), "0.8.3")
             .unwrap()
             .unwrap();
-        let mut updater = DesktopUpdater::new();
+        let mut updater = DesktopUpdater::new(false);
         updater.check_task.cancel();
         updater.state = UpdateState::Available(release.clone());
         updater.begin_history(&release);
@@ -695,6 +729,7 @@ mod tests {
 
     pub(super) fn gitee_fixture() -> (GiteeRelease, GiteeManifest) {
         let release = GiteeRelease {
+            draft: false,
             tag_name: "v0.2.12".into(), body: Some("中文说明".into()), prerelease: false,
             assets: vec![GiteeAsset { name: "Torto-0.2.12-x86_64.msi".into(),
                 browser_download_url: "https://gitee.com/TortoTech/torto/releases/download/v0.2.12/Torto-0.2.12-x86_64.msi".into() }],
@@ -867,7 +902,7 @@ mod tests {
         let release = release_from_github(github_release("v0.2.12", Some(&digest)), "0.2.11")
             .unwrap()
             .unwrap();
-        let mut updater = DesktopUpdater::new();
+        let mut updater = DesktopUpdater::new(false);
         updater.state = UpdateState::Available(release);
         let ctx = egui::Context::default();
         crate::ui::apply_interface_typography(
@@ -912,7 +947,7 @@ mod tests {
         let release = release_from_github(github_release("v0.2.12", Some(&digest)), "0.2.11")
             .unwrap()
             .unwrap();
-        let mut updater = DesktopUpdater::new();
+        let mut updater = DesktopUpdater::new(false);
 
         updater.request_update();
         assert!(!updater.dialog_visible);
@@ -928,11 +963,11 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
     #[test]
     fn mac_app_store_build_leaves_updates_to_the_store() {
-        let mut updater = DesktopUpdater::new();
+        let mut updater = DesktopUpdater::new(false);
         assert!(!manual_updates_supported());
         assert!(!updater.check_task.is_pending());
 
-        updater.request_check();
+        updater.request_check(false);
         let release = release_from_github(
             github_release("v0.2.12", Some(&format!("sha256:{}", "a".repeat(64)))),
             "0.2.11",

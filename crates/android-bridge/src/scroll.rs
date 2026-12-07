@@ -445,23 +445,27 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
         }
     }
     let scale = s.session.viewport().raster_scale;
+    let transparent = s.session.book().metadata.layout
+        != rebook_publication::RenditionLayout::PrePaginated;
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
         |scene| {
-            let paper = s.session.style().background;
-            scene.fill(
-                Fill::NonZero,
-                Affine::scale(f64::from(scale)),
-                Color::from_rgba8(paper.red, paper.green, paper.blue, 255),
-                None,
-                &KRect::new(
-                    0.0,
-                    0.0,
-                    f64::from(s.session.viewport().width),
-                    f64::from(logical_height),
-                ),
-            );
+            if !transparent {
+                let paper = s.session.style().background;
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::scale(f64::from(scale)),
+                    Color::from_rgba8(paper.red, paper.green, paper.blue, 255),
+                    None,
+                    &KRect::new(
+                        0.0,
+                        0.0,
+                        f64::from(s.session.viewport().width),
+                        f64::from(logical_height),
+                    ),
+                );
+            }
             for (index, p) in slices.iter().enumerate() {
                 if p.top > top + logical_height || p.top + p.height < top {
                     continue;
@@ -493,8 +497,13 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                         f64::from(p.top + p.height - top),
                     ),
                 );
-                p.page
-                    .paint_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
+                if transparent {
+                    p.page
+                        .paint_content_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
+                } else {
+                    p.page
+                        .paint_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
+                }
                 p.page.paint_footnote_icons_transformed(
                     scene,
                     reference_ink(s),

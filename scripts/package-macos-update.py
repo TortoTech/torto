@@ -7,14 +7,16 @@ No resource forks or __MACOSX entries are added; executable modes are preserved.
 import argparse
 import hashlib
 from pathlib import Path
-import re
 import stat
 import zipfile
 
+from release_version import version_parts
+
 
 def package(app: Path, output: Path, version: str, arch: str) -> Path:
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or arch not in ("arm64", "x86_64"):
-        raise ValueError("Expected a stable version and supported architecture")
+    version_parts(version)
+    if arch not in ("arm64", "x86_64"):
+        raise ValueError("Expected arm64 or x86_64")
     if app.name != "Torto.app" or not app.is_dir() or app.is_symlink():
         raise ValueError("Expected a real Torto.app directory")
     files = sorted(app.rglob("*"))

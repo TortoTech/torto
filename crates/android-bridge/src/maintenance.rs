@@ -26,6 +26,16 @@ impl MobileCore {
         abi: String,
         source: String,
     ) -> Result<Option<AppUpdate>> {
+        self.check_update_with_channel(current, abi, source, false).await
+    }
+
+    pub async fn check_update_with_channel(
+        self: Arc<Self>,
+        current: String,
+        abi: String,
+        source: String,
+        include_prerelease: bool,
+    ) -> Result<Option<AppUpdate>> {
         work(move || {
             let platform = platform(&abi)?;
             let source = match source.as_str() {
@@ -40,10 +50,11 @@ impl MobileCore {
                 return Err(error("iOS 更新只使用 GitHub"));
             }
             let found = runtime()
-                .block_on(updates::check_release(
-                    current.split('-').next().unwrap_or(&current),
+                .block_on(updates::check_release_with_channel(
+                    current.strip_suffix("-dev").unwrap_or(&current),
                     platform,
                     source,
+                    include_prerelease && platform != updates::Platform::IosArm64,
                 ))
                 .map_err(error)?;
             found

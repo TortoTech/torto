@@ -34,6 +34,15 @@ import org.tortotech.torto.core.updateReleaseNotes
                     Text("Torto",fontSize=28.sp,fontWeight=FontWeight.SemiBold)
                     Spacer(Modifier.height(12.dp))
                     Text(state.appVersion,fontSize=14.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(16.dp))
+                    SettingsGroup {
+                        SettingsSwitch(
+                            tr("接受Beta版更新", "Receive Beta updates"),
+                            checked = state.acceptBetaUpdates,
+                            enabled = state.loaded,
+                            change = model::setAcceptBetaUpdates,
+                        )
+                    }
                     Spacer(Modifier.height(12.dp))
                     Text(when {
                         state.checkingUpdate||!state.updateChecked&&state.updateError==null->tr("正在检查更新","Checking for updates")
@@ -78,23 +87,42 @@ import org.tortotech.torto.core.updateReleaseNotes
     val notes = remember(update.notes, language) { updateReleaseNotes(update.notes, language) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(tr("发现新版本 ${update.version}", "New version ${update.version}")) },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(tr("发现新版本", "Update available"))
+                if (state.appVersion.isNotBlank()) {
+                    Text(
+                        "${state.appVersion}  →  ${update.version}",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (notes.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 260.dp)
+                            .heightIn(max = 200.dp)
                             .verticalScroll(rememberScrollState()),
                     ) {
                         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
-                            AssistantRichText(notes, cache) { url ->
-                                if (url.startsWith("https://")) {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            ProvideTextStyle(
+                                MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                ),
+                            ) {
+                                AssistantRichText(notes, cache) { url ->
+                                    if (url.startsWith("https://")) {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    }
                                 }
                             }
                         }

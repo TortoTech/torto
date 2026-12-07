@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 const github = 'https://api.github.com/repos/TortoTech/torto';
 const gitee = 'https://gitee.com/api/v5/repos/TortoTech/torto';
 
+const releaseVersion = String.raw`(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:beta|rc)\.(?:[1-9]|[1-4][0-9]))?`;
+const releaseTag = new RegExp(`^v?${releaseVersion}$`);
+
 export function requiredAssets(tag) {
-  if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw new Error('Expected a stable version tag');
+  if (!releaseTag.test(tag)) throw new Error('Expected a stable or prerelease version tag');
   const version = tag.replace(/^v/, '');
   return [
     `Torto-${version}-x86_64.msi`,
@@ -21,12 +24,14 @@ export function requiredAssets(tag) {
 }
 
 export function validateRelease(release) {
-  if (release.draft || release.prerelease) throw new Error('Only published stable releases can be mirrored');
   const required = requiredAssets(release.tag_name);
+  if (release.draft || release.prerelease !== release.tag_name.includes('-')) {
+    throw new Error('Expected a published release with the prerelease flag matching its tag');
+  }
   const names = new Set(release.assets.map(asset => asset.name));
   // Historical releases predate automatic macOS updates. Once any update ZIP
   // appears, wait for both architectures and their signatures/checksums.
-  if ([...names].some(name => /-macos-(?:arm64|x86_64)\.zip(?:\.|$)/.test(name))) {
+  if (release.prerelease || [...names].some(name => /-macos-(?:arm64|x86_64)\.zip(?:\.|$)/.test(name))) {
     const version = release.tag_name.replace(/^v/, '');
     required.push(...['arm64', 'x86_64'].flatMap(arch => {
       const zip = `Torto-${version}-macos-${arch}.zip`;
@@ -35,13 +40,13 @@ export function validateRelease(release) {
   }
   // Keep historical releases mirrorable; new portable releases must include
   // their checksum before the completion manifest can be published.
-  if ([...names].some(name => /-windows-x86_64-portable\.zip(?:\.|$)/.test(name))) {
+  if (release.prerelease || [...names].some(name => /-windows-x86_64-portable\.zip(?:\.|$)/.test(name))) {
     const zip = `Torto-${release.tag_name.replace(/^v/, '')}-windows-x86_64-portable.zip`;
     required.push(zip, `${zip}.sha256`);
   }
   // Older releases have no Android build. Once one APK/checksum appears,
   // require the complete split set before advertising either ABI on Gitee.
-  if ([...names].some(name => /-android-(?:arm64-v8a|x86_64)\.apk(?:\.|$)/.test(name))) {
+  if (release.prerelease || [...names].some(name => /-android-(?:arm64-v8a|x86_64)\.apk(?:\.|$)/.test(name))) {
     required.push(...['arm64-v8a', 'x86_64'].flatMap(abi => {
       const apk = `Torto-${release.tag_name.replace(/^v/, '')}-android-${abi}.apk`;
       return [apk, `${apk}.sha256`];
@@ -72,11 +77,11 @@ export function verifyAsset(asset, bytes) {
 // Actions downloads do not access Release asset URLs. Always compare extracted
 // files against Release digests: a rebuilt version can have several artifacts.
 export function artifactName(asset) {
-  const mac = /^(Torto-\d+\.\d+\.\d+-macos-(?:arm64|x86_64))\.(?:dmg(?:\.sha256)?|zip(?:\.sha256|\.sig\.json)?)$/.exec(asset.name);
+  const mac = new RegExp(String.raw`^(Torto-${releaseVersion}-macos-(?:arm64|x86_64))\.(?:dmg(?:\.sha256)?|zip(?:\.sha256|\.sig\.json)?)$`).exec(asset.name);
   if (mac) return mac[1];
-  const android = /^(Torto-\d+\.\d+\.\d+-android-(?:arm64-v8a|x86_64))\.apk(?:\.sha256)?$/.exec(asset.name);
+  const android = new RegExp(String.raw`^(Torto-${releaseVersion}-android-(?:arm64-v8a|x86_64))\.apk(?:\.sha256)?$`).exec(asset.name);
   if (android) return android[1];
-  const windows = /^(Torto-\d+\.\d+\.\d+)(?:-x86_64\.msi|-windows-x86_64-portable\.zip(?:\.sha256)?)$/.exec(asset.name);
+  const windows = new RegExp(String.raw`^(Torto-${releaseVersion})(?:-x86_64\.msi|-windows-x86_64-portable\.zip(?:\.sha256)?)$`).exec(asset.name);
   return windows ? `${windows[1]}-windows-x86_64` : null;
 }
 
@@ -429,7 +434,7 @@ export async function syncRelease(release, api, download) {
   let target = await api('GET', `/releases/tags/${tag}`, null, true);
   const metadata = {
     tag_name: release.tag_name, name: release.name || release.tag_name,
-    body: release.body || release.tag_name, prerelease: false,
+    body: release.body || release.tag_name, prerelease: release.prerelease,
     target_commitish: release.tag_name,
   };
   if (!target) target = await api('POST', '/releases', metadata);
@@ -471,13 +476,13 @@ async function main() {
   if (commit) {
     if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('Invalid workflow commit');
     // Only tags on the completed build commit are eligible; ordinary main builds do nothing.
-    const tags = execFileSync('git', ['tag', '--points-at', commit], { encoding: 'utf8' }).trim().split('\n').filter(tag => /^v?\d+\.\d+\.\d+$/.test(tag));
+    const tags = execFileSync('git', ['tag', '--points-at', commit], { encoding: 'utf8' }).trim().split('\n').filter(tag => releaseTag.test(tag));
     for (const tag of tags) {
       release = await request(`${github}/releases/tags/${encodeURIComponent(tag)}`, { token: githubToken, optional: true });
-      if (release && !release.draft && !release.prerelease) break;
+      if (release && !release.draft && release.prerelease === tag.includes('-')) break;
       release = null;
     }
-    if (!release) { console.log('No published stable release for this build; skipping'); return; }
+    if (!release) { console.log('No matching published release for this build; skipping'); return; }
   } else {
     const tag = value('--tag') || 'latest';
     release = await request(`${github}/releases/${tag === 'latest' ? 'latest' : `tags/${encodeURIComponent(tag)}`}`, { token: githubToken });

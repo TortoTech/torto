@@ -155,6 +155,15 @@ pub fn reference_color(dark: bool) -> [u8;4] {
     if dark {[96,165,250,255]}else{[37,99,235,255]}
 }
 
+/// Shared saved highlight fill color (RGBA8), aligned across desktop and mobile.
+pub const ANNOTATION_HIGHLIGHT_COLOR: [u8; 4] = [96, 165, 250, 72];
+/// Shared temporary text selection fill color (RGBA8).
+pub const TEXT_SELECTION_COLOR: [u8; 4] = [68, 137, 103, 72];
+/// Shared text selection handle accent color (RGBA8).
+pub const TEXT_SELECTION_HANDLE_COLOR: [u8; 4] = [68, 137, 103, 255];
+/// Shared thought underline stroke color (RGBA8).
+pub const THOUGHT_UNDERLINE_COLOR: [u8; 4] = [140, 140, 142, 255];
+
 fn footnote_activation_bar_y(
     origin_y: f32,
     metrics: rebook_layout::text_layout::LineMetrics,
@@ -1098,6 +1107,18 @@ impl PageDisplayList {
         let scale = Affine::scale(f64::from(scale_factor.max(0.1)))
             * Affine::translate((f64::from(offset_x), f64::from(offset_y)));
         self.paint_background_with_transform(scene, scale);
+        self.paint_content_with_transform(scene, scale);
+    }
+
+    pub fn paint_content_scaled_at(
+        &self,
+        scene: &mut impl PaintScene,
+        scale_factor: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) {
+        let scale = Affine::scale(f64::from(scale_factor.max(0.1)))
+            * Affine::translate((f64::from(offset_x), f64::from(offset_y)));
         self.paint_content_with_transform(scene, scale);
     }
 

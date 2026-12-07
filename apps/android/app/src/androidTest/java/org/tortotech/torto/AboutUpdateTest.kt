@@ -49,6 +49,77 @@ class AboutUpdateTest {
             bitmap.recycle()
         }
     }
+    @Test fun betaSwitchRechecksAndOnlyPromptsOnTheShelf() {
+        val originalLoader = UpdateChecks.load
+        val prefs = instrumentation.targetContext.getSharedPreferences("interface", 0)
+        val previous = prefs.all
+        prefs.edit().remove("acceptBetaUpdates").putString("theme", "light").putString("language", "zh-CN").commit()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val release = AppUpdate("0.11.1-beta.2", "## Feature\n\n- Beta fixture", 1048576uL, "GitHub", "test-token")
+        UpdateChecks.load = { _, _, _, _, includeBeta ->
+            calls.add(includeBeta)
+            release.takeIf { includeBeta }
+        }
+        val monitor = instrumentation.addMonitor(MainActivity::class.java.name, null, false)
+        var activity: MainActivity? = null
+        fun open(): MainActivity {
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("am start -W -f 0x10008000 -n org.tortotech.torto.debug/org.tortotech.torto.MainActivity")
+            ).use { it.readBytes() }
+            return monitor.waitForActivityWithTimeout(5000) as MainActivity
+        }
+        fun back() {
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("input keyevent 4")
+            ).use { it.readBytes() }
+        }
+        try {
+            activity = open()
+            lateinit var model: ReaderModel
+            instrumentation.runOnMainSync { model = ViewModelProvider(activity!!)[ReaderModel::class.java] }
+            await("A clean installation checks stable updates only") { model.state.value.updateChecked && calls.toList() == listOf(false) }
+            assertFalse(model.state.value.acceptBetaUpdates)
+            assertNull(model.state.value.appUpdate)
+            assertNull(label("稍后"))
+            click("我"); click("设置"); click("关于")
+            await("The Beta preference is shown in About") { label("接受Beta版更新") != null }
+            screenshot("beta-updates-off.png")
+            click("接受Beta版更新")
+            await("Enabling Beta rechecks and shows the release in About") {
+                model.state.value.appUpdate?.version == release.version && label("发现新版本 ${release.version}") != null
+            }
+            assertTrue(prefs.getBoolean("acceptBetaUpdates", false))
+            assertEquals(listOf(false, true), calls.toList())
+            assertNull(label("稍后"))
+            screenshot("beta-updates-on.png")
+            back(); await("Settings returns") { label("关于") != null }
+            back(); await("Profile returns") { label("设置") != null }
+            click("书架")
+            await("Returning to the shelf displays the Beta update dialog") {
+                label("发现新版本 ${release.version}") != null && label("稍后") != null
+            }
+            screenshot("beta-update-prompt.png")
+            click("稍后")
+            click("我"); click("设置"); click("关于"); click("接受Beta版更新")
+            await("Disabling Beta immediately rechecks and clears the offer") {
+                model.state.value.updateChecked && model.state.value.appUpdate == null && calls.toList() == listOf(false, true, false)
+            }
+            assertFalse(prefs.getBoolean("acceptBetaUpdates", true))
+        } finally {
+            UpdateChecks.load = originalLoader
+            instrumentation.runOnMainSync { activity?.finish() }
+            instrumentation.removeMonitor(monitor)
+            prefs.edit().apply {
+                for (key in listOf("theme", "language")) {
+                    val value = previous[key] as? String
+                    if (value == null) remove(key) else putString(key, value)
+                }
+                val value = previous["acceptBetaUpdates"] as? Boolean
+                if (value == null) remove("acceptBetaUpdates") else putBoolean("acceptBetaUpdates", value)
+            }.commit()
+        }
+    }
+
     @Test fun automaticChecksAreQuietCoalescedAndUseTheAutomaticSource(){
         val originalLoader=UpdateChecks.load
         val pending=CompletableDeferred<AppUpdate?>()
@@ -58,7 +129,8 @@ class AboutUpdateTest {
         prefs.edit().putString("updateSource","gitee").commit()
         val monitor=instrumentation.addMonitor(MainActivity::class.java.name,null,false)
         var activity:MainActivity?=null;var model:ReaderModel?=null;var previous:ScreenState?=null
-        UpdateChecks.load={_,current,_,selected->
+        UpdateChecks.load={_,current,_,selected,includePrerelease->
+            assertFalse(includePrerelease)
             source.set(selected);version.set(current)
             when(calls.incrementAndGet()){
                 1->pending.await()
