@@ -17,7 +17,7 @@ use reading_activity::ReadingActivity;
 
 use sync_schedule::SyncSchedule;
 
-use sync_button::SyncButtonState;
+pub(crate) use sync_button::SyncButtonState;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -98,6 +98,7 @@ pub(crate) struct ShelfFeature {
     search_shortcut: crate::preferences::ShortcutBindings,
     import_books_shortcut: crate::preferences::ShortcutBindings,
     return_to_shelf_shortcut: crate::preferences::ShortcutBindings,
+    shelf_forward_shortcut: crate::preferences::ShortcutBindings,
     open_settings_shortcut: crate::preferences::ShortcutBindings,
     open_feedback_shortcut: crate::preferences::ShortcutBindings,
     settings_requested: bool,
@@ -340,9 +341,14 @@ fn load_shelf_snapshot(
 ) -> Result<ShelfSnapshot, String> {
     let mut metadata = Vec::new();
     for book in &mut books {
-        if let Some(update) =
-            crate::generated_metadata::load(&book.id).map_err(|error| error.to_string())?
-        {
+        let update = match crate::generated_metadata::load(&book.id) {
+            Ok(update) => update,
+            Err(error) => {
+                tracing::warn!(%error, "failed to read generated metadata during shelf refresh");
+                continue;
+            }
+        };
+        if let Some(update) = update {
             let changed = (!update.title.trim().is_empty() && book.title != update.title)
                 || (!update.authors.is_empty() && book.authors != update.authors);
             if changed {
@@ -503,6 +509,12 @@ impl ShelfFeature {
         let mut opening = opening::Opening::default();
         opening.classic_sidebar = sidebar_preferences.classic;
         let shelf_ui_state = crate::preferences::load_shelf_ui_state();
+        let active_filter = ShelfFilter::from_stored(&shelf_ui_state.active_filter);
+        let mut nav_history = vec![ShelfNavEntry::Shelf(active_filter.clone())];
+        if shelf_ui_state.last_page == "statistics" {
+            nav_history.push(ShelfNavEntry::Statistics);
+        }
+        let nav_cursor = nav_history.len() - 1;
         let mut feature = Self {
             statistics: crate::statistics::Page::default(),
             shelf: ShelfState {
@@ -518,7 +530,7 @@ impl ShelfFeature {
                 groups: Vec::new(),
                 book_groups: HashMap::new(),
                 to_read_book_ids: shelf_ui_state.to_read_book_ids.iter().cloned().collect(),
-                active_filter: ShelfFilter::from_stored(&shelf_ui_state.active_filter),
+                active_filter,
                 sidebar_expanded: shelf_ui_state.sidebar_expanded,
                 renaming_group: None,
                 multi_select_mode: false,
@@ -526,12 +538,8 @@ impl ShelfFeature {
                 ignore_book_release: None,
                 group_dialog: None,
                 batch_remove_confirmation: None,
-                nav_history: vec![if shelf_ui_state.last_page == "statistics" {
-                    ShelfNavEntry::Statistics
-                } else {
-                    ShelfNavEntry::Shelf(ShelfFilter::from_stored(&shelf_ui_state.active_filter))
-                }],
-                nav_cursor: 0,
+                nav_history,
+                nav_cursor,
             },
             import_task: TaskSlot::default(),
             pending_reader: None,
@@ -554,6 +562,7 @@ impl ShelfFeature {
             import_books_shortcut: crate::preferences::ShortcutPreferences::default().import_books,
             return_to_shelf_shortcut: crate::preferences::ShortcutPreferences::default()
                 .return_to_shelf,
+            shelf_forward_shortcut: crate::preferences::ShortcutPreferences::default().shelf_forward,
             open_settings_shortcut: crate::preferences::ShortcutPreferences::default()
                 .open_settings,
             open_feedback_shortcut: crate::preferences::ShortcutPreferences::default()
@@ -578,9 +587,7 @@ impl ShelfFeature {
         feature.register_local_membership();
         feature.reload_groups();
         if shelf_ui_state.last_page == "statistics" {
-            feature
-                .statistics
-                .open(feature.shelf.library.books(), feature.local_store.as_ref());
+            feature.statistics.open();
         }
         if can_start_sync {
             feature.start_sync(SyncMode::Full {
@@ -724,6 +731,7 @@ impl ShelfFeature {
         self.search_shortcut = settings.shortcuts.search.clone();
         self.import_books_shortcut = settings.shortcuts.import_books.clone();
         self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf.clone();
+        self.shelf_forward_shortcut = settings.shortcuts.shelf_forward.clone();
         self.open_settings_shortcut = settings.shortcuts.open_settings.clone();
         self.open_feedback_shortcut = settings.shortcuts.open_feedback.clone();
         self.sync.settings.clone_from(&settings.sync_settings);
@@ -731,6 +739,7 @@ impl ShelfFeature {
         if changed {
             self.sync.monitor.invalidate();
             self.sync.task.cancel();
+            self.sync.button = SyncButtonState::default();
             self.sync.schedule = SyncSchedule::default();
             self.read_activity.invalidate();
             self.local_store = SyncStore::open_default(self.sync.settings.device_id.clone()).ok();
@@ -774,6 +783,17 @@ impl ShelfFeature {
     fn refresh_read_activity(&mut self) {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_requested = true;
+    }
+
+    fn open_statistics(&mut self) {
+        self.statistics.open();
+        if !self.refresh_requested && !self.refresh_job.is_running() {
+            self.refresh_read_activity();
+        }
+    }
+
+    pub(crate) fn sync_status(&self) -> &SyncButtonState {
+        &self.sync.button
     }
 
     fn poll_background(&mut self) {
@@ -834,6 +854,7 @@ impl ShelfFeature {
                 Err(error) => {
                     self.read_activity.load_failed();
                     tracing::warn!(%error, "failed to refresh shelf data");
+                    self.statistics.shelf_snapshot_failed(error);
                 }
             }
         }
@@ -1292,7 +1313,7 @@ impl ShelfFeature {
         self.cover_textures.begin_frame(root_ui.ctx());
         let ctx = root_ui.ctx().clone();
         self.dismiss_transient_messages_if_due(&ctx);
-        let was_stats_open = self.statistics.open;
+        self.handle_navigation_shortcuts(&ctx, interaction_blocked);
 
         let is_dark = palette().background.r() < 128;
         let main_bg = if is_dark {
@@ -1373,6 +1394,7 @@ impl ShelfFeature {
                     );
                 }
                 crate::app::window_chrome::header(ui.ctx(), rect);
+                crate::app::window_chrome::set_background(ui.ctx(), main_bg);
                 let reserved = crate::app::window_chrome::reserve_width(ui.ctx());
                 let actions = egui::Rect::from_min_max(
                     rect.min,
@@ -1420,7 +1442,6 @@ impl ShelfFeature {
                 root_ui,
                 self.language,
                 interaction_blocked,
-                &self.return_to_shelf_shortcut,
                 &mut |ui, id, size| {
                     let book = self
                         .shelf
@@ -1436,9 +1457,6 @@ impl ShelfFeature {
                     )
                 },
             );
-            if was_stats_open && !self.statistics.open {
-                self.persist_shelf_ui_state();
-            }
             self.cover_textures.trim();
             return;
         }
@@ -1674,7 +1692,7 @@ impl ShelfFeature {
                             default_icon_color
                         },
                     );
-                    if !enabled || interaction_blocked {
+                    if interaction_blocked {
                         resp
                     } else {
                         resp.on_hover_text(tooltip)
@@ -1767,7 +1785,10 @@ impl ShelfFeature {
                             ui,
                             Icon::ChevronLeft,
                             can_back,
-                            self.language.text("后退", "Back"),
+                            &crate::preferences::tooltip_with_shortcut(
+                                self.language.text("返回", "Back"),
+                                &self.return_to_shelf_shortcut,
+                            ),
                         )
                         .clicked()
                             && !interaction_blocked
@@ -1778,7 +1799,10 @@ impl ShelfFeature {
                             ui,
                             Icon::ChevronRight,
                             can_forward,
-                            self.language.text("前进", "Forward"),
+                            &crate::preferences::tooltip_with_shortcut(
+                                self.language.text("前进", "Forward"),
+                                &self.shelf_forward_shortcut,
+                            ),
                         )
                         .clicked()
                             && !interaction_blocked
@@ -2302,7 +2326,7 @@ impl ShelfFeature {
     }
 
     fn can_nav_back(&self) -> bool {
-        self.shelf.nav_cursor > 0
+        self.shelf.nav_cursor > 0 || (self.statistics.open && self.statistics.has_detail())
     }
 
     fn can_nav_forward(&self) -> bool {
@@ -2319,8 +2343,7 @@ impl ShelfFeature {
             }
             ShelfNavEntry::Statistics => {
                 if !self.statistics.open {
-                    self.statistics
-                        .open(self.shelf.library.books(), self.local_store.as_ref());
+                    self.open_statistics();
                 }
             }
         }
@@ -2328,7 +2351,10 @@ impl ShelfFeature {
     }
 
     fn nav_back(&mut self) {
-        if self.can_nav_back() {
+        if self.statistics.open && self.statistics.close_detail() {
+            return;
+        }
+        if self.shelf.nav_cursor > 0 {
             self.shelf.nav_cursor -= 1;
             let entry = self.shelf.nav_history[self.shelf.nav_cursor].clone();
             self.apply_nav_entry(entry);
@@ -2340,6 +2366,30 @@ impl ShelfFeature {
             self.shelf.nav_cursor += 1;
             let entry = self.shelf.nav_history[self.shelf.nav_cursor].clone();
             self.apply_nav_entry(entry);
+        }
+    }
+
+    fn handle_navigation_shortcuts(&mut self, ctx: &egui::Context, interaction_blocked: bool) {
+        if interaction_blocked
+            || self.shelf.group_dialog.is_some()
+            || self.shelf.remove_confirmation.is_some()
+            || self.shelf.batch_remove_confirmation.is_some()
+            || ctx.text_edit_focused()
+        {
+            return;
+        }
+        if self.can_nav_back()
+            && ctx.input_mut(|input| {
+                self.return_to_shelf_shortcut.consume(input)
+                    || (self.statistics.open
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            })
+        {
+            self.nav_back();
+        } else if self.can_nav_forward()
+            && ctx.input_mut(|input| self.shelf_forward_shortcut.consume(input))
+        {
+            self.nav_forward();
         }
     }
 
@@ -2473,8 +2523,7 @@ impl ShelfFeature {
                 && !interaction_blocked
             {
                 if !self.statistics.open {
-                    self.statistics
-                        .open(self.shelf.library.books(), self.local_store.as_ref());
+                    self.open_statistics();
                     self.push_nav(ShelfNavEntry::Statistics);
                     self.persist_shelf_ui_state();
                 }

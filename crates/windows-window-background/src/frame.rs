@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -31,6 +31,12 @@ pub struct FrameLayout {
     pub excluded: Vec<[i32; 4]>,
     pub buttons: [Option<[i32; 4]>; 3],
     pub drag_enabled: bool,
+}
+
+impl FrameLayout {
+    fn has_button(&self, index: usize) -> bool {
+        !self.fullscreen && self.buttons[index].is_some()
+    }
 }
 
 #[derive(Default)]
@@ -124,9 +130,29 @@ impl WindowFrame {
         } else {
             0
         };
-        redraw_hover(hwnd, &self.state, hovered);
+        let hovered_button_removed = self
+            .hovered_button()
+            .is_some_and(|index| !layout.has_button(index));
+        let pressed_button_removed = self
+            .pressed_button()
+            .is_some_and(|index| !layout.has_button(index));
         if let Ok(mut current) = self.state.layout.lock() {
             *current = layout;
+        }
+        redraw_hover(hwnd, &self.state, hovered);
+        if hovered_button_removed && over_window {
+            unsafe {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+            }
+        }
+        if pressed_button_removed {
+            self.state.pressed.store(0, Ordering::Relaxed);
+            unsafe {
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
         }
     }
     pub fn set_fullscreen(&self, fullscreen: bool) {
@@ -337,6 +363,17 @@ unsafe extern "system" fn procedure(
             unsafe { IsZoomed(hwnd) } != 0,
         ) as LRESULT;
     }
+    if message == WM_SETCURSOR
+        && let Some(index) = button_index((lparam as u32) & 0xffff)
+    {
+        // Winit applies the egui cursor only to HTCLIENT. Caption hit codes
+        // let the shell recognize the maximize button for Snap Layouts.
+        let cursor = if layout.has_button(index) { IDC_HAND } else { IDC_ARROW };
+        unsafe {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
+        }
+        return 1;
+    }
     if matches!(message, WM_MOUSEMOVE | WM_NCMOUSEMOVE) {
         let mut point = POINT {
             x: (lparam as u32 & 0xffff) as i16 as i32,
@@ -377,7 +414,7 @@ unsafe extern "system" fn procedure(
         redraw_hover(
             hwnd,
             state,
-            if button_index(wparam as u32).is_some() {
+            if button_index(wparam as u32).is_some_and(|index| layout.has_button(index)) {
                 wparam as u32
             } else {
                 0
@@ -392,15 +429,28 @@ unsafe extern "system" fn procedure(
         unsafe {
             TrackMouseEvent(&mut track);
         }
+        // Default non-client hover painting can flash a classic Windows
+        // caption button over our client-drawn button.
+        if button_index(wparam as u32).is_some() {
+            return 0;
+        }
     }
     if message == WM_NCMOUSELEAVE {
         redraw_hover(hwnd, state, 0);
+        return 0;
     }
-    if message == WM_NCLBUTTONDOWN && button_index(wparam as u32).is_some() {
-        state.pressed.store(wparam as u32, Ordering::Relaxed);
-        unsafe {
-            SetCapture(hwnd);
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+    if message == WM_NCLBUTTONUP && button_index(wparam as u32).is_some() {
+        return 0;
+    }
+    if matches!(message, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK)
+        && let Some(index) = button_index(wparam as u32)
+    {
+        if layout.has_button(index) {
+            state.pressed.store(wparam as u32, Ordering::Relaxed);
+            unsafe {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
         }
         return 0;
     }
@@ -611,6 +661,15 @@ mod tests {
         {
             let x = 685 + index * 46;
             unsafe {
+                assert_eq!(SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, hit as LPARAM), 1);
+                SendMessageW(hwnd, WM_NCMOUSEMOVE, hit as usize, 0);
+            }
+            assert_eq!(frame.hovered_button(), Some(index));
+            unsafe {
+                SendMessageW(hwnd, WM_NCMOUSELEAVE, 0, 0);
+            }
+            assert_eq!(frame.hovered_button(), None);
+            unsafe {
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit as usize, 0);
             }
             assert_eq!(frame.pressed_button(), Some(index));
@@ -634,6 +693,30 @@ mod tests {
         }
         assert_eq!(frame.pressed_button(), None);
         let mut message = MSG::default();
+        assert_eq!(
+            unsafe { PeekMessageW(&mut message, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) },
+            0
+        );
+
+        unsafe {
+            SendMessageW(hwnd, WM_NCMOUSEMOVE, HTCLOSE as usize, 0);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCLOSE as usize, 0);
+        }
+        assert_eq!(frame.pressed_button(), Some(2));
+        frame.set_layout(FrameLayout {
+            header: Some([0, 0, 800, 44]),
+            ..Default::default()
+        });
+        assert_eq!(frame.hovered_button(), None);
+        assert_eq!(frame.pressed_button(), None);
+        assert_ne!(unsafe { GetCapture() }, hwnd);
+        unsafe {
+            SendMessageW(hwnd, WM_NCMOUSEMOVE, HTCLOSE as usize, 0);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCLOSE as usize, 0);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, (22 << 16) | 777);
+        }
+        assert_eq!(frame.hovered_button(), None);
+        assert_eq!(frame.pressed_button(), None);
         assert_eq!(
             unsafe { PeekMessageW(&mut message, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) },
             0
@@ -663,6 +746,16 @@ mod tests {
         assert_eq!(test(&layout, 1, 1, false), HTTOPLEFT);
         assert_eq!(test(&layout, 999, 699, false), HTBOTTOMRIGHT);
         assert_eq!(test(&layout, 500, 1, true), HTCAPTION);
+        let covered = FrameLayout {
+            buttons: [None; 3],
+            drag_enabled: false,
+            ..layout.clone()
+        };
+        for x in [877, 930, 977] {
+            assert_eq!(test(&covered, x, 22, false), HTCLIENT);
+        }
+        assert_eq!(test(&covered, 500, 22, false), HTCLIENT);
+        assert_eq!(test(&covered, 1, 1, false), HTTOPLEFT);
         layout.fullscreen = true;
         assert_eq!(test(&layout, 930, 22, false), HTCLIENT);
         assert_eq!(test(&layout, 1, 1, false), HTCLIENT);

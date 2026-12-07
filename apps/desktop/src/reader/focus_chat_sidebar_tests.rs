@@ -560,7 +560,7 @@ fn directory_drawer_dims_assistant_divider_and_blocks_its_drag() {
                     .iter()
                     .position(|shape| {
                         matches!(&shape.shape, egui::Shape::Rect(rect)
-                        if rect.rect == screen
+                        if rect.rect.contains(Pos2::new(edge, screen.center().y))
                             && rect.fill == Color32::BLACK.gamma_multiply(0.31 * progress))
                     })
                     .expect("directory backdrop is painted");

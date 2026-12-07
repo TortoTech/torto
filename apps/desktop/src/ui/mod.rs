@@ -886,6 +886,7 @@ mod tests {
                                 "modal content stays below the caption"
                             );
                             window_chrome::paint_controls(&ctx);
+                            assert!(window_chrome::geometry(&ctx).buttons.iter().all(Option::is_none));
                         },
                     );
                     frame.textures_delta.clear();
@@ -913,6 +914,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn modal_backdrop_owns_clicks_over_caption_controls() {
+        use crate::app::window_chrome;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 520.0));
+        let close = egui::pos2(screen.right() - 20.0, window_chrome::HEIGHT * 0.5);
+        let mut backdrop_clicked = false;
+        for step in 0..6 {
+            let covered = (1..5).contains(&step);
+            let mut events = vec![egui::Event::PointerMoved(close)];
+            if step == 3 || step == 4 {
+                events.push(egui::Event::PointerButton {
+                    pos: close,
+                    button: egui::PointerButton::Primary,
+                    pressed: step == 3,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            window_chrome::set_state(
+                &ctx,
+                window_chrome::WindowState {
+                    hovered_button: Some(2),
+                    pressed_button: Some(2),
+                    ..Default::default()
+                },
+            );
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    window_chrome::begin_frame(&ctx);
+                    window_chrome::header(
+                        &ctx,
+                        Rect::from_min_size(
+                            screen.min,
+                            egui::vec2(screen.width(), window_chrome::HEIGHT),
+                        ),
+                    );
+                    if covered {
+                        let dialog = modal(&ctx, egui::Id::unique("caption-hit-test"), 0.46)
+                            .show(&ctx, |ui| ui.label("Settings"));
+                        backdrop_clicked |= dialog.backdrop_response.clicked();
+                    }
+                    window_chrome::paint_controls(&ctx);
+                    assert_eq!(window_chrome::geometry(&ctx).buttons[2].is_none(), covered);
+                    assert!(!window_chrome::take_close_request(&ctx));
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(
+                output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(196, 43, 28)
+                )),
+                !covered
+            );
+            if covered {
+                assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+            }
+        }
+        assert!(backdrop_clicked);
     }
 
     use super::*;

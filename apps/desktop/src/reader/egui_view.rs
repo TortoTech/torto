@@ -781,6 +781,7 @@ impl DesktopReader {
             return self.completion_page_ui(root_ui, interaction_blocked);
         }
         let (sidebar_progress, assistant_progress) = self.show_side_panels(root_ui);
+        let floating_sidebar_visible = !self.ui.sidebar_pinned && sidebar_progress > 0.001;
 
         let background = self.reader.style().background;
         let background_ui = color32(background);
@@ -894,22 +895,26 @@ impl DesktopReader {
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::set_controls_visibility(
                     &ctx,
-                    chrome::header_opacity(if self.ui.sidebar_open {
-                        1.0
-                    } else {
-                        visibility.max(sidebar_progress)
-                    }),
+                    chrome::header_opacity(visibility),
                 );
+                let toolbar_hover_blocked = interaction_blocked
+                    || floating_sidebar_visible
+                    || self.pdf_toc.editing
+                    || self.preview_is_open()
+                    || self.ui.overlay != ReaderOverlay::None
+                    || self.ui.overlay_visible()
+                    || ctx.memory(|memory| memory.top_modal_layer().is_some());
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
-                crate::app::window_chrome::bounded_ui(ui, toolbar_rect, |ui| self.toolbar(ui));
+                crate::app::window_chrome::bounded_ui(ui, toolbar_rect, |ui| {
+                    self.toolbar(ui, toolbar_hover_blocked);
+                });
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(toolbar_rect));
-                    self.toolbar(ui);
+                    self.toolbar(ui, toolbar_hover_blocked);
                 });
             });
 
-        let floating_sidebar_visible = !self.ui.sidebar_pinned && sidebar_progress > 0.001;
         if floating_sidebar_visible {
             self.floating_sidebar(&ctx, sidebar_progress);
         }
@@ -948,7 +953,12 @@ impl DesktopReader {
         );
         self.menu(&ctx);
         self.selected_image_overlay(&ctx, page_rect);
-        if !self.is_focus_mode() {
+        if !self.is_focus_mode()
+            && !interaction_blocked
+            && !floating_sidebar_visible
+            && !self.preview_is_open()
+            && !self.ui.overlay_visible()
+        {
             self.selection_actions(&ctx, page_rect);
         }
         self.image_preview_overlay(&ctx);
@@ -2643,7 +2653,7 @@ impl DesktopReader {
         };
         egui::Area::new(egui::Id::unique("reader-window-menu"))
             .fade_in(false)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(origin)
             .constrain(false)
             .default_size(Vec2::splat(TOOLBAR_CONTROL_SIZE))
@@ -2757,7 +2767,7 @@ impl DesktopReader {
             };
             egui::Area::new(egui::Id::unique("reader-left-sidebar-toggle"))
                 .fade_in(false)
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .fixed_pos(Pos2::new(left_toggle_x, y))
                 .constrain(false)
                 .default_size(Vec2::splat(32.0))
@@ -2804,7 +2814,7 @@ impl DesktopReader {
             crate::app::window_chrome::exclude(ctx, extra_rect);
             egui::Area::new(egui::Id::unique("reader-right-extra-controls"))
                 .fade_in(false)
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .fixed_pos(extra_rect.min)
                 .constrain(false)
                 .default_size(extra_rect.size())
@@ -2841,7 +2851,7 @@ impl DesktopReader {
             };
             egui::Area::new(egui::Id::unique("reader-selection-mode-toggle"))
                 .fade_in(false)
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .fixed_pos(Pos2::new(selection_button_left, y))
                 .constrain(false)
                 .default_size(Vec2::splat(TOOLBAR_CONTROL_SIZE))
@@ -2874,7 +2884,7 @@ impl DesktopReader {
             };
             egui::Area::new(egui::Id::unique("reader-text-settings-toggle"))
                 .fade_in(false)
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .fixed_pos(Pos2::new(text_button_left, y))
                 .constrain(false)
                 .default_size(Vec2::splat(TOOLBAR_CONTROL_SIZE))
@@ -2907,7 +2917,7 @@ impl DesktopReader {
             };
             egui::Area::new(egui::Id::unique("reader-right-sidebar-toggle"))
                 .fade_in(false)
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
                 .fixed_pos(Pos2::new(
                     super::chrome::right_sidebar_button_left(page_rect.right(), menu_left),
                     y,
@@ -2947,7 +2957,7 @@ impl DesktopReader {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, hover_blocked: bool) {
         let vertical_padding = ((TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) / 2.0) as i8;
         let toolbar_width = ui.available_width();
         let hover_rect = Rect::from_min_size(
@@ -3092,7 +3102,7 @@ impl DesktopReader {
                 .hover_pos()
                 .is_some_and(|position| hover_rect.contains(position))
         });
-        if self.set_toolbar_hovered(hovered) {
+        if self.set_toolbar_hovered(hovered && !hover_blocked) {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -3277,39 +3287,50 @@ impl DesktopReader {
         // A floating navigation drawer spans the whole window, including the caption row.
         // The backdrop also covers the caption row; window controls receive the same dimming.
         let screen = ctx.content_rect();
-        let scrim_rect = screen;
+        let scrim_left =
+            (screen.left() + self.ui.sidebar_display_width * progress).min(screen.right());
+        // Keep both the tint and its click target outside the drawer even when
+        // egui raises the backdrop's area after a pointer interaction.
+        let scrim_rect = Rect::from_min_max(Pos2::new(scrim_left, screen.top()), screen.max);
+        if scrim_rect.width() <= 0.0 {
+            return self.floating_sidebar_panel(ctx, screen, progress);
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::app::window_chrome::dim_header(
             ctx,
             0.31 * progress,
-            screen.left() + self.ui.sidebar_display_width * progress,
+            scrim_left,
         );
-        egui::Area::new(egui::Id::unique("reader-sidebar-scrim"))
+        let scrim = egui::Area::new(egui::Id::unique("reader-sidebar-scrim"))
             .fade_in(false)
             .order(egui::Order::Foreground)
+            .sense(egui::Sense::click())
             .fixed_pos(scrim_rect.min)
             .constrain(false)
             .default_size(scrim_rect.size())
             .show(ctx, |ui| {
                 ui.set_clip_rect(scrim_rect);
-                let (rect, response) =
-                    ui.allocate_exact_size(scrim_rect.size(), egui::Sense::click());
+                ui.allocate_space(scrim_rect.size());
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 let paint_rect = Rect::from_min_max(
-                    Pos2::new(screen.left(), screen.top() + TOOLBAR_HEIGHT),
+                    Pos2::new(scrim_rect.left(), screen.top() + TOOLBAR_HEIGHT),
                     screen.max,
                 );
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let paint_rect = screen;
+                let paint_rect = scrim_rect;
                 ui.painter().with_clip_rect(paint_rect).rect_filled(
-                    rect,
+                    scrim_rect,
                     0.0,
                     Color32::BLACK.gamma_multiply(0.31 * progress),
                 );
-                if response.clicked() {
-                    self.set_sidebar_open(false);
-                }
             });
+        if scrim.response.clicked() {
+            self.set_sidebar_open(false);
+        }
+        self.floating_sidebar_panel(ctx, screen, progress);
+    }
+
+    fn floating_sidebar_panel(&mut self, ctx: &egui::Context, screen: Rect, progress: f32) {
         egui::Area::new(egui::Id::unique("reader-sidebar-floating"))
             .fade_in(false)
             .order(egui::Order::Foreground)
@@ -5816,18 +5837,22 @@ impl DesktopReader {
         }
         let backdrop_rect = ctx.content_rect();
         crate::app::window_chrome::dim_controls(ctx, 0.06 * progress);
-        egui::Area::new(egui::Id::unique("reader-menu-backdrop"))
-            .order(egui::Order::Middle)
+        let backdrop = egui::Area::new(egui::Id::unique("reader-menu-backdrop"))
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .sense(egui::Sense::click_and_drag())
             .fixed_pos(backdrop_rect.min)
-            .interactable(false)
+            .constrain(false)
+            .default_size(backdrop_rect.size())
             .show(ctx, |ui| {
+                ui.allocate_space(backdrop_rect.size());
                 ui.painter().rect_filled(
                     backdrop_rect,
                     0.0,
                     egui::Color32::BLACK.gamma_multiply(0.06 * progress),
                 );
             });
-        let menu = egui::Area::new(egui::Id::unique("reader-menu"))
+        egui::Area::new(egui::Id::unique("reader-menu"))
             .order(egui::Order::Tooltip)
             .anchor(
                 egui::Align2::RIGHT_TOP,
@@ -5962,13 +5987,7 @@ impl DesktopReader {
             });
         let clicked_outside = self.ui.overlay == ReaderOverlay::Menu
             && !self.ui.menu_motion.is_animating()
-            && ctx.input(|input| {
-                input.pointer.any_click()
-                    && input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|position| !menu.response.rect.contains(position))
-            });
+            && backdrop.response.clicked();
         if clicked_outside {
             self.close_overlay();
         }
@@ -8311,7 +8330,7 @@ fn assistant_suggestion_popup(
         .inner_margin(4);
     let popup_width = (anchor.width() - frame.total_margin().sum().x).max(1.0);
     egui::Area::new(egui::Id::unique("assistant-chat-suggestions"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(Pos2::new(anchor.left(), anchor.top() - 7.0))
         .show(&context, |ui| {
@@ -10400,6 +10419,46 @@ mod reference_suggestion_label_tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn reader_header_hover_is_suppressed_until_the_backdrop_is_gone() {
+        use crate::app::window_chrome;
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        let ctx = egui::Context::default();
+        window_chrome::set_state(
+            &ctx,
+            window_chrome::WindowState {
+                header_hovered: true,
+                ..Default::default()
+            },
+        );
+        for (blocked, menu_fading, previous_modal, target) in [
+            (true, false, false, 0.0),
+            (false, true, false, 0.0),
+            (false, false, true, 0.0),
+            (false, false, false, 1.0),
+        ] {
+            reader.ui.menu_motion = super::super::Motion::settled(if menu_fading { 0.5 } else { 0.0 });
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            };
+            if previous_modal {
+                let mut output = ctx.run_ui(raw.clone(), |_| {
+                    crate::ui::modal(&ctx, egui::Id::unique("closing-settings"), 0.2)
+                        .show(&ctx, |ui| ui.label("Settings"));
+                });
+                output.textures_delta.clear();
+            }
+            let mut output = ctx.run_ui(raw, |root| {
+                window_chrome::begin_frame(&ctx);
+                reader.ui(root, None, blocked);
+            });
+            output.textures_delta.clear();
+            assert_eq!(reader.ui.toolbar_motion.target, target);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn window_header_spans_pinned_panels_and_native_hover_reveals_reader_actions() {
         use crate::app::window_chrome;
         let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
@@ -10519,6 +10578,56 @@ mod reference_suggestion_label_tests {
                         else { assert!(fill.a() > 0 && fill.a() < 255, "caption controls must fade with the header"); }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reader_side_panels_do_not_reveal_hidden_window_controls() {
+        use crate::app::window_chrome;
+        use crate::preferences::ReadingMode;
+
+        for (mode, pinned, chat) in [
+            (ReadingMode::Focus, false, false),
+            (ReadingMode::Classic, false, false),
+            (ReadingMode::Classic, true, false),
+            (ReadingMode::Classic, false, true),
+        ] {
+            let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+            reader.reading_mode = mode;
+            reader.ui.sidebar_pinned = pinned;
+            if chat {
+                reader.ui.assistant_panel = Some(AssistantPanel::Chat);
+            }
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+            let caption = Rect::from_min_size(
+                Pos2::new(screen.right() - window_chrome::CONTROLS_WIDTH, screen.top()),
+                Vec2::new(window_chrome::CONTROLS_WIDTH, TOOLBAR_HEIGHT),
+            );
+            for (opening, progress) in [(true, 0.25), (true, 1.0), (false, 0.5), (false, 0.0)] {
+                if chat {
+                    reader.ui.assistant_motion = super::super::Motion::settled(progress);
+                } else {
+                    reader.ui.sidebar_open = opening;
+                    reader.ui.sidebar_motion = super::super::Motion::settled(progress);
+                }
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |root| {
+                        window_chrome::begin_frame(&ctx);
+                        reader.ui(root, None, false);
+                        window_chrome::paint_controls(&ctx);
+                    },
+                );
+                output.textures_delta.clear();
+                let geometry = window_chrome::geometry(&ctx);
+                assert_eq!(geometry.controls_visibility, Some(0.0), "{mode:?}, pinned={pinned}, chat={chat}, progress={progress}");
+                assert!(geometry.buttons.iter().all(Option::is_none));
+                assert!(!output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == caption)
+                }));
             }
         }
     }
@@ -10699,7 +10808,7 @@ mod reference_suggestion_label_tests {
             for progress in [0.0_f32, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25, 0.0] {
                 reader.ui.sidebar_motion = super::super::Motion::settled(progress);
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))), ..Default::default() }, |root| {
-                    reader.toolbar(root);
+                    reader.toolbar(root, false);
                 });
                 output.textures_delta.clear();
                 let alpha = output.shapes.iter().filter_map(|shape| match &shape.shape { egui::Shape::Rect(icon) if icon.brush.is_some() => Some(icon.fill.a()), _ => None }).max().unwrap_or(0);
@@ -10976,8 +11085,6 @@ mod reference_suggestion_label_tests {
                 }
                 let output = painted.unwrap();
                 let opacity = Color32::BLACK.gamma_multiply(0.31 * progress);
-                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == opacity)), "body scrim uses shared opacity while opening and closing");
-                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect.top() == screen.top() && rect.rect.bottom() == TOOLBAR_HEIGHT && rect.fill == opacity)), "header scrim uses shared opacity while opening and closing");
                 let drawer = ctx
                     .memory(|memory| memory.area_rect(egui::Id::unique("reader-sidebar-floating")))
                     .unwrap();
@@ -10989,8 +11096,11 @@ mod reference_suggestion_label_tests {
                 assert!((drawer.left() + reader.ui.sidebar_width * (1.0 - progress)).abs() < 0.01);
                 assert_eq!(scrim.top(), screen.top());
                 assert_eq!(scrim.bottom(), screen.bottom());
-                assert_eq!(scrim.width(), screen.width());
-                let toggle_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("reader-left-sidebar-toggle"));
+                assert!((scrim.left() - drawer.right()).abs() < 0.01);
+                assert_eq!(scrim.right(), screen.right());
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == scrim && rect.fill == opacity && shape.clip_rect.left() >= drawer.right() - 0.01)), "body tint stays outside the drawer throughout the animation");
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect.left() >= drawer.right() - 0.01 && rect.rect.top() == screen.top() && rect.rect.bottom() == TOOLBAR_HEIGHT && rect.fill == opacity)), "header tint aligns with the body tint");
+                let toggle_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("reader-left-sidebar-toggle"));
                 assert_eq!(ctx.memory(|memory| memory.areas().is_visible(&toggle_layer)), progress < 0.999,
                     "external expansion button fades during the transition and is hidden at the fully open endpoint");
                 assert!(!window_chrome::geometry(&ctx).drag_enabled);
@@ -11007,15 +11117,95 @@ mod reference_suggestion_label_tests {
                         .all(|rect| (rect.center().y - TOOLBAR_HEIGHT * 0.5).abs() < 0.01),
                     "drawer header buttons remain on the caption row"
                 );
-                assert_eq!(
+                assert!(
                     window_chrome::geometry(&ctx)
                         .buttons
                         .iter()
-                        .all(Option::is_some),
-                    !fullscreen
+                        .all(Option::is_none),
+                    "the dimmed caption has no native button targets"
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn focus_sidebar_scrim_closes_on_an_outside_click() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        reader.reading_mode = crate::preferences::ReadingMode::Focus;
+        reader.ui.sidebar_pinned = false;
+        reader.ui.sidebar_open = true;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let outside = Pos2::new(900.0, 400.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(outside)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| reader.floating_sidebar(&ctx, 1.0),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(!reader.ui.sidebar_open);
+    }
+
+    #[test]
+    fn reader_menu_backdrop_blocks_header_buttons_and_dismisses_menu() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        reader.set_overlay(ReaderOverlay::Menu);
+        reader.ui.menu_motion.value = 1.0;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let button_rect = Rect::from_min_size(Pos2::new(20.0, 8.0), Vec2::splat(32.0));
+        let outside = button_rect.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(outside)],
+            vec![click(true)],
+            vec![click(false)],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    let background = egui::Area::new(egui::Id::unique("covered-header-button"))
+                        .order(egui::Order::Middle)
+                        .default_size(button_rect.size())
+                        .fixed_pos(button_rect.min)
+                        .show(&ctx, |ui| {
+                            ui.allocate_exact_size(button_rect.size(), egui::Sense::click()).1
+                        });
+                    assert!(!background.inner.hovered());
+                    assert!(!background.inner.clicked());
+                    reader.menu(&ctx);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(reader.ui.overlay != ReaderOverlay::Menu);
     }
 
     #[test]
@@ -11191,6 +11381,10 @@ mod reference_suggestion_label_tests {
                             );
                         }
                         window_chrome::paint_controls(&ctx);
+                        assert_eq!(
+                            window_chrome::geometry(&ctx).buttons[0].is_none(),
+                            preview_open || fullscreen
+                        );
                     },
                 );
                 output.textures_delta.clear();

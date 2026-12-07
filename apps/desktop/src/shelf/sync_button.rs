@@ -6,7 +6,7 @@ use crate::sync::SyncStage;
 use crate::ui::{Icon, LoadingSpinner, icon_button, palette};
 
 #[derive(Default)]
-pub(super) enum SyncButtonState {
+pub(crate) enum SyncButtonState {
     #[default]
     Idle,
     Running {
@@ -72,7 +72,7 @@ impl SyncButtonState {
         }
     }
 
-    pub(super) fn hover_text(&self, language: AppLanguage) -> String {
+    pub(crate) fn hover_text(&self, language: AppLanguage) -> String {
         match self {
             Self::Idle => language.text("云同步", "Cloud sync").into(),
             Self::Running {
@@ -105,13 +105,19 @@ impl SyncButtonState {
         }
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, blocked: bool, language: AppLanguage) -> Response {
-        if let Self::Complete { expires_at } = self
-            && *expires_at > Instant::now()
-        {
-            ui.ctx()
-                .request_repaint_after(expires_at.saturating_duration_since(Instant::now()));
+    pub(crate) fn request_status_repaint(&self, ctx: &egui::Context) {
+        let deadline = match self {
+            Self::Complete { expires_at } => Some(*expires_at),
+            Self::Failed { retry_at, .. } => *retry_at,
+            _ => None,
+        };
+        if let Some(remaining) = deadline.and_then(|at| at.checked_duration_since(Instant::now())) {
+            ctx.request_repaint_after(remaining);
         }
+    }
+
+    pub(super) fn show(&self, ui: &mut Ui, blocked: bool, language: AppLanguage) -> Response {
+        self.request_status_repaint(ui.ctx());
         let pending = matches!(self, Self::Running { .. });
         let response = ui
             .add_enabled_ui(!pending && !blocked, |ui| {

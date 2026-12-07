@@ -738,6 +738,7 @@ enum ShortcutAction {
     Search,
     Copy,
     ReturnToShelf,
+    ShelfForward,
     OpenSettings,
     OpenFeedback,
     ImportBooks,
@@ -760,7 +761,7 @@ enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Fullscreen,
         Self::ToggleLeftSidebar,
         Self::ToggleRightSidebar,
@@ -768,6 +769,7 @@ impl ShortcutAction {
         Self::Search,
         Self::Copy,
         Self::ReturnToShelf,
+        Self::ShelfForward,
         Self::OpenSettings,
         Self::OpenFeedback,
         Self::ImportBooks,
@@ -798,6 +800,7 @@ impl ShortcutAction {
             Self::Search => language.text("搜索", "Search"),
             Self::Copy => language.text("复制", "Copy"),
             Self::ReturnToShelf => language.text("返回", "Back"),
+            Self::ShelfForward => language.text("前进", "Forward"),
             Self::OpenSettings => language.text("打开设置", "Open settings"),
             Self::OpenFeedback => language.text("反馈问题", "Report an issue"),
             Self::ImportBooks => language.text("导入书籍", "Import books"),
@@ -838,6 +841,7 @@ impl ShortcutAction {
             Self::Search => &shortcuts.search,
             Self::Copy => &shortcuts.copy,
             Self::ReturnToShelf => &shortcuts.return_to_shelf,
+            Self::ShelfForward => &shortcuts.shelf_forward,
             Self::OpenSettings => &shortcuts.open_settings,
             Self::OpenFeedback => &shortcuts.open_feedback,
             Self::ImportBooks => &shortcuts.import_books,
@@ -872,6 +876,7 @@ impl ShortcutAction {
             Self::Search => &mut shortcuts.search,
             Self::Copy => &mut shortcuts.copy,
             Self::ReturnToShelf => &mut shortcuts.return_to_shelf,
+            Self::ShelfForward => &mut shortcuts.shelf_forward,
             Self::OpenSettings => &mut shortcuts.open_settings,
             Self::OpenFeedback => &mut shortcuts.open_feedback,
             Self::ImportBooks => &mut shortcuts.import_books,

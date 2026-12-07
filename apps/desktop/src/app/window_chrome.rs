@@ -36,6 +36,13 @@ pub(crate) struct Geometry {
     pub header_masks: Vec<(Rect, f32)>,
 }
 
+impl Geometry {
+    fn controls_covered(&self, rect: Rect) -> bool {
+        self.overlay_dim > 0.0
+            || self.header_masks.iter().any(|(mask, opacity)| *opacity > 0.0 && mask.intersects(rect))
+    }
+}
+
 fn state_id() -> egui::Id {
     egui::Id::unique("native-window-state")
 }
@@ -130,16 +137,9 @@ pub(crate) fn set_background(ctx: &egui::Context, color: Color32) {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn set_controls_visibility(ctx: &egui::Context, visibility: f32) {
-    let clamped = visibility.clamp(0.0, 1.0);
-    #[cfg(target_os = "macos")]
-    {
-        let _ = ctx;
-        rebook_macos_open_file::set_titlebar_buttons_visibility(clamped);
-    }
-    #[cfg(target_os = "windows")]
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Geometry>(geometry_id())
-            .controls_visibility = Some(clamped);
+            .controls_visibility = Some(visibility.clamp(0.0, 1.0));
     });
 }
 
@@ -206,118 +206,46 @@ pub(crate) fn fallback_header(ui: &mut egui::Ui) {
 #[cfg(target_os = "windows")]
 pub(crate) fn paint_controls(ctx: &egui::Context) {
     let state = state(ctx);
-    let visibility = geometry(ctx).controls_visibility.unwrap_or(1.0);
+    let geometry = geometry(ctx);
+    let visibility = geometry.controls_visibility.unwrap_or(1.0);
     if state.fullscreen || visibility <= 0.02 {
         paint_header_masks(ctx);
         return;
     }
-    let rect = geometry(ctx).header.unwrap_or_else(|| {
+    let rect = geometry.header.unwrap_or_else(|| {
         Rect::from_min_size(
             ctx.content_rect().min,
             Vec2::new(ctx.content_rect().width(), HEIGHT),
         )
     });
     let origin = Pos2::new(rect.right() - CONTROLS_WIDTH, rect.top());
-    let layer = controls_layer();
-    egui::Area::new(layer.id)
-        .fade_in(false)
-        .order(layer.order)
-        .fixed_pos(origin)
-        .constrain(false)
-        .default_size(Vec2::new(CONTROLS_WIDTH, rect.height()))
-        .show(ctx, |ui| {
-            ui.set_opacity(visibility);
-            ui.painter().rect_filled(
-                Rect::from_min_size(origin, Vec2::new(CONTROLS_WIDTH, rect.height())),
-                0.0,
-                geometry(ctx)
-                    .background
-                    .unwrap_or(crate::ui::palette().background),
-            );
-            let vertical_pad = ((rect.height() - BUTTON_SIZE) * 0.5).max(0.0);
-            ui.add_space(vertical_pad);
-            ui.spacing_mut().item_spacing = Vec2::new(BUTTON_SPACING, 0.0);
-            ui.horizontal(|ui| {
-                for index in 0..3 {
-                    let (btn_rect, response) = ui.allocate_exact_size(
-                        Vec2::splat(BUTTON_SIZE),
-                        Sense::click(),
-                    );
-                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    exclude(ctx, btn_rect);
-                    ctx.data_mut(|data| {
-                        data.get_temp_mut_or_default::<Geometry>(geometry_id())
-                            .buttons[index] = Some(btn_rect);
-                    });
-                    let hovered = response.hovered() || (state.hovered_button == Some(index));
-                    let pressed = response.is_pointer_button_down_on()
-                        || (state.pressed_button == Some(index));
-                    if hovered || pressed {
-                        ui.painter().rect_filled(
-                            btn_rect,
-                            6.0,
-                            if index == 2 {
-                                Color32::from_rgb(196, 43, 28)
-                            } else if pressed {
-                                ui.visuals().widgets.active.weak_bg_fill
-                            } else {
-                                ui.visuals().widgets.hovered.weak_bg_fill
-                            },
-                        );
-                    }
-                    let color = if index == 2 && hovered {
-                        Color32::WHITE
-                    } else {
-                        crate::ui::palette().text
-                    };
-                    match index {
-                        0 => {
-                            crate::ui::paint_icon(
-                                ui,
-                                Rect::from_center_size(btn_rect.center(), Vec2::splat(18.0)),
-                                crate::ui::Icon::Minus,
-                                color,
-                            );
-                        }
-                        1 if state.maximized => {
-                            let stroke = Stroke::new(1.5, color);
-                            let center = btn_rect.center();
-                            let back = Rect::from_center_size(
-                                center + Vec2::new(1.5, -1.5),
-                                Vec2::splat(8.5),
-                            );
-                            ui.painter()
-                                .line_segment([back.left_top(), back.right_top()], stroke);
-                            ui.painter()
-                                .line_segment([back.right_top(), back.right_bottom()], stroke);
-                            ui.painter().rect_stroke(
-                                Rect::from_center_size(
-                                    center + Vec2::new(-1.0, 1.0),
-                                    Vec2::splat(8.5),
-                                ),
-                                1.5,
-                                stroke,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        1 => {
-                            let stroke = Stroke::new(1.5, color);
-                            ui.painter().rect_stroke(
-                                Rect::from_center_size(btn_rect.center(), Vec2::splat(10.5)),
-                                1.5,
-                                stroke,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        _ => {
-                            crate::ui::paint_icon(
-                                ui,
-                                Rect::from_center_size(btn_rect.center(), Vec2::splat(18.0)),
-                                crate::ui::Icon::X,
-                                color,
-                            );
-                        }
-                    }
+    let controls = Rect::from_min_size(origin, Vec2::new(CONTROLS_WIDTH, rect.height()));
+    let buttons: [Rect; 3] = std::array::from_fn(|index| {
+        let x = origin.x + (BUTTON_SIZE + BUTTON_SPACING) * index as f32;
+        let y = origin.y + ((rect.height() - BUTTON_SIZE) * 0.5).max(0.0);
+        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(BUTTON_SIZE))
+    });
+
+    let mut hovered = [false; 3];
+    let mut pressed = [false; 3];
+    // Keep the top paint layer free of widgets so a backdrop can receive
+    // pointer input anywhere it covers, including the caption.
+    if !geometry.controls_covered(controls) {
+        egui::Area::new(egui::Id::unique("window-caption-button-input"))
+            .fade_in(false)
+            .order(egui::Order::Middle)
+            .fixed_pos(origin)
+            .constrain(false)
+            .default_size(controls.size())
+            .show(ctx, |ui| {
+                ui.allocate_space(controls.size());
+                for (index, btn_rect) in buttons.into_iter().enumerate() {
+                    let response = ui
+                        .interact(btn_rect, ui.scope_id().with(index), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    hovered[index] = response.hovered() || state.hovered_button == Some(index);
+                    pressed[index] =
+                        response.is_pointer_button_down_on() || state.pressed_button == Some(index);
                     if response.clicked() {
                         match index {
                             0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
@@ -331,15 +259,81 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                     }
                 }
             });
-            let dim = geometry(ctx).overlay_dim;
-            if dim > 0.0 {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(origin, Vec2::new(CONTROLS_WIDTH, rect.height())),
-                    0.0,
-                    Color32::BLACK.gamma_multiply(dim),
+        ctx.data_mut(|data| {
+            let geometry = data.get_temp_mut_or_default::<Geometry>(geometry_id());
+            geometry.buttons = buttons.map(Some);
+            geometry.excluded.extend(buttons);
+        });
+        if state.hovered_button.is_some() {
+            // Non-client moves do not update egui's pointer response.
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+
+    let mut painter = ctx.layer_painter(controls_layer());
+    painter.set_opacity(visibility);
+    let palette = crate::ui::palette();
+    let style = ctx.global_style();
+    painter.rect_filled(controls, 0.0, geometry.background.unwrap_or(palette.background));
+    for (index, btn_rect) in buttons.into_iter().enumerate() {
+        if hovered[index] || pressed[index] {
+            painter.rect_filled(
+                btn_rect,
+                6.0,
+                if index == 2 {
+                    Color32::from_rgb(196, 43, 28)
+                } else if pressed[index] {
+                    style.visuals.widgets.active.weak_bg_fill
+                } else {
+                    style.visuals.widgets.hovered.weak_bg_fill
+                },
+            );
+        }
+        let color = if index == 2 && hovered[index] {
+            Color32::WHITE
+        } else {
+            palette.text
+        };
+        let stroke = Stroke::new(1.5, color);
+        let center = btn_rect.center();
+        match index {
+            0 => {
+                let end = Vec2::new(5.25, 0.0);
+                painter.line_segment([center - end, center + end], stroke);
+            }
+            1 if state.maximized => {
+                let back = Rect::from_center_size(
+                    center + Vec2::new(1.5, -1.5),
+                    Vec2::splat(8.5),
+                );
+                painter.line_segment([back.left_top(), back.right_top()], stroke);
+                painter.line_segment([back.right_top(), back.right_bottom()], stroke);
+                painter.rect_stroke(
+                    Rect::from_center_size(center + Vec2::new(-1.0, 1.0), Vec2::splat(8.5)),
+                    1.5,
+                    stroke,
+                    egui::StrokeKind::Inside,
                 );
             }
-        });
+            1 => {
+                painter.rect_stroke(
+                    Rect::from_center_size(center, Vec2::splat(10.5)),
+                    1.5,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            _ => {
+                let diagonal = Vec2::splat(4.5);
+                let other = Vec2::new(4.5, -4.5);
+                painter.line_segment([center - diagonal, center + diagonal], stroke);
+                painter.line_segment([center - other, center + other], stroke);
+            }
+        }
+    }
+    if geometry.overlay_dim > 0.0 {
+        painter.rect_filled(controls, 0.0, Color32::BLACK.gamma_multiply(geometry.overlay_dim));
+    }
     paint_header_masks(ctx);
 }
 
@@ -559,6 +553,12 @@ pub(crate) fn left_edge(ctx: &egui::Context) -> f32 {
 pub(crate) fn paint_controls(ctx: &egui::Context) {
     paint_header_masks(ctx);
     let geometry = geometry(ctx);
+    let screen = ctx.content_rect();
+    let controls = Rect::from_min_max(screen.min, Pos2::new(left_edge(ctx), screen.top() + HEIGHT));
+    rebook_macos_open_file::set_titlebar_buttons_visibility(
+        geometry.controls_visibility.unwrap_or(1.0) * (1.0 - geometry.overlay_dim),
+        !geometry.controls_covered(controls),
+    );
     let Some(header) = geometry.header.filter(|_| geometry.drag_enabled) else { return };
     let pointer = ctx.input(|input| input.pointer.clone());
     let Some(pos) = pointer.interact_pos() else { return };

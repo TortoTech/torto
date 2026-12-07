@@ -1,5 +1,5 @@
 //! Local-first reading history. Immutable events are merged by ID, never by summing counters.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use chrono::{Datelike, Local, NaiveDate};
 #[cfg(test)]
@@ -25,10 +25,12 @@ pub(crate) fn detail_reading_time_text(ms: u64, language: AppLanguage, size: f32
 pub(crate) struct Page {
     progress: HashMap<String, f64>,
     annotations: HashMap<String, (usize, usize)>,
-    history: Vec<Event>,
     pub(crate) open: bool,
     selected: Option<String>,
     books: BTreeMap<String, BookStats>,
+    days: BTreeMap<String, u64>,
+    reading_days: BTreeSet<String>,
+    loaded: bool,
     error: Option<String>,
     period: period::Period,
     period_offset: i32,
@@ -39,25 +41,90 @@ impl Page {
         store: Option<&crate::sync::SyncStore>,
     ) -> Result<Self, String> {
         let mut snapshot = Self::default();
-        snapshot.open(library, store);
-        if let Some(error) = snapshot.error.take() {
-            return Err(error);
+        for book in library {
+            if let Some(progress) = store.and_then(|s| s.load_progress(&book.id).ok().flatten()) {
+                snapshot.progress.insert(
+                    book.id.clone(),
+                    progress.locator.total_progression.unwrap_or(0.0),
+                );
+            }
+            if let Some(annotations) = store.and_then(|s| s.annotations_for_book(&book.id).ok()) {
+                let mut highlights = 0;
+                let mut notes = 0;
+                for annotation in annotations.iter().filter(|a| a.deleted_at.is_none()) {
+                    highlights += 1;
+                    notes += usize::from(annotation.note.as_ref().is_some_and(|note| !note.is_empty()));
+                }
+                snapshot.annotations.insert(book.id.clone(), (highlights, notes));
+            }
         }
+        // Flush pending reading events before taking the snapshot. Most refreshes
+        // do not change book metadata and only need one read of the event log.
+        flush();
+        let db = database().map_err(|error| error.to_string())?;
+        let mut books = aggregate(&events(&db).map_err(|error| error.to_string())?);
+        let mut metadata_changed = false;
+        for book in library {
+            let authors = book.authors.join(", ");
+            if books.get(&book.id).is_none_or(|old| old.title != book.title || old.authors != authors) {
+                record(
+                    &book.id,
+                    EventKind::Metadata {
+                        title: book.title.clone(),
+                        authors,
+                        added: book.added_at,
+                    },
+                );
+                metadata_changed = true;
+            }
+        }
+        if metadata_changed {
+            flush();
+            books = aggregate(&events(&db).map_err(|error| error.to_string())?);
+        }
+        for (id, progress) in &snapshot.progress {
+            let book = books.entry(id.clone()).or_default();
+            book.progress = *progress;
+            if book.status == Status::NotStarted
+                && book.started.is_none()
+                && !book.status_declared
+                && book.progress > 0.0
+            {
+                book.status = Status::Reading;
+            }
+        }
+        snapshot.update_daily_totals(&books);
+        snapshot.books = books;
         Ok(snapshot)
+    }
+
+    fn update_daily_totals(&mut self, books: &BTreeMap<String, BookStats>) {
+        let intervals = books.values().flat_map(|book| book.intervals.iter().copied()).collect::<Vec<_>>();
+        self.days = daily(&intervals);
+        let valid = books.values().flat_map(|book| book.valid_intervals.iter().copied()).collect::<Vec<_>>();
+        self.reading_days = daily(&valid).into_keys().collect();
     }
 
     pub(crate) fn apply_shelf_snapshot(&mut self, snapshot: Self) {
         self.progress = snapshot.progress;
         self.annotations = snapshot.annotations;
-        self.history = snapshot.history;
         self.books = snapshot.books;
-        self.error = snapshot.error;
+        self.days = snapshot.days;
+        self.reading_days = snapshot.reading_days;
+        self.loaded = true;
+        self.error = None;
     }
 
-    pub(crate) fn go_back(&mut self) {
-        if self.selected.take().is_none() {
-            self.open = false;
-        }
+    pub(crate) fn shelf_snapshot_failed(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub(crate) fn has_detail(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub(crate) fn close_detail(&mut self) -> bool {
+        self.selected.take().is_some()
     }
 
     pub(crate) fn status(&self, id: &str) -> Status {
@@ -91,127 +158,19 @@ impl Page {
             format!("{} · {:.1}%", status.label(language), progress * 100.0)
         }
     }
-    pub(crate) fn show_book(
-        &mut self,
-        book: &LibraryBook,
-        library: &[LibraryBook],
-        store: Option<&crate::sync::SyncStore>,
-    ) {
-        self.open(library, store);
-        self.selected = Some(book.id.clone());
-    }
-    pub(crate) fn open(&mut self, library: &[LibraryBook], store: Option<&crate::sync::SyncStore>) {
+    pub(crate) fn open(&mut self) {
         self.period = period::Period::Week;
         self.period_offset = 0;
         self.open = true;
-        for book in library {
-            if let Some(progress) = store.and_then(|s| s.load_progress(&book.id).ok().flatten()) {
-                self.progress.insert(
-                    book.id.clone(),
-                    progress.locator.total_progression.unwrap_or(0.0),
-                );
-            }
-            if let Some(annotations) = store.and_then(|s| s.annotations_for_book(&book.id).ok()) {
-                let alive = annotations
-                    .iter()
-                    .filter(|a| a.deleted_at.is_none())
-                    .collect::<Vec<_>>();
-                self.annotations.insert(
-                    book.id.clone(),
-                    (
-                        alive.len(),
-                        alive
-                            .iter()
-                            .filter(|a| a.note.as_ref().is_some_and(|n| !n.is_empty()))
-                            .count(),
-                    ),
-                );
-            }
-        }
-        match database().and_then(|db| events(&db)) {
-            Ok(existing) => {
-                let known = aggregate(&existing);
-                for book in library {
-                    if known.get(&book.id).is_none_or(|old| {
-                        old.title != book.title || old.authors != book.authors.join(", ")
-                    }) {
-                        record(
-                            &book.id,
-                            EventKind::Metadata {
-                                title: book.title.clone(),
-                                authors: book.authors.join(", "),
-                                added: book.added_at,
-                            },
-                        );
-                    }
-                }
-                flush();
-                self.reload();
-                for book in library {
-                    let entry = self.books.entry(book.id.clone()).or_default();
-                    if let Some(progress) =
-                        store.and_then(|s| s.load_progress(&book.id).ok().flatten())
-                    {
-                        entry.progress = progress.locator.total_progression.unwrap_or(0.0);
-                        if entry.status == Status::NotStarted
-                            && entry.started.is_none()
-                            && !entry.status_declared
-                            && entry.progress > 0.0
-                        {
-                            entry.status = Status::Reading;
-                        }
-                    }
-                }
-            }
-            Err(error) => self.error = Some(error.to_string()),
-        }
-    }
-    fn reload(&mut self) {
-        match database().and_then(|db| events(&db)) {
-            Ok(events) => {
-                self.books = aggregate(&events);
-                self.history = events;
-                for (id, value) in &self.progress {
-                    if let Some(book) = self.books.get_mut(id) {
-                        book.progress = *value;
-                    }
-                }
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
-        }
     }
     pub(crate) fn ui(
         &mut self,
         root: &mut egui::Ui,
         language: AppLanguage,
         blocked: bool,
-        return_to_shelf: &crate::preferences::ShortcutBindings,
         cover_texture: &mut CoverTexture<'_>,
     ) {
-        use crate::ui::{Icon, icon_button, palette};
-        if !blocked
-            && root
-                .ctx()
-                .input_mut(|input| return_to_shelf.consume(input))
-        {
-            if self.selected.is_some() {
-                self.selected = None;
-            } else {
-                self.open = false;
-            }
-            root.ctx().request_repaint();
-            return;
-        }
-        if !blocked
-            && root
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            if self.selected.take().is_none() {
-                self.open = false;
-            }
-        }
+        use crate::ui::palette;
         let is_dark = palette().background.r() < 128;
         let main_bg = if is_dark {
             palette().background
@@ -240,6 +199,12 @@ impl Page {
                     ui.add_enabled_ui(!blocked, |ui| {
                         if let Some(error) = &self.error {
                             ui.colored_label(palette().error_text, error);
+                        }
+                        if !self.loaded {
+                            if self.error.is_none() {
+                                empty_hint(ui, language.text("正在加载阅读统计…", "Loading reading statistics…"));
+                            }
+                            return;
                         }
                         if has_write_failure() {
                             ui.colored_label(
@@ -347,19 +312,8 @@ impl Page {
             });
         }
         let range = self.period.range(today, self.period_offset);
-        let intervals = self
-            .books
-            .values()
-            .flat_map(|b| b.intervals.iter().copied())
-            .collect::<Vec<_>>();
-        let days = daily(&intervals);
-        let valid = self
-            .books
-            .values()
-            .flat_map(|b| b.valid_intervals.iter().copied())
-            .collect::<Vec<_>>();
-        let reading_days = daily(&valid)
-            .keys()
+        let total = range.total(&self.days);
+        let reading_days = self.reading_days.iter()
             .filter(|day| range.contains(day))
             .count();
         let finished = self
@@ -374,7 +328,7 @@ impl Page {
         let metrics = [
             (
                 language.text("阅读时长", "Reading time"),
-                duration(range.total(&days)),
+                duration(total),
                 "",
             ),
             (
@@ -397,7 +351,7 @@ impl Page {
             .into_iter()
             .map(|(label, value, unit)| {
                 let job = if unit.is_empty() {
-                    reading_time_text(range.total(&days), language, 28.0)
+                    reading_time_text(total, language, 28.0)
                 } else {
                     statistic_text(&[(value, unit)], 28.0)
                 };
@@ -417,7 +371,7 @@ impl Page {
             draw_reading_distribution(
                 ui,
                 self.period,
-                &self.period.distribution(range, &days),
+                &self.period.distribution(range, &self.days),
                 language,
             );
         });
@@ -1341,7 +1295,10 @@ mod tests {
     fn overview_and_details_stop_requesting_frames_when_idle() {
         for detail in [false, true] {
             let ctx = egui::Context::default();
-            let mut page = Page::default();
+            let mut page = Page {
+                loaded: true,
+                ..Default::default()
+            };
             let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
             page.books.insert(
                 "idle-book".into(),
@@ -1371,7 +1328,6 @@ mod tests {
                             root,
                             AppLanguage::English,
                             false,
-                            &crate::preferences::ShortcutPreferences::default().return_to_shelf,
                             &mut |_, _, _| None,
                         );
                     },
@@ -1839,6 +1795,11 @@ mod tests {
         assert_eq!(page.period, period::Period::Month);
         assert_eq!(page.period_offset, -2);
         assert_eq!(page.books["book"].title, "Updated title");
+        assert!(page.loaded);
+        page.shelf_snapshot_failed("Refresh failed".into());
+        page.open();
+        assert_eq!(page.books["book"].title, "Updated title");
+        assert!(page.loaded);
     }
 
     #[test]
@@ -1965,19 +1926,22 @@ mod tests {
             .map(move |period| (width, period))
         }) {
             let ctx = egui::Context::default();
-            let mut page = Page {
-                period,
-                ..Default::default()
-            };
             let end = now_ms();
             let intervals = vec![(end - 3_600_000 * 12_345, end, 0)];
+            let days = daily(&intervals);
+            let mut page = Page {
+                period,
+                reading_days: days.keys().cloned().collect(),
+                days: days.clone(),
+                ..Default::default()
+            };
             page.books.insert(
                 "book".into(),
                 BookStats {
                     title:
                         "A very long title about reading and typography repeated for narrow windows"
                             .into(),
-                    days: daily(&intervals),
+                    days,
                     valid_intervals: intervals.clone(),
                     intervals,
                     ..Default::default()

@@ -460,6 +460,8 @@ pub(crate) struct ShortcutPreferences {
     pub(crate) copy: ShortcutBindings,
     #[serde(default = "default_return_to_shelf_shortcut")]
     pub(crate) return_to_shelf: ShortcutBindings,
+    #[serde(default = "default_shelf_forward_shortcut")]
+    pub(crate) shelf_forward: ShortcutBindings,
     #[serde(default = "default_toggle_cursor_shortcut")]
     pub(crate) toggle_cursor: ShortcutBindings,
     #[serde(default = "default_open_settings_shortcut")]
@@ -523,7 +525,7 @@ impl ShortcutPreferences {
             .any(|binding| shortcut_chord_key_count(binding.modifiers) > MAX_SHORTCUT_KEYS)
     }
 
-    fn active_binding_groups(&self) -> [&ShortcutBindings; 26] {
+    fn active_binding_groups(&self) -> [&ShortcutBindings; 27] {
         [
             &self.fullscreen,
             &self.toggle_left_sidebar,
@@ -532,6 +534,7 @@ impl ShortcutPreferences {
             &self.search,
             &self.copy,
             &self.return_to_shelf,
+            &self.shelf_forward,
             &self.open_settings,
             &self.open_feedback,
             &self.import_books,
@@ -688,6 +691,15 @@ impl ShortcutPreferences {
                 }
             }
         }
+        // Preserve an existing binding if it already uses the new default.
+        if raw_shortcuts.is_some_and(|map| !map.contains_key("shelf_forward"))
+            && let Some(binding) = self.shelf_forward.primary()
+        {
+            let default = std::mem::take(&mut self.shelf_forward);
+            if !self.active_binding_groups().iter().any(|group| group.contains(&binding)) {
+                self.shelf_forward = default;
+            }
+        }
     }
 }
 
@@ -717,6 +729,7 @@ impl Default for ShortcutPreferences {
             search: default_search_shortcut(),
             copy: default_copy_shortcut(),
             return_to_shelf: default_return_to_shelf_shortcut(),
+            shelf_forward: default_shelf_forward_shortcut(),
             toggle_cursor: default_toggle_cursor_shortcut(),
             open_settings: default_open_settings_shortcut(),
             open_feedback: default_open_feedback_shortcut(),
@@ -798,6 +811,14 @@ fn default_return_to_shelf_shortcut() -> ShortcutBindings {
             egui::Key::ArrowLeft,
         ))
     }
+}
+
+fn default_shelf_forward_shortcut() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::MAC_CMD, egui::Key::CloseBracket);
+    #[cfg(not(target_os = "macos"))]
+    let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::ArrowRight);
+    ShortcutBindings::single(shortcut)
 }
 
 fn default_toggle_cursor_shortcut() -> ShortcutBindings {
@@ -1243,6 +1264,25 @@ fn save_to(path: &Path, preferences: &ReaderPreferences) -> PreferencesResult<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shelf_forward_defaults_without_displacing_legacy_bindings() {
+        let mut shortcuts: ShortcutPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(shortcuts.shelf_forward, default_shelf_forward_shortcut());
+        assert!(!shortcuts.has_conflicts());
+
+        let existing = shortcuts.shelf_forward.clone();
+        let legacy = serde_json::json!({ "search": existing });
+        shortcuts = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(shortcuts.has_conflicts());
+        shortcuts.migrate_legacy_defaults(legacy.as_object());
+        assert_eq!(shortcuts.search, existing);
+        assert!(shortcuts.shelf_forward.is_empty());
+        assert!(!shortcuts.has_conflicts());
+        let saved = serde_json::to_value(shortcuts).unwrap();
+        let reloaded: ShortcutPreferences = serde_json::from_value(saved).unwrap();
+        assert!(reloaded.shelf_forward.is_empty());
+    }
 
     #[test]
     fn focus_edge_shortcuts_migrate_and_participate_in_conflict_checks() {

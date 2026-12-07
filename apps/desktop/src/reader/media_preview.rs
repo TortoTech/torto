@@ -1191,7 +1191,7 @@ impl super::DesktopReader {
         let mut close = false;
         let mut navigate = None;
         let mut item_direction = 0;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::app::window_chrome::dim_controls(ctx, 190.0 / 255.0 * opacity);
         egui::Area::new(egui::Id::unique("reader-media-preview"))
             .order(egui::Order::Tooltip)

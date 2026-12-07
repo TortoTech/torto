@@ -13,6 +13,7 @@ use crate::preferences::{
     AppLanguage, AppTheme, FocusStyle, MAX_SHORTCUT_KEYS, ReadingMode, SYSTEM_INTERFACE_FONT,
     shortcut_chord_key_count,
 };
+use crate::shelf::SyncButtonState;
 use crate::sync::CloudProviderKind;
 use crate::ui::{
     Icon, icon, icon_button, navigation_button, paint_icon, palette, small_icon_button,
@@ -23,6 +24,7 @@ const SETTINGS_MODEL_SELECT_WIDTH: f32 = 280.0;
 const SETTINGS_FONT_SELECT_WIDTH: f32 = 260.0;
 const SETTINGS_SCROLLBAR_GUTTER: f32 = 14.0;
 const SHORTCUT_CONTROL_WIDTH: f32 = 118.0;
+const SHORTCUT_CONTROL_HEIGHT: f32 = 30.0;
 
 #[derive(Clone)]
 struct ConfiguredModel {
@@ -32,7 +34,11 @@ struct ConfiguredModel {
     model: String,
 }
 
-pub(crate) fn settings_overlay(ctx: &egui::Context, state: &mut SettingsFeature) {
+pub(crate) fn settings_overlay(
+    ctx: &egui::Context,
+    state: &mut SettingsFeature,
+    sync_status: &SyncButtonState,
+) {
     let visible = ctx.animate_bool_with_time(
         egui::Id::unique("settings-overlay-motion"),
         state.is_open(),
@@ -113,7 +119,7 @@ pub(crate) fn settings_overlay(ctx: &egui::Context, state: &mut SettingsFeature)
                             ui.set_width((content_width - 40.0).max(1.0));
                             ui.set_height((modal_size.y - 32.0).max(1.0));
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                settings_content(ui, state);
+                                 settings_content(ui, state, sync_status);
                             });
                         });
                 },
@@ -176,7 +182,7 @@ fn settings_sidebar(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     clippy::too_many_lines,
     reason = "the settings shell keeps its tab routing and content together"
 )]
-fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature) {
+fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &SyncButtonState) {
     const HEADER_HEIGHT: f32 = 42.0;
 
     let available = ui.available_size();
@@ -265,7 +271,7 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     SettingsTab::AiChat => ai_chat_settings(ui, state),
                     SettingsTab::Ocr => ocr_settings(ui, state),
                     SettingsTab::Translation => translation_settings(ui, state),
-                    SettingsTab::Cloud => cloud_settings(ui, state),
+                    SettingsTab::Cloud => cloud_settings(ui, state, sync_status),
                     SettingsTab::About => about_settings(ui, state),
                 });
             });
@@ -321,6 +327,7 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 ShortcutAction::ReturnToShelf,
                 language.text("返回", "Back"),
             ),
+            (ShortcutAction::ShelfForward, language.text("前进", "Forward")),
             (
                 ShortcutAction::OpenFeedback,
                 language.text("反馈问题", "Report an issue"),
@@ -459,24 +466,15 @@ fn shortcut_group(
     settings_card(ui, |ui| {
         settings_module_label(ui, title);
         ui.add_space(4.0);
-        let label_min_width = shortcut_label_min_width();
-        egui::Grid::new(grid_id)
-            .num_columns(2)
-            .min_col_width(label_min_width)
-            .min_row_height(32.0)
-            .spacing([24.0, 12.0])
-            .show(ui, |ui| {
-                for &(action, label) in actions {
-                    settings_row_label(ui, label);
-                    settings_row_control(ui, |ui| {
-                        shortcut_binding_button(ui, state, action);
-                        if let Some(help) = shortcut_help_text(action, state.draft_language) {
-                            settings_help_icon(ui, help);
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
+        let label_width = actions.iter().fold(shortcut_label_min_width(), |width, &(_, label)| {
+            width.max(settings_label_galley(ui, label).size().x)
+        });
+        ui.push_id(grid_id, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            for &(action, label) in actions {
+                shortcut_binding_row(ui, state, action, label, label_width);
+            }
+        });
     });
 }
 
@@ -494,11 +492,19 @@ fn shortcut_label_min_width() -> f32 {
     crate::ui::scaled_font_size(12.0) * 6.0
 }
 
-fn shortcut_binding_button(ui: &mut egui::Ui, state: &mut SettingsFeature, action: ShortcutAction) {
+fn shortcut_binding_row(
+    ui: &mut egui::Ui,
+    state: &mut SettingsFeature,
+    action: ShortcutAction,
+    label: &str,
+    label_width: f32,
+) {
     let language = state.draft_language;
     let bindings = action.bindings(&state.draft_shortcuts).as_slice().to_vec();
     let mut remove_index = None;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 24.0;
+        settings_row_label_sized(ui, label, label_width, SHORTCUT_CONTROL_HEIGHT);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
         for (index, shortcut) in bindings.iter().copied().enumerate() {
             let target = ShortcutCaptureTarget {
@@ -514,7 +520,7 @@ fn shortcut_binding_button(ui: &mut egui::Ui, state: &mut SettingsFeature, actio
             };
             let response = ui
                 .add_sized(
-                    [SHORTCUT_CONTROL_WIDTH, 30.0],
+                    [SHORTCUT_CONTROL_WIDTH, SHORTCUT_CONTROL_HEIGHT],
                     egui::Button::new(RichText::new(label).color(if capturing {
                         palette().surface
                     } else {
@@ -613,7 +619,7 @@ fn shortcut_binding_button(ui: &mut egui::Ui, state: &mut SettingsFeature, actio
             };
             let add_btn = ui
                 .add_sized(
-                    [add_width, 30.0],
+                    [add_width, SHORTCUT_CONTROL_HEIGHT],
                     egui::Button::new(RichText::new(add_label).color(if capturing_add {
                         palette().surface
                     } else {
@@ -644,6 +650,9 @@ fn shortcut_binding_button(ui: &mut egui::Ui, state: &mut SettingsFeature, actio
                 };
                 state.error = None;
             }
+        }
+        if let Some(help) = shortcut_help_text(action, language) {
+            settings_help_icon(ui, help);
         }
     });
     if let Some(index) = remove_index {
@@ -2156,55 +2165,8 @@ fn paint_centered_button_content(
         .galley_with_override_text_color(origin, galley, color);
 }
 
-fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
+fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &SyncButtonState) {
     let language = state.draft_language;
-    let applied_sync = &state.applied.sync_settings;
-    settings_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            let status_text = if !applied_sync.enabled {
-                language.text("未开启", "Disabled")
-            } else if applied_sync.base_url.trim().is_empty() {
-                language.text("已开启（待配置服务器）", "Enabled (server not configured)")
-            } else {
-                language.text("已开启 · 自动同步中", "Enabled · Auto-sync active")
-            };
-            ui.label(
-                RichText::new(language.text("同步状态", "Sync status"))
-                    .size(crate::ui::scaled_font_size(14.0))
-                    .strong()
-                    .color(palette().text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(status_text)
-                        .size(crate::ui::scaled_font_size(13.0))
-                        .color(if applied_sync.enabled {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        }),
-                );
-            });
-        });
-        if applied_sync.enabled {
-            ui.add_space(6.0);
-            let provider_name = cloud_provider_kind_label(language, applied_sync.provider);
-            let detail = if applied_sync.device_name.trim().is_empty() {
-                format!("{provider_name} · {}", applied_sync.base_url)
-            } else {
-                format!(
-                    "{provider_name} · {} · {}",
-                    applied_sync.device_name, applied_sync.base_url
-                )
-            };
-            ui.label(
-                RichText::new(detail)
-                    .size(crate::ui::scaled_font_size(12.0))
-                    .color(palette().muted),
-            );
-        }
-    });
-    ui.add_space(12.0);
     let settings = &mut state.draft_sync_settings;
     settings_card(ui, |ui| {
         egui::Grid::new("cloud-settings-grid")
@@ -2289,6 +2251,28 @@ fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
             });
+    });
+    ui.add_space(12.0);
+    let applied_sync = &state.applied.sync_settings;
+    let colors = palette();
+    let (text, color) = if !applied_sync.enabled {
+        (language.text("未开启", "Disabled").into(), colors.muted)
+    } else if applied_sync.base_url.trim().is_empty() {
+        (
+            language.text("待配置服务器", "Server not configured").into(),
+            colors.muted,
+        )
+    } else {
+        sync_status.request_status_repaint(ui.ctx());
+        match sync_status {
+            SyncButtonState::Idle => (language.text("等待同步", "Waiting to sync").into(), colors.muted),
+            SyncButtonState::Failed { .. } => (sync_status.hover_text(language), colors.error_text),
+            _ => (sync_status.hover_text(language), colors.accent),
+        }
+    };
+    settings_card(ui, |ui| {
+        settings_module_label(ui, language.text("同步状态", "Sync status"));
+        ui.label(RichText::new(text).size(crate::ui::scaled_font_size(13.0)).color(color));
     });
 }
 
@@ -2376,16 +2360,27 @@ fn settings_module_row_label(ui: &mut egui::Ui, text: &str) {
 }
 
 fn settings_row_label(ui: &mut egui::Ui, text: &str) {
+    settings_row_label_sized(ui, text, 0.0, 32.0);
+}
+
+fn settings_label_galley(ui: &egui::Ui, text: &str) -> std::sync::Arc<egui::Galley> {
     let color = palette().muted;
     let font = egui::FontId::proportional(crate::ui::scaled_font_size(12.0));
-    let galley = ui.painter().layout_no_wrap(text.into(), font, color);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x, 32.0), egui::Sense::hover());
+    ui.painter().layout_no_wrap(text.into(), font, color)
+}
+
+fn settings_row_label_sized(ui: &mut egui::Ui, text: &str, width: f32, height: f32) {
+    let galley = settings_label_galley(ui, text);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x.max(width), height),
+        egui::Sense::hover(),
+    );
     if ui.is_rect_visible(rect) {
         let origin = egui::pos2(
             rect.left(),
             rect.center().y - galley.mesh_bounds.center().y,
         );
-        ui.painter().galley(origin, galley, color);
+        ui.painter().galley(origin, galley, palette().muted);
     }
 }
 
@@ -2611,6 +2606,15 @@ mod tests {
     #[test]
     fn settings_tabs_stop_requesting_frames_when_idle() {
         let preferences = crate::preferences::ReaderPreferences::default();
+        let mut sync_settings = crate::sync::SyncSettings::new_device();
+        sync_settings.enabled = true;
+        sync_settings.base_url = "https://example.test/dav".into();
+        let sync_status = SyncButtonState::Running {
+            stage: crate::sync::SyncStage::Books,
+            completed: 2,
+            total: 5,
+            ready_books: (2, 5),
+        };
         let applied = crate::settings::AppliedSettings {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
@@ -2625,7 +2629,7 @@ mod tests {
             reader_theme: preferences.reader_theme,
             selection_granularity: preferences.selection_granularity,
             shortcuts: preferences.shortcuts,
-            sync_settings: crate::sync::SyncSettings::new_device(),
+            sync_settings,
             sync_password: String::new(),
         };
         let mut state = SettingsFeature::from_applied(
@@ -2659,15 +2663,66 @@ mod tests {
                         time: Some(f64::from(pass) * 0.2),
                         ..Default::default()
                     },
-                    |_| settings_overlay(&ctx, &mut state),
+                    |_| settings_overlay(&ctx, &mut state, &sync_status),
                 );
                 let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
                 output.textures_delta.clear();
                 if pass == 11 {
                     assert_eq!(delay, std::time::Duration::MAX, "tab={tab:?}");
+                    if tab == SettingsTab::Cloud {
+                        let text_position = |label: &str| {
+                            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                                egui::Shape::Text(text) if text.galley.text().contains(label) => {
+                                    Some(text.pos.y)
+                                }
+                                _ => None,
+                            })
+                        };
+                        let provider = text_position("Provider").expect("provider field");
+                        let status = text_position("Sync status").expect("sync status heading");
+                        let progress = text_position("2/5 books ready").expect("live sync progress");
+                        assert!(provider < status && status < progress);
+                        assert!(text_position(" · https://example.test/dav").is_none());
+                    }
                 }
             }
         }
+
+        let ctx = egui::Context::default();
+        state.draft_shortcuts.shelf_forward.0.push(egui::KeyboardShortcut::new(
+            egui::Modifiers::NONE,
+            egui::Key::F10,
+        ));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            shortcut_group(
+                ui,
+                &mut state,
+                "test-navigation-shortcuts",
+                "System",
+                &[(ShortcutAction::ReturnToShelf, "Back"), (ShortcutAction::ShelfForward, "Forward")],
+            );
+        });
+        output.textures_delta.clear();
+        let button_centers: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if (rect.rect.width() - SHORTCUT_CONTROL_WIDTH).abs() < 0.1
+                    && (rect.rect.height() - SHORTCUT_CONTROL_HEIGHT).abs() < 0.1 =>
+            {
+                Some(rect.rect.center().y)
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(button_centers.len(), 3);
+        for (label, expected_y) in [("Back", button_centers[0]), ("Forward", button_centers[1])] {
+            let label_y = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos.y + text.galley.mesh_bounds.center().y)
+                }
+                _ => None,
+            }).expect("shortcut row label");
+            assert!((label_y - expected_y).abs() < 0.5, "{label} is centered against its buttons");
+        }
+        assert!((button_centers[1] - button_centers[2]).abs() < 0.5);
     }
 
     #[test]

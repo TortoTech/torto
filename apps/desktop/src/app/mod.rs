@@ -281,7 +281,7 @@ impl DesktopApp {
             &self.fonts.custom_fonts,
             self.settings.applied().language,
         );
-        settings_overlay(ui.ctx(), &mut self.settings);
+        settings_overlay(ui.ctx(), &mut self.settings, self.shelf.sync_status());
         if std::mem::take(&mut self.settings.font_retry_requested) {
             self.fonts.retry();
         }
