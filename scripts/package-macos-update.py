@@ -8,7 +8,12 @@ import argparse
 import hashlib
 from pathlib import Path
 import stat
+import sys
 import zipfile
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 from release_version import version_parts
 
