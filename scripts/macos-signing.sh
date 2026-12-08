@@ -15,6 +15,10 @@ case "$mode" in
         echo "Set MACOS_SIGNING_IDENTITY together with both certificate secrets." >&2
         exit 1
       fi
+      if [[ "${MACOS_REQUIRE_SIGNED_RELEASE:-0}" == "1" ]]; then
+        echo "Release builds require MACOS_SIGNING_IDENTITY, MACOS_CERTIFICATE_P12_BASE64, and MACOS_CERTIFICATE_PASSWORD." >&2
+        exit 1
+      fi
       echo "Developer ID is not configured; this build will use ad-hoc signing."
       exit 0
     fi
@@ -62,6 +66,50 @@ case "$mode" in
     codesign --verify --deep --strict --verbose=2 "$app"
     codesign --display -r- "$app"
     ;;
+  sign-dmg)
+    dmg="${2:?Pass the DMG path}"
+    if [[ -n "$identity" ]]; then
+      [[ "$identity" == "Developer ID Application: "* && -f "$marker" && -f "$keychain" ]] || {
+        echo "Import the configured Developer ID certificate before signing DMG." >&2
+        exit 1
+      }
+      codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$dmg"
+      codesign --verify --verbose=2 "$dmg"
+    elif [[ "${MACOS_REQUIRE_SIGNED_RELEASE:-0}" == "1" ]]; then
+      echo "Release DMG signing requires Developer ID credentials." >&2
+      exit 1
+    fi
+    ;;
+  notarize)
+    artifact="${2:?Pass the .app or .dmg path to notarize}"
+    key_b64="${MACOS_NOTARY_KEY_P8_BASE64:-}"
+    key_id="${MACOS_NOTARY_KEY_ID:-}"
+    issuer_id="${MACOS_NOTARY_ISSUER_ID:-}"
+    if [[ -z "$key_b64" || -z "$key_id" || -z "$issuer_id" ]]; then
+      if [[ "${MACOS_REQUIRE_SIGNED_RELEASE:-0}" == "1" ]]; then
+        echo "Release notarization requires MACOS_NOTARY_KEY_P8_BASE64, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER_ID." >&2
+        exit 1
+      fi
+      echo "Notarization secrets are not configured; skipping notarization."
+      exit 0
+    fi
+    notary_key="$RUNNER_TEMP/torto-notary-key.p8"
+    notary_zip="$RUNNER_TEMP/torto-notary-submit.zip"
+    trap 'rm -f "$notary_key" "$notary_zip"' EXIT
+    printf '%s' "$key_b64" | base64 --decode > "$notary_key"
+    submit_path="$artifact"
+    if [[ -d "$artifact" ]]; then
+      ditto -c -k --keepParent "$artifact" "$notary_zip"
+      submit_path="$notary_zip"
+    fi
+    xcrun notarytool submit "$submit_path" \
+      --key "$notary_key" \
+      --key-id "$key_id" \
+      --issuer "$issuer_id" \
+      --wait
+    xcrun stapler staple "$artifact"
+    xcrun stapler validate "$artifact"
+    ;;
   cleanup)
     if [[ -f "$marker" ]]; then
       security delete-keychain "$keychain"
@@ -69,7 +117,7 @@ case "$mode" in
     fi
     ;;
   *)
-    echo "Usage: $0 import | sign APP | cleanup" >&2
+    echo "Usage: $0 import | sign APP | sign-dmg DMG | notarize PATH | cleanup" >&2
     exit 2
     ;;
 esac

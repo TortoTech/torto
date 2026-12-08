@@ -54,6 +54,12 @@ jobs:
         with:
           ref: ${{ inputs.release_tag || github.ref }}
 
+      - name: Use workflow signing script for tagged rebuild
+        if: inputs.release_tag != ''
+        run: |
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh
+
       - name: Restore Cargo registry cache
         uses: actions/cache@v5
         with:
@@ -109,10 +115,11 @@ jobs:
         if: steps.cargo-bundle-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-bundle --version "$CARGO_BUNDLE_VERSION" --locked
 
-      - name: Import optional Developer ID certificate
+      - name: Import Developer ID certificate
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_REQUIRE_SIGNED_RELEASE: ${{ (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') && '1' || '0' }}
         run: bash scripts/macos-signing.sh import
 
       - name: Build and verify application bundle
@@ -181,6 +188,10 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           TORTO_MACOS_UPDATE_SIGNING_KEY: ${{ secrets.TORTO_MACOS_UPDATE_SIGNING_KEY }}
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_REQUIRE_SIGNED_RELEASE: "1"
           CARGO_PROFILE_RELEASE_DEBUG: "1"
           CARGO_PROFILE_RELEASE_STRIP: "none"
           CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: "packed"
@@ -189,6 +200,8 @@ jobs:
           set -euo pipefail
           app_bundle="target/$TARGET/release/bundle/osx/Torto.app"
 
+          bash scripts/macos-signing.sh notarize "$app_bundle"
+
           staging_dir="dist/dmg-root"
           dmg_name="Torto-$TORTO_VERSION-macos-$ARCH.dmg"
           dmg_path="dist/$dmg_name"
@@ -196,7 +209,7 @@ jobs:
           ditto "$app_bundle" "$staging_dir/Torto.app"
           ln -s /Applications "$staging_dir/Applications"
 
-          # The helper consumes the signed app directly, without mounting a DMG.
+          # The helper consumes the signed & notarized app directly, without mounting a DMG.
           python3 scripts/package-macos-update.py "$app_bundle" dist "$TORTO_VERSION" "$ARCH"
           cargo run --locked --release --package rebook-app-core --example sign-macos-update \
             --target "$TARGET" -- "dist/Torto-$TORTO_VERSION-macos-$ARCH.zip" "$TORTO_VERSION"
@@ -227,6 +240,8 @@ jobs:
             -ov \
             -format UDZO \
             "$dmg_path"
+          bash scripts/macos-signing.sh sign-dmg "$dmg_path"
+          bash scripts/macos-signing.sh notarize "$dmg_path"
           hdiutil verify "$dmg_path"
           (cd dist && shasum -a 256 "$dmg_name" > "$dmg_name.sha256")
 
