@@ -232,13 +232,44 @@ struct ReadingCanvas: UIViewRepresentable {
             // continues above and below the viewport while it moves vertically.
             ctx.clip(to: viewport.offsetBy(dx: offset.x, dy: 0))
             ctx.translateBy(x: offset.x, y: offset.y)
-            UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
-                                                               width: width, height: CGFloat(info.rasterHeight)))
-            if !info.marks.isEmpty {
-                ctx.setFillColor(Self.color(0x55d8b86a).cgColor)
-                ctx.beginPath()
-                for mark in info.marks { ctx.addRect(rectangle(mark)) }
-                ctx.fillPath(using: .winding)
+            if info.transparentBackground {
+                let paper = (info.focusFadeColor & 0x00FF_FFFF) | 0xFF00_0000
+                ctx.setFillColor(Self.color(paper).cgColor)
+                ctx.fill(viewport.insetBy(dx: -width, dy: -height))
+                for fill in info.underlayFills {
+                    ctx.setFillColor(Self.color(fill.color).cgColor)
+                    let rect = CGRect(x: CGFloat(fill.x), y: CGFloat(fill.y), width: CGFloat(fill.width), height: CGFloat(fill.height))
+                    if fill.radius > 0 {
+                        let path = UIBezierPath(roundedRect: rect, cornerRadius: CGFloat(fill.radius))
+                        ctx.addPath(path.cgPath)
+                        ctx.fillPath()
+                    } else {
+                        ctx.fill(rect)
+                    }
+                }
+                if !info.marks.isEmpty {
+                    ctx.setFillColor(Self.color(0x55d8b86a).cgColor)
+                    ctx.beginPath()
+                    for mark in info.marks { ctx.addRect(rectangle(mark)) }
+                    ctx.fillPath(using: .winding)
+                }
+                if let selection {
+                    ctx.setFillColor(Self.color(0x55448967).cgColor)
+                    ctx.beginPath()
+                    for area in selection.bounds { ctx.addRect(rectangle(area)) }
+                    ctx.fillPath(using: .winding)
+                }
+                UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
+                                                                   width: width, height: CGFloat(info.rasterHeight)))
+            } else {
+                UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
+                                                                   width: width, height: CGFloat(info.rasterHeight)))
+                if !info.marks.isEmpty {
+                    ctx.setFillColor(Self.color(0x55d8b86a).cgColor)
+                    ctx.beginPath()
+                    for mark in info.marks { ctx.addRect(rectangle(mark)) }
+                    ctx.fillPath(using: .winding)
+                }
             }
             if !info.focusBounds.isEmpty {
                 ctx.saveGState()
@@ -252,10 +283,12 @@ struct ReadingCanvas: UIViewRepresentable {
                 ctx.restoreGState()
             }
             if let selection {
-                ctx.setFillColor(Self.color(0x55448967).cgColor)
-                ctx.beginPath()
-                for area in selection.bounds { ctx.addRect(rectangle(area)) }
-                ctx.fillPath(using: .winding)
+                if !info.transparentBackground {
+                    ctx.setFillColor(Self.color(0x55448967).cgColor)
+                    ctx.beginPath()
+                    for area in selection.bounds { ctx.addRect(rectangle(area)) }
+                    ctx.fillPath(using: .winding)
+                }
                 ctx.setFillColor(Self.color(0xff448967).cgColor)
                 for point in handlePoints(selection) {
                     ctx.fillEllipse(in: CGRect(x: point.x - 6, y: point.y - 4, width: 12, height: 12))

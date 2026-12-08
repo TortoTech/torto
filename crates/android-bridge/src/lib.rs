@@ -200,6 +200,15 @@ pub struct FocusChatBadge {
     pub count: u32,
 }
 #[derive(Clone, Default, uniffi::Record)]
+pub struct UnderlayFill {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub color: u32,
+}
+#[derive(Clone, Default, uniffi::Record)]
 pub struct PageInfo {
     pub section: u32,
     pub section_count: u32,
@@ -228,6 +237,7 @@ pub struct PageInfo {
     pub focus_chat_badges: Vec<FocusChatBadge>,
     pub can_go_back: bool,
     pub transparent_background: bool,
+    pub underlay_fills: Vec<UnderlayFill>,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct Viewport {
@@ -1108,23 +1118,38 @@ fn finish_page_info(
         can_go_back: !s.history.is_empty(),
         transparent_background: s.session.book().metadata.layout
             != rebook_publication::RenditionLayout::PrePaginated,
+        underlay_fills: Vec::new(),
     })
 }
 fn render_page(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
     render_page_with_progress(s, true)
 }
 fn render_page_with_progress(s: &mut ReaderState, persist: bool) -> Result<Arc<MobilePage>> {
-    let info = page_info(s, persist)?;
+    let mut info = page_info(s, persist)?;
     let viewport = s.session.viewport();
     let width = (viewport.width as f32 * viewport.raster_scale).ceil() as u32;
     let height = (viewport.height as f32 * viewport.raster_scale).ceil() as u32;
     let display = s.session.current_page();
+    if info.transparent_background {
+        info.underlay_fills = display
+            .underlay_fills()
+            .into_iter()
+            .map(|f| UnderlayFill {
+                x: f.x,
+                y: f.y,
+                width: f.width,
+                height: f.height,
+                radius: f.radius,
+                color: f.color_argb,
+            })
+            .collect();
+    }
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
         |scene| {
             if info.transparent_background {
-                display.paint_content_scaled_at(scene, viewport.raster_scale, 0.0, 0.0);
+                display.paint_foreground_scaled_at(scene, viewport.raster_scale, 0.0, 0.0);
             } else {
                 display.paint_scaled(scene, viewport.raster_scale);
             }

@@ -297,6 +297,7 @@ pub(crate) struct Cache {
     slices: Vec<Slice>,
     units: Vec<interactions::FocusUnit>,
     regions: Vec<TextRegion>,
+    underlay_fills: Vec<UnderlayFill>,
 }
 pub(crate) fn context_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -447,6 +448,50 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
     let scale = s.session.viewport().raster_scale;
     let transparent = s.session.book().metadata.layout
         != rebook_publication::RenditionLayout::PrePaginated;
+    let mut underlay_fills = Vec::new();
+    if transparent {
+        for (index, p) in slices.iter().enumerate() {
+            if p.top > top + logical_height || p.top + p.height < top {
+                continue;
+            }
+            if let Some(next) = slices.get(index + 1) {
+                if let Some(bridge) = p.page.quote_bridge_to(&next.page) {
+                    let bottom = p.top + extent(&p.page).1;
+                    let rgba = bridge.color.to_rgba8();
+                    let argb = (u32::from(rgba.a) << 24)
+                        | (u32::from(rgba.r) << 16)
+                        | (u32::from(rgba.g) << 8)
+                        | u32::from(rgba.b);
+                    let h = (next.top - bottom).max(0.0);
+                    if h > 0.0 {
+                        underlay_fills.push(UnderlayFill {
+                            x: bridge.x,
+                            y: bottom,
+                            width: bridge.width,
+                            height: h,
+                            radius: 0.0,
+                            color: argb,
+                        });
+                    }
+                }
+            }
+            let slice_bottom = p.top + p.height;
+            for fill in p.page.underlay_fills() {
+                let y0 = (fill.y + p.top - p.origin).max(p.top);
+                let y1 = (fill.y + fill.height + p.top - p.origin).min(slice_bottom);
+                if y1 > y0 {
+                    underlay_fills.push(UnderlayFill {
+                        x: fill.x,
+                        y: y0,
+                        width: fill.width,
+                        height: y1 - y0,
+                        radius: fill.radius,
+                        color: fill.color_argb,
+                    });
+                }
+            }
+        }
+    }
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
@@ -470,21 +515,23 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                 if p.top > top + logical_height || p.top + p.height < top {
                     continue;
                 }
-                if let Some(next) = slices.get(index + 1) {
-                    if let Some(bridge) = p.page.quote_bridge_to(&next.page) {
-                        let bottom = p.top + extent(&p.page).1;
-                        scene.fill(
-                            Fill::NonZero,
-                            Affine::scale(f64::from(scale)),
-                            bridge.color,
-                            None,
-                            &KRect::new(
-                                f64::from(bridge.x),
-                                f64::from(bottom - top),
-                                f64::from(bridge.x + bridge.width),
-                                f64::from(next.top - top),
-                            ),
-                        );
+                if !transparent {
+                    if let Some(next) = slices.get(index + 1) {
+                        if let Some(bridge) = p.page.quote_bridge_to(&next.page) {
+                            let bottom = p.top + extent(&p.page).1;
+                            scene.fill(
+                                Fill::NonZero,
+                                Affine::scale(f64::from(scale)),
+                                bridge.color,
+                                None,
+                                &KRect::new(
+                                    f64::from(bridge.x),
+                                    f64::from(bottom - top),
+                                    f64::from(bridge.x + bridge.width),
+                                    f64::from(next.top - top),
+                                ),
+                            );
+                        }
                     }
                 }
                 scene.push_clip_layer(
@@ -499,7 +546,7 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                 );
                 if transparent {
                     p.page
-                        .paint_content_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
+                        .paint_foreground_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
                 } else {
                     p.page
                         .paint_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
@@ -525,6 +572,7 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
         slices,
         units,
         regions,
+        underlay_fills,
     })
 }
 pub(crate) fn render(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
@@ -644,6 +692,15 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
     let mut info = finish_page_info(s, regions, marks, thought_marks, index, true, persist)?;
     info.raster_top = cache.top - delta;
     info.raster_height = cache.height;
+    info.underlay_fills = cache
+        .underlay_fills
+        .iter()
+        .map(|f| {
+            let mut shifted = f.clone();
+            shifted.y -= delta;
+            shifted
+        })
+        .collect();
     info.previous_focus = destination(s, index, false).map(|(_, t)| t);
     info.next_focus = destination(s, index, true).map(|(_, t)| t);
     let page = MobilePage::retained(&cache.raster, info);

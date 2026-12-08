@@ -559,11 +559,29 @@ class ReaderView(context: Context) : View(context) {
     private fun drawFocusBadges(canvas: Canvas, current: ReaderFrame) {
         // Rendered inline in the Split-Draw slot below the focused paragraph by Compose.
     }
+    private val underlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private fun drawUnderlayFills(canvas: Canvas, fills: List<org.tortotech.torto.core.UnderlayFill>) {
+        if (fills.isEmpty()) return
+        for (f in fills) {
+            underlayPaint.color = f.color.toInt()
+            val left = f.x * density
+            val top = f.y * density
+            val right = (f.x + f.width) * density
+            val bottom = (f.y + f.height) * density
+            if (f.radius > 0f) {
+                val r = f.radius * density
+                canvas.drawRoundRect(left, top, right, bottom, r, r, underlayPaint)
+            } else {
+                canvas.drawRect(left, top, right, bottom, underlayPaint)
+            }
+        }
+    }
     private fun drawStaticLayer(canvas: Canvas, current: ReaderFrame) {
         val paperColor = (current.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt()
         if (current.info.transparentBackground) {
             canvas.drawColor(paperColor)
             canvas.save(); canvas.translate(0f, -pendingOffset)
+            drawUnderlayFills(canvas, current.info.underlayFills)
             drawMergedRects(canvas, current.info.marks, savedHighlight)
             if (!selectionPath.isEmpty) {
                 val layer = canvas.save()
@@ -654,12 +672,14 @@ class ReaderView(context: Context) : View(context) {
                 if(f.info.transparentBackground){
                     if(f.info.isScroll){
                         canvas.save();canvas.translate(0f,-shift)
+                        drawUnderlayFills(canvas, f.info.underlayFills)
                         drawMergedRects(canvas, f.info.marks, savedHighlight)
                         canvas.restore()
                         val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
                         canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
                         canvas.translate(0f,-shift)
                     }else{
+                        drawUnderlayFills(canvas, f.info.underlayFills)
                         drawMergedRects(canvas, f.info.marks, savedHighlight)
                         canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
                     }

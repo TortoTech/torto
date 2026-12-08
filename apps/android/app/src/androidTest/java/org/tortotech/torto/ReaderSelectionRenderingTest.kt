@@ -37,6 +37,7 @@ class ReaderSelectionRenderingTest {
                     activeTocId = null, activeTocPath = emptyList(), focusIndex = 0u,
                     focusCount = 0u, canGoBack = false, focusChatKey = "", focusChatBadges = emptyList(),
                     transparentBackground = false,
+                    underlayFills = emptyList(),
                 ))
                 val selection = SelectedText(
                     "A wrapped paragraph",

@@ -1109,6 +1109,76 @@ impl PageDisplayList {
         self.paint_background_with_transform(scene, scale);
         self.paint_content_with_transform(scene, scale);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnderlayFill {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub color_argb: u32,
+}
+
+fn color_to_argb(c: Color) -> u32 {
+    let rgba = c.to_rgba8();
+    (u32::from(rgba.a) << 24)
+        | (u32::from(rgba.r) << 16)
+        | (u32::from(rgba.g) << 8)
+        | u32::from(rgba.b)
+}
+
+impl PageDisplayList {
+    pub fn underlay_fills(&self) -> Vec<UnderlayFill> {
+        let mut fills = Vec::new();
+        for command in &self.commands {
+            match command {
+                DisplayCommand::FillRect(cmd) => fills.push(UnderlayFill {
+                    x: cmd.rect.x0 as f32,
+                    y: cmd.rect.y0 as f32,
+                    width: cmd.rect.width() as f32,
+                    height: cmd.rect.height() as f32,
+                    radius: 0.0,
+                    color_argb: color_to_argb(cmd.color),
+                }),
+                DisplayCommand::FillRoundedRect(cmd) => {
+                    let rect = cmd.rect.rect();
+                    let radii = cmd.rect.radii();
+                    let radius = radii.top_left.max(radii.top_right).max(radii.bottom_left).max(radii.bottom_right) as f32;
+                    fills.push(UnderlayFill {
+                        x: rect.x0 as f32,
+                        y: rect.y0 as f32,
+                        width: rect.width() as f32,
+                        height: rect.height() as f32,
+                        radius,
+                        color_argb: color_to_argb(cmd.color),
+                    });
+                }
+                _ => {}
+            }
+        }
+        fills
+    }
+
+    pub fn paint_foreground_scaled_at(
+        &self,
+        scene: &mut impl PaintScene,
+        scale_factor: f32,
+        offset_x: f32,
+        offset_y: f32,
+    ) {
+        let transform = Affine::scale(f64::from(scale_factor.max(0.1)))
+            * Affine::translate((f64::from(offset_x), f64::from(offset_y)));
+        for command in &self.commands {
+            if !matches!(
+                command,
+                DisplayCommand::FillRect(_) | DisplayCommand::FillRoundedRect(_)
+            ) {
+                command.paint(scene, transform);
+            }
+        }
+    }
 
     pub fn paint_content_scaled_at(
         &self,
