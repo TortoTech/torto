@@ -41,10 +41,18 @@ pub(crate) enum CustomImportTarget {
 
 #[derive(Clone, Debug)]
 pub(crate) struct CustomFont {
+    pub(crate) id: String,
     pub(crate) family: String,
     pub(crate) display_name: String,
+    pub(crate) file_name: String,
     pub(crate) is_cjk: bool,
     pub(crate) data: peniko::Blob<u8>,
+}
+
+pub(crate) const CUSTOM_FONT_ID_PREFIX: &str = "torto-import-";
+
+pub(crate) fn is_custom_font_id(family: &str) -> bool {
+    family.starts_with(CUSTOM_FONT_ID_PREFIX)
 }
 
 pub(crate) struct CustomImportMessage {
@@ -269,7 +277,7 @@ impl FontService {
             if let Some(existing) = self
                 .custom_fonts
                 .iter_mut()
-                .find(|item| item.family.eq_ignore_ascii_case(&font.family))
+                .find(|item| item.id == font.id)
             {
                 *existing = font;
             } else {
@@ -314,13 +322,59 @@ fn custom_directory() -> Result<std::path::PathBuf, String> {
     store::directory().map(|dir| dir.join("custom"))
 }
 
-fn parse_custom_font_bytes(bytes: Vec<u8>) -> Option<CustomFont> {
+fn sha256_short_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn stored_custom_file_name(original: &str, short_hash: &str) -> String {
+    let path = std::path::Path::new(original);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom-font");
+    let suffix = format!("-{short_hash}");
+    let clean_stem = stem.strip_suffix(&suffix).unwrap_or(stem);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{clean_stem}-{short_hash}.{ext}"),
+        _ => format!("{clean_stem}-{short_hash}.ttf"),
+    }
+}
+
+fn original_custom_file_name(stored_name: &str, short_hash: &str) -> String {
+    let path = std::path::Path::new(stored_name);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return stored_name.to_owned();
+    };
+    let suffix = format!("-{short_hash}");
+    let Some(original_stem) = stem.strip_suffix(&suffix) else {
+        return stored_name.to_owned();
+    };
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{original_stem}.{ext}"),
+        _ => original_stem.to_owned(),
+    }
+}
+
+fn parse_custom_font_bytes(bytes: Vec<u8>, stored_file_name: &str) -> Option<CustomFont> {
     let (family, display_name, is_cjk) = rebook_layout::inspect_font_bytes(&bytes)?;
+    let short_hash = sha256_short_hex(&bytes);
+    let id = format!("{CUSTOM_FONT_ID_PREFIX}{short_hash}");
+    let file_name = original_custom_file_name(stored_file_name, &short_hash);
     let data = peniko::Blob::new(Arc::new(bytes));
-    rebook_layout::register_font_blob_family_override(data.id(), family.clone());
+    rebook_layout::register_font_blob_family_override(data.id(), id.clone());
     Some(CustomFont {
+        id,
         family,
         display_name,
+        file_name,
         is_cjk,
         data,
     })
@@ -346,10 +400,12 @@ fn load_custom_fonts() -> Vec<CustomFont> {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        if let Some(font) = parse_custom_font_bytes(bytes)
-            && !list
-                .iter()
-                .any(|item| item.family.eq_ignore_ascii_case(&font.family))
+        let stored_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom-font.ttf");
+        if let Some(font) = parse_custom_font_bytes(bytes, stored_name)
+            && !list.iter().any(|item| item.id == font.id)
         {
             list.push(font);
         }
@@ -364,14 +420,16 @@ fn import_custom_font_files(paths: &[std::path::PathBuf]) -> Result<Vec<CustomFo
     let mut imported = Vec::new();
     for path in paths {
         let bytes = std::fs::read(path).map_err(|e| format!("Failed to read font file: {e}"))?;
-        let Some(font) = parse_custom_font_bytes(bytes.clone()) else {
-            return Err("Invalid or unsupported font file".to_owned());
-        };
-        let file_name = path
+        let original_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("custom-font.ttf");
-        let dest = dir.join(file_name);
+        let short_hash = sha256_short_hex(&bytes);
+        let stored_name = stored_custom_file_name(original_name, &short_hash);
+        let Some(font) = parse_custom_font_bytes(bytes.clone(), &stored_name) else {
+            return Err("Invalid or unsupported font file".to_owned());
+        };
+        let dest = dir.join(&stored_name);
         std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to save font file: {e}"))?;
         imported.push(font);
     }
@@ -381,7 +439,7 @@ fn import_custom_font_files(paths: &[std::path::PathBuf]) -> Result<Vec<CustomFo
 fn merge_reader_fonts(fonts: &FontSet, custom_fonts: &[CustomFont]) -> Arc<[peniko::Blob<u8>]> {
     let mut blobs: Vec<peniko::Blob<u8>> = fonts.reader_fonts().iter().cloned().collect();
     for font in custom_fonts {
-        rebook_layout::register_font_blob_family_override(font.data.id(), font.family.clone());
+        rebook_layout::register_font_blob_family_override(font.data.id(), font.id.clone());
         if !blobs.iter().any(|blob| blob.id() == font.data.id()) {
             blobs.push(font.data.clone());
         }
@@ -403,6 +461,7 @@ struct Labels {
     language: AppLanguage,
     custom_cjk: Vec<(String, String)>,
     custom_latin: Vec<(String, String)>,
+    custom_files: Vec<(String, String)>,
 }
 pub(crate) fn publish_labels(
     ctx: &egui::Context,
@@ -412,16 +471,18 @@ pub(crate) fn publish_labels(
 ) {
     let mut custom_cjk = Vec::new();
     let mut custom_latin = Vec::new();
+    let mut custom_files = Vec::new();
     for font in custom_fonts {
         let label = if language.text("zh", "en") == "zh" {
             font.display_name.clone()
         } else {
             font.family.clone()
         };
+        custom_files.push((font.id.clone(), font.file_name.clone()));
         if font.is_cjk {
-            custom_cjk.push((font.family.clone(), label));
+            custom_cjk.push((font.id.clone(), label));
         } else {
-            custom_latin.push((font.family.clone(), label));
+            custom_latin.push((font.id.clone(), label));
         }
     }
     ctx.data_mut(|data| {
@@ -432,9 +493,28 @@ pub(crate) fn publish_labels(
                 language,
                 custom_cjk,
                 custom_latin,
+                custom_files,
             },
         )
     });
+}
+
+pub(crate) fn family_hover_file_name(ctx: &egui::Context, family: &str) -> Option<String> {
+    if is_custom_font_id(family) {
+        return ctx
+            .data(|data| data.get_temp::<Labels>(egui::Id::unique("downloaded-font-labels")))
+            .and_then(|l| {
+                l.custom_files
+                    .into_iter()
+                    .find(|(id, _)| id == family)
+                    .map(|(_, file_name)| file_name)
+            });
+    }
+    catalog()
+        .fonts
+        .iter()
+        .find(|asset| asset.family == family && !asset.file.is_empty())
+        .map(|asset| asset.file.clone())
 }
 
 pub(crate) fn custom_cjk_families(ctx: &egui::Context) -> Vec<(String, String)> {

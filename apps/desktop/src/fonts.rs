@@ -6,9 +6,10 @@ pub(crate) use rebook_app_core::fonts::*;
 mod service;
 pub(crate) use service::{
     CustomFont, CustomImportMessage, CustomImportTarget, FontService, Message, Status,
-    any_downloading, custom_cjk_families, custom_latin_families, family_label, family_status,
-    is_family_ready, publish_labels, request_custom_import, request_family,
-    request_family_with_apply, take_apply_request, take_custom_import_request, take_requests,
+    any_downloading, custom_cjk_families, custom_latin_families, family_hover_file_name,
+    family_label, family_status, is_custom_font_id, is_family_ready, publish_labels,
+    request_custom_import, request_family, request_family_with_apply, take_apply_request,
+    take_custom_import_request, take_requests,
 };
 mod store {
     pub(super) fn directory() -> Result<std::path::PathBuf, String> {

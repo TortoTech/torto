@@ -38,6 +38,15 @@ pub(crate) fn load_reading(root: &std::path::Path) -> ReadingOptions {
         .filter(|v| v.len() < 16384)
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default();
+    let custom = load_custom_fonts(root);
+    if migrate_legacy_custom_fonts(&mut options, &custom) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&options) {
+            let tmp = root.join(format!("android-reading.{}.tmp", uuid::Uuid::new_v4()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, root.join("android-reading.json"));
+            }
+        }
+    }
     // Translation belongs to the current reader session, as on desktop.
     options.translated = false;
     options.font_weight = 400;
@@ -104,11 +113,79 @@ pub struct ImportedFont {
     pub is_cjk: bool,
 }
 
+const CUSTOM_FONT_FAMILY_PREFIX: &str = "torto-import-";
+
 struct CustomMobileFont {
     family: String,
+    source_family: String,
     display_name: String,
     is_cjk: bool,
     data: peniko::Blob<u8>,
+}
+
+fn custom_font_render_family(bytes: &[u8]) -> (String, String) {
+    let hex = blake3::hash(bytes).to_hex();
+    let short_hash = hex[..16].to_string();
+    (format!("{CUSTOM_FONT_FAMILY_PREFIX}{short_hash}"), short_hash)
+}
+
+fn custom_font_storage_file_name(original_name: &str, short_hash: &str) -> String {
+    let path = std::path::Path::new(original_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom-font");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("ttf");
+    format!("{stem}-{short_hash}.{ext}")
+}
+
+fn is_builtin_catalog_family(family: &str) -> bool {
+    rebook_app_core::fonts::catalog::catalog()
+        .fonts
+        .iter()
+        .any(|asset| asset.family.eq_ignore_ascii_case(family))
+}
+
+fn migrate_legacy_custom_font_field(field: &mut String, custom: &[CustomMobileFont]) -> bool {
+    let trimmed = field.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(CUSTOM_FONT_FAMILY_PREFIX)
+        || trimmed.eq_ignore_ascii_case("sans-serif")
+        || trimmed.eq_ignore_ascii_case("serif")
+        || trimmed.eq_ignore_ascii_case("monospace")
+        || is_builtin_catalog_family(trimmed)
+    {
+        return false;
+    }
+    let mut matches = custom
+        .iter()
+        .filter(|f| f.source_family.eq_ignore_ascii_case(trimmed));
+    let Some(first) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    *field = first.family.clone();
+    true
+}
+
+fn migrate_legacy_custom_fonts(options: &mut ReadingOptions, custom: &[CustomMobileFont]) -> bool {
+    if custom.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    changed |= migrate_legacy_custom_font_field(&mut options.cjk_font, custom);
+    changed |= migrate_legacy_custom_font_field(&mut options.cjk_latin_font, custom);
+    changed |= migrate_legacy_custom_font_field(&mut options.latin_font, custom);
+    changed |= migrate_legacy_custom_font_field(&mut options.latin_cjk_font, custom);
+    changed |= migrate_legacy_custom_font_field(&mut options.monospace_font, custom);
+    changed
 }
 
 fn load_custom_fonts(root: &std::path::Path) -> Vec<CustomMobileFont> {
@@ -129,7 +206,8 @@ fn load_custom_fonts(root: &std::path::Path) -> Vec<CustomMobileFont> {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        if let Some((family, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes) {
+        if let Some((source_family, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes) {
+            let (family, _) = custom_font_render_family(&bytes);
             let data = peniko::Blob::new(Arc::new(bytes));
             rebook_layout::register_font_blob_family_override(data.id(), family.clone());
             if !list
@@ -138,6 +216,7 @@ fn load_custom_fonts(root: &std::path::Path) -> Vec<CustomMobileFont> {
             {
                 list.push(CustomMobileFont {
                     family,
+                    source_family,
                     display_name,
                     is_cjk,
                     data,
@@ -877,17 +956,19 @@ impl MobileCore {
         work(move || {
             let src = std::path::PathBuf::from(&path);
             let bytes = std::fs::read(&src).map_err(error)?;
-            let Some((family, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes)
+            let Some((_, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes)
             else {
                 return Err(error("不支持或无效的字体文件"));
             };
+            let (family, short_hash) = custom_font_render_family(&bytes);
             let dir = self.root.join("fonts").join("custom");
             std::fs::create_dir_all(&dir).map_err(error)?;
             let file_name = src
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("custom-font.ttf");
-            std::fs::write(dir.join(file_name), &bytes).map_err(error)?;
+            let stored_name = custom_font_storage_file_name(file_name, &short_hash);
+            std::fs::write(dir.join(stored_name), &bytes).map_err(error)?;
             Ok(ImportedFont {
                 family,
                 label: display_name,

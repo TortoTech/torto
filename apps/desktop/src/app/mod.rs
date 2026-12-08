@@ -535,6 +535,12 @@ impl DesktopApp {
             crate::fonts::install(self.fonts.fonts.clone());
             self.shelf.set_reader_fonts(self.fonts.reader_fonts.clone());
             crate::ui::font_resources_changed(ctx);
+            if self.settings.migrate_legacy_custom_fonts(&self.fonts.custom_fonts) {
+                self.shelf.apply_global_settings(self.settings.applied());
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.apply_global_settings(self.settings.applied());
+                }
+            }
             if let Some((family, _)) = self.pending_font_apply.as_ref()
                 && self.fonts.is_family_ready(family)
                 && let Some((_, change)) = self.pending_font_apply.take()
@@ -561,7 +567,7 @@ impl DesktopApp {
         let language = self.settings.applied().language;
         match message.result {
             Ok(imported) if !imported.is_empty() => {
-                let first_family = imported[0].family.clone();
+                let first_family = imported[0].id.clone();
                 self.fonts.add_custom_fonts(imported);
                 self.shelf.set_reader_fonts(self.fonts.reader_fonts.clone());
                 crate::ui::font_resources_changed(ctx);

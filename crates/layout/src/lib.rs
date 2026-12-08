@@ -899,15 +899,47 @@ fn font_stack<'a>(families: impl IntoIterator<Item = &'a str>, generic: &str) ->
     stack.join(", ")
 }
 
-fn quote_font_family(family: &str) -> String {
-    if matches!(
+fn is_generic_font_family(family: &str) -> bool {
+    matches!(
         family.to_ascii_lowercase().as_str(),
         "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
-    ) {
+    )
+}
+
+fn quote_font_family(family: &str) -> String {
+    if is_generic_font_family(family) {
         family.to_ascii_lowercase()
     } else {
         format!("\"{}\"", family.replace('\\', "\\\\").replace('"', "\\\""))
     }
+}
+
+/// Resolves a CSS generic family (`"sans-serif"`, `"serif"`, `"monospace"`, etc.)
+/// to the concrete system font family name that the native layout engine picks.
+/// Results are cached process-wide so UI tooltips never touch font discovery per frame.
+pub fn resolve_system_generic_family(generic: &str) -> Option<String> {
+    use parley::fontique::GenericFamily;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let key = generic.trim().to_ascii_lowercase();
+    let parsed = GenericFamily::parse(&key)?;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let mut collection = parley::fontique::Collection::new(Default::default());
+    let family_ids: Vec<_> = collection.generic_families(parsed).collect();
+    let resolved = family_ids
+        .into_iter()
+        .find_map(|id| collection.family_name(id).map(str::to_owned));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, resolved.clone());
+    }
+    resolved
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1517,6 +1549,14 @@ impl ReaderFontFamilies {
 }
 
 fn repair_optional_family(available: &[String], current: &mut String) -> bool {
+    if is_generic_font_family(current) {
+        let normalized = current.to_ascii_lowercase();
+        if *current == normalized {
+            return false;
+        }
+        *current = normalized;
+        return true;
+    }
     let Some(matching) = available
         .iter()
         .find(|family| family.eq_ignore_ascii_case(current))
@@ -1545,6 +1585,14 @@ fn repair_optional_family_option(available: &[String], current: &mut Option<Stri
 }
 
 fn repair_available_family(available: &[String], current: &mut String, default: &str) -> bool {
+    if is_generic_font_family(current) {
+        let normalized = current.to_ascii_lowercase();
+        if *current == normalized {
+            return false;
+        }
+        *current = normalized;
+        return true;
+    }
     let replacement = available
         .iter()
         .find(|family| family.eq_ignore_ascii_case(current))

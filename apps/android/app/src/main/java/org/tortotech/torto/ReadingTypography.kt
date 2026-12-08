@@ -222,34 +222,38 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
                 val anyDownloading=state.downloadingFontFamily!=null||(state.fontsDownloading&&rawItems.any {!it.downloaded&&isDefaultPreload(it.family)})
                 val busy=state.busy||state.downloadingFontFamily!=null
                 val gridHeight=if(groups.isEmpty()) 276.dp else 232.dp
+                val columns=if(activeTab==ReadingFontSetting.Latin||activeTab==ReadingFontSetting.CjkLatin) 2 else 3
                 Column(Modifier.fillMaxWidth().height(gridHeight).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                    cards.chunked(3).forEach {row->
+                    cards.chunked(columns).forEach {row->
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                             row.forEach {(key,option)->
                                 if(option==null){
                                     Surface(
                                         onClick=onImportFont,
                                         enabled=!busy,
-                                        modifier=Modifier.weight(1f).height(40.dp),
+                                        modifier=Modifier.weight(1f).height(44.dp),
                                         shape=RoundedCornerShape(8.dp),
                                         color=MaterialTheme.colorScheme.surface,
                                         border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant),
                                     ){
-                                        Box(Modifier.padding(horizontal=6.dp),contentAlignment=Alignment.Center){
-                                            Text(tr("导入字体","Import font"),fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis,
+                                        Row(Modifier.padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center){
+                                            AppIcon("add",size=16.dp,tint=MaterialTheme.colorScheme.onSurface)
+                                            Spacer(Modifier.width(2.dp))
+                                            Text(tr("导入字体","Import font"),fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis,
                                                 color=MaterialTheme.colorScheme.onSurface)
                                         }
                                     }
                                 } else {
                                     val selected=!anyDownloading&&option.family.equals(currentFamily,true)
                                     val downloading=state.downloadingFontFamily==option.family||(state.fontsDownloading&&!option.downloaded&&isDefaultPreload(option.family))
+                                    val isImported=option.family.startsWith("torto-import-")
                                     val label=if(downloading) tr("下载中","Downloading") else if(option.label=="系统字体") tr("系统字体","System font") else option.label
                                     Surface(
                                         onClick={
                                             model.selectFont(option.family,option.downloaded){opts->opts.withFont(activeTab,option.family)}
                                         },
                                         enabled=!busy,
-                                        modifier=Modifier.weight(1f).height(40.dp),
+                                        modifier=Modifier.weight(1f).height(44.dp),
                                         shape=RoundedCornerShape(8.dp),
                                         color=MaterialTheme.colorScheme.surface,
                                         border=BorderStroke(if(selected||downloading)1.5.dp else 1.dp,if(selected||downloading)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
@@ -260,14 +264,32 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
                                                 Box(Modifier.fillMaxHeight().fillMaxWidth(frac).background(MaterialTheme.colorScheme.primary.copy(alpha=0.18f)))
                                             }
                                             Box(Modifier.fillMaxSize().padding(horizontal=6.dp),contentAlignment=Alignment.Center){
-                                                Text(label,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis,
+                                                Text(label,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis,
                                                     color=if(selected||downloading)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                                            }
+                                            if(isImported&&!downloading){
+                                                Box(
+                                                    Modifier.align(Alignment.TopEnd)
+                                                        .background(
+                                                            if(selected) MaterialTheme.colorScheme.primary.copy(alpha=0.16f)
+                                                            else MaterialTheme.colorScheme.onSurface.copy(alpha=0.08f),
+                                                            RoundedCornerShape(topEnd=7.dp,bottomStart=5.dp),
+                                                        )
+                                                        .padding(horizontal=4.dp,vertical=1.dp),
+                                                ){
+                                                    Text(
+                                                        tr("导入","Custom"),
+                                                        fontSize=9.sp,
+                                                        lineHeight=10.sp,
+                                                        color=if(selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            repeat(3-row.size){Spacer(Modifier.weight(1f))}
+                            repeat(columns-row.size){Spacer(Modifier.weight(1f))}
                         }
                     }
                 }

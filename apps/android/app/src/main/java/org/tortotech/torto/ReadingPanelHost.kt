@@ -46,6 +46,8 @@ internal fun readingPanelOwner(panel:String?):String?=when {
 }
 internal fun readingBottomPanel(panel:String?)=panel!=null&&panel!="chat"&&panel!="note"
 private fun flatReadingPanel(panel:String)=readingPanelOwner(panel)=="typography"||panel in listOf("theme","selection")
+private fun headerOnlyDragPanel(panel:String)=flatReadingPanel(panel)||panel=="translation-settings"
+private val LocalReadingPanelHeaderDrag=compositionLocalOf<Modifier>{Modifier}
 
 /** Lives in the reading window, above the book and below the independent footer. */
 @Composable internal fun BoxScope.ReadingPanelHost(book:String?,panel:String?,onClose:()->Unit,content:@Composable (String)->Unit){
@@ -144,16 +146,20 @@ private fun flatReadingPanel(panel:String)=readingPanelOwner(panel)=="typography
                         return Velocity(0f,available.y)
                     }
                 }}
-                val bodyDrag=Modifier.nestedScroll(nested).draggable(rememberDraggableState {delta->
+                val headerOnlyDrag=headerOnlyDragPanel(displayed)
+                val headerDrag=Modifier.draggable(rememberDraggableState {delta->
                     drag=(drag+delta).coerceAtLeast(0f)
                 },Orientation.Vertical,onDragStarted={settle?.cancel()},onDragStopped={finishDrag(it)})
+                val bodyDrag=if(headerOnlyDrag) Modifier else Modifier.nestedScroll(nested).then(headerDrag)
                 Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().then(if(smallPanel)Modifier else Modifier.animateContentSize(tween(180),alignment=Alignment.BottomCenter)).then(if(full)Modifier.fillMaxHeight()else Modifier.heightIn(max=limit)).offset{IntOffset(0,drag.roundToInt())}.semantics {paneTitle=paneLabel}.then(bodyDrag).pointerInput(Unit){detectTapGestures {}},
                     shape=if(full||flatReadingPanel(displayed))RectangleShape else RoundedCornerShape(topStart=20.dp,topEnd=20.dp),color=if(flatReadingPanel(displayed))MaterialTheme.colorScheme.surfaceContainerLowest else MaterialTheme.colorScheme.surfaceContainerLow){
                     Column(Modifier.fillMaxWidth().then(if(full)Modifier.fillMaxHeight()else Modifier).imePadding()){
                         if(full)Spacer(Modifier.height(safe.calculateTopPadding()+20.dp))
                         if(!flatReadingPanel(displayed))Box(Modifier.fillMaxWidth().height(28.dp),contentAlignment=Alignment.Center){Box(Modifier.size(32.dp,3.dp).background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha=.22f),RoundedCornerShape(2.dp)))}
                         Box(Modifier.weight(1f,fill=full).fillMaxWidth().graphicsLayer {alpha=if(smallPanel)opacity.value else 1f}){
-                            holder.SaveableStateProvider(displayed){content(displayed)}
+                            CompositionLocalProvider(LocalReadingPanelHeaderDrag provides if(headerOnlyDrag) headerDrag else Modifier){
+                                holder.SaveableStateProvider(displayed){content(displayed)}
+                            }
                         }
                     }
                 }
@@ -163,7 +169,7 @@ private fun flatReadingPanel(panel:String)=readingPanelOwner(panel)=="typography
 
 @Composable internal fun ReadingPanelPage(title:String,onBack:()->Unit,fill:Boolean=true,content:@Composable ()->Unit){
     Column(if(fill)Modifier.fillMaxSize()else Modifier.fillMaxWidth()){
-        Box(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp)){
+        Box(Modifier.fillMaxWidth().heightIn(min=48.dp).then(LocalReadingPanelHeaderDrag.current).padding(horizontal=8.dp)){
             Text(title,Modifier.fillMaxWidth().padding(horizontal=48.dp).align(Alignment.Center),fontSize=16.sp,textAlign=TextAlign.Center)
             ActionIcon("back",tr("返回","Back"),modifier=Modifier.align(Alignment.CenterStart),onClick=onBack)
         }

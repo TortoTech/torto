@@ -468,7 +468,6 @@ struct ReaderScreen: View {
                                   change: { size in
                 fontSize = size; model.changeFont(Float(size), dark: dark)
             }, fonts: { self.panel = .fonts }, layout: { self.panel = .layout }, mode: { self.panel = .mode })
-                .simultaneousGesture(dragPanel())
         case .fonts:
             let isCjk = model.bookLanguages.isEmpty || model.bookLanguages.contains { lang in
                 let l = lang.lowercased()
@@ -506,7 +505,7 @@ struct ReaderScreen: View {
                         }
                     }
                 }.padding(16)
-            }.simultaneousGesture(dragPanel())
+            }
         case .selection:
             VStack(spacing: 0) {
                 panelHeader(mobileText("文字选择模式", "Selection mode"), back: closePanel)
@@ -518,7 +517,7 @@ struct ReaderScreen: View {
                         }
                     }
                 }.padding(16)
-            }.simultaneousGesture(dragPanel())
+            }
         case .theme:
             VStack(alignment: .leading, spacing: 20) {
                 ReadingCapsuleSlider(value: Binding(get: { brightness }, set: {
@@ -532,7 +531,7 @@ struct ReaderScreen: View {
                         swatch(true, mobileText("深色", "Dark"), "moon")
                     }
                 }
-            }.padding(20).simultaneousGesture(dragPanel())
+            }.padding(20)
         case .compose:
             NoteComposer(quote: model.editingNote?.quote ?? model.selection?.text ?? "",
                          initial: model.editingNote?.note ?? "", saving: model.working) { text in
@@ -577,6 +576,8 @@ struct ReaderScreen: View {
 
     private func panelHeader(_ title: String, back: @escaping () -> Void) -> some View {
         MobileHeader(title: title, background: .clear, height: 48, inset: 8, back: back)
+            .contentShape(Rectangle())
+            .simultaneousGesture(dragPanel())
     }
 
     private var contentsPanel: some View {

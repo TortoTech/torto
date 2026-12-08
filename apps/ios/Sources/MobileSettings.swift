@@ -366,11 +366,14 @@ struct ReaderFontStylePanel: View {
                 let anyDownloading = downloadingFamily != nil || (library.fontsDownloading && items.contains { !$0.downloaded && isDefaultPreload($0.family) })
                 let busy = saving || downloadingFamily != nil
 
+                let columnCount = (activeTab == .latin || activeTab == .cjkLatin) ? 2 : 3
+
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columnCount), spacing: 8) {
                         ForEach(items, id: \.family) { item in
                             let selected = !anyDownloading && item.family.caseInsensitiveCompare(current) == .orderedSame
                             let downloading = downloadingFamily == item.family || (library.fontsDownloading && !item.downloaded && isDefaultPreload(item.family))
+                            let isImported = item.family.hasPrefix("torto-import-")
                             let label = downloading ? mobileText("下载中", "Downloading") : (item.label == "系统字体" ? mobileText("系统字体", "System font") : item.label)
                             Button { select(item) } label: {
                                 ZStack(alignment: .leading) {
@@ -383,27 +386,49 @@ struct ReaderFontStylePanel: View {
                                         }
                                     }
                                     Text(label)
-                                        .font(.system(size: 12))
+                                        .font(.system(size: 14))
                                         .lineLimit(1)
                                         .foregroundStyle((selected || downloading) ? palette.accent : palette.ink)
                                         .padding(.horizontal, 6)
-                                        .frame(maxWidth: .infinity, minHeight: 40)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
                                 }
-                                .frame(height: 40)
+                                .frame(height: 44)
+                                .overlay(alignment: .topTrailing) {
+                                    if isImported && !downloading {
+                                        Text(mobileText("导入", "Custom"))
+                                            .font(.system(size: 9, weight: .medium))
+                                            .foregroundStyle(selected ? palette.accent : palette.muted)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                (selected ? palette.accent.opacity(0.16) : palette.ink.opacity(0.08)),
+                                                in: UnevenRoundedRectangle(
+                                                    topLeadingRadius: 0,
+                                                    bottomLeadingRadius: 5,
+                                                    bottomTrailingRadius: 0,
+                                                    topTrailingRadius: 7
+                                                )
+                                            )
+                                    }
+                                }
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                                 .overlay(RoundedRectangle(cornerRadius: 8).stroke((selected || downloading) ? palette.accent : palette.border, lineWidth: (selected || downloading) ? 1.5 : 1))
                             }.buttonStyle(.plain).disabled(busy)
                         }
                         if showImport {
                             Button { importing = true } label: {
-                                Text(mobileText("导入字体", "Import font"))
-                                    .font(.system(size: 12))
-                                    .lineLimit(1)
-                                    .foregroundStyle(palette.ink)
-                                    .padding(.horizontal, 6)
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
+                                HStack(spacing: 2) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(mobileText("导入字体", "Import font"))
+                                        .font(.system(size: 14))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(palette.ink)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
                             }.buttonStyle(.plain).disabled(busy)
                         }
                     }

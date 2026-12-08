@@ -135,16 +135,8 @@ impl SettingsFeature {
         let mut available_reader_font_families =
             LayoutEngine::with_fonts(reader_fonts.iter().cloned()).available_reader_font_families();
         available_reader_font_families.include_downloadable_defaults();
+        preferences.typography.normalize();
         available_reader_font_families.include_configured(&preferences.typography);
-        if available_reader_font_families.repair_typography(&mut preferences.typography) {
-            tracing::warn!(
-                family = %preferences.typography.default_cjk_font,
-                "replaced reader fonts that the native renderer cannot paint"
-            );
-            if let Err(error) = preferences::save_reader_preferences(&preferences) {
-                tracing::warn!(%error, "failed to persist repaired reader font preferences");
-            }
-        }
         let available_interface_font_families = crate::ui::available_interface_font_families();
         let applied = AppliedSettings {
             spread: preferences.spread,
@@ -471,6 +463,78 @@ impl SettingsFeature {
                 UpdateCheckStatus::Failed(error)
             }
         };
+    }
+
+    pub(crate) fn migrate_legacy_custom_fonts(
+        &mut self,
+        custom_fonts: &[crate::fonts::CustomFont],
+    ) -> bool {
+        if custom_fonts.is_empty() {
+            return false;
+        }
+        let resolve = |name: &str| -> Option<String> {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || crate::fonts::is_custom_font_id(trimmed)
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+                )
+                || !crate::fonts::catalog::indices_for_family(trimmed).is_empty()
+            {
+                return None;
+            }
+            let mut matches = custom_fonts
+                .iter()
+                .filter(|font| font.family.eq_ignore_ascii_case(trimmed));
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            Some(first.id.clone())
+        };
+        let migrate_slot = |slot: &mut String| -> bool {
+            if let Some(id) = resolve(slot) {
+                *slot = id;
+                true
+            } else {
+                false
+            }
+        };
+        let mut changed = false;
+        let t = &mut self.applied.typography;
+        changed |= migrate_slot(&mut t.default_cjk_font);
+        changed |= migrate_slot(&mut t.serif_font);
+        changed |= migrate_slot(&mut t.sans_serif_font);
+        changed |= migrate_slot(&mut t.other_font);
+        changed |= migrate_slot(&mut t.monospace_font);
+        if let Some(choice) = t.cjk_default_font.as_mut() {
+            changed |= migrate_slot(&mut choice.family);
+        }
+        if let Some(family) = t.latin_cjk_font.as_mut() {
+            changed |= migrate_slot(family);
+        }
+        if changed {
+            self.draft_typography = self.applied.typography.clone();
+            let preferences = ReaderPreferences {
+                interface_typography: self.applied.interface_typography.clone(),
+                typography: self.applied.typography.clone(),
+                typesetting: self.applied.typesetting.clone(),
+                language: self.applied.language,
+                spread: self.applied.spread,
+                reading_mode: self.applied.reading_mode,
+                focus_style: self.applied.focus_style,
+                hide_cursor_in_focus_mode: self.applied.hide_cursor_in_focus_mode,
+                theme: self.applied.theme,
+                reader_theme: self.applied.reader_theme,
+                selection_granularity: self.applied.selection_granularity,
+                shortcuts: self.applied.shortcuts.clone(),
+            };
+            if let Err(error) = preferences::save_reader_preferences(&preferences) {
+                tracing::warn!(%error, "failed to persist migrated custom font preferences");
+            }
+        }
+        changed
     }
 
     pub(crate) fn apply_reader_change(

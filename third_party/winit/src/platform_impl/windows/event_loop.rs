@@ -58,7 +58,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
     WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
+    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_TOUCH,
+    WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
@@ -402,6 +403,44 @@ impl<T: 'static> EventLoop<T> {
         // API) and there's no API to construct or initialize a `MSG`. This
         // is the simplest way avoid uninitialized memory in Rust
         let mut msg: MSG = unsafe { mem::zeroed() };
+
+        // Win32 gives `WM_TIMER` lower priority than `WM_PAINT`. Under continuous
+        // redraws (e.g. smooth scrolling animations), Windows Precision Touchpad
+        // inertia timers can be starved until redraws stop, causing a delayed burst
+        // of large `WM_MOUSEWHEEL` deltas. Drain a bounded number of due timers
+        // before pumping general messages so inertia wheel events are generated
+        // before `WM_PAINT` (matches egui#8938 / winit#4859).
+        const MAX_DUE_TIMERS_PER_PUMP: usize = 16;
+        for _ in 0..MAX_DUE_TIMERS_PER_PUMP {
+            unsafe {
+                if PeekMessageW(&mut msg, 0, WM_TIMER, WM_TIMER, PM_REMOVE) == false.into() {
+                    break;
+                }
+
+                let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
+                    callback(&mut msg as *mut _ as *mut _)
+                } else {
+                    false
+                };
+                if !handled {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            if let Err(payload) = runner.take_panic_error() {
+                runner.reset_runner();
+                panic::resume_unwind(payload);
+            }
+
+            if let Some(_code) = runner.exit_code() {
+                return;
+            }
+
+            if runner.interrupt_msg_dispatch.get() {
+                return;
+            }
+        }
 
         loop {
             unsafe {

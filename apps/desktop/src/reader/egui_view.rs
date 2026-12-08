@@ -6128,10 +6128,8 @@ impl DesktopReader {
     fn text_settings_menu(&mut self, ui: &mut egui::Ui) {
         let typography = self.reader.style().typography.clone();
         let current_size = ((typography.font_size / 2.0).round() * 2.0).clamp(12.0, 28.0);
-        let is_cjk_book = self.source.book().metadata.languages.iter().any(|lang| {
-            let l = lang.to_ascii_lowercase();
-            l.starts_with("zh") || l.starts_with("ja") || l.starts_with("ko")
-        });
+        let is_cjk_book =
+            self.source.book().metadata.writing_system() == rebook_publication::WritingSystem::Cjk;
 
         let picker_id = egui::Id::unique("reader-menu-font-picker-tab");
         let mut active_tab = ui
@@ -6257,11 +6255,22 @@ impl DesktopReader {
                             None => {}
                         }
                     } else {
+                        let inherited_latin = match typography.default_font {
+                            rebook_layout::ReaderDefaultFont::Serif => {
+                                typography.serif_font.as_str()
+                            }
+                            rebook_layout::ReaderDefaultFont::SansSerif => {
+                                typography.sans_serif_font.as_str()
+                            }
+                            rebook_layout::ReaderDefaultFont::Other => {
+                                typography.other_font.as_str()
+                            }
+                        };
                         let current = typography
                             .cjk_default_font
                             .as_ref()
                             .map(|c| c.family.as_str())
-                            .unwrap_or("Literata");
+                            .unwrap_or(inherited_latin);
                         match grouped_latin_font_picker(ui, self.language, current) {
                             Some(FontPickerAction::Select(chosen)) => {
                                 let change =
@@ -6519,6 +6528,106 @@ enum FontPickerAction {
     OpenCustomSearch,
 }
 
+fn font_card_hover_text(
+    ctx: &egui::Context,
+    language: crate::preferences::AppLanguage,
+    family: &str,
+    label: &str,
+    status: Option<&crate::fonts::Status>,
+) -> String {
+    if matches!(family, "sans-serif" | "serif" | "monospace") {
+        if let Some(resolved) = rebook_layout::resolve_system_generic_family(family) {
+            return format!("{label} ({resolved})");
+        }
+        return label.to_owned();
+    }
+    if crate::fonts::is_custom_font_id(family) {
+        if let Some(file_name) = crate::fonts::family_hover_file_name(ctx, family) {
+            return file_name;
+        }
+        return label.to_owned();
+    }
+    if matches!(
+        status,
+        Some(crate::fonts::Status::Pending | crate::fonts::Status::Failed(_))
+    ) {
+        return language.text("点击后下载", "Click to download").to_owned();
+    }
+    if let Some(file_name) = crate::fonts::family_hover_file_name(ctx, family) {
+        return file_name;
+    }
+    label.to_owned()
+}
+
+fn font_card_button(
+    ui: &mut egui::Ui,
+    language: AppLanguage,
+    family: &str,
+    label: &str,
+    width: f32,
+    highlighted: bool,
+) -> egui::Response {
+    let colors = palette();
+    let imported = crate::fonts::is_custom_font_id(family);
+    let color = if highlighted { colors.accent } else { colors.text };
+    let stroke = if highlighted {
+        egui::Stroke::new(1.5, colors.accent)
+    } else {
+        egui::Stroke::new(1.0, colors.border)
+    };
+    let text = RichText::new(label)
+        .size(crate::ui::scaled_font_size(12.5))
+        .color(color);
+    let plus_id = egui::IdSalt::new("font-card-import-plus");
+    let button = if family == "__custom__" {
+        egui::Button::new((egui::Atom::custom(plus_id, Vec2::splat(13.0)), text.clone())).gap(4.0)
+    } else {
+        egui::Button::new(text.clone())
+    }
+    .truncate()
+    .fill(colors.surface)
+    .stroke(stroke)
+    .corner_radius(egui::CornerRadius::same(8));
+    let size = Vec2::new(width, crate::ui::scaled_font_size(36.0).max(36.0));
+    let response = ui.add_sized(size, |ui: &mut egui::Ui| {
+        let painted = button.atom_ui(ui);
+        if let Some(rect) = painted.rect(plus_id) {
+            paint_icon(ui, rect, Icon::Plus, color);
+        }
+        painted.response
+    });
+    if imported {
+        let rect = response.rect;
+        let painter = ui.painter();
+        let inset = if highlighted { 1.25 } else { 0.75 };
+        let badge_fg = if highlighted { colors.accent } else { colors.muted };
+        let badge_bg = if highlighted {
+            colors.accent_soft
+        } else {
+            colors.surface_muted
+        };
+        let badge = painter.layout_no_wrap(
+            language.text("导入", "Custom").to_owned(),
+            egui::FontId::proportional(crate::ui::scaled_font_size(8.5)),
+            badge_fg,
+        );
+        let badge_size = badge.size() + Vec2::new(7.0, 2.0);
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - inset - badge_size.x, rect.top() + inset),
+            badge_size,
+        );
+        let badge_radius = egui::CornerRadius {
+            nw: 0,
+            ne: 7,
+            sw: 5,
+            se: 0,
+        };
+        painter.rect_filled(badge_rect, badge_radius, badge_bg);
+        painter.galley(badge_rect.center() - badge.size() * 0.5, badge, badge_fg);
+    }
+    response
+}
+
 fn grouped_cjk_font_picker(
     ui: &mut egui::Ui,
     language: crate::preferences::AppLanguage,
@@ -6638,27 +6747,22 @@ fn grouped_cjk_font_picker(
                         } else {
                             label.as_str()
                         };
-                        let stroke = if selected || is_downloading {
-                            egui::Stroke::new(1.5, palette().accent)
-                        } else {
-                            egui::Stroke::new(1.0, palette().border)
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(card_text)
-                                .size(crate::ui::scaled_font_size(12.5))
-                                .color(if selected || is_downloading {
-                                    palette().accent
-                                } else {
-                                    palette().text
-                                }),
+                        let hover_text = font_card_hover_text(
+                            ui.ctx(),
+                            language,
+                            family,
+                            label,
+                            status.as_ref(),
+                        );
+                        let mut response = font_card_button(
+                            ui,
+                            language,
+                            family,
+                            card_text,
+                            card_width,
+                            selected || is_downloading,
                         )
-                        .truncate()
-                        .fill(palette().surface)
-                        .stroke(stroke)
-                        .corner_radius(egui::CornerRadius::same(8));
-                        let mut response = ui
-                            .add_sized(egui::vec2(card_width, 36.0), btn)
-                            .on_hover_text(label);
+                        .on_hover_text(hover_text);
                         if !any_downloading {
                             response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                         }
@@ -6819,27 +6923,22 @@ fn grouped_latin_font_picker(
                         } else {
                             label.as_str()
                         };
-                        let stroke = if selected || is_downloading {
-                            egui::Stroke::new(1.5, palette().accent)
-                        } else {
-                            egui::Stroke::new(1.0, palette().border)
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(card_text)
-                                .size(crate::ui::scaled_font_size(12.5))
-                                .color(if selected || is_downloading {
-                                    palette().accent
-                                } else {
-                                    palette().text
-                                }),
+                        let hover_text = font_card_hover_text(
+                            ui.ctx(),
+                            language,
+                            family,
+                            label,
+                            status.as_ref(),
+                        );
+                        let mut response = font_card_button(
+                            ui,
+                            language,
+                            family,
+                            card_text,
+                            card_width,
+                            selected || is_downloading,
                         )
-                        .truncate()
-                        .fill(palette().surface)
-                        .stroke(stroke)
-                        .corner_radius(egui::CornerRadius::same(8));
-                        let mut response = ui
-                            .add_sized(egui::vec2(card_width, 36.0), btn)
-                            .on_hover_text(label);
+                        .on_hover_text(hover_text);
                         if !any_downloading {
                             response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                         }
@@ -6907,9 +7006,7 @@ fn grouped_monospace_font_picker(
         ("Fira Code".to_owned(), "Fira Code".to_owned()),
     ];
     for (family, label) in crate::fonts::custom_latin_families(ui.ctx()) {
-        if !items.iter().any(|(f, _)| f.eq_ignore_ascii_case(&family)) {
-            items.push((family, label));
-        }
+        items.push((family, label));
     }
     items.push((
         "__custom__".to_owned(),
@@ -6941,32 +7038,21 @@ fn grouped_monospace_font_picker(
                             && !any_downloading
                             && family.eq_ignore_ascii_case(current_family);
                         let highlight = selected || is_downloading;
-                        let stroke = if highlight {
-                            egui::Stroke::new(1.5, palette().accent)
-                        } else {
-                            egui::Stroke::new(1.0, palette().border)
-                        };
                         let text = if is_downloading {
                             language.text("下载中", "Downloading")
                         } else {
                             label.as_str()
                         };
-                        let btn = egui::Button::new(
-                            RichText::new(text)
-                                .size(crate::ui::scaled_font_size(12.5))
-                                .color(if highlight {
-                                    palette().accent
-                                } else {
-                                    palette().text
-                                }),
-                        )
-                        .truncate()
-                        .fill(palette().surface)
-                        .stroke(stroke)
-                        .corner_radius(egui::CornerRadius::same(8));
-                        let mut response = ui
-                            .add_sized(egui::vec2(card_width, 36.0), btn)
-                            .on_hover_text(label);
+                        let hover_text = font_card_hover_text(
+                            ui.ctx(),
+                            language,
+                            family,
+                            label,
+                            status.as_ref(),
+                        );
+                        let mut response =
+                            font_card_button(ui, language, family, text, card_width, highlight)
+                                .on_hover_text(hover_text);
                         if !any_downloading {
                             response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                         }
