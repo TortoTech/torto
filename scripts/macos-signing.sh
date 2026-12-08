@@ -113,11 +113,39 @@ case "$mode" in
       ditto -c -k --keepParent "$artifact" "$notary_zip"
       submit_path="$notary_zip"
     fi
-    xcrun notarytool submit "$submit_path" \
+    submit_json="$(xcrun notarytool submit "$submit_path" \
       --key "$notary_key" \
       --key-id "$key_id" \
       --issuer "$issuer_id" \
-      --wait
+      --output-format json)"
+    printf '%s\n' "$submit_json"
+    submission_id="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' <<< "$submit_json")"
+    notary_status=""
+    for attempt in 1 2 3 4 5; do
+      set +e
+      wait_json="$(xcrun notarytool wait "$submission_id" \
+        --key "$notary_key" \
+        --key-id "$key_id" \
+        --issuer "$issuer_id" \
+        --output-format json)"
+      wait_rc=$?
+      set -e
+      if [[ "$wait_rc" -eq 0 ]]; then
+        printf '%s\n' "$wait_json"
+        notary_status="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))' <<< "$wait_json")"
+        break
+      fi
+      echo "notarytool wait failed (attempt $attempt/5, exit $wait_rc); retrying in 15s..." >&2
+      sleep 15
+    done
+    if [[ "$notary_status" != "Accepted" ]]; then
+      echo "Notarization failed with status: ${notary_status:-unknown}" >&2
+      xcrun notarytool log "$submission_id" \
+        --key "$notary_key" \
+        --key-id "$key_id" \
+        --issuer "$issuer_id" >&2 || true
+      exit 1
+    fi
     xcrun stapler staple "$artifact"
     xcrun stapler validate "$artifact"
     ;;

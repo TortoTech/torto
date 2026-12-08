@@ -58,7 +58,7 @@ jobs:
         if: inputs.release_tag != ''
         run: |
           git fetch --depth=1 origin "${{ github.sha }}"
-          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh
+          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh scripts/smoke/macos-portable.py
 
       - name: Restore Cargo registry cache
         uses: actions/cache@v5

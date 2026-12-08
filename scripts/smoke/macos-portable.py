@@ -13,6 +13,7 @@ import plistlib
 import signal
 import shutil
 import subprocess
+import time
 import tempfile
 
 DATA = "torto-portable-data"
@@ -157,7 +158,16 @@ def main():
                 assert info["FilesystemType"].lower() == "exfat", info.get("FilesystemType")
                 exercise(source, mount, "exFAT disk image")
             finally:
-                run("/usr/bin/hdiutil", "detach", mount)
+                for attempt in range(5):
+                    detach_cmd = ["/usr/bin/hdiutil", "detach", mount]
+                    if attempt >= 3:
+                        detach_cmd.append("-force")
+                    result = subprocess.run(detach_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if result.returncode == 0:
+                        break
+                    if attempt == 4:
+                        raise RuntimeError(f"/usr/bin/hdiutil failed: {result.stderr.decode(errors='replace')[-3000:]}")
+                    time.sleep(2)
     # Presentation checks require an awake display. This assertion is limited
     # to this runner's lifetime and restores normal idle-sleep behavior on exit.
     keep_awake = subprocess.Popen(["/usr/bin/caffeinate", "-d", "-i", "-u", "-w", str(os.getpid())],
