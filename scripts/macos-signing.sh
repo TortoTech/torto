@@ -40,10 +40,21 @@ case "$mode" in
     touch "$marker"
     security set-keychain-settings -lut 21600 "$keychain"
     security unlock-keychain -p "$keychain_password" "$keychain"
+    existing_keychains=()
+    while IFS= read -r line; do
+      trimmed="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
+      [[ -n "$trimmed" ]] && existing_keychains+=("$trimmed")
+    done < <(security list-keychains -d user)
+    security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
     security import "$certificate_path" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" \
       -T /usr/bin/codesign -T /usr/bin/security
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
       -k "$keychain_password" "$keychain" > /dev/null
+    if ! security find-identity -v -p codesigning "$keychain" | grep -Fq "$identity"; then
+      echo "Imported keychain does not contain a valid codesigning identity matching MACOS_SIGNING_IDENTITY." >&2
+      security find-identity -v -p codesigning "$keychain" >&2
+      exit 1
+    fi
     ;;
   sign)
     app="${2:?Pass the application bundle path}"
