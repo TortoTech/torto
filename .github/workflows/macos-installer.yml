@@ -27,7 +27,7 @@ jobs:
   build-macos-installer:
     name: Build macOS DMG (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
