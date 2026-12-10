@@ -1,11 +1,11 @@
 //! Downloaded reading fonts. Production builds contain no reading font binaries.
 //! Workers own discovery, I/O and validation; UI adopts immutable snapshots.
-use arc_swap::ArcSwap;
 use peniko::Blob;
 use std::sync::{Arc, OnceLock};
 
 pub mod catalog;
 pub mod download;
+pub mod custom;
 pub mod service;
 pub mod store;
 
@@ -30,44 +30,53 @@ impl Default for FontSet {
 
 impl FontSet {
     pub fn reader_fonts(&self) -> Arc<[Blob<u8>]> {
-        let catalog = catalog::catalog();
-        let mut blobs: Vec<Blob<u8>> = Vec::new();
-        for (index, face) in self.faces.iter().enumerate() {
-            let Some(face) = face else {
-                continue;
-            };
-            if let Some(asset) = catalog.fonts.get(index) {
-                rebook_layout::register_font_blob_family_override(
-                    face.data.id(),
-                    asset.family.clone(),
-                );
-            }
-            if !blobs.iter().any(|blob| blob.id() == face.data.id()) {
-                blobs.push(face.data.clone());
-            }
+        self.faces.iter().flatten().map(|face| face.data.clone()).collect()
+    }
+}
+
+pub fn selected_fonts(
+    root: &std::path::Path,
+    typography: &rebook_layout::ReaderTypography,
+    writing_system: rebook_publication::WritingSystem,
+    custom: &[custom::CustomFont],
+) -> Arc<[Blob<u8>]> {
+    let mut typography = typography.clone();
+    typography.normalize();
+    let families = typography.selected_families(writing_system);
+    let indices = catalog::catalog().fonts.iter().enumerate()
+        .filter(|(_, asset)| families.iter().any(|family| asset.family.eq_ignore_ascii_case(family)))
+        .map(|(index, _)| index);
+    let set = store::load_selected(root, indices);
+    let mut blobs: Vec<_> = set.faces.into_iter().flatten().map(|face| face.data).collect();
+    for font in custom.iter().filter(|font| families.contains(&font.id.as_str())) {
+        if let Some(blob) = custom::load(root, font) {
+            blobs.push(blob);
         }
-        blobs.into()
     }
-    pub fn cjk(&self) -> Option<Face> {
-        self.faces.first().cloned().flatten()
-    }
+    blobs.into()
 }
 
-fn current() -> &'static ArcSwap<FontSet> {
-    static CURRENT: OnceLock<ArcSwap<FontSet>> = OnceLock::new();
-    CURRENT.get_or_init(|| ArcSwap::from_pointee(FontSet::default()))
+/// A background download can make a previously unavailable selected face usable.
+pub fn has_unloaded_cached_fonts(
+    root: &std::path::Path, typography: &rebook_layout::ReaderTypography,
+    writing_system: rebook_publication::WritingSystem, current: &[Blob<u8>],
+) -> bool {
+    typography.selected_families(writing_system).into_iter().any(|family| {
+        let cached = catalog::catalog().fonts.iter()
+            .filter(|asset| asset.family.eq_ignore_ascii_case(family) && store::cached(root, asset))
+            .count();
+        cached > 0 && current.iter().filter(|font| {
+            rebook_layout::managed_font_family(font.id()).is_some_and(|name| name.eq_ignore_ascii_case(family))
+        }).count() < cached
+    })
 }
 
-pub fn install(fonts: Arc<FontSet>) {
-    rebook_formats::set_pdf_cjk_fallback_font(fonts.cjk().map(|face| (face.data, face.index)));
-    current().store(fonts);
-}
-
-pub fn reader_fonts() -> Arc<[Blob<u8>]> {
-    current().load().reader_fonts()
-}
-pub fn cjk_face() -> Option<Face> {
-    current().load().cjk()
+pub fn configure_pdf_fallback(root: std::path::PathBuf) {
+    rebook_formats::set_pdf_cjk_fallback_provider(move || {
+        let asset = catalog::catalog().fonts.iter().find(|asset| asset.id == "lxgw-wenkai-gb-screen")?;
+        let face = store::load_cached_for(&root, asset, rebook_layout::FontUsage::Pdf)?;
+        Some((face.data, face.index))
+    });
 }
 
 #[cfg(test)]

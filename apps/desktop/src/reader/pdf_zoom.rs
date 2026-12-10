@@ -732,7 +732,7 @@ mod local_pdf_tests {
             original.clone(),
             original.book().id.as_str(),
             &PluginSettings::default(),
-            crate::fonts::reader_fonts(),
+            crate::fonts::embedded_reader_fonts(),
         );
         Arc::new(super::super::media_links::Source::new(
             pipeline.structure,
@@ -762,7 +762,7 @@ mod local_pdf_tests {
                 spread: SpreadMode::Single,
                 ..Default::default()
             },
-            crate::fonts::reader_fonts(),
+            crate::fonts::embedded_reader_fonts(),
         )
         .unwrap();
         desktop.reader.go_to_source(&anchor).unwrap();
@@ -982,7 +982,7 @@ mod local_pdf_tests {
                 spread: SpreadMode::Scroll,
                 ..Default::default()
             },
-            crate::fonts::reader_fonts(),
+            crate::fonts::embedded_reader_fonts(),
         )
         .unwrap();
         desktop.reader.go_to_source(&anchor).unwrap();

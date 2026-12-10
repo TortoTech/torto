@@ -324,7 +324,7 @@ struct WindowCache {
 }
 
 pub struct SemanticLayoutSource {
-    chart_fonts: Arc<[peniko::Blob<u8>]>,
+    chart_fonts: arc_swap::ArcSwap<enhancements::ChartFonts>,
     formula_note_views: RwLock<HashSet<String>>,
     chart_views: RwLock<HashSet<String>>,
     passage_charts: RwLock<passage_charts::Views>,
@@ -360,9 +360,13 @@ fn cache_section<T>(cache: &mut HashMap<usize, T>, index: usize, value: T) {
 }
 
 impl SemanticLayoutSource {
+    pub fn set_chart_fonts(&self, fonts: Arc<[peniko::Blob<u8>]>) {
+        self.chart_fonts.store(Arc::new(enhancements::ChartFonts::new(fonts)));
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(inner: Arc<dyn BookSource>, original: Arc<dyn BookSource>) -> Self {
-        Self::with_fonts(inner, original, crate::fonts::reader_fonts())
+        Self::with_fonts(inner, original, Arc::default())
     }
 
     pub fn with_fonts(
@@ -371,7 +375,7 @@ impl SemanticLayoutSource {
         fonts: Arc<[peniko::Blob<u8>]>,
     ) -> Self {
         Self {
-            chart_fonts: fonts,
+            chart_fonts: arc_swap::ArcSwap::from_pointee(enhancements::ChartFonts::new(fonts)),
             formula_note_views: RwLock::new(HashSet::new()),
             chart_views: RwLock::new(HashSet::new()),
             passage_charts: Default::default(),

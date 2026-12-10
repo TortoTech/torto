@@ -11,8 +11,8 @@ pub(crate) use service::{
     request_custom_import, request_family, request_family_with_apply, take_apply_request,
     take_custom_import_request, take_requests,
 };
-mod store {
-    pub(super) fn directory() -> Result<std::path::PathBuf, String> {
+pub(super) mod store {
+    pub(crate) fn directory() -> Result<std::path::PathBuf, String> {
         crate::smoke::project_dirs().map(|dirs| dirs.data_local_dir().join("fonts")).ok_or_else(|| "Font directory unavailable".into())
     }
 }

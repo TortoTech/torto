@@ -35,6 +35,7 @@ mod imp {
                 | "pdf.native.converted"
                 | "window.minimize"
                 | "memory.caches"
+                | "memory.fonts"
                 | "memory.gpu"
                 | "memory.gpu_device"
                 | "memory.gpu_trim"

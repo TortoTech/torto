@@ -621,6 +621,7 @@ fn job(source: Arc<dyn BookSource>, at: usize, key: &str) -> Job {
         .find_map(|t| t.source.clone())
         .unwrap();
     Job {
+        fonts: Arc::default(),
         generation: 1,
         source,
         catalog: None,
@@ -680,6 +681,7 @@ fn direct_image_preview_keeps_unnumbered_caption_and_source_without_index_guessi
         .unwrap()
         .clone();
     let request = Job {
+        fonts: Arc::default(),
         generation: 1,
         source: source.clone(),
         catalog: None,
@@ -788,7 +790,7 @@ fn local_reported_media_chapters_render_captions_and_sources() {
         let section = source.parse_section(index).unwrap();
         for target in targets(&section, index) {
             let origin = super::super::block_source_range(&section.blocks[target.block]).unwrap().clone();
-            let request = Job { generation: 1, source: source.clone(), catalog: None,
+            let request = Job { fonts: Arc::default(), generation: 1, source: source.clone(), catalog: None,
                 destination: Some((index, origin.start.node.clone())), origin, key: target.key.clone(),
                 cursor: Cursor::default(), width:1200, style: ReaderStyle::default(), ctx: egui::Context::default(),
             };
@@ -1042,6 +1044,7 @@ fn local_book_media_preview() {
         .find_map(|t| t.source.clone())
         .unwrap();
     let mut request = Job {
+        fonts: Arc::default(),
         generation: 1,
         source,
         catalog: Some(catalog),
@@ -1176,7 +1179,7 @@ fn direct_unnumbered_table_resolves_and_renders_without_caption_or_image_guessin
     ]);
     let (at, block) = source.sections[0].blocks.iter().enumerate().find(|(_, b)| matches!(b, Block::Table(_))).unwrap();
     let origin = super::super::block_source_range(block).unwrap().clone();
-    let mut job = Job { generation: 1, source: source.clone(), catalog: None,
+    let mut job = Job { fonts: Arc::default(), generation: 1, source: source.clone(), catalog: None,
         destination: Some((0, origin.start.node.clone())), origin,
         key: MediaKey { kind: MediaKind::Table, number: String::new(),
         },

@@ -189,6 +189,7 @@ pub(super) fn website_tooltip(response: &egui::Response, anchor: egui::Rect, url
 
 #[derive(Default)]
 pub(super) struct FootnoteRenderer {
+    fonts: Arc<[rebook_layout::ReaderFontBlob]>,
     media_context: Option<rebook_publication::SourceRange>,
     media_revision: u64,
     engine: Option<LayoutEngine>,
@@ -224,6 +225,10 @@ impl OutlinePen for SvgPath {
 }
 
 impl FootnoteRenderer {
+    pub(super) fn with_fonts(fonts: Arc<[rebook_layout::ReaderFontBlob]>) -> Self {
+        Self { fonts, ..Self::default() }
+    }
+
     pub(super) fn set_media_context(&mut self, source: &dyn BookSource, origin: Option<&rebook_publication::SourceRange>) {
         let revision = source.media_reference_revision();
         if self.media_context.as_ref() != origin || self.media_revision != revision {
@@ -438,7 +443,7 @@ impl FootnoteRenderer {
             }
         }
         let engine = self.engine.get_or_insert_with(|| {
-            LayoutEngine::with_fonts(crate::fonts::reader_fonts().iter().cloned())
+            LayoutEngine::with_fonts(self.fonts.iter().cloned())
         });
         let layout = engine
             .layout_blocks(

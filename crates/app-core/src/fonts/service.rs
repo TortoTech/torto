@@ -1,64 +1,68 @@
-//! Host-independent default-font discovery, download order and completion events.
-use super::{Face, FontSet, catalog::catalog, download, store};
-use std::{future::Future, path::PathBuf, sync::Arc};
+//! Font discovery and downloads; neither retains loaded faces.
+use super::{catalog::catalog, download, store};
+use std::{future::Future, path::PathBuf};
 
 pub enum Update {
-    Loaded(Arc<FontSet>),
+    Loaded(Vec<bool>),
     Progress(usize, u8),
-    Finished(usize, Result<Face, String>),
+    Finished(usize, Result<(), String>),
     Stopped,
 }
+
 pub struct Report {
-    pub fonts: Arc<FontSet>,
+    pub cached: Vec<bool>,
     pub downloaded: u32,
     pub error: Option<String>,
 }
+
 impl Report {
     pub fn ready(&self) -> bool {
         super::catalog::preload_indices()
             .into_iter()
-            .all(|index| self.fonts.faces.get(index).is_some_and(Option::is_some))
+            .all(|index| self.cached[index])
     }
 }
 
-pub async fn run(root: PathBuf, previous: FontSet, network: bool, send: impl Fn(Update)) -> Report {
-    run_indices(root, previous, network, super::catalog::preload_indices(), send).await
+pub async fn run(root: PathBuf, network: bool, send: impl Fn(Update)) -> Report {
+    run_indices(root, network, super::catalog::preload_indices(), send).await
 }
 
 pub async fn run_indices(
     root: PathBuf,
-    previous: FontSet,
     network: bool,
     indices: Vec<usize>,
     send: impl Fn(Update),
 ) -> Report {
-    let load_root = root.clone();
-    let fonts = match tokio::task::spawn_blocking(move || store::load(&load_root, previous)).await {
-        Ok(fonts) => fonts,
+    let scan_root = root.clone();
+    let cached = match tokio::task::spawn_blocking(move || {
+        store::write_licenses(&scan_root);
+        store::scan(&scan_root)
+    })
+    .await
+    {
+        Ok(cached) => cached,
         Err(error) => {
-            let error = error.to_string();
-            for index in &indices {
-                send(Update::Finished(*index, Err(error.clone())));
+            for index in indices {
+                send(Update::Finished(index, Err(error.to_string())));
             }
             send(Update::Stopped);
             return Report {
-                fonts: Arc::default(),
+                cached: vec![false; catalog().fonts.len()],
                 downloaded: 0,
-                error: Some(error),
+                error: Some(error.to_string()),
             };
         }
     };
-    send(Update::Loaded(Arc::new(fonts.clone())));
+    send(Update::Loaded(cached.clone()));
     let report = if network {
         let client = download::client();
-        download_missing(fonts, &indices, &send, |index| {
+        download_missing(cached, &indices, &send, |index| {
             let root = root.clone();
             let client = client.clone();
             let send = &send;
             async move {
-                let client = client?;
-                download::fetch(&client, root, catalog().fonts[index].clone(), |percent| {
-                    send(Update::Progress(index, percent))
+                download::fetch(&client?, root, catalog().fonts[index].clone(), |percent| {
+                    send(Update::Progress(index, percent));
                 })
                 .await
             }
@@ -66,7 +70,7 @@ pub async fn run_indices(
         .await
     } else {
         Report {
-            fonts: Arc::new(fonts),
+            cached,
             downloaded: 0,
             error: None,
         }
@@ -76,27 +80,25 @@ pub async fn run_indices(
 }
 
 async fn download_missing<F, Fut>(
-    mut fonts: FontSet,
+    mut cached: Vec<bool>,
     indices: &[usize],
     send: &impl Fn(Update),
     fetch: F,
 ) -> Report
 where
     F: Fn(usize) -> Fut,
-    Fut: Future<Output = Result<Face, String>>,
+    Fut: Future<Output = Result<(), String>>,
 {
     let mut downloaded = 0;
     let mut error = None;
     for &index in indices {
-        if fonts.faces.get(index).is_some_and(Option::is_some) {
+        if cached[index] {
             continue;
         }
         let result = fetch(index).await;
         match &result {
-            Ok(face) => {
-                if let Some(slot) = fonts.faces.get_mut(index) {
-                    *slot = Some(face.clone());
-                }
+            Ok(()) => {
+                cached[index] = true;
                 downloaded += 1;
             }
             Err(message) => error = Some(message.clone()),
@@ -104,7 +106,7 @@ where
         send(Update::Finished(index, result));
     }
     Report {
-        fonts: Arc::new(fonts),
+        cached,
         downloaded,
         error,
     }
@@ -119,18 +121,15 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let root =
             std::env::temp_dir().join(format!("torto-font-service-{}", uuid::Uuid::new_v4()));
-        let face = Face {
-            data: peniko::Blob::new(Arc::new(vec![1])),
-            index: 0,
-        };
-        let fonts = FontSet {
-            faces: vec![Some(face.clone()); catalog().fonts.len()],
-        };
         let events = Mutex::new(Vec::new());
-        let report = runtime.block_on(run(root.clone(), fonts, false, |event| {
+        let report = runtime.block_on(run(root.clone(), false, |event| {
             events.lock().unwrap().push(match event {
                 Update::Loaded(fonts) => {
-                    assert!(crate::fonts::catalog::preload_indices().into_iter().all(|i| fonts.faces[i].is_some()));
+                    assert!(
+                        crate::fonts::catalog::preload_indices()
+                            .into_iter()
+                            .all(|i| !fonts[i])
+                    );
                     "loaded"
                 }
                 Update::Stopped => "stopped",
@@ -138,7 +137,7 @@ mod tests {
             });
         }));
         assert_eq!(*events.lock().unwrap(), vec!["loaded", "stopped"]);
-        assert!(report.ready());
+        assert!(!report.ready());
         assert_eq!(report.downloaded, 0);
         assert!(report.error.is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -146,20 +145,14 @@ mod tests {
     #[test]
     fn skips_available_faces_keeps_partial_success_and_continues_after_failure() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let face = Face {
-            data: peniko::Blob::new(Arc::new(vec![1])),
-            index: 0,
-        };
-        let mut fonts = FontSet::default();
-        fonts.faces[1] = Some(face.clone());
+        let mut fonts = vec![false; catalog().fonts.len()];
+        fonts[1] = true;
         let attempts = Mutex::new(Vec::new());
         let events = Mutex::new(Vec::new());
         let preload = crate::fonts::catalog::preload_indices();
         let expected_attempts: Vec<usize> = preload.iter().copied().filter(|&i| i != 1).collect();
-        let expected_events: Vec<(usize, bool)> = expected_attempts
-            .iter()
-            .map(|&i| (i, i != 2))
-            .collect();
+        let expected_events: Vec<(usize, bool)> =
+            expected_attempts.iter().map(|&i| (i, i != 2)).collect();
         let report = runtime.block_on(download_missing(
             fonts,
             &preload,
@@ -170,12 +163,11 @@ mod tests {
             },
             |index| {
                 attempts.lock().unwrap().push(index);
-                let face = face.clone();
                 async move {
                     if index == 2 {
                         Err("offline".into())
                     } else {
-                        Ok(face)
+                        Ok(())
                     }
                 }
             },
@@ -183,19 +175,18 @@ mod tests {
         assert_eq!(*attempts.lock().unwrap(), expected_attempts);
         assert_eq!(*events.lock().unwrap(), expected_events);
         assert_eq!(report.downloaded, (expected_attempts.len() - 1) as u32);
-        assert!(report.fonts.faces[0].is_some());
-        assert!(report.fonts.faces[1].is_some());
-        assert!(report.fonts.faces[2].is_none());
+        assert!(report.cached[0]);
+        assert!(report.cached[1]);
+        assert!(!report.cached[2]);
         assert!(!report.ready());
         assert_eq!(report.error.as_deref(), Some("offline"));
         let retry = runtime.block_on(download_missing(
-            report.fonts.as_ref().clone(),
+            report.cached.clone(),
             &preload,
             &|_| {},
             |index| {
                 assert_eq!(index, 2);
-                let face = face.clone();
-                async move { Ok(face) }
+                async move { Ok(()) }
             },
         ));
         assert_eq!(retry.downloaded, 1);

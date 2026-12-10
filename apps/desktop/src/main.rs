@@ -125,11 +125,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ],
         );
     });
-    let reader_fonts = fonts::reader_fonts();
+    if let Ok(root) = fonts::store::directory() {
+        fonts::configure_pdf_fallback(root);
+    }
 
     let library =
         crate::library::load_default().map_err(|error| io::Error::other(error.to_string()))?;
-    let mut state = DesktopApp::new(library, Arc::clone(&reader_fonts));
+    let mut state = DesktopApp::new(library, Arc::default());
     if let LaunchMode::Open(path) = launch {
         state.open_book(&path);
     }

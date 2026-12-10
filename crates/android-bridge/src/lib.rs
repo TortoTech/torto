@@ -286,6 +286,7 @@ impl MobileCore {
             cache: root.join("cache"),
         })
         .map_err(error)?;
+        rebook_app_core::fonts::configure_pdf_fallback(root.join("fonts"));
         static HOOK: std::sync::Once = std::sync::Once::new();
         HOOK.call_once(rebook_app_core::diagnostics::install_panic_hook);
         static LIBRARY_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
@@ -495,7 +496,9 @@ impl MobileCore {
             style.typography.sans_serif_font = "sans-serif".into();
             settings::apply_typography(&mut style, &options);
             apply_mobile_page_style(&mut style);
-            let reader_fonts = settings::load_all_reader_fonts(&self.root);
+            style.writing_system = canonical.book().metadata.writing_system();
+            let reader_fonts = settings::load_selected_reader_fonts(&self.root, &style);
+            settings::log_font_memory(reader_fonts.len());
             let settings =
                 rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
             let original=canonical.clone();

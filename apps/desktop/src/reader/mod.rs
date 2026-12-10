@@ -388,6 +388,15 @@ pub(crate) fn open_reader_staged(
             std::io::Error::new(std::io::ErrorKind::Interrupted, "superseded book open").into(),
         );
     };
+    let reader_fonts = if reader_fonts.is_empty() {
+        crate::fonts::store::directory().map_or_else(|_| Arc::default(), |root| {
+            let custom = crate::fonts::custom::scan(&root, crate::fonts::custom::Alias::Desktop);
+            crate::fonts::selected_fonts(&root, &reader_preferences.typography,
+                canonical_source.book().metadata.writing_system(), &custom)
+        })
+    } else {
+        reader_fonts
+    };
     let fixed_page = canonical_source.book().metadata.layout == RenditionLayout::PrePaginated;
     let media_original = canonical_source.clone();
     let pipeline = rebook_app_core::reading::ReadingPipeline::new(canonical_source, &book_id, &plugin_settings, reader_fonts.clone());
@@ -662,7 +671,7 @@ pub(crate) fn probe_memory(path: &Path) -> Result<(), Box<dyn std::error::Error 
     let book = library.books().iter().find(|book| book.path == path);
     let settings = SyncSettings::load_default()?;
     let store = SyncStore::open_default(settings.device_id)?;
-    let fonts = crate::fonts::reader_fonts();
+    let fonts = Arc::default();
     memory_checkpoint("library_loaded");
     for cycle in 0..3 {
         println!("cycle={cycle}");
@@ -3490,8 +3499,28 @@ impl DesktopReader {
         if let Some(store)=&self.progress_store {let wake=store.wake();if wake.snapshot().active.as_deref()==Some(&self.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
     }
 
-    pub(crate) fn uses_fonts(&self, fonts: &[Blob<u8>]) -> bool {
-        self.reader.uses_fonts(fonts)
+    pub(crate) fn active_font_count(&self) -> usize {
+        self.reader.font_snapshot().len()
+    }
+
+    pub(crate) fn font_selection_changed(&self, typography: &rebook_layout::ReaderTypography) -> bool {
+        let style = self.reader.style();
+        style.typography.selected_families(style.writing_system)
+            != typography.selected_families(style.writing_system)
+    }
+
+    pub(crate) fn needs_available_fonts(&self, statuses: &[crate::fonts::Status]) -> bool {
+        let style = self.reader.style();
+        let current = self.reader.font_snapshot();
+        self.missing_font_resources()
+            || style.typography.selected_families(style.writing_system).into_iter().any(|family| {
+                let available = crate::fonts::catalog::indices_for_family(family).into_iter()
+                    .filter(|&index| statuses.get(index) == Some(&crate::fonts::Status::Ready))
+                    .count();
+                available != 0 && current.iter()
+                    .filter(|blob| rebook_layout::managed_font_family(blob.id()).as_deref() == Some(family))
+                    .count() < available
+            })
     }
 
     pub(crate) fn missing_font_resources(&self) -> bool { self.source.missing_font_resources() }
@@ -4481,6 +4510,7 @@ impl DesktopReader {
             });
         }
         let search = SearchUiState::default();
+        let footnote_fonts = reader.font_snapshot();
         let mut view = Self {
             reader,
             images: images::ImageLoader::default(),
@@ -4488,7 +4518,7 @@ impl DesktopReader {
             completion: None,
             semantic_layout: Default::default(),
             statistics: crate::statistics::Tracker::new(&book_id),
-            footnote_layout: Default::default(),
+            footnote_layout: footnote_layout::FootnoteRenderer::with_fonts(footnote_fonts),
             source,
             rewrite_source,
             translation_source,

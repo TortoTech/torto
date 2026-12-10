@@ -3,6 +3,7 @@
 use super::*;
 
 mod charts;
+pub(super) use charts::ChartFonts;
 const PROMPT: &str = include_str!("enhancements/prompt.md");
 pub(super) const REVISION: u32 = 2;
 pub(super) fn contract() -> Value {
@@ -261,7 +262,7 @@ impl SemanticLayoutSource {
         href: &PublicationUrl,
     ) -> Option<Result<RasterResource, PublicationError>> {
         self.chart_resource(href)
-            .map(|resource| charts::raster(&resource.bytes, &self.chart_fonts))
+            .map(|resource| charts::raster(&resource.bytes, &self.chart_fonts.load()))
     }
     pub(super) fn apply_chart_views(&self, blocks: &mut [Block]) {
         fn visit(source: &SemanticLayoutSource, blocks: &mut [Block]) {

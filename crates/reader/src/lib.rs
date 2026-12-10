@@ -1120,6 +1120,10 @@ impl ReaderSession {
         self.style.clone()
     }
 
+    pub fn font_snapshot(&self) -> Arc<[ReaderFontBlob]> {
+        self.fonts.clone()
+    }
+
     pub fn available_font_families(&mut self) -> Vec<String> {
         self.layout_engine.available_font_families()
     }

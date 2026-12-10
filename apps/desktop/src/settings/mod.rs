@@ -60,6 +60,13 @@ pub(crate) enum ReaderSettingsChange {
     MonospaceFont(String),
 }
 
+impl ReaderSettingsChange {
+    pub(crate) fn changes_font_family(&self) -> bool {
+        matches!(self, Self::CjkFont(_) | Self::LatinFont(_) | Self::CjkLatinFont(_)
+            | Self::LatinCjkFont(_) | Self::MonospaceFont(_))
+    }
+}
+
 pub(crate) struct SettingsFeature {
     pub(crate) font_statuses: Vec<crate::fonts::Status>,
     pub(crate) font_retry_requested: bool,

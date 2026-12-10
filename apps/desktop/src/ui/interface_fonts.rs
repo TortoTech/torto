@@ -31,20 +31,24 @@ impl Face {
         Some(Self { source, index })
     }
 
-    fn data(&self, files: &mut HashMap<std::path::PathBuf, Arc<Vec<u8>>>) -> Option<FontData> {
+    fn data(&self, files: &mut HashMap<std::path::PathBuf, Arc<rebook_layout::ReaderFontBlob>>) -> Option<FontData> {
         let bytes = match &self.source {
             fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
                 if let Some(bytes) = files.get(path) {
                     bytes.clone()
                 } else {
-                    let bytes = Arc::new(std::fs::read(path).ok()?);
+                    let bytes = Arc::new(rebook_layout::managed_font_blob(
+                        Arc::new(std::fs::read(path).ok()?), None, rebook_layout::FontUsage::Ui,
+                    ));
                     files.insert(path.clone(), bytes.clone());
                     bytes
                 }
             }
-            fontdb::Source::Binary(bytes) => Arc::new(bytes.as_ref().as_ref().to_vec()),
+            fontdb::Source::Binary(bytes) => Arc::new(rebook_layout::managed_font_blob(
+                Arc::new(bytes.as_ref().as_ref().to_vec()), None, rebook_layout::FontUsage::Ui,
+            )),
         };
-        skrifa::FontRef::from_index(&bytes, self.index).ok()?;
+        skrifa::FontRef::from_index(bytes.as_ref().as_ref(), self.index).ok()?;
         Some(FontData::from_blob(bytes, self.index))
     }
 }

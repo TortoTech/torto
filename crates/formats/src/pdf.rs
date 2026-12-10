@@ -1,6 +1,6 @@
 mod catalog;
 mod fonts;
-pub use fonts::set_pdf_cjk_fallback_font;
+pub use fonts::set_pdf_cjk_fallback_provider;
 pub mod reflow;
 
 use std::collections::{HashMap, VecDeque};

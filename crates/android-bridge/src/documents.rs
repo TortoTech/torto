@@ -265,7 +265,7 @@ fn page(
             document.source.clone(),
             logical,
             style,
-            rebook_app_core::fonts::reader_fonts(),
+            s.session.font_snapshot(),
             None,
         )
         .map_err(error)?;

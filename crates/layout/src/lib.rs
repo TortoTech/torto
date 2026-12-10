@@ -556,6 +556,23 @@ impl ReaderTypography {
         self.font_weight = self.font_weight.clamp(200, 900);
     }
 
+    /// Named reading faces needed by this book's normalized settings.
+    pub fn selected_families(&self, writing_system: WritingSystem) -> [&str; 3] {
+        let (cjk, western) = match writing_system {
+            WritingSystem::Cjk => (
+                self.default_cjk_font.as_str(),
+                self.cjk_default_font.as_ref().map_or_else(
+                    || self.default_western_family(), |choice| choice.family.as_str(),
+                ),
+            ),
+            _ => (
+                self.latin_cjk_font.as_deref().unwrap_or(&self.default_cjk_font),
+                self.default_western_family(),
+            ),
+        };
+        [cjk, western, &self.monospace_font]
+    }
+
     #[must_use]
     pub fn default_stack(&self) -> String {
         self.default_stack_for(WritingSystem::Unknown)
@@ -602,7 +619,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Serif SC",
                     "Source Han Serif SC",
                     "Songti SC",
@@ -618,7 +634,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -632,7 +647,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -673,7 +687,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Serif SC",
                     "Source Han Serif SC",
                     "Songti SC",
@@ -689,7 +702,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -703,7 +715,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -727,11 +738,14 @@ impl ReaderTypography {
 
     #[must_use]
     pub fn monospace_stack(&self) -> String {
+        self.monospace_stack_for(WritingSystem::Cjk)
+    }
+
+    fn monospace_stack_for(&self, writing_system: WritingSystem) -> String {
         font_stack(
             [
                 self.monospace_font.as_str(),
-                self.default_cjk_font.as_str(),
-                "LXGW WenKai GB Screen",
+                self.selected_families(writing_system)[0],
             ],
             "monospace",
         )
@@ -1663,27 +1677,9 @@ pub fn svg_font_database() -> Arc<resvg::usvg::fontdb::Database> {
     }).clone()
 }
 
-fn font_blob_family_overrides() -> &'static std::sync::RwLock<HashMap<u64, String>> {
-    static OVERRIDES: std::sync::OnceLock<std::sync::RwLock<HashMap<u64, String>>> =
-        std::sync::OnceLock::new();
-    OVERRIDES.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-}
-
-/// Associates a font blob id with an explicit OpenType family name override so
-/// distinct font files that share an internal family name (e.g. Tsanger 04/05)
-/// can be registered and selected independently.
-pub fn register_font_blob_family_override(blob_id: u64, family_name: impl Into<String>) {
-    if let Ok(mut map) = font_blob_family_overrides().write() {
-        map.insert(blob_id, family_name.into());
-    }
-}
-
-fn font_blob_family_override(blob_id: u64) -> Option<String> {
-    font_blob_family_overrides()
-        .read()
-        .ok()
-        .and_then(|map| map.get(&blob_id).cloned())
-}
+mod font_backing;
+pub use font_backing::{FontUsage, FontBackingStats, managed_font_blob, font_backing_stats};
+pub use font_backing::font_blob_family_override as managed_font_family;
 
 impl LayoutEngine {
     pub fn new() -> Self {
@@ -1719,7 +1715,7 @@ impl LayoutEngine {
         let _timing = timing::stage(timing::TimingStage::Fonts);
         let mut engine = Self::new();
         for font in fonts {
-            let override_family = font_blob_family_override(font.id());
+            let override_family = managed_font_family(font.id());
             let info_override = override_family.as_deref().map(|name| {
                 parley::fontique::FontInfoOverride {
                     family_name: Some(name),
@@ -3603,7 +3599,7 @@ impl LayoutEngine {
             })
         });
         let font_stack = if block.kind == TextBlockKind::Preformatted {
-            typography.monospace_stack()
+            typography.monospace_stack_for(reader_style.writing_system)
         } else {
             typography.default_stack_for(reader_style.writing_system)
         };
@@ -10235,6 +10231,33 @@ mod tests {
             )
         );
         assert!(!typography.monospace_stack().contains("Fira Code"));
+    }
+
+    #[test]
+    fn selected_cjk_fonts_replace_wenkai_in_every_stack() {
+        let typography = ReaderTypography {
+            default_cjk_font: "CJK Primary".into(),
+            latin_cjk_font: Some("CJK for Latin".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            typography.selected_families(WritingSystem::Cjk),
+            ["CJK Primary", "Literata", default_monospace_font()],
+        );
+        assert_eq!(
+            typography.selected_families(WritingSystem::Latin),
+            ["CJK for Latin", "Literata", default_monospace_font()],
+        );
+        for stack in [
+            typography.default_stack_for(WritingSystem::Cjk),
+            typography.default_stack_for(WritingSystem::Latin),
+            typography.serif_stack(),
+            typography.sans_serif_stack(),
+            typography.monospace_stack(),
+            typography.monospace_stack_for(WritingSystem::Latin),
+        ] {
+            assert!(!stack.contains("LXGW"), "{stack}");
+        }
     }
 
     #[test]

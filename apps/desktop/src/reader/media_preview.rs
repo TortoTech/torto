@@ -209,6 +209,7 @@ fn table_preview_width(available: f32) -> u32 {
 }
 
 struct Job {
+    fonts: Arc<[rebook_layout::ReaderFontBlob]>,
     generation: u64,
     source: Arc<dyn BookSource>,
     catalog: Option<Arc<super::media_links::Source>>,
@@ -445,7 +446,7 @@ fn render(job: &Job, target: Target, needed: &impl Fn() -> bool) -> Result<Ready
         1400
     };
     let mut engine =
-        LayoutEngine::with_fonts(crate::fonts::reader_fonts().iter().cloned());
+        LayoutEngine::with_fonts(job.fonts.iter().cloned());
     engine.set_deferred_images(true);
     engine.set_formula_notes_visible(false);
     let layout = engine
@@ -952,6 +953,7 @@ impl super::DesktopReader {
         active.next = None;
         let generation = worker.generation.fetch_add(1, Ordering::AcqRel) + 1;
         worker.pending.store(Some(Arc::new(Job {
+            fonts: self.reader.font_snapshot(),
             generation,
             source: self.source.clone(),
             catalog: self.media_preview.links.clone(),

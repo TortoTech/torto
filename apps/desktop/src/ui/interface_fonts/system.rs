@@ -87,9 +87,7 @@ impl SystemFonts {
                             cluster: &request.cluster,
                             family: &request.key.0,
                         };
-                        let font = backend
-                            .font_for(&query)
-                            .or_else(|| downloaded_fallback(&query));
+                        let font = backend.font_for(&query);
                         (request.key, font)
                     })
                     .collect::<Vec<_>>();
@@ -168,21 +166,6 @@ impl FontProvider for SystemFonts {
         }
         None
     }
-}
-
-fn downloaded_fallback(request: &FallbackRequest<'_>) -> Option<FontInsert> {
-    use skrifa::MetadataProvider as _;
-    let face = crate::fonts::cjk_face()?;
-    let font = skrifa::FontRef::from_index(face.data.as_ref(), face.index).ok()?;
-    font.charmap().map(request.cluster.chars().next()?)?;
-    Some(FontInsert {
-        name: "reader-cjk".into(),
-        data: egui::FontData::from_blob(Arc::new(face.data), face.index),
-        families: vec![egui::epaint::text::InsertFontFamily {
-            family: request.family.clone(),
-            priority: egui::epaint::text::FontPriority::Lowest,
-        }],
-    })
 }
 
 #[cfg(test)]

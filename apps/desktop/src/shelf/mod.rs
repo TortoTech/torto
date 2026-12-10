@@ -427,8 +427,7 @@ struct ShelfRemoveConfirmation {
 }
 
 impl ShelfFeature {
-    pub(crate) fn set_reader_fonts(&mut self, fonts: Arc<[Blob<u8>]>) {
-        self.reader_fonts = fonts;
+    pub(crate) fn retry_missing_covers(&mut self) {
         // A cover omitted because its PDF lacked a CJK fallback can now retry.
         self.cover_attempts.clear();
     }

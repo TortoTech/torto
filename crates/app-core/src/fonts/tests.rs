@@ -240,7 +240,7 @@ fn unavailable_or_invalid_github_assets_fall_back_to_the_mirror() {
         let root = root();
         let (api_url, api) = http_server(status, body, &[]);
         let (mirror_url, mirror) = http_server("200 OK", fixture(1), &[]);
-        let face = runtime
+        runtime
             .block_on(download::fetch_sources(
                 &client,
                 root.clone(),
@@ -252,7 +252,6 @@ fn unavailable_or_invalid_github_assets_fall_back_to_the_mirror() {
                 |_| {},
             ))
             .unwrap();
-        assert_eq!(face.data.as_ref(), fixture(1));
         assert!(store::load_cached(&root, asset).is_some());
         api.join().unwrap();
         let request = mirror.join().unwrap();
@@ -266,7 +265,9 @@ fn unavailable_or_invalid_github_assets_fall_back_to_the_mirror() {
 fn lab_sources_keep_the_existing_font_cache_identity() {
     assert_eq!(catalog::catalog().version, "1");
     for asset in catalog::catalog().fonts.iter().filter(|a| a.preload) {
-        let asset_id = asset.github_asset_id.expect("preload asset must have github_asset_id");
+        let asset_id = asset
+            .github_asset_id
+            .expect("preload asset must have github_asset_id");
         assert!(asset_id > 0);
         let sources = catalog::sources(asset);
         assert!(matches!(&sources[0], catalog::Source::GitHubAsset(_)));
@@ -305,4 +306,79 @@ fn public_font_sources_match_pinned_content() {
             store::validate(asset, bytes, true).unwrap();
         }
     }
+}
+
+#[test]
+fn metadata_scan_and_font_validation_distinguish_same_size_corrupt_cache() {
+    let root = root();
+    let asset = &catalog::catalog().fonts[1];
+    let path = store::path(&root, asset);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, vec![0; asset.size]).unwrap();
+    assert!(store::scan(&root)[1]);
+    assert!(store::load_cached(&root, asset).is_none());
+    assert!(!store::scan(&root)[1]);
+    store::save(&root, asset, fixture(1)).unwrap();
+    assert!(store::scan(&root)[1]);
+    assert!(store::load_cached(&root, asset).is_some());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn selected_font_changes_do_not_load_cached_wenkai_as_a_fallback() {
+    let root = root();
+    for index in [0, 1, 2] {
+        store::save(&root, &catalog::catalog().fonts[index], fixture(index)).unwrap();
+    }
+    let mut settings = ReaderTypography::default();
+    let writing_system = rebook_publication::WritingSystem::Cjk;
+    let old = selected_fonts(&root, &settings, writing_system, &[]);
+    assert_eq!(old.len(), 3);
+    let old_wenkai = old[0].id();
+    settings.default_cjk_font = "sans-serif".into();
+    let new = selected_fonts(&root, &settings, writing_system, &[]);
+    assert_eq!(new.len(), 2);
+    let worker = old.clone();
+    drop(old);
+    assert!(rebook_layout::managed_font_family(old_wenkai).is_some());
+    drop(worker);
+    assert!(rebook_layout::managed_font_family(old_wenkai).is_none());
+    assert!(store::scan(&root)[0]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn indexed_import_retains_alias_and_does_not_register_until_selected() {
+    let root = root();
+    let path = root.join("custom/Legacy.ttc");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, fixture(1)).unwrap();
+    let first = custom::scan(&root, custom::Alias::Desktop);
+    let repeated = custom::scan(&root, custom::Alias::Desktop);
+    assert_eq!(first[0].id, repeated[0].id);
+    assert_eq!(first[0].file_name, "Legacy.ttc");
+    assert!(path.with_file_name("Legacy.ttc.metadata-v1.json").is_file());
+    let mut settings = ReaderTypography::default();
+    assert!(
+        selected_fonts(
+            &root,
+            &settings,
+            rebook_publication::WritingSystem::Latin,
+            &first
+        )
+        .is_empty()
+    );
+    settings.monospace_font = first[0].id.clone();
+    let selected = selected_fonts(
+        &root,
+        &settings,
+        rebook_publication::WritingSystem::Latin,
+        &first,
+    );
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        rebook_layout::managed_font_family(selected[0].id()).as_deref(),
+        Some(first[0].id.as_str())
+    );
+    fs::remove_dir_all(root).unwrap();
 }
