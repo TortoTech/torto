@@ -181,6 +181,10 @@ pub use frame::{FrameLayout, WindowFrame, WindowPlacement};
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
+pub mod instance;
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod memory;
 #[cfg(target_os = "windows")]
 pub use memory::process_memory;

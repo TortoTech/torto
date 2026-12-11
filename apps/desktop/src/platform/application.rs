@@ -31,9 +31,16 @@ fn app_icon() -> Option<Icon> {
     Icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
-pub(crate) fn run(app: DesktopApp) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn run(
+    app: DesktopApp,
+    profile: &crate::profile::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let instance_server = profile.instance_server();
+    if let Some(server) = &instance_server {
+        server.attach_proxy(proxy.clone());
+    }
     #[cfg(target_os = "macos")]
     let _open_file_handler = rebook_macos_open_file::install({
         let proxy = proxy.clone();
@@ -42,7 +49,7 @@ pub(crate) fn run(app: DesktopApp) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let mut application = Application::new(app, proxy, runtime);
+    let mut application = Application::new(app, proxy, runtime, instance_server);
     event_loop.run_app(&mut application)?;
     if let Some(error) = application.fatal_error {
         return Err(error.into());
@@ -362,6 +369,7 @@ struct WindowedPlacement {
 struct Application {
     closing: bool,
     exit_requested: bool,
+    instance_server: Option<Arc<crate::instance::InstanceServer>>,
     app: DesktopApp,
     egui_ctx: egui::Context,
     window: Option<WindowState>,
@@ -376,8 +384,26 @@ struct Application {
 }
 
 impl Application {
+    fn restore_and_focus(&self) {
+        let Some(state) = &self.window else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        if let Ok(handle) = state.window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            rebook_windows_window_background::instance::restore_and_focus_window(win32.hwnd.get());
+            return;
+        }
+        state.window.set_minimized(false);
+        state.window.focus_window();
+    }
+
     fn begin_exit(&mut self) {
         if self.closing{return;}self.closing=true;
+        if let Some(server) = &self.instance_server {
+            server.stop_accepting();
+        }
         if let Some((w, h)) = self.last_windowed_size {
             crate::preferences::save_window_size(w, h);
         }
@@ -397,6 +423,7 @@ impl Application {
         app: DesktopApp,
         proxy: EventLoopProxy<UserEvent>,
         runtime: tokio::runtime::Runtime,
+        instance_server: Option<Arc<crate::instance::InstanceServer>>,
     ) -> Self {
         let egui_ctx = egui::Context::default();
         crate::ui::configure(
@@ -435,6 +462,7 @@ impl Application {
             });
         }
         Self {
+            instance_server,
             app,
             egui_ctx,
             window: None,
@@ -666,13 +694,23 @@ impl ApplicationHandler<UserEvent> for Application {
                     return;
                 }
             }
-            #[cfg(target_os = "macos")]
-            UserEvent::OpenBook(path) => self.app.open_book(&path),
+            UserEvent::ActivateInstance => {
+                self.restore_and_focus();
+            }
+            UserEvent::OpenBook(path) => {
+                self.restore_and_focus();
+                self.app.open_book(&path);
+            }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             UserEvent::Update(message) => self.app.complete_update(message),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             UserEvent::UpdatePrepared { request, result } => match result {
-                Ok(()) => event_loop.exit(),
+                Ok(()) => {
+                    if let Some(server) = &self.instance_server {
+                        server.stop_accepting();
+                    }
+                    event_loop.exit();
+                }
                 Err(error) => {
                     self.app.report_update_install_error(request, error);
                     if let Some(state) = &self.window { state.window.request_redraw(); }

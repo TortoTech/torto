@@ -29,7 +29,7 @@ pub(crate) enum UserEvent {
         cumulative_pass_nr: u64,
         viewport_id: egui::ViewportId,
     },
-    #[cfg(target_os = "macos")]
+    ActivateInstance,
     OpenBook(std::path::PathBuf),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Update(crate::updater::UpdateTaskMessage),

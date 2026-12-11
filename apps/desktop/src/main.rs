@@ -12,6 +12,7 @@ mod generated_metadata;
 mod generated_toc;
 mod highlights;
 mod http;
+mod instance;
 mod library;
 mod persistence;
 mod platform;
@@ -101,8 +102,37 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let launch = parse_arguments()?;
-    let _profile = profile::initialize()?;
+    let (launch, bypass_update_lock) = parse_arguments()?;
+    let ipc_request = match &launch {
+        LaunchMode::Shelf => instance::InstanceRequest::activate(),
+        LaunchMode::Open(path) => instance::InstanceRequest::open_book(path),
+    };
+    let profile = match profile::initialize(ipc_request, bypass_update_lock)? {
+        profile::StartupOutcome::Ready(profile) => profile,
+        profile::StartupOutcome::Forwarded => return Ok(()),
+        profile::StartupOutcome::Updating => {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if !smoke::enabled() {
+                rfd::MessageDialog::new()
+                    .set_title("Torto")
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_description("Torto 正在更新，完成后会自动打开。")
+                    .show();
+            }
+            return Ok(());
+        }
+        profile::StartupOutcome::Busy(message) => {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if !smoke::enabled() {
+                rfd::MessageDialog::new()
+                    .set_title("Torto")
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_description(message)
+                    .show();
+            }
+            return Ok(());
+        }
+    };
     #[cfg(all(target_os = "windows", feature = "memory-profiling"))]
     if let Some(path) = env::var_os("TORTO_MEMORY_PROBE_BOOK") {
         credentials::initialize_core()?;
@@ -135,7 +165,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let LaunchMode::Open(path) = launch {
         state.open_book(&path);
     }
-    platform::run(state)
+    platform::run(state, &profile)
 }
 
 enum LaunchMode {
@@ -143,24 +173,27 @@ enum LaunchMode {
     Open(PathBuf),
 }
 
-fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
+fn parse_arguments() -> Result<(LaunchMode, bool), Box<dyn std::error::Error>> {
     let mut arguments = env::args_os();
     let executable = arguments
         .next()
         .and_then(|value| value.into_string().ok())
         .unwrap_or_else(|| "torto".into());
     let Some(mut first) = arguments.next() else {
-        return Ok(LaunchMode::Shelf);
+        return Ok((LaunchMode::Shelf, false));
     };
+    let mut bypass_update_lock = false;
     #[cfg(target_os = "windows")]
     if first == "--torto-portable-health" || first == "--torto-portable-rollback" {
+        bypass_update_lock = true;
         let path = arguments.next().ok_or("Missing portable update session")?;
         updater::portable::set_health_job(PathBuf::from(path), first == "--torto-portable-rollback").map_err(io::Error::other)?;
-        let Some(next) = arguments.next() else { return Ok(LaunchMode::Shelf); };
+        let Some(next) = arguments.next() else { return Ok((LaunchMode::Shelf, bypass_update_lock)); };
         first = next;
     }
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if first == "--torto-update-health" || first == "--torto-update-rollback" {
+        bypass_update_lock = true;
         let path = arguments.next().ok_or("Missing update session path")?;
         if first == "--torto-update-health" {
             updater::macos::set_health_job(PathBuf::from(path)).map_err(io::Error::other)?;
@@ -169,7 +202,7 @@ fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
         }
         // Normal relaunch opens the shelf. The existing smoke mode can follow
         // the prefix to verify the first-frame handshake in an isolated profile.
-        let Some(next) = arguments.next() else { return Ok(LaunchMode::Shelf); };
+        let Some(next) = arguments.next() else { return Ok((LaunchMode::Shelf, bypass_update_lock)); };
         first = next;
     }
     if first == "--smoke-test"
@@ -189,13 +222,13 @@ fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
             first == "--smoke-test-minimize",
             first == "--smoke-test-portable",
         )?;
-        return Ok(book.map_or(LaunchMode::Shelf, LaunchMode::Open));
+        return Ok((book.map_or(LaunchMode::Shelf, LaunchMode::Open), bypass_update_lock));
     }
     let launch = LaunchMode::Open(PathBuf::from(first));
     if arguments.next().is_some() {
         return Err(usage(&executable).into());
     }
-    Ok(launch)
+    Ok((launch, bypass_update_lock))
 }
 
 fn usage(executable: &str) -> String {

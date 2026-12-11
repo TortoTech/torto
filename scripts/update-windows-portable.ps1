@@ -7,14 +7,22 @@ $next = Join-Path $root '.torto-next.exe'
 $replaced = $false
 $replacement = $null
 $lock = $null
+$updateLock = $null
+$dataDir = Join-Path $root 'Data'
 function Write-State($stage) {
     [IO.File]::WriteAllText((Join-Path $directory 'state.txt'), $stage)
 }
 try {
+    # Hold a dedicated OS-managed byte-range update lock across replacement,
+    # health-check launch, and rollback so normal launches detect the update
+    # via try_lock_shared() instead of a sharing violation.
+    [IO.Directory]::CreateDirectory($dataDir) | Out-Null
+    $updateLock = [IO.File]::Open((Join-Path $dataDir '.update.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $updateLock.Lock(0, 1)
     $parent = Get-Process -Id ([int]$job.parent) -ErrorAction SilentlyContinue
     if ($null -ne $parent -and -not $parent.WaitForExit(120000)) { throw 'Reader did not exit' }
     # Re-check the profile lock after exit, in case another reader was launched.
-    $lock = [IO.File]::Open((Join-Path $root 'Data\.instance.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $lock = [IO.File]::Open((Join-Path $dataDir '.instance.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
     $lock.Lock(0, 1)
     # A Windows PowerShell child launched by PowerShell 7 can inherit a module
     # path without Get-FileHash. Hash the staged file directly without modules.
@@ -58,14 +66,19 @@ try {
             Stop-Process -Id $replacement.Id -Force -ErrorAction SilentlyContinue
             $replacement.WaitForExit()
         }
+        # Re-acquire the profile lock before rolling back the executable.
+        $lock = [IO.File]::Open((Join-Path $dataDir '.instance.lock'), 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+        $lock.Lock(0, 1)
         # Windows PowerShell coerces $null to an empty string for this .NET
         # string parameter; File.Replace needs an actual null backup path.
         [IO.File]::Replace($job.backup, $job.target, [NullString]::Value)
+        $lock.Dispose(); $lock = $null
         Write-State 'rolled-back'
         Start-Process -FilePath $job.target -WorkingDirectory $root -ArgumentList ('--torto-portable-rollback "' + $directory + '"') | Out-Null
     } else { Write-State 'failed' }
     exit 1
 } finally {
     if ($null -ne $lock) { $lock.Dispose() }
+    if ($null -ne $updateLock) { $updateLock.Dispose() }
     if (Test-Path -LiteralPath $next) { Remove-Item -LiteralPath $next -Force -ErrorAction SilentlyContinue }
 }
