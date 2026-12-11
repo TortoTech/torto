@@ -66,6 +66,41 @@ pub struct FocusGroupScope {
     pub share_notes_when_split: bool,
 }
 
+/// Shared Desktop/Mobile focus-list split rule (#221):
+/// split into lead-in + individual items when the list exceeds 50% of the
+/// usable reading viewport height or spans more than 8 visual lines.
+pub fn should_split_focus_list(
+    list_height: f32,
+    viewport_height: f32,
+    line_count: usize,
+    was_split: bool,
+) -> bool {
+    if line_count > 8 {
+        return true;
+    }
+    let threshold = (viewport_height * 0.5).max(1.0) + if was_split { -1.0 } else { 0.0 };
+    list_height > threshold
+}
+
+/// Count deduplicated visual lines from a sequence of `(y_min, y_max)` line spans.
+pub fn count_distinct_visual_lines(spans: impl IntoIterator<Item = (f32, f32)>) -> usize {
+    let mut centers: Vec<f32> = spans
+        .into_iter()
+        .filter(|(min, max)| max > min)
+        .map(|(min, max)| (min + max) * 0.5)
+        .collect();
+    centers.sort_by(f32::total_cmp);
+    let mut count = 0usize;
+    let mut last: Option<f32> = None;
+    for center in centers {
+        if last.is_none_or(|prev| (center - prev).abs() > 2.0) {
+            count += 1;
+            last = Some(center);
+        }
+    }
+    count
+}
+
 /// Focus-only scopes may include introductions without changing the underlying
 /// paragraph identities, layout, or reference numbering.
 pub fn focus_group_scopes(blocks: &[&Block]) -> Vec<FocusGroupScope> {

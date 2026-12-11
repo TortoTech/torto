@@ -3145,6 +3145,8 @@ impl DesktopReader {
             return;
         }
         self.close_thought_popup();
+        self.ui.focus_actions_visible = false;
+        self.annotation_note_draft = None;
         self.ui.focus_footnotes_visible = false;
         self.ui.focus_footnote_scroll_delta = 0.0;
         self.focus_toc_override = None;

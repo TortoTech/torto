@@ -89,8 +89,15 @@ pub(crate) fn arrange_focus_units(units: Vec<FocusUnit>, height:f32) -> Vec<Focu
         let mut parts=vec![first];
         while units.peek().is_some_and(|unit|unit.group.as_ref()==Some(&group)) {parts.push(units.next().unwrap());}
         let bounds=parts.iter().flat_map(|unit|unit.bounds.iter().cloned()).collect::<Vec<_>>();
-        // Desktop group cards include the block's 6dp and card's 4dp padding.
-        let fits=parts.len()==group.parts && union_rects(&bounds).is_some_and(|rect|rect.height+20.0 <= (height-32.0).max(1.0)+1.0);
+        let line_count = rebook_layout::count_distinct_visual_lines(
+            parts
+                .iter()
+                .flat_map(|unit| unit.lines.iter().map(|r| (r.y, r.y + r.height))),
+        );
+        let fits = parts.len() == group.parts
+            && union_rects(&bounds).is_some_and(|rect| {
+                !rebook_layout::should_split_focus_list(rect.height, height, line_count, false)
+            });
         if fits {
             first=parts.remove(0);
             for part in parts {first.merge(part);}

@@ -245,11 +245,17 @@ impl DesktopReader {
                 clip.x1,
                 f64::from(visible_bottom - top + origin),
             ));
-            images.extend(entry.page.paint_image_layer_with_patch(
+            let focus_ranges = self
+                .is_focus_mode()
+                .then(|| self.focus_units.get(self.focus_unit_index))
+                .flatten()
+                .map(|unit| unit.paint_ranges.as_slice());
+            images.extend(entry.page.paint_image_layer_with_focus(
                 &mut VelloScene::new(&mut page_scene),
                 0.0,
                 Some(visible_clip),
                 self.pdf_zoom.patch(entry.position.section_index).filter(|_|self.pdf_zoom_enabled()),
+                focus_ranges,
             ));
             page_scene.pop_layer();
             let transform = Affine::translate((
@@ -778,10 +784,16 @@ impl DesktopReader {
                 .map_or(&unit.paint_ranges, |group| &group.paint_ranges);
             // Both indicators are foreground paint with one color, so green
             // activation and annotation fills cannot tint either of them.
-            page.paint_focus_footnote_icons(
+            let body_color = {
+                let text = crate::ui::palette().text;
+                Color::from_rgba8(text.r(), text.g(), text.b(), 255)
+            };
+            page.paint_focus_unfocused_links_at(scene, &unit.paint_ranges, body_color, offset_x);
+            page.paint_focus_footnote_icons_with_unfocused(
                 scene,
                 ranges,
                 focus_footnote_icon_color(),
+                Some(body_color),
                 active,
                 offset_x,
             );

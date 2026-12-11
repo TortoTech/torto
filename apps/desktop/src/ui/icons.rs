@@ -44,6 +44,7 @@ pub(crate) enum Icon {
     Library,
     LibraryFilled,
     ListTree,
+    WandSparkles,
     Mail,
     Maximize2,
     Menu,
@@ -79,7 +80,7 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 63] = [
+    const ALL: [Self; 64] = [
         Self::Chart,
         Self::ChartFilled,
         Self::Table,
@@ -113,6 +114,7 @@ impl Icon {
         Self::Library,
         Self::LibraryFilled,
         Self::ListTree,
+        Self::WandSparkles,
         Self::Mail,
         Self::Maximize2,
         Self::Menu,
@@ -178,6 +180,7 @@ impl Icon {
             Self::Library => asset!("library"),
             Self::LibraryFilled => asset!("library-filled"),
             Self::ListTree => asset!("list-tree"),
+            Self::WandSparkles => asset!("wand-sparkles"),
             Self::Mail => asset!("mail"),
             Self::Chart => asset!("chart-column"),
             Self::ChartFilled => asset!("chart-filled"),

@@ -167,6 +167,9 @@ fn compositor_fullscreen_bounds(
 }
 
 fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
+    if window.is_maximized() || window.fullscreen().is_some() {
+        return;
+    }
     let Some(monitor) = window
         .current_monitor()
         .or_else(|| event_loop.primary_monitor())
@@ -176,13 +179,37 @@ fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
     };
     let (work_left, work_top, work_width, work_height) = monitor_work_area(&monitor);
     let win_size = window.outer_size();
-    let clamped_w = win_size.width.min(work_width.max(1));
-    let clamped_h = win_size.height.min(work_height.max(1));
-    if clamped_w != win_size.width || clamped_h != win_size.height {
-        let _ = window.request_inner_size(PhysicalSize::new(clamped_w, clamped_h));
+    #[cfg(target_os = "windows")]
+    {
+        let final_outer_w = win_size.width.min(work_width.max(1));
+        let final_outer_h = win_size.height.min(work_height.max(1));
+        let x = (work_left + ((work_width as i32) - (final_outer_w as i32)) / 2).max(work_left);
+        let y = (work_top + ((work_height as i32) - (final_outer_h as i32)) / 2).max(work_top);
+        if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
+            rebook_windows_window_background::set_outer_rect(
+                handle.hwnd.get(),
+                x,
+                y,
+                final_outer_w,
+                final_outer_h,
+            );
+            return;
+        }
     }
-    let x = work_left + ((work_width as i32) - (clamped_w as i32)) / 2;
-    let y = work_top + ((work_height as i32) - (clamped_h as i32)) / 2;
+    let inner_size = window.inner_size();
+    let frame_w = win_size.width.saturating_sub(inner_size.width);
+    let frame_h = win_size.height.saturating_sub(inner_size.height);
+    let max_inner_w = work_width.saturating_sub(frame_w).max(1);
+    let max_inner_h = work_height.saturating_sub(frame_h).max(1);
+    let clamped_inner_w = inner_size.width.min(max_inner_w);
+    let clamped_inner_h = inner_size.height.min(max_inner_h);
+    if clamped_inner_w != inner_size.width || clamped_inner_h != inner_size.height {
+        let _ = window.request_inner_size(PhysicalSize::new(clamped_inner_w, clamped_inner_h));
+    }
+    let final_outer_w = clamped_inner_w.saturating_add(frame_w).min(work_width.max(1));
+    let final_outer_h = clamped_inner_h.saturating_add(frame_h).min(work_height.max(1));
+    let x = work_left + ((work_width as i32) - (final_outer_w as i32)) / 2;
+    let y = work_top + ((work_height as i32) - (final_outer_h as i32)) / 2;
     window.set_outer_position(PhysicalPosition::new(x.max(work_left), y.max(work_top)));
 }
 
@@ -493,7 +520,6 @@ impl ApplicationHandler<UserEvent> for Application {
                 return;
             }
         };
-        center_window_in_work_area(&window, event_loop);
         crate::smoke::stage("window-created");
         #[cfg(target_os = "windows")]
         let (native_background, native_frame) = {
@@ -531,6 +557,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
             }
         };
+        center_window_in_work_area(&window, event_loop);
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,

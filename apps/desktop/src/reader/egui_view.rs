@@ -1707,10 +1707,26 @@ impl DesktopReader {
         }
         // Focus-mode reading shortcuts are handled before the generic keyboard-focus
         // guard so a stale TextEdit focus cannot intermittently swallow them.
-        if self.focus_body_accepts_shortcuts(interaction_blocked)
+        let space_is_repeat = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if !space_is_repeat
+            && self.focus_body_accepts_shortcuts(interaction_blocked)
             && ctx.input_mut(|input| self.shortcuts.focus_actions.consume(input))
         {
-            self.ui.focus_actions_visible = true;
+            self.ui.focus_actions_visible = !self.ui.focus_actions_visible;
+            if !self.ui.focus_actions_visible {
+                self.annotation_note_draft = None;
+            }
             ctx.memory_mut(egui::Memory::stop_text_input);
             return;
         }
@@ -4177,32 +4193,75 @@ impl DesktopReader {
                     });
                 } else {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        chat = icon_button(ui, Icon::SelectionAi)
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        chat = focus_toolbar_circle_button(ui, Icon::SelectionAi, false)
                             .on_hover_text(&chat_hover)
                             .clicked();
                         ui.add_enabled_ui(can_annotate, |ui| {
-                            highlight = icon_button(ui, if marked {Icon::SelectionRemoveHighlight}else{Icon::SelectionHighlight})
-                                .on_hover_text(&highlight_hover)
-                                .clicked();
-                            open_note = icon_button(ui, Icon::SelectionNote)
+                            highlight = focus_toolbar_circle_button(
+                                ui,
+                                if marked {
+                                    Icon::SelectionRemoveHighlight
+                                } else {
+                                    Icon::SelectionHighlight
+                                },
+                                marked,
+                            )
+                            .on_hover_text(&highlight_hover)
+                            .clicked();
+                            open_note = focus_toolbar_circle_button(ui, Icon::SelectionNote, false)
                                 .on_hover_text(&note_hover)
                                 .clicked();
                         });
                         structure = ui
                             .add_enabled_ui(can_structure, |ui| {
-                                selectable_icon_button(ui, Icon::ListTree, structure_active)
+                                focus_toolbar_circle_button(ui, Icon::ListTree, structure_active)
                             })
                             .inner
                             .on_hover_text(&structure_hover)
                             .clicked();
-                        if let Some((_, active)) = &chart_control {
-                            let chart_shortcut = self.shortcuts.focus_table_chart.primary();
-                            switch_chart = table_chart_toggle_button(
-                                ui, self.language, *active, chart_shortcut.as_ref(),
-                            ).clicked();
-                        } else if pending {
-                            ui.add(crate::ui::LoadingSpinner::new().color(palette().accent));
+                        if pending {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                            let painter = ui.painter();
+                            let radius = rect.width() * 0.5;
+                            painter.add(egui::epaint::Shadow {
+                                offset: [0, 2],
+                                blur: 8,
+                                spread: 0,
+                                color: Color32::from_black_alpha(32),
+                            }.as_shape(rect, egui::CornerRadius::same(radius.round() as u8)));
+                            painter.circle(
+                                rect.center(),
+                                radius,
+                                palette().surface,
+                                egui::Stroke::new(1.0, palette().border),
+                            );
+                            ui.put(
+                                rect.shrink(8.0),
+                                crate::ui::LoadingSpinner::new().color(palette().accent),
+                            );
+                        } else {
+                            let chart_active = chart_control.as_ref().is_some_and(|(_, active)| *active);
+                            let can_visualize = chart_control.is_some() || can_annotate;
+                            let visualize_hover = crate::preferences::tooltip_with_shortcut(
+                                self.language.text(
+                                    if chart_active { "恢复原文" } else { "可视化" },
+                                    if chart_active { "Restore original" } else { "Visualize" },
+                                ),
+                                &self.shortcuts.focus_table_chart,
+                            );
+                            switch_chart = ui
+                                .add_enabled_ui(can_visualize, |ui| {
+                                    focus_toolbar_circle_button(
+                                        ui,
+                                        Icon::WandSparkles,
+                                        chart_active,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(&visualize_hover)
+                                .clicked();
                         }
                     });
                 }
@@ -5011,7 +5070,15 @@ impl DesktopReader {
                             }
                         }
                     },
-                    |t| t.label.clone(),
+                    |t| {
+                        self.translation
+                            .enabled
+                            .then(|| self.translation.toc_labels.get(&t.id))
+                            .flatten()
+                            .filter(|label| !label.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| t.label.clone())
+                    },
                 );
                 ((section, order, offset, h.id.clone()), chapter_id, chapter_title, h)
             })
@@ -8602,6 +8669,53 @@ fn focus_unit_index_for_scroll_offset(
         .map(|(index, _)| index)
 }
 
+fn focus_toolbar_circle_button(ui: &mut egui::Ui, icon: Icon, active: bool) -> egui::Response {
+    let size = egui::vec2(34.0, 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pal = palette();
+        let enabled = ui.is_enabled();
+        let radius = rect.width() * 0.5;
+        let painter = ui.painter();
+        painter.add(
+            egui::epaint::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: Color32::from_black_alpha(if enabled { 34 } else { 16 }),
+            }
+            .as_shape(rect, egui::CornerRadius::same(radius.round() as u8)),
+        );
+        let fill = if active {
+            pal.accent_soft
+        } else if response.hovered() && enabled {
+            pal.surface_muted
+        } else {
+            pal.surface
+        };
+        let border = if active { pal.accent } else { pal.border };
+        painter.circle(rect.center(), radius, fill, egui::Stroke::new(1.0, border));
+        let tint = if !enabled {
+            pal.text.gamma_multiply(0.35)
+        } else if active || response.hovered() {
+            pal.accent
+        } else {
+            pal.text
+        };
+        crate::ui::paint_icon(
+            ui,
+            Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+            icon,
+            tint,
+        );
+    }
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 pub(super) fn table_chart_toggle_button(
     ui: &mut egui::Ui,
     language: AppLanguage,
@@ -8641,7 +8755,12 @@ fn focus_side_overlay_bounds(content_right: f32, right_edge: f32, max_width: f32
 
 fn focus_actions_overlay_y(note_open: bool, anchor_y: f32, viewport: Rect) -> f32 {
     if !note_open {
-        return (anchor_y - 64.0).clamp(viewport.top() + 12.0, viewport.bottom() - 140.0);
+        // 5 circular buttons (34pt) + 4 gaps (8pt) = 202pt total height.
+        let toolbar_height = 5.0 * 34.0 + 4.0 * 8.0;
+        return (anchor_y - toolbar_height * 0.5).clamp(
+            viewport.top() + 12.0,
+            (viewport.bottom() - toolbar_height - 12.0).max(viewport.top() + 12.0),
+        );
     }
     let estimated_height = ASSISTANT_INPUT_HEIGHT + 12.0;
     (anchor_y - estimated_height / 2.0).clamp(

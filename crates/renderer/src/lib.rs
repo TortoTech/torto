@@ -425,13 +425,44 @@ impl PageDisplayList {
         clip: Option<Rect>,
         patch: Option<(&ImageData, Rect, Color)>,
     ) -> Vec<ImageData> {
+        self.paint_image_layer_with_focus(scene, offset_x, clip, patch, None)
+    }
+
+    pub fn paint_image_layer_with_focus(
+        &self,
+        scene: &mut impl PaintScene,
+        offset_x: f32,
+        clip: Option<Rect>,
+        patch: Option<(&ImageData, Rect, Color)>,
+        focused_ranges: Option<&[SourceRange]>,
+    ) -> Vec<ImageData> {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
+        let focused_owners: Vec<u64> = focused_ranges
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .map(rebook_publication::source_block_identity)
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut images = Vec::new();
         for command in &self.commands {
             if let DisplayCommand::Image(image) = command {
-                if clip.is_none_or(|clip| image.bounds.intersect(clip).area() > 0.0)
-                    && let Some(data) = image.paint_ready(scene, transform)
-                {
+                let grayscale = focused_ranges.is_some()
+                    && !image.source.as_ref().is_some_and(|src| {
+                        let owner = rebook_publication::source_block_identity(src);
+                        focused_owners.contains(&owner)
+                    });
+                let painted = if clip.is_none_or(|clip| image.bounds.intersect(clip).area() > 0.0) {
+                    if grayscale {
+                        image.paint_ready_grayscale(scene, transform)
+                    } else {
+                        image.paint_ready(scene, transform)
+                    }
+                } else {
+                    None
+                };
+                if let Some(data) = painted {
                     images.push(data);
                     if let Some((data, bounds, _background)) = patch
                         && image.bounds.inflate(0.5, 0.5).contains_rect(bounds)
@@ -455,6 +486,30 @@ impl PageDisplayList {
             }
         }
         images
+    }
+
+    /// Returns a deterministic hash of which images on this page are focused
+    /// (color) vs unfocused (grayscale), so retained GPU image layers only
+    /// invalidate when an image's color/grayscale state actually changes.
+    pub fn focus_image_state_hash(&self, focused_ranges: &[SourceRange]) -> u64 {
+        let focused_owners: Vec<u64> = focused_ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .collect();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut any_image = false;
+        for command in &self.commands {
+            if let DisplayCommand::Image(image) = command {
+                any_image = true;
+                let in_focus = image.source.as_ref().is_some_and(|src| {
+                    let owner = rebook_publication::source_block_identity(src);
+                    focused_owners.contains(&owner)
+                });
+                hash ^= u64::from(in_focus) + 1;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        if any_image { hash } else { 0 }
     }
 
     /// Raster resources referenced by this retained page.
@@ -1215,6 +1270,114 @@ impl PageDisplayList {
     }
 
     /// Paints text and rules above source range overlays.
+    pub fn paint_focus_images_at(
+        &self,
+        scene: &mut impl PaintScene,
+        focused_ranges: &[SourceRange],
+        offset_x: f32,
+    ) {
+        let transform = Affine::translate((f64::from(offset_x), 0.0));
+        let focused_owners: Vec<_> = focused_ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .collect();
+        for command in &self.commands {
+            if let DisplayCommand::Image(image) = command {
+                let in_focus = image.source.as_ref().is_some_and(|src| {
+                    let owner = rebook_publication::source_block_identity(src);
+                    focused_owners.contains(&owner)
+                });
+                if in_focus {
+                    image.paint_ready(scene, transform);
+                } else {
+                    image.paint_ready_grayscale(scene, transform);
+                }
+            }
+        }
+    }
+
+    pub fn paint_focus_unfocused_links_at(
+        &self,
+        scene: &mut impl PaintScene,
+        focused_ranges: &[SourceRange],
+        body_color: Color,
+        offset_x: f32,
+    ) {
+        let transform = Affine::translate((f64::from(offset_x), 0.0));
+        let focused_owners: Vec<u64> = focused_ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .collect();
+        for command in &self.commands {
+            if let DisplayCommand::Glyphs(glyphs) = command
+                && glyphs.is_accent_link
+                && !glyphs
+                    .source_owner
+                    .as_ref()
+                    .is_some_and(|owner| focused_owners.contains(owner))
+            {
+                scene.draw_glyphs(
+                    &glyphs.font,
+                    glyphs.font_size,
+                    true,
+                    &glyphs.normalized_coords,
+                    glyphs.embolden,
+                    Fill::NonZero,
+                    body_color,
+                    1.0,
+                    transform * glyphs.transform,
+                    glyphs.glyph_transform,
+                    glyphs.glyphs.iter().copied(),
+                );
+            }
+        }
+    }
+
+    pub fn paint_focus_non_image_content_at(
+        &self,
+        scene: &mut impl PaintScene,
+        focused_ranges: &[SourceRange],
+        body_color: Color,
+        offset_x: f32,
+    ) {
+        let transform = Affine::translate((f64::from(offset_x), 0.0));
+        let focused_owners: Vec<_> = focused_ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .collect();
+        for command in &self.commands {
+            match command {
+                DisplayCommand::Glyphs(glyphs) => {
+                    let override_color = if glyphs.is_accent_link
+                        && !glyphs
+                            .source_owner
+                            .as_ref()
+                            .is_some_and(|owner| focused_owners.contains(owner))
+                    {
+                        body_color
+                    } else {
+                        glyphs.color
+                    };
+                    scene.draw_glyphs(
+                        &glyphs.font,
+                        glyphs.font_size,
+                        true,
+                        &glyphs.normalized_coords,
+                        glyphs.embolden,
+                        Fill::NonZero,
+                        override_color,
+                        1.0,
+                        transform * glyphs.transform,
+                        glyphs.glyph_transform,
+                        glyphs.glyphs.iter().copied(),
+                    );
+                }
+                DisplayCommand::Rule(_) => command.paint(scene, transform),
+                _ => {}
+            }
+        }
+    }
+
     pub fn paint_non_image_content_at(&self, scene: &mut impl PaintScene, offset_x: f32) {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
         for command in &self.commands {
@@ -1322,6 +1485,18 @@ impl PageDisplayList {
         active: Option<(&SourceRange, u32, Color)>,
         offset_x: f32,
     ) {
+        self.paint_focus_footnote_icons_with_unfocused(scene, ranges, color, None, active, offset_x);
+    }
+
+    pub fn paint_focus_footnote_icons_with_unfocused(
+        &self,
+        scene: &mut impl PaintScene,
+        ranges: &[SourceRange],
+        color: Color,
+        unfocused_website_color: Option<Color>,
+        active: Option<(&SourceRange, u32, Color)>,
+        offset_x: f32,
+    ) {
         let active = active.map(|(source, number, color)| {
             (
                 rebook_publication::source_block_identity(source),
@@ -1331,12 +1506,11 @@ impl PageDisplayList {
         });
         let transform = Affine::translate((f64::from(offset_x), 0.0));
         for footnote in &self.footnote_regions {
-            if footnote.website.is_none()
-                && !ranges.iter().any(|range| {
-                    footnote.reference_owner
-                        == Some(rebook_publication::source_block_identity(range))
-                })
-            {
+            let in_focus = ranges.iter().any(|range| {
+                footnote.reference_owner
+                    == Some(rebook_publication::source_block_identity(range))
+            });
+            if footnote.website.is_none() && !in_focus {
                 continue;
             }
             let active_color = active
@@ -1346,7 +1520,14 @@ impl PageDisplayList {
                         && footnote.reference_number == *number
                 })
                 .map(|(_, _, color)| color);
-            paint_footnote_region(scene, footnote, active_color.unwrap_or(color), transform);
+            let paint_color = if let Some(active) = active_color {
+                active
+            } else if footnote.website.is_some() && !in_focus {
+                unfocused_website_color.unwrap_or(color)
+            } else {
+                color
+            };
+            paint_footnote_region(scene, footnote, paint_color, transform);
         }
     }
 
@@ -2591,6 +2772,8 @@ struct GlyphCommand {
     transform: Affine,
     glyph_transform: Option<Affine>,
     glyphs: Arc<[Glyph]>,
+    source_owner: Option<u64>,
+    is_accent_link: bool,
 }
 
 #[derive(Clone)]
@@ -2599,6 +2782,7 @@ struct ImageCommand {
     origin: Option<rebook_layout::RasterOrigin>,
     formula: Option<rebook_publication::MathSource>,
     image: ImageBrush,
+    grayscale: Arc<std::sync::OnceLock<ImageData>>,
     deferred: Option<rebook_layout::DeferredRaster>,
     transform: Affine,
     bounds: Rect,
@@ -2642,6 +2826,60 @@ impl ImageCommand {
             page_transform * transform,
         );
         if self.clip.is_some() { scene.pop_layer(); }
+        Some(data)
+    }
+
+    fn grayscale_data(&self) -> Option<ImageData> {
+        if let Some(cached) = self.grayscale.get() {
+            return Some(cached.clone());
+        }
+        let data = self.ready_data()?;
+        Some(
+            self.grayscale
+                .get_or_init(|| {
+                    let src = data.data.as_ref();
+                    let mut dst = Vec::with_capacity(src.len());
+                    for px in src.chunks_exact(4) {
+                        let y = (0.2126 * f32::from(px[0])
+                            + 0.7152 * f32::from(px[1])
+                            + 0.0722 * f32::from(px[2]))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                        dst.extend_from_slice(&[y, y, y, px[3]]);
+                    }
+                    ImageData {
+                        data: Blob::from(dst),
+                        format: ImageFormat::Rgba8,
+                        alpha_type: ImageAlphaType::Alpha,
+                        width: data.width,
+                        height: data.height,
+                    }
+                })
+                .clone(),
+        )
+    }
+
+    fn paint_ready_grayscale(
+        &self,
+        scene: &mut impl PaintScene,
+        page_transform: Affine,
+    ) -> Option<ImageData> {
+        let data = self.grayscale_data()?;
+        let transform = self.transform
+            * Affine::scale_non_uniform(
+                f64::from(self.image.image.width.max(1)) / f64::from(data.width.max(1)),
+                f64::from(self.image.image.height.max(1)) / f64::from(data.height.max(1)),
+            );
+        if let Some(clip) = self.clip {
+            scene.push_clip_layer(Fill::NonZero, page_transform, &clip);
+        }
+        scene.draw_image(
+            ImageBrush::new(data.clone()).as_ref(),
+            page_transform * transform,
+        );
+        if self.clip.is_some() {
+            scene.pop_layer();
+        }
         Some(data)
     }
 }
@@ -2832,6 +3070,7 @@ impl DisplayListCompiler {
                         origin: image.image.origin.clone(),
                         formula: image.formula_presentation.as_ref().map(|f| f.source.clone()),
                         image: ImageBrush::new(data),
+                        grayscale: Arc::new(std::sync::OnceLock::new()),
                         deferred: image.image.deferred.clone(),
                         transform,
                         bounds: image.clip.map_or_else(|| Rect::new(
@@ -3294,6 +3533,8 @@ fn compile_text_commands(
                             color: color(glyph_run.style().brush.color),
                             transform,
                             glyph_transform: None,
+                            source_owner: None,
+                            is_accent_link: false,
                             glyphs: glyph_run
                                 .positioned_glyphs()
                                 .map(|g| Glyph {
@@ -3353,6 +3594,7 @@ fn compile_text_commands(
                     origin: image.image.origin.clone(),
                     formula: image.formula_presentation.as_ref().map(|f| f.source.clone()),
                     image: ImageBrush::new(data),
+                    grayscale: Arc::new(std::sync::OnceLock::new()),
                     deferred: image.image.deferred.clone(),
                     transform: image_transform,
                     bounds: Rect::new(
@@ -3439,6 +3681,8 @@ fn compile_text_commands(
                         color: color(brush.color),
                         transform,
                         glyph_transform: None,
+                        source_owner: run_source.map(rebook_publication::source_block_identity),
+                        is_accent_link: false,
                         glyphs: glyph_run
                             .positioned_glyphs()
                             .map(|g| Glyph {
@@ -3497,8 +3741,9 @@ fn compile_text_commands(
                     let center_x = text.origin_x + glyph_run.offset() + glyph_run.advance() / 2.0;
                     let bounds = if website.is_some() {
                         let size = (run.font_size() * 0.78).clamp(8.0, 12.0);
-                        let center_y = text.origin_y + glyph_run.baseline()
-                            - (run.font_metrics().ascent - run.font_metrics().descent) * 0.5;
+                        let metrics = line.metrics();
+                        let center_y =
+                            text.origin_y + (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
                         Rect::new(
                             f64::from(center_x - size * 0.5),
                             f64::from(center_y - size * 0.5),
@@ -3561,6 +3806,9 @@ fn compile_text_commands(
                 transform,
                 glyph_transform,
                 glyphs,
+                source_owner: run_source.map(rebook_publication::source_block_identity),
+                is_accent_link: brush.color.blue > brush.color.red.saturating_add(20)
+                    && brush.color.blue > brush.color.green.saturating_add(10),
             }));
 
             if brush.underline {

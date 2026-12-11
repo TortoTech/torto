@@ -28,7 +28,15 @@ fn list(s: &ReaderState) -> Result<Vec<Annotation>> {
             let order = context.as_ref().and_then(|c| c.node_order).unwrap_or(usize::MAX);
             let toc = context.as_ref().and_then(|c| c.toc.as_ref());
             let chapter_id = toc.map_or_else(|| format!("spine:{}", anchor.spine.as_str()), |t| t.id.clone());
-            let chapter_title = toc.map_or_else(String::new, |t| t.label.clone());
+            let chapter_title = toc.map_or_else(String::new, |t| {
+                s.options
+                    .translated
+                    .then(|| s.toc_labels.get(&t.id))
+                    .flatten()
+                    .filter(|label| !label.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| t.label.clone())
+            });
             let offset = anchor.text_offset;
             Ok(((section, order, offset, a.id.clone()), Annotation {
                 id: a.id,
