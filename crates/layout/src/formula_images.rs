@@ -39,7 +39,7 @@ pub(super) fn inline(
     typography: &ReaderTypography,
     color: Rgba,
     width: f32,
-    options: &resvg::usvg::Options<'_>,
+    fonts: formula_raster::Fonts<'_>,
     original: RasterImage,
     id: u64,
     index: usize,
@@ -50,17 +50,17 @@ pub(super) fn inline(
     }
     let math = MathRun {
         original: None,
-        latex: formula.latex.clone(),
+        source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
         display: false,
         size_scale: scale,
     };
-    let prepared = formula_raster::prepare(&math, typography, color, width, options, deferred)?;
+    let prepared = formula_raster::prepare(&math, typography, color, width, fonts, deferred)?;
     let (box_height, offset_y) = prepared.vertical_metrics(prepared.height);
     let (image, w, h) = prepared.into_tuple();
     Ok(PreparedInlineImage {
         formula_presentation: Some(FormulaPresentation {
             original,
-            latex: formula.latex.clone(),
+            source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
         }),
         id,
         index,
@@ -346,7 +346,7 @@ mod tests {
             };
             let formula = TextBlock {
                 content: vec![Inline::Math(MathRun {
-                    latex: r"\sin\theta=\frac{y}{r}.".into(),
+                    source: rebook_publication::MathSource::from_latex(r"\sin\theta=\frac{y}{r}.".into()),
                     display: true,
                     size_scale: 1.0,
                     original: Some(vec![TextRun {
@@ -582,7 +582,7 @@ mod tests {
             }
             if let Some(f) = &placed.formula_presentation {
                 assert_eq!((f.original.width, f.original.height), (60, 24));
-                assert_eq!(f.latex, image.formula.as_ref().unwrap().latex);
+                assert_eq!(f.source.as_latex(), Some(image.formula.as_ref().unwrap().latex.as_str()));
             }
         }
         let run = InlineImageRun {
@@ -657,7 +657,9 @@ mod tests {
                 let Inline::Image(i) = &mut paragraph.content[1] else {
                     panic!()
                 };
-                i.image.formula.as_mut().unwrap().latex = r"\frac{".into();
+                // MathRax 0.1.0 accepts a truncated \frac{ without a diagnostic.
+                // Use an unclosed raw argument to exercise the image fallback.
+                i.image.formula.as_mut().unwrap().latex = r"\text{".into();
             }
             let result = engine
                 .layout_blocks(
@@ -821,14 +823,14 @@ impl LayoutEngine {
             formula_raster::prepare(
                 &MathRun {
                     original: None,
-                    latex: format!(r"\text{{{label}}}"),
+                    source: rebook_publication::MathSource::from_latex(format!(r"\text{{{label}}}")),
                     display: false,
                     size_scale: 0.85,
                 },
                 &style.typography,
                 style.foreground,
                 inner_width,
-                &self.svg_options,
+                self.formula_fonts(),
                 self.deferred_images
                     .then_some((source, self.raster_generation)),
             )
@@ -854,14 +856,14 @@ impl LayoutEngine {
             formula_raster::prepare(
                 &MathRun {
                     original: None,
-                    latex: formula.latex.clone(),
+                    source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
                     display: true,
                     size_scale: 1.0,
                 },
                 &style.typography,
                 style.foreground,
                 usable,
-                &self.svg_options,
+                self.formula_fonts(),
                 self.deferred_images
                     .then_some((source, self.raster_generation)),
             )
@@ -919,7 +921,7 @@ impl LayoutEngine {
         {
             placed.formula_presentation = Some(FormulaPresentation {
                 original,
-                latex: formula.latex.clone(),
+                source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
             });
         }
         Ok(true)

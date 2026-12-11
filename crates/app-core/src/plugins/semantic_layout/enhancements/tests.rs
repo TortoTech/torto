@@ -134,7 +134,7 @@ fn formula(id: &str, latex: &str, display: bool) -> Block {
         unreachable!()
     };
     t.content = vec![Inline::Math(rebook_publication::MathRun {
-        latex: latex.into(),
+        source: rebook_publication::MathSource::from_latex(latex.into()),
         original: None,
         display,
         size_scale: 1.0,

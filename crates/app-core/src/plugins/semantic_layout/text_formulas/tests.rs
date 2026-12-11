@@ -153,7 +153,7 @@ fn hmm_book_formula_quotes_become_display_formulas_and_restore_when_disabled() {
             panic!()
         };
         assert!(math.display);
-        assert!(math.latex.ends_with(r"\text{,}"));
+        assert!(math.source.copy_text().ends_with(r"\text{,}"));
         assert_eq!(math.original_text().unwrap(), text_block_text(&original));
     }
     let mut settings = PluginSettings::default();

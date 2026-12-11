@@ -713,6 +713,14 @@ impl BookSource for SemanticLayoutSource {
             .map(enhancements::SymbolNote::render_note)
             .collect()
     }
+    fn visible_math_source_notes(
+        &self, source: &SourceRange, math: &rebook_publication::MathSource,
+    ) -> Vec<rebook_publication::FormulaNote> {
+        if !self.formula_notes_visible(std::slice::from_ref(source)) {
+            return Vec::new();
+        }
+        self.formula_source_notes(source, math).iter().map(enhancements::SymbolNote::render_note).collect()
+    }
     fn book(&self) -> &Book {
         self.inner.book()
     }
@@ -1249,13 +1257,56 @@ pub fn configuration_key(book_id: &str, settings: &PluginSettings) -> Option<Str
 fn scope_presentation_path(identity:&Value,hash:&str)->Option<PathBuf> {
     recognition_path(&json!([identity,"displayed-scopes-v1"]),hash)
 }
-fn load_scope_presentation(identity:&Value,original:&Section,hash:&str)->Option<BTreeMap<(usize,usize),Recognition>> {
-    let bytes = read_presentation_cache(identity, hash, true)?;
-    let stored:Vec<(usize,usize,Recognition)>=serde_json::from_slice(&bytes).ok()?;
-    if stored.len()>128{return None}
-    let groups=stored.into_iter().filter(|(start,end,result)|*start<*end&&*end<=original.blocks.len()&&result.fingerprint==hash)
-        .map(|(start,end,mut result)| {heading_policy::discard(&mut result); ((start,end),result)}).collect::<BTreeMap<_,_>>();
+fn load_scope_presentation(
+    identity: &Value, original: &Section, hash: &str,
+) -> Option<BTreeMap<(usize, usize), Recognition>> {
+    let (bytes, legacy) = read_mathml_compatible_presentation(original, identity, hash, true)?;
+    let saved_hash = legacy.as_deref().unwrap_or(hash);
+    let stored: Vec<(usize, usize, Recognition)> = serde_json::from_slice(&bytes).ok()?;
+    if stored.len() > 128 { return None; }
+    let groups = stored.into_iter().filter_map(|(start, end, mut result)| {
+        if start >= end || end > original.blocks.len() || result.fingerprint != saved_hash {
+            return None;
+        }
+        heading_policy::discard(&mut result);
+        result.fingerprint = hash.to_owned();
+        Some(((start, end), result))
+    }).collect::<BTreeMap<_, _>>();
     (!groups.is_empty()).then_some(groups)
+}
+
+/// Old semantic notes were stored under a hash of TeX-normalized content.
+/// Try that key only after a cache miss. The live section keeps its MathML.
+fn read_mathml_compatible_presentation(
+    section: &Section, identity: &Value, hash: &str, scopes: bool,
+) -> Option<(Vec<u8>, Option<String>)> {
+    if let Some(bytes) = read_presentation_cache(identity, hash, scopes) {
+        return Some((bytes, None));
+    }
+    let legacy = legacy_mathml_fingerprint(section)?;
+    read_presentation_cache(identity, &legacy, scopes).map(|bytes| (bytes, Some(legacy)))
+}
+
+fn legacy_mathml_fingerprint(section: &Section) -> Option<String> {
+    use rebook_publication::MathSource;
+    if !section.blocks.iter().flat_map(Block::text_blocks)
+        .flat_map(|text| text.content.iter())
+        .any(|inline| matches!(inline, Inline::Math(run) if matches!(run.source, MathSource::PresentationMathMl { .. })))
+    {
+        return None;
+    }
+    let mut old = section.clone();
+    for text in old.blocks.iter_mut().flat_map(Block::text_blocks_mut) {
+        for inline in &mut text.content {
+            if let Inline::Math(run) = inline
+                && let MathSource::PresentationMathMl { mathml, tex_annotation, .. } = &run.source
+            {
+                let latex = tex_annotation.clone().or_else(|| rebook_html::legacy_mathml_note_latex(mathml))?;
+                run.source = MathSource::from_latex(latex);
+            }
+        }
+    }
+    Some(fingerprint(&old))
 }
 
 fn recognition_path(identity: &Value, hash: &str) -> Option<PathBuf> {
@@ -1299,7 +1350,7 @@ fn load_recognition_inner(
     hash: &str,
     current_images: bool,
 ) -> Option<Recognition> {
-    let bytes = read_presentation_cache(identity, hash, false)?;
+    let (bytes, legacy) = read_mathml_compatible_presentation(section, identity, hash, false)?;
     let mut result: Recognition = serde_json::from_slice(&bytes).ok()?;
     if current_images
         && result.image_text_revision < formulas::TEXT_REVISION
@@ -1314,9 +1365,10 @@ fn load_recognition_inner(
     {
         return None;
     }
-    if result.fingerprint != hash {
+    if result.fingerprint != legacy.as_deref().unwrap_or(hash) {
         return None;
     }
+    result.fingerprint = hash.to_owned();
     if result.annotations.iter().any(|a| matches!(a, Annotation::CodeOrQuote { .. })) {
         let mut classified = section.clone();
         for a in &result.annotations {

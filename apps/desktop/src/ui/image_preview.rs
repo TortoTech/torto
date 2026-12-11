@@ -5,7 +5,7 @@ pub(crate) struct ImagePreview {
     pub(crate) motion: PreviewMotion,
     /// Optional text copied in place of pixels (for example a reader formula).
     pub(crate) copy_text: Option<String>,
-    pub(crate) formula_source: Option<rebook_publication::SourceRange>,
+    pub(crate) formula: Option<(rebook_publication::SourceRange, rebook_publication::MathSource)>,
     pub(crate) formula_notes: Vec<crate::plugins::semantic_layout::enhancements::SymbolNote>,
     formula_notes_view: super::formula_notes::FormulaNotesView,
     pub(crate) notes_open: bool,
@@ -22,7 +22,7 @@ impl ImagePreview {
         Self {
             motion: PreviewMotion::new(ctx),
             copy_text: None,
-            formula_source: None,
+            formula: None,
             formula_notes: Vec::new(),
             formula_notes_view: Default::default(),
             notes_open: false,
@@ -43,8 +43,8 @@ impl ImagePreview {
         }
         let screen = crate::ui::overlay_rect(ctx);
         let image_screen = screen;
-        let annotated = self.copy_text.as_deref().filter(|_| self.notes_open && !self.formula_notes.is_empty())
-            .and_then(|latex| self.formula_notes_view.image(ctx, latex, &self.formula_notes));
+        let annotated = self.formula.as_ref().filter(|_| self.notes_open && !self.formula_notes.is_empty())
+            .and_then(|(_, math)| self.formula_notes_view.image(ctx, math, &self.formula_notes));
         let (texture, source_size) = annotated.as_ref().map_or((self.texture.id(), self.source_size), |(texture, size)| (texture.id(), *size));
         let available =
             (image_screen.size() - Vec2::splat(IMAGE_PREVIEW_MARGIN * 2.0)).max(Vec2::splat(1.0));

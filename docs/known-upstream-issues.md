@@ -17,7 +17,7 @@
 | Skrifa 0.44.0 | egui_system_font_provider / epaint 0.37.0、glifo 0.4.0、parley_engine 0.12.0、usvg 0.48.1、Vello / vello_encoding 0.11.0 |
 | Skrifa 0.46.2 | hayro-interpret 0.8.0 |
 | Skrifa 0.48.0 | Torto 桌面端、formats、layout 的直接依赖 |
-| fontdb 0.23.0 | mermaid-rs-renderer 0.3.1、ratex-unicode-font 0.1.14、system-fonts 0.1.2 |
+| fontdb 0.23.0 | mermaid-rs-renderer 0.3.1 |
 | fontdb 0.24.0 | Torto 桌面端、formats 的直接依赖，以及 usvg 0.48.1 |
 
 Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依赖清单，继续保留后台字体查询、缺字回退和原生彩色 Emoji。维护说明见 [provider 补丁](../third_party/egui_system_font_provider/PATCH.md)。
@@ -38,9 +38,11 @@ Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依�
 
 ### fontdb 的统一条件
 
-[Mermaid](https://github.com/1jehuang/mermaid-rs-renderer/blob/master/Cargo.toml)、[RaTeX Unicode 字体](https://github.com/erweixin/RaTeX/blob/main/crates/ratex-unicode-font/Cargo.toml) 和 [system-fonts](https://github.com/yijehyung/system-fonts/blob/main/Cargo.toml) 仍要求 fontdb 0.23；RaTeX 升级到 0.1.15 也不能消除该版本。尚未找到这三个组件迁移到 0.24 的现成发布版本。
+[Mermaid](https://github.com/1jehuang/mermaid-rs-renderer/blob/master/Cargo.toml) 仍使用 fontdb 0.23。升级该依赖后应回归 Mermaid 文字测量。
 
-候选方案是同时调整三个组件的依赖清单到 0.24。源码检查显示所用 API 基本保留，但尚未编译或运行验证；本轮不实施。未来验证重点是 Mermaid 文字测量、公式中文回退，以及 Windows/macOS 字体发现。RaTeX 与 Mermaid 仍直接使用 ttf-parser，统一 fontdb 不代表可同时移除 ttf-parser。
+## MathRax 0.1.0 兼容缺口
+
+当前版本的解析、属性和渲染缺口见 [复现清单](mathrax-0.1.0-gaps.md)。
 
 ## Vello：缓存场景重放时图片缺失
 

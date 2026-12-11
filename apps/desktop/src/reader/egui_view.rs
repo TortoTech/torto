@@ -7538,20 +7538,20 @@ impl DesktopReader {
     }
 
     fn open_reader_image_preview(&mut self, ctx: &egui::Context, mut image: ReaderImage) -> bool {
-        if let Some(latex) = image.formula.as_deref() {
+        if let Some(formula) = image.formula.as_ref() {
             let image_source = image.source.clone();
-            match formula_preview_image(latex) {
+            match self.reader.render_formula(formula, 32.0, "#000000").and_then(formula_preview_image) {
                 Ok(image) => {
                     self.open_color_image_preview(ctx, image, "reader-formula-preview");
                     if let Some(preview) = &mut self.image_preview {
-                        preview.copy_text = Some(latex.to_owned());
-                        preview.formula_source = image_source.clone();
+                        preview.copy_text = Some(formula.copy_text().to_owned());
+                        preview.formula = image_source.clone().map(|source| (source, formula.clone()));
                         preview.formula_notes = image_source
                             .as_ref()
-                            .map(|source| self.semantic_source.formula_notes(source, latex))
+                            .map(|source| self.semantic_source.formula_source_notes(source, formula))
                             .unwrap_or_default();
                         preview.notes_open = image_source.as_ref().is_some_and(|source|
-                            !self.semantic_source.visible_formula_notes(source, latex).is_empty());
+                            !self.semantic_source.visible_math_source_notes(source, formula).is_empty());
                     }
                 }
                 Err(error) => self.error = Some(format!("Formula preview failed: {error}")),
@@ -7693,7 +7693,7 @@ impl DesktopReader {
         } else if let Some(selected) = &self.selected_image {
             if let Some(latex) = selected
                 .formula
-                .as_deref()
+                .as_ref().map(rebook_publication::MathSource::copy_text)
                 .filter(|text| !text.trim().is_empty())
             {
                 ctx.copy_text(latex.to_owned());
@@ -9398,19 +9398,11 @@ fn shortcut_tooltip(
     }
 }
 
-fn formula_preview_image(latex: &str) -> Result<egui::ColorImage, String> {
-    let rendered = rebook_math::math::render_math(latex, 32.0, "#000000", true)?;
+fn formula_preview_image(rendered: rebook_layout::MathResult) -> Result<egui::ColorImage, String> {
     let padding = 12.0;
     let width = rendered.width + padding * 2.0;
     let height = rendered.ascent + rendered.descent + padding * 2.0;
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return Err("Invalid formula dimensions".into());
-    }
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><g transform="translate({padding} {})">{}</g></svg>"#,
-        padding + rendered.ascent,
-        rendered.svg_fragment
-    );
+    let svg = rendered.svg(padding);
     let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
         .map_err(|error| error.to_string())?;
     let scale = (4096.0 / width.max(height)).min(2.0);
@@ -11335,7 +11327,7 @@ mod reference_suggestion_label_tests {
 
     #[test]
     fn formula_preview_renders_latex_with_paper_and_padding() {
-        let image = formula_preview_image(r"\frac{x^2}{y} = 1").unwrap();
+        let image = formula_preview_image(rebook_math::math::render_math(r"\frac{x^2}{y} = 1", 32.0, "#000000", true).unwrap()).unwrap();
         assert!(image.size[0] > 48 && image.size[1] > 48);
         assert!(image.pixels.iter().any(|pixel| pixel.r() < 128));
         assert!(image.pixels.iter().all(|pixel| pixel.a() == 255));

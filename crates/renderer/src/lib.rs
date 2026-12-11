@@ -60,7 +60,7 @@ pub struct PageSelectionFragment {
 pub struct PageImageHit {
     pub source: Option<SourceRange>,
     pub origin: Option<rebook_layout::RasterOrigin>,
-    pub formula: Option<String>,
+    pub formula: Option<rebook_publication::MathSource>,
     pub bounds: Rect,
     pub width: u32,
     pub height: u32,
@@ -2597,7 +2597,7 @@ struct GlyphCommand {
 struct ImageCommand {
     clip: Option<Rect>,
     origin: Option<rebook_layout::RasterOrigin>,
-    formula: Option<String>,
+    formula: Option<rebook_publication::MathSource>,
     image: ImageBrush,
     deferred: Option<rebook_layout::DeferredRaster>,
     transform: Affine,
@@ -2830,7 +2830,7 @@ impl DisplayListCompiler {
                     commands.push(DisplayCommand::Image(ImageCommand {
                         clip: image.clip.map(|c| Rect::new(c.x.into(), c.y.into(), (c.x+c.width).into(), (c.y+c.height).into())),
                         origin: image.image.origin.clone(),
-                        formula: image.formula_presentation.as_ref().map(|f| f.latex.clone()),
+                        formula: image.formula_presentation.as_ref().map(|f| f.source.clone()),
                         image: ImageBrush::new(data),
                         deferred: image.image.deferred.clone(),
                         transform,
@@ -3351,7 +3351,7 @@ fn compile_text_commands(
                 commands.push(DisplayCommand::Image(ImageCommand {
                     clip: None,
                     origin: image.image.origin.clone(),
-                    formula: image.formula_presentation.as_ref().map(|f| f.latex.clone()),
+                    formula: image.formula_presentation.as_ref().map(|f| f.source.clone()),
                     image: ImageBrush::new(data),
                     deferred: image.image.deferred.clone(),
                     transform: image_transform,
@@ -3795,7 +3795,7 @@ mod tests {
                 clip: None,
                 formula_presentation: Some(rebook_layout::FormulaPresentation {
                     original,
-                    latex: r"\sigma=\sqrt{k\theta^2}".into(),
+                    source: rebook_publication::MathSource::from_latex(r"\sigma=\sqrt{k\theta^2}".into()),
                 }),
                 image: rebook_layout::RasterImage {
                     deferred: None,
@@ -3818,7 +3818,7 @@ mod tests {
         let hit = display.image_at(60.0, 50.0).unwrap();
         assert_eq!((hit.width, hit.height), (3, 2));
         assert_eq!(hit.pixels, pixels);
-        assert_eq!(hit.formula.as_deref(), Some(r"\sigma=\sqrt{k\theta^2}"));
+        assert_eq!(hit.formula.as_ref().and_then(rebook_publication::MathSource::as_latex), Some(r"\sigma=\sqrt{k\theta^2}"));
         assert_eq!(hit.bounds, Rect::new(20.0, 30.0, 120.0, 80.0));
     }
 

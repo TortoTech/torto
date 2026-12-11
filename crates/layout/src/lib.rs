@@ -20,6 +20,7 @@ mod figure_typesetting_tests;
 mod formula_images;
 pub mod formula_notes;
 mod formula_raster;
+pub use rebook_math::math::MathResult;
 mod headings;
 mod hyphen_cache;
 #[cfg(test)]
@@ -1380,7 +1381,7 @@ pub struct RasterImage {
 #[derive(Clone)]
 pub struct FormulaPresentation {
     pub original: RasterImage,
-    pub latex: String,
+    pub source: rebook_publication::MathSource,
 }
 
 /// Positioned raster image.
@@ -1425,6 +1426,7 @@ pub struct SeparatorPlacement {
 
 /// Stateful layout engine. Font discovery and shaping caches live for the reader session.
 pub struct LayoutEngine {
+    formula_fonts: Vec<rebook_math::math::TextFont>,
     page_text_start: Option<PageTextStart>,
     font_context: FontContext,
     layout_context: LayoutContext<TextBrush>,
@@ -1432,6 +1434,7 @@ pub struct LayoutEngine {
     svg_options: resvg::usvg::Options<'static>,
     formula_notes_visible: bool,
     publication_languages: Vec<String>,
+    publication_writing_system: WritingSystem,
     raster_target: [u32; 2],
     raster_generation: u64,
     deferred_images: bool,
@@ -1698,12 +1701,14 @@ impl LayoutEngine {
         };
         Self {
             font_context,
+            formula_fonts: Vec::new(),
             page_text_start: None,
             layout_context: LayoutContext::new(),
             hyphen_glyphs: hyphen_cache::HyphenGlyphCache::default(),
             svg_options,
             formula_notes_visible: true,
             publication_languages: Vec::new(),
+            publication_writing_system: WritingSystem::Unknown,
             raster_target: [2048, 2048],
             raster_generation: raster_cache::generation(),
             deferred_images: false,
@@ -1722,12 +1727,36 @@ impl LayoutEngine {
                     ..Default::default()
                 }
             });
-            engine
-                .font_context
-                .collection
-                .register_fonts(font, info_override);
+            let registered = engine.font_context.collection.register_fonts(font.clone(), info_override);
+            for (id, mut faces) in registered {
+                faces.sort_by_key(|face| (
+                    face.style() != parley::fontique::FontStyle::Normal,
+                    (face.weight().value() - 400.0).abs().to_bits(),
+                ));
+                if let Some(family) = engine.font_context.collection.family_name(id) {
+                    engine.formula_fonts.extend(faces.into_iter().map(|face| {
+                        rebook_math::math::TextFont { family: family.to_owned(), data: font.clone(), index: face.index() }
+                    }));
+                }
+            }
         }
         engine
+    }
+
+    fn formula_fonts(&self) -> formula_raster::Fonts<'_> {
+        formula_raster::Fonts {
+            active: &self.formula_fonts,
+            language: self.publication_languages.first().map(String::as_str),
+            writing_system: self.publication_writing_system,
+        }
+    }
+
+    /// Render at preview resolution with the same font selection as the page.
+    pub fn render_formula(
+        &self, source: &rebook_publication::MathSource, size: f32, color: &str,
+        typography: &ReaderTypography,
+    ) -> Result<rebook_math::math::MathResult, String> {
+        self.formula_fonts().render(source, size, color, true, typography)
     }
 
     /// A book's foreground, prefetch and delayed refresh work share one cache
@@ -2061,6 +2090,7 @@ impl LayoutEngine {
         self.raster_target = [physical(viewport.width), physical(viewport.height)];
         self.publication_languages
             .clone_from(&source.book().metadata.languages);
+        self.publication_writing_system = source.book().metadata.writing_system();
         let page_width = viewport.width as f32;
         let page_height = viewport.height as f32;
         let geometry = resolve_page_geometry(page_width, page_height, reader_style);
@@ -2564,7 +2594,7 @@ impl LayoutEngine {
                         .flatten()
                         .map(|formula| FormulaPresentation {
                             original: raster.clone(),
-                            latex: formula.latex.clone(),
+                            source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
                         });
                     let fit = (reader_style.typesetting.fit_block_images && source.book().metadata.layout == RenditionLayout::Reflowable)
                         .then_some(((paginator.width - paginator.media_start_offset).max(1.0), paginator.bottom - paginator.top));
@@ -3580,7 +3610,7 @@ impl LayoutEngine {
                 reader_style.foreground,
                 typography,
                 available_width,
-                &self.svg_options,
+                self.formula_fonts(),
                 reader_style.focus_footnote_icons,
                 reader_style.typesetting.mode == TypesettingMode::Unified,
                 reader_style.typesetting.mode == TypesettingMode::Unified
@@ -5941,7 +5971,7 @@ fn prepare_inline_content(
     fallback_color: Rgba,
     typography: &ReaderTypography,
     available_width: f32,
-    svg_options: &resvg::usvg::Options<'_>,
+    formula_fonts: formula_raster::Fonts<'_>,
     focus_footnote_icons: bool,
     unified_math: bool,
     website_icons: bool,
@@ -6211,7 +6241,7 @@ fn prepare_inline_content(
                     typography,
                     fallback_color,
                     (available_width - 2.0 * pad_x).max(1.0),
-                    svg_options,
+                    formula_fonts,
                     formula_context,
                 )
                 .and_then(|prepared| {
@@ -6245,7 +6275,7 @@ fn prepare_inline_content(
                         // as formulas recognized from text or images.
                         formula_presentation: Some(FormulaPresentation {
                             original: image.0.clone(),
-                            latex: run.latex.clone(),
+                            source: run.source.clone(),
                         }),
                         id,
                         index: text.len(),
@@ -6296,9 +6326,13 @@ fn prepare_inline_content(
                     }
                 } else {
                     let start = text.len();
-                    text.push('$');
-                    text.push_str(&run.latex);
-                    text.push('$');
+                    if let rebook_publication::MathSource::Latex { latex } = &run.source {
+                        text.push('$');
+                        text.push_str(latex);
+                        text.push('$');
+                    } else {
+                        text.push_str(run.source.readable_text());
+                    }
                     spans.push(StyledRange {
                         ruby: None,
                         range: start..text.len(),
@@ -6336,7 +6370,7 @@ fn prepare_inline_content(
                         typography,
                         fallback_color,
                         available_width,
-                        svg_options,
+                        formula_fonts,
                         image.clone(),
                         id,
                         text.len(),
@@ -6352,7 +6386,7 @@ fn prepare_inline_content(
                 if !unified_math && let Some(formula) = &run.image.formula {
                     prepared.formula_presentation = Some(FormulaPresentation {
                         original: prepared.image.clone(),
-                        latex: formula.latex.clone(),
+                        source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
                     });
                 }
                 inline_images.push(prepared);
@@ -7983,7 +8017,7 @@ mod tests {
                 Rgba::BLACK,
                 &ReaderTypography::default(),
                 320.0,
-                &resvg::usvg::Options::default(),
+                formula_raster::Fonts::default(),
                 true,
                 true,
                 true,
@@ -8066,14 +8100,13 @@ mod tests {
             style: rebook_publication::BlockStyle::default(),
             source: None,
         };
-        let svg_options = resvg::usvg::Options::default();
 
         let (focus_text, spans, _, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &ReaderTypography::default(),
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             true,
             false,
             false,
@@ -8102,7 +8135,7 @@ mod tests {
             Rgba::BLACK,
             &ReaderTypography::default(),
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -8140,7 +8173,7 @@ mod tests {
         for unified in [false, true] {
             let (value, spans, _, _, _, _, _) = prepare_inline_content(
                 &block, Rgba::BLACK, &ReaderTypography::default(), 320.0,
-                &resvg::usvg::Options::default(), true, unified, false, &[], &mut [], None,
+                formula_raster::Fonts::default(), true, unified, false, &[], &mut [], None,
             );
             assert_eq!(spans.iter().filter(|span| span.footnote_reference_group != 0).count(), 1);
             assert_eq!(value.chars().count(), 6);
@@ -8360,14 +8393,13 @@ mod tests {
             pixels: vec![0; 200 * 100 * 4].into(),
         };
         let typography = ReaderTypography::default();
-        let svg_options = resvg::usvg::Options::default();
 
         let (text, _, images, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &typography,
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -8420,14 +8452,13 @@ mod tests {
             pixels: vec![0; 12 * 12 * 4].into(),
         };
         let typography = ReaderTypography::default();
-        let svg_options = resvg::usvg::Options::default();
 
         let (_, _, images, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &typography,
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -11547,7 +11578,7 @@ mod tests {
                     }),
                     Inline::Math(MathRun {
                         original: None,
-                        latex: r"E=mc^2".into(),
+                        source: rebook_publication::MathSource::from_latex(r"E=mc^2".into()),
                         display: false,
                         size_scale: 1.0,
                     }),
@@ -11827,7 +11858,7 @@ mod tests {
                     kind: TextBlockKind::Paragraph,
                     content: vec![Inline::Math(MathRun {
                         original: None,
-                        latex: "E=mc^2".into(),
+                        source: rebook_publication::MathSource::from_latex("E=mc^2".into()),
                         display: false,
                         size_scale: 1.0,
                     })],

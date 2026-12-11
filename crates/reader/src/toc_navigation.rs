@@ -27,7 +27,7 @@ fn heading_text(text: &TextBlock) -> String {
         .iter()
         .map(|i| match i {
             Inline::Break => " ".into(),
-            Inline::Math(m) => m.original_text().unwrap_or_else(|| m.latex.clone()),
+            Inline::Math(m) => m.original_text().unwrap_or_else(|| m.source.copy_text().to_owned()),
             _ => i
                 .text_runs()
                 .iter()

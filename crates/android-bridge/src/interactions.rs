@@ -268,14 +268,14 @@ pub(crate) fn formula_page(
         true,
     )
     .map_err(error)?;
+    raster_formula_page(math, limit)
+}
+
+fn raster_formula_page(math: rebook_layout::MathResult, limit: u32) -> Result<Arc<MobilePage>> {
     let width = math.width + 24.0;
     let height = math.ascent + math.descent + 24.0;
     if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><g transform="translate(12 {})">{}</g></svg>"#,
-            math.ascent + 12.0,
-            math.svg_fragment
-        );
+        let svg = math.svg(12.0);
         let tree =
             resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).map_err(error)?;
         let scale = (limit as f32 / width).min(limit as f32 / height).min(2.0);
@@ -297,8 +297,11 @@ pub(crate) fn image_page(
     s: &ReaderState,
     hit: rebook_reader::ReaderImage,
 ) -> Result<Arc<MobilePage>> {
-    if let Some(latex) = &hit.formula {
-        return formula_page(latex, 72.0, s.session.style().foreground, 2048);
+    if let Some(formula) = &hit.formula {
+        let color = s.session.style().foreground;
+        let ink = format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue);
+        let math = s.session.render_formula(formula, 72.0, &ink).map_err(error)?;
+        return raster_formula_page(math, 2048);
     }
     let mut decoded = None;
     if hit.formula.is_none()
@@ -413,7 +416,7 @@ impl MobileReader {
                             "image"
                         }
                         .into(),
-                        text: formula.unwrap_or_default(),
+                        text: formula.as_ref().map_or_else(String::new, |math| math.copy_text().to_owned()),
                         markup: String::new(),
                         target,
                         media: Some(media),

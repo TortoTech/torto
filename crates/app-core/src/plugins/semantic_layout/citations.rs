@@ -73,7 +73,7 @@ fn candidate_spans(block: &TextBlock) -> Vec<Citation> {
             Inline::Break => (1, true),
             Inline::Math(m) => (
                 m.original_text()
-                    .unwrap_or_else(|| m.latex.clone())
+                    .unwrap_or_else(|| m.source.copy_text().to_owned())
                     .chars()
                     .count(),
                 true,
@@ -160,7 +160,7 @@ fn candidate_spans(block: &TextBlock) -> Vec<Citation> {
             Inline::Math(math) => {
                 offset += math
                     .original_text()
-                    .unwrap_or_else(|| math.latex.clone())
+                    .unwrap_or_else(|| math.source.copy_text().to_owned())
                     .chars()
                     .count()
             }
@@ -382,7 +382,7 @@ fn apply_available(text: &mut TextBlock, spans: &[Citation], available: &[Citati
             Inline::Math(math) => {
                 offset += math
                     .original_text()
-                    .unwrap_or_else(|| math.latex.clone())
+                    .unwrap_or_else(|| math.source.copy_text().to_owned())
                     .chars()
                     .count();
                 last_number = 0;
@@ -452,7 +452,7 @@ fn apply_available(text: &mut TextBlock, spans: &[Citation], available: &[Citati
             Inline::Math(m) => {
                 offset += m
                     .original_text()
-                    .unwrap_or_else(|| m.latex.clone())
+                    .unwrap_or_else(|| m.source.copy_text().to_owned())
                     .chars()
                     .count();
                 result.push(inline.clone());

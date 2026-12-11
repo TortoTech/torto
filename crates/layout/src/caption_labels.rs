@@ -485,7 +485,7 @@ mod tests {
             link: None,
         };
         let formula = Inline::Math(MathRun {
-            latex: "x".into(),
+            source: rebook_publication::MathSource::from_latex("x".into()),
             display: false,
             size_scale: 1.0,
             original: None,

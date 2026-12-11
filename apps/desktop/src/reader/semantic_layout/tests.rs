@@ -514,7 +514,7 @@ fn formula_copy_uses_latex_and_ordinary_images_still_copy_pixels() {
     let mut image = rebook_reader::ReaderImage {
         source: None,
         origin: None,
-        formula: Some(r"\frac{a}{b}".into()),
+        formula: Some(rebook_publication::MathSource::from_latex(r"\frac{a}{b}".into())),
         position: rebook_reader::ReaderPosition {
             section_index: 0,
             segment_index: 0,

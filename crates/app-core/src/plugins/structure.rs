@@ -228,10 +228,10 @@ fn paragraph_atoms_for_content_mode(
             Inline::Math(run) => {
                 let len = run
                     .original_text()
-                    .unwrap_or_else(|| run.latex.clone())
+                    .unwrap_or_else(|| run.source.copy_text().to_owned())
                     .chars()
                     .count();
-                if is_ocr_superscript_reference(run.display, &run.latex) && len > 0 {
+                if run.source.as_latex().is_some_and(|latex| is_ocr_superscript_reference(run.display, latex)) && len > 0 {
                     footnotes.push(cursor..cursor + len);
                 }
                 if len > 0 {
@@ -279,7 +279,7 @@ mod list_structure_tests {
     fn sentence_leading_recognized_formula_stays_after_the_break() {
         let formula = Inline::Math(rebook_publication::MathRun {
             original: None,
-            latex: "F(C=c)".into(),
+            source: rebook_publication::MathSource::from_latex("F(C=c)".into()),
             display: false,
             size_scale: 1.0,
         });
@@ -1073,7 +1073,7 @@ fn inline_text(content: &[Inline]) -> String {
         .map(|inline| match inline {
             Inline::Text(run) => run.text.clone(),
             Inline::Ruby(run) => run.base_text(),
-            Inline::Math(run) => run.original_text().unwrap_or_else(|| run.latex.clone()),
+            Inline::Math(run) => run.original_text().unwrap_or_else(|| run.source.copy_text().to_owned()),
             // Keep media in the segmentation coordinate space: otherwise a
             // sentence-leading image can be swallowed by trailing whitespace.
             Inline::Image(_) => "\u{fffc}".to_owned(),
@@ -1130,7 +1130,7 @@ fn slice_inlines(content: &[Inline], start: usize, end: usize) -> Vec<Inline> {
             Inline::Ruby(run) => run.source_char_len(),
             Inline::Math(run) => run
                 .original_text()
-                .unwrap_or_else(|| run.latex.clone())
+                .unwrap_or_else(|| run.source.copy_text().to_owned())
                 .chars()
                 .count(),
             Inline::Image(_) => 1,
@@ -2174,7 +2174,7 @@ mod tests {
         let target = PublicationUrl::parse("chapter.xhtml#note-1").unwrap();
         let formula = rebook_publication::MathRun {
             original: None,
-            latex: "f(x;y)".into(),
+            source: rebook_publication::MathSource::from_latex("f(x;y)".into()),
             display: false,
             size_scale: 1.0,
         };
@@ -2236,7 +2236,7 @@ mod tests {
             }),
             Inline::Math(rebook_publication::MathRun {
                 original: None,
-                latex: "f(x,y):=x+y".to_owned(),
+                source: rebook_publication::MathSource::from_latex("f(x,y):=x+y".to_owned()),
                 display: false,
                 size_scale: 1.0,
             }),
@@ -2378,7 +2378,7 @@ mod tests {
                 }),
                 Inline::Math(rebook_publication::MathRun {
                     original: None,
-                    latex: "^{11}".to_owned(),
+                    source: rebook_publication::MathSource::from_latex("^{11}".to_owned()),
                     display: false,
                     size_scale: 1.0,
                 }),

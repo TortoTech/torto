@@ -222,7 +222,7 @@ struct Job {
     ctx: egui::Context,
 }
 struct Ready {
-    formula: Option<(SourceRange, String)>,
+    formula: Option<(SourceRange, rebook_publication::MathSource)>,
     table: Option<SourceRange>,
     image: egui::ColorImage,
     size: [usize; 2],
@@ -671,7 +671,7 @@ struct PreviewItem {
 }
 
 struct Preview {
-    formula: Option<(SourceRange, String)>,
+    formula: Option<(SourceRange, rebook_publication::MathSource)>,
     table: Option<SourceRange>,
     notes: Vec<crate::plugins::semantic_layout::enhancements::SymbolNote>,
     notes_view: crate::ui::formula_notes::FormulaNotesView,
@@ -747,7 +747,7 @@ impl super::DesktopReader {
                 active
                     .formula
                     .as_ref()
-                    .map(|(_, latex)| latex.clone())
+                    .map(|(_, math)| math.copy_text().to_owned())
                     .unwrap_or_else(|| active.captions.join("\n")),
             );
         }
@@ -1093,12 +1093,12 @@ impl super::DesktopReader {
                         active.notes = ready
                             .formula
                             .as_ref()
-                            .map(|(source, latex)| {
-                                self.semantic_source.formula_notes(source, latex)
+                            .map(|(source, math)| {
+                                self.semantic_source.formula_source_notes(source, math)
                             })
                             .unwrap_or_default();
-                        active.notes_open = ready.formula.as_ref().is_some_and(|(source, latex)| {
-                                !self.semantic_source.visible_formula_notes(source, latex).is_empty()
+                        active.notes_open = ready.formula.as_ref().is_some_and(|(source, math)| {
+                                !self.semantic_source.visible_math_source_notes(source, math).is_empty()
                             });
                         active.formula = ready.formula;
                         active.table = ready.table;
@@ -1189,7 +1189,7 @@ impl super::DesktopReader {
             screen.shrink(32.0)
         };
         let annotated = active.formula.as_ref().filter(|_| active.notes_open && !active.notes.is_empty())
-            .and_then(|(_, latex)| active.notes_view.image(ctx, latex, &active.notes));
+            .and_then(|(_, math)| active.notes_view.image(ctx, math, &active.notes));
         let mut close = false;
         let mut navigate = None;
         let mut item_direction = 0;
@@ -1406,12 +1406,12 @@ impl super::DesktopReader {
     pub(super) fn refresh_preview_formula_notes(&mut self) {
         let semantic = &self.semantic_source;
         if let Some(preview) = &mut self.image_preview
-            && let (Some(source), Some(latex)) = (&preview.formula_source, &preview.copy_text) {
-            preview.formula_notes = semantic.formula_notes(source, latex);
+            && let Some((source, math)) = &preview.formula {
+            preview.formula_notes = semantic.formula_source_notes(source, math);
         }
         if let Some(preview) = &mut self.media_preview.active
-            && let Some((source, latex)) = &preview.formula {
-            preview.notes = semantic.formula_notes(source, latex);
+            && let Some((source, math)) = &preview.formula {
+            preview.notes = semantic.formula_source_notes(source, math);
         }
     }
 }

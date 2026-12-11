@@ -1026,7 +1026,7 @@ enum ImagePointerState {
 
 struct SelectedImage {
     origin: Option<rebook_layout::RasterOrigin>,
-    formula: Option<String>,
+    formula: Option<rebook_publication::MathSource>,
     pixels: Arc<[u8]>,
     size: [usize; 2],
     position: ReaderPosition,

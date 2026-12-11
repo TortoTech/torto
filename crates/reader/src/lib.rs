@@ -272,7 +272,7 @@ pub struct ReaderImage {
     /// Authored identity distinguishes repeated uses of the same image resource.
     pub source: Option<SourceRange>,
     pub origin: Option<rebook_layout::RasterOrigin>,
-    pub formula: Option<String>,
+    pub formula: Option<rebook_publication::MathSource>,
     pub position: ReaderPosition,
     /// Left edge in the coordinate space used for the image query.
     pub x: f32,
@@ -1122,6 +1122,12 @@ impl ReaderSession {
 
     pub fn font_snapshot(&self) -> Arc<[ReaderFontBlob]> {
         self.fonts.clone()
+    }
+
+    pub fn render_formula(
+        &self, source: &rebook_publication::MathSource, size: f32, color: &str,
+    ) -> Result<rebook_layout::MathResult, String> {
+        self.layout_engine.render_formula(source, size, color, &self.style.typography)
     }
 
     pub fn available_font_families(&mut self) -> Vec<String> {

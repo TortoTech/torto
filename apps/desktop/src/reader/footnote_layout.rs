@@ -35,7 +35,7 @@ fn popup_inlines(text: &str, style: TextStyle) -> Vec<Inline> {
         }
         result.push(Inline::Math(rebook_publication::MathRun {
             original: None,
-            latex: latex.into(),
+            source: rebook_publication::MathSource::from_latex(latex.into()),
             display: false,
             size_scale: 1.0,
         }));
