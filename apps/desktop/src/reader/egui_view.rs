@@ -7398,8 +7398,10 @@ impl DesktopReader {
                 return;
             }
             if self.is_focus_mode()
-                && let Some((origin, key)) = self.focus_units.iter().find(|unit| unit.media_key.is_some() && unit.rect.contains(egui::pos2(x, y)))
-                .and_then(|unit| unit.media_key.clone().map(|key| (unit.range.clone(), key)))
+                && let Some((origin, key)) = self
+                    .focus_unit_at_canvas(x, y)
+                    .and_then(|index| self.focus_units.get(index))
+                    .and_then(|unit| unit.media_key.clone().map(|key| (unit.range.clone(), key)))
             {
                 self.open_media_preview(&response.ctx, origin, key);
                 return;
@@ -11488,27 +11490,26 @@ mod reference_suggestion_label_tests {
                         Pos2::new(screen.right() - window_chrome::CONTROLS_WIDTH, 0.0),
                         Vec2::new(window_chrome::CONTROLS_WIDTH, window_chrome::HEIGHT),
                     );
+                    let bg = crate::ui::palette().background;
+                    let dim = 190.0 / 255.0;
+                    let dimmed_bg = Color32::from_rgba_unmultiplied(
+                        ((bg.r() as f32) * (1.0 - dim)).round() as u8,
+                        ((bg.g() as f32) * (1.0 - dim)).round() as u8,
+                        ((bg.b() as f32) * (1.0 - dim)).round() as u8,
+                        bg.a(),
+                    );
                     let caption_index = output
                         .shapes
                         .iter()
                         .position(|shape| {
                             matches!(&shape.shape, egui::Shape::Rect(rect)
                             if rect.rect == controls
-                            && rect.fill == crate::ui::palette().background)
+                            && rect.fill == dimmed_bg)
                         })
-                        .expect("opaque caption background");
-                    let dim_index = output
-                        .shapes
-                        .iter()
-                        .position(|shape| {
-                            matches!(&shape.shape, egui::Shape::Rect(rect)
-                            if rect.rect == controls
-                            && rect.fill == Color32::BLACK.gamma_multiply(190.0 / 255.0))
-                        })
-                        .expect("caption matches the preview dimming");
+                        .expect("pre-dimmed caption background");
                     assert!(
-                        backdrop_index < caption_index && caption_index < dim_index,
-                        "caption background must cover the preview scrim before receiving one dim layer"
+                        backdrop_index < caption_index,
+                        "pre-dimmed caption background must sit above the preview scrim without a second dim layer"
                     );
                 }
             }

@@ -57,7 +57,12 @@ impl DesktopApp {
     pub(crate) fn complete_feedback_preview(&mut self, message: crate::feedback::screenshots::PreviewMessage) {
         self.feedback.complete_preview(message);
     }
-    pub(crate) fn sync_lifecycle(&mut self,foreground:bool) { self.shelf.sync_lifecycle(foreground); }
+    pub(crate) fn sync_lifecycle(&mut self,foreground:bool) {
+        self.shelf.sync_lifecycle(foreground);
+        if foreground && let Some(reader) = &mut self.reader {
+            reader.resume_after_focus();
+        }
+    }
     pub(crate) fn begin_exit(&mut self)->(Box<dyn FnOnce()->Result<(),String>+Send>,Option<crate::shelf::SyncTask>) {
         (self.update_save_job(),self.shelf.shutdown_sync())
     }

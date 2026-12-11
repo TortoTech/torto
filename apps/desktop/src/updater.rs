@@ -241,7 +241,18 @@ impl DesktopUpdater {
             UpdateTaskMessage::Download(message) => {
                 let release = self.download_task.complete(message.id)?;
                 match message.result {
-                    Ok(update) => self.state = UpdateState::Ready(update),
+                    Ok(update) => {
+                        if self.dialog_visible {
+                            self.check_task.cancel();
+                            self.history_task.cancel();
+                            self.manual_check = false;
+                            self.install_request = Some(InstallRequest { update });
+                            self.state = UpdateState::Installing;
+                            self.dialog_visible = false;
+                        } else {
+                            self.state = UpdateState::Ready(update);
+                        }
+                    }
                     Err(message) => {
                         self.state = UpdateState::DownloadFailed { release, message };
                     }

@@ -2054,6 +2054,13 @@ impl<'a> ReadingIrParser<'a> {
                 let node_id = self.allocate_node();
                 let source = self.source_range(&node_id, text_len);
                 self.bind_pending_anchors(&source.start);
+                let authored_alignment = self.styles.table_cell_alignment(cell);
+                style.authored_alignment = authored_alignment;
+                if let Some(align) = authored_alignment {
+                    style.align = align;
+                } else if style.align == TextAlignment::Justify {
+                    style.align = TextAlignment::Start;
+                }
                 cells.push(TableCell {
                     text: TextBlock {
                         kind: TextBlockKind::Paragraph,
@@ -2061,7 +2068,7 @@ impl<'a> ReadingIrParser<'a> {
                         style,
                         source: Some(source),
                     },
-                    authored_alignment: self.styles.table_cell_alignment(cell),
+                    authored_alignment,
                     column_span: table_span(cell, "colspan"),
                     row_span: table_span(cell, "rowspan"),
                     header,
@@ -4293,7 +4300,7 @@ impl StyleSheet {
     }
 
     fn table_cell_alignment(&self, cell: Node<'_, '_>) -> Option<TextAlignment> {
-        self.inherited_text_alignment(cell).or_else(|| {
+        self.table_scoped_text_alignment(cell).or_else(|| {
             cell.descendants()
                 .skip(1)
                 .filter(|node| {
@@ -4301,6 +4308,31 @@ impl StyleSheet {
                         && is_block_boundary(node.tag_name().name().to_ascii_lowercase().as_str())
                 })
                 .find_map(|node| self.declared_text_alignment(node))
+        })
+    }
+
+    fn table_scoped_text_alignment(&self, cell: Node<'_, '_>) -> Option<TextAlignment> {
+        let mut ancestors = Vec::new();
+        for ancestor in cell.ancestors().filter(Node::is_element) {
+            let tag = ancestor.tag_name().name().to_ascii_lowercase();
+            ancestors.push(ancestor);
+            if tag == "table" {
+                break;
+            }
+        }
+        ancestors.reverse();
+        ancestors.into_iter().fold(None, |alignment, ancestor| {
+            if let Some(declared) = self.declared_text_alignment(ancestor) {
+                Some(declared)
+            } else if self
+                .cascaded_properties(ancestor)
+                .get("text-align")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("inherit"))
+            {
+                self.inherited_text_alignment(ancestor)
+            } else {
+                alignment
+            }
         })
     }
 

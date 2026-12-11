@@ -103,7 +103,7 @@ pub(super) struct SemanticLayoutState {
     done: HashMap<(usize, usize), String>,
     groups: Vec<Group>,
     translations: HashMap<Key, BlockTranslation>,
-    failed: HashSet<Key>,
+    pub(super) failed: HashSet<Key>,
     pub(super) originals: HashMap<usize, std::sync::Arc<Section>>,
     pub(super) title_links: HashMap<(usize, usize), Vec<String>>,
     batch_plans: std::cell::RefCell<HashMap<usize, std::sync::Arc<batching::SectionPlan>>>,

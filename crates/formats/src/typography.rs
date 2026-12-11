@@ -445,6 +445,7 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
     let mut seen_chapter_heading = false;
     let mut seen_any_heading = false;
     let mut seen_body_prose = false;
+    let mut toc_scopes: Vec<(u8, u8)> = Vec::new();
     for block in &mut section.blocks {
         let Block::Text(t) = block else { continue };
         let current_level = match t.kind {
@@ -474,16 +475,36 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
         seen_any_heading = true;
 
         let resolved = if let Some(level) = toc_level {
+            while toc_scopes
+                .last()
+                .is_some_and(|&(scope_raw, _)| scope_raw >= current_level)
+            {
+                toc_scopes.pop();
+            }
+            toc_scopes.push((current_level, level));
             level
         } else if is_chapter_heading_text(&raw) {
+            toc_scopes.clear();
             1
-        } else if is_section_heading_text(&raw) {
-            current_level.max(2)
-        } else if current_level == 1 && (seen_body_prose || seen_chapter_heading) {
-            // Non-TOC body h1 after the opening chapter heading is a section heading.
-            2
         } else {
-            current_level
+            while toc_scopes
+                .last()
+                .is_some_and(|&(scope_raw, _)| scope_raw >= current_level)
+            {
+                toc_scopes.pop();
+            }
+            if let Some(&(scope_raw, scope_resolved)) = toc_scopes.last() {
+                scope_resolved
+                    .saturating_add(current_level - scope_raw)
+                    .min(6)
+            } else if is_section_heading_text(&raw) {
+                current_level.max(2)
+            } else if current_level == 1 && (seen_body_prose || seen_chapter_heading) {
+                // Non-TOC body h1 after the opening chapter heading is a section heading.
+                2
+            } else {
+                current_level
+            }
         };
 
         if resolved == 1 {

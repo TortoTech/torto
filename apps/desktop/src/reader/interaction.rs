@@ -52,7 +52,7 @@ impl ThoughtPopup {
 }
 
 impl DesktopReader {
-    fn focus_unit_at_canvas(&mut self, x: f32, y: f32) -> Option<usize> {
+    pub(super) fn focus_unit_at_canvas(&mut self, x: f32, y: f32) -> Option<usize> {
         if !self.is_focus_mode() {
             return None;
         }

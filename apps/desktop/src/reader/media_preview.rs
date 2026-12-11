@@ -1030,7 +1030,17 @@ impl super::DesktopReader {
             }
         });
         if direction != 0 {
-            self.step_media_item(ctx, direction);
+            let part_cursor = self
+                .media_preview
+                .active
+                .as_ref()
+                .filter(|active| !active.loading)
+                .and_then(|active| if direction < 0 { active.previous } else { active.next });
+            if let Some(cursor) = part_cursor {
+                self.request_media_page(ctx, cursor);
+            } else {
+                self.step_media_item(ctx, direction);
+            }
         }
         let part = ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) { -1 }
@@ -1302,16 +1312,24 @@ impl super::DesktopReader {
                     close |= backdrop.clicked();
                 }
                 let mut over_navigation = false;
-                if active.items.len() > 1 {
+                if active.items.len() > 1 || active.multipart {
                     for (direction, x, glyph, hint) in [
                         (-1_isize, screen.left() + 28.0, crate::ui::Icon::ChevronLeft,
-                            language.text("上一个引用（←）", "Previous reference (←)"),
+                            language.text("上一张（←）", "Previous (←)"),
                         ),
                         (1, screen.right() - 28.0, crate::ui::Icon::ChevronRight,
-                            language.text("下一个引用（→）", "Next reference (→)"),
+                            language.text("下一张（→）", "Next (→)"),
                         ),
                     ] {
-                        if active.item_index.checked_add_signed(direction).is_none_or(|i| i >= active.items.len()) { continue; }
+                        let part_cursor = if direction < 0 { active.previous } else { active.next }
+                            .filter(|_| !active.loading);
+                        let has_item = active
+                            .item_index
+                            .checked_add_signed(direction)
+                            .is_some_and(|i| i < active.items.len());
+                        if part_cursor.is_none() && !has_item {
+                            continue;
+                        }
                         let rect = egui::Rect::from_center_size(egui::pos2(x, screen.center().y), egui::vec2(40.0, 56.0),
                         );
                         let response = ui.interact(rect, ui.scope_id().with(("reference", direction)), egui::Sense::click(),
@@ -1323,46 +1341,35 @@ impl super::DesktopReader {
                             egui::Color32::from_white_alpha(if response.hovered() { 255 } else { 180 }),
                         );
                         over_navigation |= response.hovered() || response.clicked();
-                        if response.clicked() { item_direction = direction; }
+                        if response.clicked() {
+                            if let Some(cursor) = part_cursor {
+                                navigate = Some(cursor);
+                            } else {
+                                item_direction = direction;
+                            }
+                        }
                     }
-                    let shown = active.items.get(active.displayed_index);
-                    if let Some(shown) = shown {
-                        let kind = match shown.key.kind {
-                            MediaKind::Figure => language.text("图", "Figure"),
-                            MediaKind::Table => language.text("表", "Table"),
-                            MediaKind::Equation => language.text("公式", "Equation"),
-                        };
-                        ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 42.0), egui::Align2::CENTER_CENTER,
-                            format!("{kind} {} · {} / {}", shown.key.number, active.displayed_index + 1, active.items.len()),
-                            egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(210),
-                        );
+                    if active.items.len() > 1 {
+                        let shown = active.items.get(active.displayed_index);
+                        if let Some(shown) = shown {
+                            let kind = match shown.key.kind {
+                                MediaKind::Figure => language.text("图", "Figure"),
+                                MediaKind::Table => language.text("表", "Table"),
+                                MediaKind::Equation => language.text("公式", "Equation"),
+                            };
+                            ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 42.0), egui::Align2::CENTER_CENTER,
+                                format!("{kind} {} · {} / {}", shown.key.number, active.displayed_index + 1, active.items.len()),
+                                egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(210),
+                            );
+                        }
                     }
                 }
                 if active.multipart {
                     let y = screen.bottom() - 18.0;
                     ui.painter().text(egui::pos2(screen.center().x, y), egui::Align2::CENTER_CENTER,
-                        format!("{} {}", language.text("部分／页", "Part / page"), active.position),
-                        egui::FontId::proportional(12.0), egui::Color32::from_white_alpha(190),
+                        active.position.clone(),
+                        egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(210),
                     );
-                    for (cursor, x, glyph, hint) in [
-                        (active.previous, screen.center().x - 145.0, crate::ui::Icon::ChevronLeft,
-                            language.text("上一部分（PageUp）", "Previous part (PageUp)"),
-                        ),
-                        (active.next, screen.center().x + 145.0, crate::ui::Icon::ChevronRight,
-                            language.text("下一部分（PageDown）", "Next part (PageDown)"),
-                        ),
-                    ] {
-                        let Some(cursor) = cursor.filter(|_| !active.loading) else { continue;
-                        };
-                        let rect = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(32.0, 24.0));
-                        let response = ui.interact(rect, ui.scope_id().with(("part", x.to_bits())), egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
-                        crate::ui::paint_icon(ui, rect.shrink2(egui::vec2(6.0, 2.0)), glyph, egui::Color32::WHITE,
-                        );
-                        over_navigation |= response.hovered() || response.clicked();
-                        if response.clicked() { navigate = Some(cursor); }
-                    }
                 }
                 if active.loading && active.texture.is_some() {
                     ui.painter().text(egui::pos2(screen.center().x, screen.top() + 18.0), egui::Align2::CENTER_CENTER,

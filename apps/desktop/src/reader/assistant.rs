@@ -2697,6 +2697,16 @@ impl DesktopReader {
         // the next UI tick; it owns debounce, preemption and batch selection.
     }
 
+    pub(crate) fn resume_after_focus(&mut self) {
+        if self.translation.enabled
+            && !self.translation.task.is_pending()
+            && !self.semantic_layout.failed.is_empty()
+        {
+            self.semantic_layout.failed.clear();
+            self.translation.clear_error();
+        }
+    }
+
     pub(super) fn queue_toc_translation(&mut self) {
         if !self.translation.enabled || self.translation.toc_task.is_pending() {
             return;

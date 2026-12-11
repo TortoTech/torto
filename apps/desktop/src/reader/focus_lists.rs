@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct ListGroup {
     pub range: SourceRange,
     pub rect: egui::Rect,
+    pub activation_rect: egui::Rect,
     pub split: bool,
     pub paint_ranges: Vec<SourceRange>,
     pub footnotes: Vec<FocusFootnote>,
@@ -26,7 +27,7 @@ fn emit(group: ListGroup, output: &mut Vec<FocusUnit>) {
             merge_focus_list_descendant(&mut whole, part.clone());
         }
         whole.rect = group.rect;
-        whole.rectangular_activation_rect = Some(group.rect);
+        whole.rectangular_activation_rect = Some(group.activation_rect);
         vec![whole]
     };
     for part in &mut parts {
@@ -72,18 +73,26 @@ pub(super) fn group(
             let bounds = focus_block_activation_geometry(layout, &part.paint_ranges)
                 .or_else(|| focus_unit_geometry(layout, &part.paint_ranges).map(|(r, _)| r))
                 .unwrap_or(part.rect);
-            part.rect = bounds;
+            part.rect = part
+                .heading_rect
+                .map_or(bounds, |heading| heading.union(bounds));
             part.rectangular_activation_rect = Some(bounds.expand2(egui::vec2(8.0, 4.0)));
         }
-        let rect = parts
+        let activation_rect = parts
             .iter()
             .filter_map(|p| p.rectangular_activation_rect)
             .reduce(|a, b| a.union(b))
             .unwrap();
+        let rect = parts
+            .iter()
+            .map(|p| p.rect)
+            .reduce(|a, b| a.union(b))
+            .unwrap()
+            .union(activation_rect);
         for part in &mut parts {
             let r = part.rectangular_activation_rect.as_mut().unwrap();
-            r.min.x = rect.min.x;
-            r.max.x = rect.max.x;
+            r.min.x = activation_rect.min.x;
+            r.max.x = activation_rect.max.x;
         }
         let mut range = parts[0].range.clone();
         range.end = parts.last().unwrap().range.end.clone();
@@ -93,6 +102,7 @@ pub(super) fn group(
             ListGroup {
                 range,
                 rect,
+                activation_rect,
                 split: must_split(rect.height(), height, false),
                 parts,
                 paint_ranges,

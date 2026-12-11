@@ -34,7 +34,10 @@ fn normalize_image_figure(figure: &mut FigureBlock) {
             .map(|r| r.text.as_str())
             .collect();
         let title = !source_text(&value)
-            && (text.kind == TextBlockKind::Caption || numbered_caption_text(&value));
+            && (text.kind == TextBlockKind::Caption
+                || numbered_caption_text(&value)
+                || media_references::caption_label(&value)
+                    .is_some_and(|label| label.key.kind == MediaKind::Figure));
         text.kind = if title {
             TextBlockKind::Caption
         } else {
@@ -170,7 +173,11 @@ impl ReadingIrParser<'_> {
             {
                 return Ok(false);
             }
+            let is_after_image_figure_label = paragraph.range().start > first_image
+                && media_references::caption_label(&value)
+                    .is_some_and(|label| label.key.kind == MediaKind::Figure);
             if numbered_caption_text(&value)
+                || is_after_image_figure_label
                 || paragraph.has_tag_name("figcaption")
                 || has_caption_semantic_attribute(paragraph)
             {
@@ -500,11 +507,22 @@ fn numbered_caption(text: &TextBlock) -> bool {
 }
 
 pub(super) fn numbered_caption_text(value: &str) -> bool {
-    let lower = value.to_lowercase();
-    media_references::caption_label(value).is_some_and(|label| label.key.kind == MediaKind::Figure)
-        && ![" shows ", " illustrates ", " depicts ", "所示", "展示了"]
-            .iter()
-            .any(|cue| lower.contains(cue))
+    let Some(label) = media_references::caption_label(value) else {
+        return false;
+    };
+    if label.key.kind != MediaKind::Figure {
+        return false;
+    }
+    let after = value.get(label.range.end..).unwrap_or("");
+    let trimmed = after.trim_start();
+    // An explicit caption separator after the figure number rules out prose sentences.
+    if trimmed.starts_with([':', '：', '.', '—', '–', '-']) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    !["shows ", "illustrates ", "depicts ", "所示", "展示了"]
+        .iter()
+        .any(|cue| lower.starts_with(cue) || lower.contains(&format!(" {cue}")))
 }
 
 fn accepts_caption(block: &Block) -> bool {

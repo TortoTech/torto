@@ -274,26 +274,43 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
     painter.set_opacity(visibility);
     let palette = crate::ui::palette();
     let style = ctx.global_style();
-    painter.rect_filled(controls, 0.0, geometry.background.unwrap_or(palette.background));
+    let dim = geometry.overlay_dim.clamp(0.0, 1.0);
+    let apply_dim = |color: Color32| -> Color32 {
+        if dim <= 0.0 {
+            return color;
+        }
+        let factor = 1.0 - dim;
+        Color32::from_rgba_unmultiplied(
+            (color.r() as f32 * factor).round() as u8,
+            (color.g() as f32 * factor).round() as u8,
+            (color.b() as f32 * factor).round() as u8,
+            color.a(),
+        )
+    };
+    painter.rect_filled(
+        controls,
+        0.0,
+        apply_dim(geometry.background.unwrap_or(palette.background)),
+    );
     for (index, btn_rect) in buttons.into_iter().enumerate() {
         if hovered[index] || pressed[index] {
             painter.rect_filled(
                 btn_rect,
                 6.0,
-                if index == 2 {
+                apply_dim(if index == 2 {
                     Color32::from_rgb(196, 43, 28)
                 } else if pressed[index] {
                     style.visuals.widgets.active.weak_bg_fill
                 } else {
                     style.visuals.widgets.hovered.weak_bg_fill
-                },
+                }),
             );
         }
-        let color = if index == 2 && hovered[index] {
+        let color = apply_dim(if index == 2 && hovered[index] {
             Color32::WHITE
         } else {
             palette.text
-        };
+        });
         let stroke = Stroke::new(1.5, color);
         let center = btn_rect.center();
         match index {
@@ -330,9 +347,6 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                 painter.line_segment([center - other, center + other], stroke);
             }
         }
-    }
-    if geometry.overlay_dim > 0.0 {
-        painter.rect_filled(controls, 0.0, Color32::BLACK.gamma_multiply(geometry.overlay_dim));
     }
     paint_header_masks(ctx);
 }
@@ -510,8 +524,14 @@ mod tests {
                     Pos2::new(720.0 - CONTROLS_WIDTH, 0.0),
                     Vec2::new(CONTROLS_WIDTH, HEIGHT),
                 );
-                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == Color32::BLACK.gamma_multiply(0.46))), "settings backdrop also covers the three caption buttons");
-                let caption_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == crate::ui::palette().background)).expect("opaque caption background");
+                let bg = crate::ui::palette().background;
+                let dimmed_bg = Color32::from_rgba_unmultiplied(
+                    ((bg.r() as f32) * (1.0 - 0.46)).round() as u8,
+                    ((bg.g() as f32) * (1.0 - 0.46)).round() as u8,
+                    ((bg.b() as f32) * (1.0 - 0.46)).round() as u8,
+                    bg.a(),
+                );
+                let caption_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == dimmed_bg)).expect("pre-dimmed caption background");
                 let mask_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == header_mask && rect.fill == Color32::BLACK.gamma_multiply(0.31))).unwrap();
                 assert!(
                     caption_index < mask_index,
