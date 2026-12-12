@@ -879,24 +879,44 @@ mod tests {
                     output = Some(frame);
                 }
                 let output = output.unwrap();
-                let backdrop = output.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).expect("actual modal backdrop paint");
+                let tint = Color32::BLACK.gamma_multiply(0.46 * progress);
+                let (backdrop_index, backdrop) = output
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, shape)| matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == tint
+                    ))
+                    .expect("actual modal backdrop paint");
                 assert!(
                     backdrop.clip_rect.contains_rect(screen),
                     "modal backdrop clipping must include the header and all caption buttons: {:?}",
                     backdrop.clip_rect
                 );
-                if !fullscreen {
-                    let controls = Rect::from_min_size(
-                        egui::pos2(screen.right() - window_chrome::CONTROLS_WIDTH, 0.0),
-                        egui::vec2(window_chrome::CONTROLS_WIDTH, window_chrome::HEIGHT),
-                    );
-                    let backdrop_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).unwrap();
-                    let caption_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == palette().background)).expect("opaque caption background");
-                    let dim_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).expect("caption and modal backdrop share opacity while opening and closing");
-                    assert!(
-                        backdrop_index < caption_index && caption_index < dim_index,
-                        "modal dimming cannot be painted over already dimmed caption controls"
-                    );
+                let controls = Rect::from_min_size(
+                    egui::pos2(screen.right() - window_chrome::CONTROLS_WIDTH, 0.0),
+                    egui::vec2(window_chrome::CONTROLS_WIDTH, window_chrome::HEIGHT),
+                );
+                let mut captions = output.shapes.iter().enumerate().filter_map(|(index, shape)| {
+                    match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.rect == controls => Some((index, rect.fill)),
+                        _ => None,
+                    }
+                });
+                if fullscreen {
+                    assert!(captions.next().is_none(), "fullscreen hides the caption");
+                    continue;
+                }
+                // Windows paints the already dimmed caption above the modal in one pass.
+                let (index, fill) = captions.next().expect("visible caption background");
+                assert!(index > backdrop_index);
+                assert!(captions.next().is_none(), "caption must not be dimmed twice");
+                assert_eq!(fill.a(), 255);
+                let expected = palette().background.blend(tint);
+                // The backdrop quantizes opacity to u8 before blending, the caption after.
+                for (actual, expected) in fill.to_array().into_iter().zip(expected.to_array()) {
+                    assert!(actual.abs_diff(expected) <= 1, "{fill:?} should match {expected:?}");
                 }
             }
         }
