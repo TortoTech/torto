@@ -27,6 +27,11 @@ impl Backend {
         Self::parse("")
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn can_retry_dx12(self, tried_dx12: bool) -> bool {
+        self == Self::Auto && !tried_dx12
+    }
+
     fn descriptor(self) -> wgpu::InstanceDescriptor {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         match self {
@@ -70,33 +75,55 @@ impl Stage {
 }
 
 pub(super) struct Startup {
-    tx: mpsc::Sender<(Stage, String)>,
+    tx: mpsc::Sender<(Stage, String, u64)>,
+    started: std::time::Instant,
+    pub(super) tried_dx12: bool,
 }
 
 impl Startup {
-    pub(super) fn new(backend: Backend) -> Self {
-        let (tx, rx) = mpsc::channel::<(Stage, String)>();
-        // At most two attempts. The last sender is dropped after presentation or error.
+    pub(super) fn new() -> Self {
+        diagnostics::startup_step("window_setup_ms");
+        let timings = diagnostics::take_startup_timings();
+        let (tx, rx) = mpsc::channel::<(Stage, String, u64)>();
+        // The last sender is dropped after presentation or error.
         let _ = std::thread::Builder::new()
             .name("gpu-startup-log".into())
             .spawn(move || {
-                for (stage, detail) in rx {
-                    diagnostics::log(stage.event(), &[Field::Detail("detail", &detail)]);
+                if !timings.is_empty() {
+                    diagnostics::log("startup.timing", &timings);
+                }
+                for (stage, detail, elapsed_ms) in rx {
+                    diagnostics::log(
+                        stage.event(),
+                        &[
+                            Field::U64("elapsed_ms", elapsed_ms),
+                            Field::Detail("detail", &detail),
+                        ],
+                    );
                 }
             });
-        let startup = Self { tx };
-        startup.record(Stage::Instance, format!("requested={backend:?}"));
-        startup
+        Self {
+            tx,
+            started: std::time::Instant::now(),
+            tried_dx12: false,
+        }
+    }
+
+    pub(super) fn begin(&mut self, backend: Backend) {
+        self.tried_dx12 |= backend == Backend::Dx12;
+        self.record(Stage::Instance, format!("requested={backend:?}"));
     }
 
     pub(super) fn record(&self, stage: Stage, detail: String) {
         #[cfg(windows)]
-        crate::startup_watch::record(stage, &detail);
-        let _ = self.tx.send((stage, detail));
+        crate::startup_watch::record(stage, &detail, self.tried_dx12);
+        let _ = self
+            .tx
+            .send((stage, detail, self.started.elapsed().as_millis() as u64));
     }
 
     pub(super) async fn request(
-        &self,
+        &mut self,
         instance: &wgpu::Instance,
         surface: &wgpu::Surface<'_>,
         descriptor: &wgpu::DeviceDescriptor<'_>,
@@ -117,6 +144,7 @@ impl Startup {
             .await
             .map_err(|e| format!("adapter: {e}"))?;
         let info = adapter.get_info();
+        self.tried_dx12 |= info.backend == wgpu::Backend::Dx12;
         self.record(
             Stage::Selected,
             format!(

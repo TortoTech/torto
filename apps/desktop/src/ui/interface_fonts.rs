@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{FontData, FontDefinitions, FontFamily};
@@ -59,6 +59,7 @@ use system::SystemFonts;
 struct InterfaceFonts {
     needs_apply: bool,
     definitions: FontDefinitions,
+    families: Arc<[String]>,
 }
 
 struct FontState {
@@ -146,7 +147,19 @@ impl InterfaceFonts {
             FontFamily::Name(egui_commonmark_backend::STRONG_FONT_FAMILY.into()),
             bold,
         );
+        // The settings picker can use this same background discovery pass.
+        // Keep only names once the font database is dropped.
+        let families = database
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+            .filter(|name| !name.trim().is_empty() && *name != SYSTEM_INTERFACE_FONT)
+            .collect::<BTreeSet<_>>();
+        let families = std::iter::once(SYSTEM_INTERFACE_FONT)
+            .chain(families)
+            .map(str::to_owned)
+            .collect();
         Self {
+            families,
             needs_apply: true,
             definitions,
         }
@@ -155,6 +168,17 @@ impl InterfaceFonts {
 
 fn state(ctx: &egui::Context) -> Option<Arc<FontState>> {
     ctx.data(|data| data.get_temp::<Arc<FontState>>(state_id()))
+}
+
+pub(crate) fn available_interface_font_families(ctx: &egui::Context) -> Arc<[String]> {
+    if let Some(state) = state(ctx)
+        && let Ok(ready) = state.ready.try_lock()
+        && let Some(fonts) = ready.as_ref()
+    {
+        return fonts.families.clone();
+    }
+    // The worker requests a repaint after publishing the list.
+    Arc::from([SYSTEM_INTERFACE_FONT.to_owned()])
 }
 
 pub(super) fn configure(
@@ -175,7 +199,8 @@ pub(super) fn configure(
     {
         return;
     }
-    if current.is_none() {
+    let initial = current.is_none();
+    if initial {
         // Until system faces arrive, egui 0.37 draws its missing-glyph marker.
         // Binding the Markdown family also makes first-frame headings safe.
         let mut bootstrap = FontDefinitions::empty();
@@ -198,6 +223,7 @@ pub(super) fn configure(
     let wake = ctx.clone();
     let typography = typography.clone();
     let monospace_family = monospace_family.to_owned();
+    let started = std::time::Instant::now();
     std::thread::spawn(move || {
         let fonts = InterfaceFonts::new(&typography, &monospace_family, language);
         *state
@@ -207,6 +233,12 @@ pub(super) fn configure(
         #[cfg(test)]
         state.completed.notify_all();
         wake.request_repaint();
+        if initial {
+            crate::diagnostics::log(
+                "startup.ui_fonts",
+                &[crate::diagnostics::Field::U64("elapsed_ms", started.elapsed().as_millis() as u64)],
+            );
+        }
     });
 }
 
@@ -305,8 +337,16 @@ mod monospace_tests {
         let mut database = fontdb::Database::new();
         database.load_system_fonts();
         let first = expected_system_monospace_fallback(&database);
+        assert_eq!(
+            &*available_interface_font_families(&ctx),
+            &[SYSTEM_INTERFACE_FONT]
+        );
         configure(&ctx, &typography, &first, AppLanguage::English);
         wait_for_monospace(&ctx);
+        let names = available_interface_font_families(&ctx);
+        assert_eq!(names[0], SYSTEM_INTERFACE_FONT);
+        assert!(names[1..].windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(names.contains(&first));
         assert_eq!(selected(&ctx), format!("system-ui-monospace-{first}"));
 
         let other = database

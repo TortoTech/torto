@@ -58,6 +58,7 @@ fn main() -> ExitCode {
             Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
         };
     }
+    diagnostics::begin_startup();
     let result = run();
     #[cfg(windows)]
     startup_watch::handled();
@@ -76,36 +77,38 @@ fn main() -> ExitCode {
             eprintln!("torto failed: {error}");
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if !smoke::enabled() {
-                let error_text = error.to_string();
-                let choice = rfd::MessageDialog::new()
-                    .set_title("Torto")
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_description(format!(
-                        "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
-                    ))
-                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                        "上报问题".into(),
-                        "关闭".into(),
-                    ))
-                    .show();
-                if matches!(
-                    choice,
-                    rfd::MessageDialogResult::Ok
-                ) || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
-                {
-                    let result_message = match feedback::submit_startup_error(&error_text) {
-                        Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
-                        Err(submit_err) => format!("上报失败：{submit_err}"),
-                    };
-                    rfd::MessageDialog::new()
-                        .set_title("Torto")
-                        .set_level(rfd::MessageLevel::Info)
-                        .set_description(result_message)
-                        .show();
-                }
+                show_startup_error(&error.to_string());
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn show_startup_error(error_text: &str) {
+    let choice = rfd::MessageDialog::new()
+        .set_title("Torto")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(format!(
+            "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            "上报问题".into(),
+            "关闭".into(),
+        ))
+        .show();
+    if matches!(choice, rfd::MessageDialogResult::Ok)
+        || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
+    {
+        let result_message = match feedback::submit_startup_error(error_text) {
+            Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
+            Err(submit_err) => format!("上报失败：{submit_err}"),
+        };
+        rfd::MessageDialog::new()
+            .set_title("Torto")
+            .set_level(rfd::MessageLevel::Info)
+            .set_description(result_message)
+            .show();
     }
 }
 
@@ -141,6 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+    diagnostics::startup_step("profile_ms");
     #[cfg(all(target_os = "windows", feature = "memory-profiling"))]
     if let Some(path) = env::var_os("TORTO_MEMORY_PROBE_BOOK") {
         credentials::initialize_core()?;
@@ -153,8 +157,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         diagnostics::log("gpu.observer_failed", &[diagnostics::Field::Detail("error", &error.to_string())]);
     }
+    diagnostics::startup_step("observer_ms");
     credentials::initialize_core()?;
+    diagnostics::startup_step("credentials_ms");
     diagnostics::install_panic_hook();
+    diagnostics::startup_step("logging_ms");
     rebook_formats::set_pdf_timing_sink(|book, stage, page, hit, elapsed_ms| {
         let thread = std::thread::current();
         diagnostics::log(
@@ -172,10 +179,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(root) = fonts::store::directory() {
         fonts::configure_pdf_fallback(root);
     }
+    diagnostics::startup_step("pdf_fonts_ms");
 
     let library =
         crate::library::load_default().map_err(|error| io::Error::other(error.to_string()))?;
+    diagnostics::startup_step("library_ms");
     let mut state = DesktopApp::new(library, Arc::default());
+    diagnostics::startup_step("app_ms");
     if let LaunchMode::Open(path) = launch {
         state.open_book(&path);
     }

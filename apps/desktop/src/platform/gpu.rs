@@ -144,9 +144,31 @@ impl WindowFrameState {
 
 impl GpuState {
     pub(super) async fn new(window: Arc<Window>) -> Result<Self, String> {
-        let size = window.inner_size();
         let backend = Backend::configured()?;
-        let startup = Startup::new(backend);
+        let mut startup = Startup::new();
+        let result = Self::initialize(window.clone(), backend, &mut startup).await;
+        #[cfg(windows)]
+        let result = match result {
+            Err(error) if backend.can_retry_dx12(startup.tried_dx12) => {
+                tracing::warn!(%error, "GPU initialization failed, retrying with DX12");
+                Self::initialize(window, Backend::Dx12, &mut startup)
+                    .await
+                    .map_err(|retry| format!("{error}\nDX12 重试失败：{retry}"))
+            }
+            other => other,
+        };
+        let mut gpu = result?;
+        gpu.startup = Some(startup);
+        Ok(gpu)
+    }
+
+    async fn initialize(
+        window: Arc<Window>,
+        backend: Backend,
+        startup: &mut Startup,
+    ) -> Result<Self, String> {
+        let size = window.inner_size();
+        startup.begin(backend);
         let instance = backend.instance();
         startup.record(Stage::Surface, String::new());
         let surface = instance
@@ -218,7 +240,7 @@ impl GpuState {
         // than on the user's first scroll or first selection after opening.
         let layer_renderer = Some(LayerRenderer::new(&device));
         Ok(Self {
-            startup: Some(startup),
+            startup: None,
             surface,
             device,
             queue,

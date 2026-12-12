@@ -3,11 +3,12 @@ pub(crate) mod formula_notes;
 pub(crate) mod image_preview;
 mod icons;
 mod interface_fonts;
-pub(crate) use interface_fonts::resources_changed as font_resources_changed;
+pub(crate) use interface_fonts::{
+    available_interface_font_families, resources_changed as font_resources_changed,
+};
 mod loading_spinner;
 mod svg_loader;
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use egui::emath::GuiRounding;
@@ -22,7 +23,7 @@ pub(crate) use icons::{Icon, IconWidget, paint_icon};
 pub(crate) use loading_spinner::{LoadingSpinner, request_repaint_in};
 
 use crate::preferences::{
-    AppLanguage, AppTheme, DEFAULT_INTERFACE_FONT_SIZE, InterfaceTypography, SYSTEM_INTERFACE_FONT,
+    AppLanguage, AppTheme, DEFAULT_INTERFACE_FONT_SIZE, InterfaceTypography,
 };
 
 /// Space available to page overlays, excluding the Windows caption row.
@@ -328,21 +329,6 @@ pub(crate) fn scaled_font_size(nominal_size: f32) -> f32 {
 
 fn interface_extra_text_line_spacing(font_size: f32) -> f32 {
     EGUI_BASE_EXTRA_TEXT_LINE_SPACING * font_size / EGUI_BASE_FONT_SIZE
-}
-
-pub(crate) fn available_interface_font_families() -> Vec<String> {
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
-    let mut families = database
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
-        .filter(|family| !family.trim().is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    families.retain(|family| family != SYSTEM_INTERFACE_FONT);
-    families.insert(0, SYSTEM_INTERFACE_FONT.into());
-    families
 }
 
 #[cfg(target_os = "windows")]

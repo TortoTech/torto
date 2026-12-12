@@ -28,6 +28,8 @@ mod imp {
         if !matches!(
             event,
             "app.start"
+                | "startup.timing"
+                | "startup.ui_fonts"
                 | "app.exit"
                 | "panic"
                 | "render.fatal"

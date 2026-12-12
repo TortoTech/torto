@@ -85,9 +85,11 @@ impl DesktopApp {
             .or_else(|| self.reader.as_ref().and_then(DesktopReader::startup_error))
     }
     pub(crate) fn new(library: LocalLibrary, reader_fonts: Arc<[Blob<u8>]>) -> Self {
-        let settings = SettingsFeature::new(&reader_fonts);
+        let settings = SettingsFeature::new();
+        crate::diagnostics::startup_step("settings_ms");
         let mut shelf = ShelfFeature::new(library, reader_fonts);
         shelf.apply_global_settings(settings.applied());
+        crate::diagnostics::startup_step("shelf_ms");
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let updater = crate::updater::DesktopUpdater::new(settings.accepts_beta_updates());
         Self {

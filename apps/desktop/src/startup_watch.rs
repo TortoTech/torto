@@ -7,18 +7,22 @@ use std::time::{Duration, Instant};
 
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
 #[cfg(windows)]
-const STARTUP_LIMIT: Duration = Duration::from_secs(60);
+// This only bounds the observer's lifetime. A slow cold start can take a
+// minute before wgpu even loads a driver.
+const STARTUP_LIMIT: Duration = Duration::from_secs(180);
 const AFTER_PRESENT_MS: u32 = 3000;
 
 #[derive(Debug, Default)]
 struct Progress {
     last: Option<Stage>,
     adapter: String,
+    dx12: bool,
 }
 
 impl Progress {
-    fn update(&mut self, stage: Stage, detail: String) {
-        if stage == Stage::Adapter {
+    fn update(&mut self, stage: Stage, detail: String, dx12: bool) {
+        self.dx12 |= dx12;
+        if matches!(stage, Stage::Instance | Stage::Adapter) {
             self.adapter.clear();
         } else if stage == Stage::Selected {
             self.adapter = detail;
@@ -27,9 +31,7 @@ impl Progress {
     }
 
     fn retry_allowed(&self, backend: Backend) -> bool {
-        self.last.is_some()
-            && backend != Backend::Dx12
-            && !self.adapter.starts_with("backend=Dx12 ")
+        self.last.is_some() && backend.can_retry_dx12(self.dx12)
     }
 
     fn describe(&self) -> String {
@@ -48,12 +50,12 @@ impl Progress {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Message {
     Parent { handle: usize, pid: u32 },
-    Stage(Stage, String),
+    Stage(Stage, String, bool),
     Handled,
 }
 
 fn read_messages(input: impl Read, send: mpsc::Sender<Message>) {
-    for line in std::io::BufReader::new(input.take(4096)).lines().take(16) {
+    for line in std::io::BufReader::new(input.take(4096)).lines().take(32) {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str(&line) else {
             break;
@@ -77,8 +79,8 @@ fn observe(
     let mut progress = Progress::default();
     loop {
         match next() {
-            Ok(Message::Stage(stage, detail)) => {
-                progress.update(stage, detail);
+            Ok(Message::Stage(stage, detail, dx12)) => {
+                progress.update(stage, detail, dx12);
                 if stage == Stage::FirstPresent {
                     break;
                 }
@@ -99,7 +101,7 @@ pub(crate) use windows::{dispatch, handled, install, record};
 mod windows {
     use super::*;
     use crate::LaunchMode;
-    use rebook_windows_window_background::startup::{self, CrashAction};
+    use rebook_windows_window_background::startup;
     use std::{
         cell::RefCell,
         io::{self, Write},
@@ -150,21 +152,23 @@ mod windows {
         Ok(())
     }
 
-    pub(crate) fn record(stage: Stage, detail: &str) {
+    pub(crate) fn record(stage: Stage, detail: &str, dx12: bool) {
         PIPE.with_borrow_mut(|slot| {
             let Some(pipe) = slot else { return };
-            // Two attempts at most. Keep the entire stream below the anonymous
-            // pipe buffer even if the observer hasn't started reading yet.
+            // Bound the entire stream (two backends, two adapters each) to
+            // fit in the pipe even before the observer starts reading.
             let text = if stage == Stage::Selected {
                 detail
                     .chars()
                     .filter(|c| !c.is_control())
-                    .take(200)
+                    .take(120)
                     .collect()
             } else {
                 String::new()
             };
-            if write(pipe, &Message::Stage(stage, text)).is_err() || stage == Stage::FirstPresent {
+            if write(pipe, &Message::Stage(stage, text, dx12)).is_err()
+                || stage == Stage::FirstPresent
+            {
                 *slot = None;
             }
         });
@@ -191,74 +195,34 @@ mod windows {
             .name("startup-pipe".into())
             .spawn(move || read_messages(io::stdin(), tx));
         if let Some(progress) = observe(&rx, STARTUP_LIMIT, startup::observed_exit_code) {
-            show(&progress, book.as_deref());
+            recover(&progress, book.as_deref());
         }
         true
     }
 
-    fn notice(text: &str) {
-        rfd::MessageDialog::new()
-            .set_title("Torto")
-            .set_description(text)
-            .show();
+    fn retry_dx12(book: Option<&Path>) -> io::Result<()> {
+        // The crashed process is gone and its profile lock has been released.
+        // Only this launch (and its observer) inherit the override.
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .env("TORTO_GPU_BACKEND", "dx12")
+            .stdin(Stdio::null());
+        if let Some(path) = book {
+            command.arg(path);
+        }
+        command.spawn().map(|_| ())
     }
 
-    fn show(progress: &Progress, book: Option<&Path>) {
-        let report = progress.describe();
-        let mut retry = Backend::configured().is_ok_and(|backend| progress.retry_allowed(backend));
-        let mut description = report.clone();
-        if retry {
-            description.push_str("\n\n可能与显卡驱动有关。可尝试使用 DX12 启动一次。");
-        }
-        loop {
-            match startup::crash_dialog(&description, retry) {
-                Ok(CrashAction::Retry) if retry => {
-                    retry = false;
-                    let result = std::env::current_exe().and_then(|exe| {
-                        let mut command = Command::new(exe);
-                        command
-                            .env("TORTO_GPU_BACKEND", "dx12")
-                            .stdin(Stdio::null());
-                        if let Some(path) = book {
-                            command.arg(path);
-                        }
-                        command.spawn()
-                    });
-                    match result {
-                        Ok(_) => break,
-                        Err(err) => description = format!("{report}\n无法重试：{err}"),
-                    }
-                }
-                Ok(CrashAction::Copy) => {
-                    match arboard::Clipboard::new().and_then(|mut c| c.set_text(report.clone())) {
-                        Ok(()) => notice("诊断信息已复制。"),
-                        Err(err) => notice(&format!("复制失败：{err}")),
-                    }
-                }
-                Ok(CrashAction::Report) => {
-                    let confirm = rfd::MessageDialog::new()
-                        .set_title("Torto")
-                        .set_description(format!(
-                            "将以下诊断信息提交到公开的 GitHub Issue？\n\n{report}"
-                        ))
-                        .set_buttons(rfd::MessageButtons::YesNo)
-                        .show();
-                    if confirm == rfd::MessageDialogResult::Yes {
-                        match crate::feedback::submit_startup_error(&report) {
-                            Ok(url) => {
-                                notice(&format!("问题已上报：{url}"));
-                                break;
-                            }
-                            Err(error) => notice(&format!("上报失败：{error}")),
-                        }
-                    }
-                }
-                Err(_) => {
-                    notice(&description);
-                    break;
-                }
-                _ => break,
+    fn recover(progress: &Progress, book: Option<&Path>) {
+        if Backend::configured().is_ok_and(|backend| progress.retry_allowed(backend)) {
+            if let Err(error) = retry_dx12(book) {
+                crate::show_startup_error(&format!(
+                    "{}\n无法启动 DX12 重试：{error}",
+                    progress.describe()
+                ));
             }
+        } else {
+            crate::show_startup_error(&progress.describe());
         }
     }
 }
@@ -289,9 +253,13 @@ mod tests {
     fn device_crash_preserves_adapter_but_does_not_send_book_or_launch_details() {
         let progress = simulate(
             vec![
-                Message::Stage(Stage::Instance, "private-book.epub".into()),
-                Message::Stage(Stage::Selected, "backend=Vulkan adapter=Intel".into()),
-                Message::Stage(Stage::Device, String::new()),
+                Message::Stage(Stage::Instance, "private-book.epub".into(), false),
+                Message::Stage(
+                    Stage::Selected,
+                    "backend=Vulkan adapter=Intel".into(),
+                    false,
+                ),
+                Message::Stage(Stage::Device, String::new(), false),
             ],
             Some(ACCESS_VIOLATION),
         )
@@ -301,16 +269,17 @@ mod tests {
         assert!(report.contains("Intel") && !report.contains("private-book"));
         assert!(progress.retry_allowed(Backend::Auto));
         assert!(!progress.retry_allowed(Backend::Dx12));
+        assert!(!progress.retry_allowed(Backend::Vulkan));
     }
 
     #[test]
     fn fallback_clears_stale_device_and_post_present_grace_covers_delayed_faults() {
         let progress = simulate(
             vec![
-                Message::Stage(Stage::Selected, "backend=Vulkan adapter=old".into()),
-                Message::Stage(Stage::Adapter, String::new()),
-                Message::Stage(Stage::Selected, "backend=Dx12 adapter=new".into()),
-                Message::Stage(Stage::FirstPresent, String::new()),
+                Message::Stage(Stage::Selected, "backend=Vulkan adapter=old".into(), false),
+                Message::Stage(Stage::Adapter, String::new(), false),
+                Message::Stage(Stage::Selected, "backend=Dx12 adapter=new".into(), true),
+                Message::Stage(Stage::FirstPresent, String::new(), false),
             ],
             Some(ACCESS_VIOLATION),
         )
@@ -323,6 +292,19 @@ mod tests {
                 .unwrap()
                 .retry_allowed(Backend::Auto)
         );
+    }
+
+    #[test]
+    fn early_crash_retries_only_once_even_if_dx12_never_selects_an_adapter() {
+        for dx12 in [false, true] {
+            let progress = simulate(
+                vec![Message::Stage(Stage::Instance, String::new(), dx12)],
+                Some(ACCESS_VIOLATION),
+            )
+            .unwrap();
+            assert_eq!(progress.retry_allowed(Backend::Auto), !dx12);
+            assert!(!progress.retry_allowed(Backend::Dx12));
+        }
     }
 
     #[test]
@@ -363,7 +345,7 @@ mod tests {
             Ok("parent") => {
                 windows::attach(fixture("observer").stdin(Stdio::piped()).spawn().unwrap())
                     .unwrap();
-                record(Stage::Device, "");
+                record(Stage::Device, "", false);
                 std::process::exit(ACCESS_VIOLATION as i32);
             }
             Ok("observer") => {

@@ -966,12 +966,13 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
 
+                let families = crate::ui::available_interface_font_families(ui.ctx());
                 font_family_row(
                     ui,
                     state.draft_language.text("界面字体", "Interface font"),
                     "settings-interface-font",
                     &mut state.draft_interface_typography.font_family,
-                    &state.available_interface_font_families,
+                    &families,
                     Some(state.draft_language),
                 );
                 settings_slider_row(
@@ -2630,12 +2631,7 @@ mod tests {
             sync_settings,
             sync_password: String::new(),
         };
-        let mut state = SettingsFeature::from_applied(
-            applied,
-            rebook_layout::LayoutEngine::with_fonts(std::iter::empty())
-                .available_reader_font_families(),
-            Vec::new(),
-        );
+        let mut state = SettingsFeature::from_applied(applied);
         state.open = true;
         for tab in [
             SettingsTab::System,

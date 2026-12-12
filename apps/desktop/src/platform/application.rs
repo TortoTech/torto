@@ -36,6 +36,7 @@ pub(crate) fn run(
     profile: &crate::profile::Profile,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    crate::diagnostics::startup_step("event_loop_ms");
     let proxy = event_loop.create_proxy();
     let instance_server = profile.instance_server();
     if let Some(server) = &instance_server {
@@ -49,7 +50,9 @@ pub(crate) fn run(
         }
     })?;
     let runtime = tokio::runtime::Runtime::new()?;
+    crate::diagnostics::startup_step("runtime_ms");
     let mut application = Application::new(app, proxy, runtime, instance_server);
+    crate::diagnostics::startup_step("ui_ms");
     event_loop.run_app(&mut application)?;
     if let Some(error) = application.fatal_error {
         return Err(error.into());
@@ -549,6 +552,7 @@ impl ApplicationHandler<UserEvent> for Application {
             }
         };
         crate::smoke::stage("window-created");
+        crate::diagnostics::startup_step("window_ms");
         #[cfg(target_os = "windows")]
         let (native_background, native_frame) = {
             let hwnd = match window.window_handle().map(|handle| handle.as_raw()) {
