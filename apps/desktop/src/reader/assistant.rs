@@ -288,6 +288,7 @@ impl DesktopReader {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
     ) {
+        self.save_settled_scroll(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
             let proxy = proxy.clone();
             let book_id = self.book_id.clone();

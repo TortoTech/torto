@@ -153,6 +153,14 @@ pub struct FocusTarget {
     pub bounds: Vec<Rect>,
 }
 #[uniffi::export]
+pub fn reading_font_sizes() -> Vec<f32> {
+    rebook_app_core::reading::FONT_SIZES.to_vec()
+}
+#[uniffi::export]
+pub fn reading_font_size_index(size: f32) -> i32 {
+    rebook_app_core::reading::font_size_index(size) as i32
+}
+#[uniffi::export]
 pub fn focus_motion_duration(distance: f32) -> u32 {
     rebook_app_core::focus_navigation::duration(distance).as_millis() as u32
 }

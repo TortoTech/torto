@@ -687,10 +687,10 @@ final class ReaderModel: ObservableObject {
         guard let reader, let bounds = frame?.info.focusBounds, let first = bounds.first, let last = bounds.last,
               frame?.info.isScroll == true else { return }
         run { [self] in
-            if let sel = try await reader.select(startX: first.x + 2, startY: first.y + first.height / 2,
+            if let sel = try await reader.select(x: first.x + 2, y: first.y + first.height / 2,
                                                  endX: last.x + last.width - 2, endY: last.y + last.height / 2),
                sel.highlighted != add {
-                annotations = try await reader.toggleSelectionHighlight(remove: !add)
+                notes = try await reader.toggleSelectionHighlight(remove: !add)
             }
             try await reader.clearSelection()
             selection = nil
@@ -702,7 +702,7 @@ final class ReaderModel: ObservableObject {
         guard let reader, let bounds = frame?.info.focusBounds, let first = bounds.first, let last = bounds.last,
               frame?.info.isScroll == true else { return }
         run { [self] in
-            guard let sel = try await reader.select(startX: first.x + 2, startY: first.y + first.height / 2,
+            guard let sel = try await reader.select(x: first.x + 2, y: first.y + first.height / 2,
                                                     endX: last.x + last.width - 2, endY: last.y + last.height / 2) else { return }
             if add {
                 selection = sel
@@ -710,11 +710,11 @@ final class ReaderModel: ObservableObject {
                 openComposer()
             } else {
                 let trimmed = sel.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let existing = annotations.first(where: {
-                    $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed &&
+                if let existing = notes.first(where: {
+                    $0.quote.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed &&
                     !($0.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }) {
-                    annotations = try await reader.editAnnotation(id: existing.id, note: nil)
+                    notes = try await reader.editAnnotation(id: existing.id, note: nil)
                 }
                 try await reader.clearSelection()
                 selection = nil

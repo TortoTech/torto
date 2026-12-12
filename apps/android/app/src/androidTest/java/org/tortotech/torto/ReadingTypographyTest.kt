@@ -80,7 +80,7 @@ class ReadingTypographyTest {
             activity=monitor.waitForActivityWithTimeout(8000) as? MainActivity;assertNotNull(activity)
             instrumentation.runOnMainSync {model=ViewModelProvider(activity!!)[ReaderModel::class.java]}
             await("shelf initializes"){model!!.state.value.loaded&&!model!!.state.value.busy};original=model!!.state.value
-            instrumentation.runOnMainSync {model!!.interfaceSettings("light","en");model!!.open(book)}
+            instrumentation.runOnMainSync {model!!.dismissGestureOnboarding();model!!.interfaceSettings("light","en");model!!.open(book)}
             await("book opens"){model!!.state.value.active?.id==book.id&&model!!.state.value.frame!=null&&!model!!.state.value.busy}
             instrumentation.runOnMainSync {model!!.configure(20f,false,false)}
             await("base typography applies"){!model!!.state.value.busy&&model!!.state.value.fontSize==20f&&!model!!.state.value.unified}
@@ -96,26 +96,25 @@ class ReadingTypographyTest {
             assertEquals(22f,context.getSharedPreferences("reading",0).getFloat("size",0f))
             click("Decrease font size")
             await("font size decreases"){!model!!.state.value.busy&&model!!.state.value.fontSize==20f}
-            for((request,expected) in listOf(23f to 24f,16f to 16f,40f to 40f,20f to 20f)){
+            val stops=listOf(16f,17f,18f,19f,20f,22f,24f,27f,30f,33f,36f,40f)
+            assertEquals(stops,readingSizeStops)
+            for(index in stops.indices + stops.indexOf(20f)){
+                val expected=stops[index]
                 await("font slider is adjustable"){node {it.rangeInfo!=null}!=null}
                 val slider=node {it.rangeInfo!=null}!!
-                assertEquals(16f,slider.rangeInfo!!.min);assertEquals(40f,slider.rangeInfo!!.max)
-                assertTrue(slider.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id,Bundle().apply {putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,request)}))
+                assertEquals(0f,slider.rangeInfo!!.min);assertEquals(stops.lastIndex.toFloat(),slider.rangeInfo!!.max)
+                assertTrue(slider.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id,Bundle().apply {putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,index.toFloat())}))
                 await("font size snaps to $expected"){!model!!.state.value.busy&&model!!.state.value.fontSize==expected}
+                assertEquals(expected,context.getSharedPreferences("reading",0).getFloat("size",0f))
             }
             click("Font styles")
-            await("font style settings open"){model!!.state.value.fontFamilies!=null&&label("Code font")!=null}
+            await("font style settings open"){model!!.state.value.fontCatalog!=null&&label("Code")!=null}
             assertNull(label("Font size"));assertNotNull(label("Typography"))
             screenshot("reading-font-style.png")
-            click("Code font")
-            await("font selector remains in the reading panel"){label("Search fonts")!=null&&label("Typography")!=null}
-            val family=model!!.state.value.fontFamilies!!.monospace.first()
-            node {it.isEditable}!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,Bundle().apply {putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,family)})
-            await("font search filters"){node {!it.isEditable&&it.text?.toString()==family}!=null}
-            var option=node {!it.isEditable&&it.text?.toString()==family}!!
-            while(!option.isClickable)option=option.parent!!
-            assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            await("font choice returns one level"){label("Code font")!=null&&label("Search fonts")==null&&!model!!.state.value.busy&&model!!.state.value.reading?.monospaceFont==family}
+            click("Code")
+            await("code font cards open"){label("System font")!=null&&label("Import font")!=null}
+            click("System font")
+            await("system code font applies"){!model!!.state.value.busy&&model!!.state.value.reading?.monospaceFont=="monospace"}
             back();await("back returns to compact panel"){label("AI layout")!=null&&label("CJK books")==null}
             click("Focus mode");await("reading mode choices appear"){label("Reading mode")!=null&&label("Classic mode")!=null}
             assertNull(label("Unified layout"))

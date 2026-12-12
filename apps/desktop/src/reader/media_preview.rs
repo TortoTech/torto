@@ -19,6 +19,7 @@ use std::{
 const INDEX_BUDGET: usize = 2 * 1024 * 1024;
 const PIXEL_BUDGET: usize = 32 * 1024 * 1024;
 
+use crate::ui::{ActionTip, ActionTipExt as _};
 pub(super) use crate::ui::image_preview::PreviewMotion;
 
 pub(super) use rebook_app_core::media::{Target, adjacent_captions, authored_link, caption_text, chapter_scope, image_target, plain,
@@ -1313,12 +1314,12 @@ impl super::DesktopReader {
                 }
                 let mut over_navigation = false;
                 if active.items.len() > 1 || active.multipart {
-                    for (direction, x, glyph, hint) in [
+                    for (direction, x, glyph, hint, key) in [
                         (-1_isize, screen.left() + 28.0, crate::ui::Icon::ChevronLeft,
-                            language.text("上一张（←）", "Previous (←)"),
+                            language.text("上一张", "Previous"), egui::Key::ArrowLeft,
                         ),
                         (1, screen.right() - 28.0, crate::ui::Icon::ChevronRight,
-                            language.text("下一张（→）", "Next (→)"),
+                            language.text("下一张", "Next"), egui::Key::ArrowRight,
                         ),
                     ] {
                         let part_cursor = if direction < 0 { active.previous } else { active.next }
@@ -1332,9 +1333,11 @@ impl super::DesktopReader {
                         }
                         let rect = egui::Rect::from_center_size(egui::pos2(x, screen.center().y), egui::vec2(40.0, 56.0),
                         );
-                        let response = ui.interact(rect, ui.scope_id().with(("reference", direction)), egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, key);
+                        let response = ui
+                            .interact(rect, ui.scope_id().with(("reference", direction)), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .action_tip(ActionTip::keys(hint, &[shortcut]));
                         ui.painter().rect_filled(rect, 20.0, egui::Color32::from_black_alpha(if response.hovered() { 110 } else { 55 }),
                         );
                         crate::ui::paint_icon(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(26.0, 26.0)), glyph,

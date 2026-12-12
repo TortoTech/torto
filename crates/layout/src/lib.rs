@@ -554,9 +554,7 @@ impl ReaderTypography {
         }
         normalize_family(&mut self.monospace_font, &defaults.monospace_font);
         self.minimum_font_size = finite_clamp(self.minimum_font_size, 1.0, 120.0, 12.0);
-        let clamped_font_size = finite_clamp(self.font_size, self.minimum_font_size, 120.0, 20.0);
-        let even_font_size = (clamped_font_size / 2.0).round() * 2.0;
-        self.font_size = even_font_size.clamp(self.minimum_font_size, 120.0);
+        self.font_size = finite_clamp(self.font_size, self.minimum_font_size, 120.0, 20.0);
         self.font_weight = self.font_weight.clamp(200, 900);
     }
 

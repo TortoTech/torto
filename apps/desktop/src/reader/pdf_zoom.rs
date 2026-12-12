@@ -1,4 +1,5 @@
 //! Original-PDF viewport: source-preserving transforms and one coalesced worker.
+use crate::ui::ActionTipExt as _;
 use super::*;
 use egui::{Pos2, Rect, Vec2};
 use kurbo::Affine;
@@ -620,7 +621,7 @@ impl DesktopReader {
                                     crate::ui::icon_button(ui, crate::ui::Icon::Minus)
                                 })
                                 .inner
-                                .on_hover_text(self.language.text("缩小", "Zoom out"))
+                                .action_tip(self.language.text("缩小", "Zoom out"))
                                 .clicked()
                             {
                                 factor = Some(0.8);
@@ -639,7 +640,7 @@ impl DesktopReader {
                                     crate::ui::icon_button(ui, crate::ui::Icon::Plus)
                                 })
                                 .inner
-                                .on_hover_text(self.language.text("放大", "Zoom in"))
+                                .action_tip(self.language.text("放大", "Zoom in"))
                                 .clicked()
                             {
                                 factor = Some(1.25);
@@ -813,7 +814,9 @@ mod local_pdf_tests {
             .ready
             .store(Some(Arc::new(Ready::Loaded(Mode::Manual(100.)))));
         frame(&mut desktop, vec![]);
-        assert_eq!(desktop.pdf_zoom.percentage(), 100.);
+        // Multiplying and dividing by the physical page scale can round
+        // differently for non-integral page sizes.
+        assert!((desktop.pdf_zoom.percentage() - 100.).abs() < 0.0001);
         desktop.pdf_zoom.set_mode(Mode::FitPage, [400., 350.], &ctx);
         frame(&mut desktop, vec![]);
         let locator = desktop.reader.current_locator();

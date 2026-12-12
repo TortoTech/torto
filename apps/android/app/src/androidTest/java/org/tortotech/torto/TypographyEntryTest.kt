@@ -2,6 +2,9 @@ package org.tortotech.torto
 
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -49,19 +52,27 @@ class TypographyEntryTest {
             instrumentation.runOnMainSync {model!!.interfaceSettings("light","en")}
             await("English applies"){model!!.state.value.language=="en"&&!model!!.state.value.busy}
             scope.launch {model!!.state.collect {if(watching.get())trace.add("busy=${it.busy} fonts=${it.fontFamilies!=null}")}}
-            click("Me");click("Settings")
             repeat(2){attempt->
                 trace.clear();watching.set(true)
-                click("Typesetting")
+                // The settings menu no longer links to this standalone panel.
+                // Remount it to exercise the shared slider with cold and warm font metadata.
+                instrumentation.runOnMainSync {
+                    activity!!.setContent {
+                        val state=model!!.state.collectAsState().value
+                        TortoTheme(state){key(attempt){ChoicePageHost {TypographyPanel(state,model!!)}}}
+                    }
+                }
                 await("font choices are available"){model!!.state.value.fontFamilies!=null&&!model!!.state.value.busy&&label("Latin font")!=null}
                 SystemClock.sleep(250);watching.set(false)
                 File(instrumentation.targetContext.cacheDir,"typography-entry-$attempt.txt").writeText(trace.joinToString("\n"))
                 assertTrue("Opening metadata must not grey out the entire page: $trace",trace.none {it.startsWith("busy=true")})
                 assertEquals(original!!.reading,model!!.state.value.reading)
                 val savedSize=model!!.state.value.fontSize
-                val increase=savedSize<40f
+                val index=readingSizeStops.indexOf(savedSize)
+                val increase=index<readingSizeStops.lastIndex
+                val expected=readingSizeStops[if(increase)index+1 else index-1]
                 click(if(increase)"Increase font size"else "Decrease font size")
-                await("shared capsule saves the settings-page font size"){!model!!.state.value.busy&&model!!.state.value.fontSize==savedSize+if(increase)2f else -2f}
+                await("shared capsule saves the settings-page font size"){!model!!.state.value.busy&&model!!.state.value.fontSize==expected}
                 assertEquals(model!!.state.value.fontSize,instrumentation.targetContext.getSharedPreferences("reading",0).getFloat("size",0f))
                 click(if(increase)"Decrease font size"else "Increase font size")
                 await("the settings-page font size restores"){!model!!.state.value.busy&&model!!.state.value.fontSize==savedSize}
@@ -77,7 +88,6 @@ class TypographyEntryTest {
                 await("restored mode shows the matching controls"){(label("Unified layout")!=null)==!focus}
                 click("Latin font");await("font selector opens"){label("Search")!=null}
                 click("Back");await("typesetting remains present"){label("General")!=null}
-                click("Back");await("settings returns"){label("Cloud sync")!=null}
             }
         }finally {
             watching.set(false);scope.cancel()

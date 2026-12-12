@@ -17,7 +17,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::plugins::CHAT_CITATION_PREFIX;
 use crate::preferences::AppLanguage;
-use crate::ui::{Icon, icon_button, palette};
+use crate::ui::{ActionTipExt as _, Icon, icon_button, palette};
 
 use super::render::text_selection_fill;
 
@@ -205,7 +205,7 @@ impl ChatMarkdownState {
                                 (Icon::Maximize2, language.text("放大预览", "Expand preview"))
                             };
                             if icon_button(ui, size_icon)
-                                .on_hover_text(size_label)
+                                .action_tip(size_label)
                                 .clicked()
                             {
                                 state.full_size = !state.full_size;
@@ -2045,10 +2045,18 @@ flowchart LR
 
     #[test]
     fn markdown_selection_fill_preserves_the_reader_green_when_precomposited() {
-        assert_eq!(
-            opaque_over(text_selection_fill(), Color32::WHITE),
-            Color32::from_rgb(202, 222, 212)
-        );
+        assert_eq!(text_selection_fill(), palette().selection_fill);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let p = crate::ui::theme_palette(theme);
+            let selected = opaque_over(p.selection_fill, p.surface);
+            assert_eq!(selected.a(), 255);
+            assert!(selected.g() > selected.r() && selected.g() > selected.b());
+            // Unpremultiplication can round a channel by one level.
+            let expected = p.surface.blend(p.selection_fill);
+            for (actual, expected) in selected.to_array().into_iter().zip(expected.to_array()) {
+                assert!(actual.abs_diff(expected) <= 1);
+            }
+        }
     }
 
     #[test]

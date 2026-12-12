@@ -8,10 +8,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
@@ -25,7 +23,6 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun FeedbackSheet(state:FeedbackUiState,model:FeedbackModel,brightness:Float=-1f){
@@ -90,11 +87,6 @@ import org.json.JSONObject
                             )
                         }
                     }
-                    var expanded by rememberSaveable {mutableStateOf(false)}
-                    SettingsGroup {
-                        SettingsItem(tr("附带信息","Included information"),value=if(expanded)tr("收起","Hide")else tr("展开","Show")){expanded=!expanded}
-                        if(expanded)FeedbackContext(state.context)
-                    }
                 }
                 Spacer(Modifier.height(8.dp))
             }
@@ -113,53 +105,6 @@ import org.json.JSONObject
     state.preview?.let {FullScreenImagePreview(it,model::closePreview)}
 }
 
-@Composable private fun FeedbackContext(value:String){
-    val context=remember(value){runCatching {JSONObject(value)}.getOrDefault(JSONObject())}
-    val book=context.optJSONObject("book");val location=context.optJSONObject("location");val reader=context.optJSONObject("reader");val translation=reader?.optJSONObject("translation")
-    val focus=location?.optJSONObject("focus")
-    fun array(value:org.json.JSONArray?)=if(value==null)""else (0 until value.length()).joinToString(", "){value.optString(it)}
-    val os=context.optJSONObject("os");val app=context.optJSONObject("app");val display=context.optJSONObject("display")
-    val rows=listOfNotNull(
-        tr("来源","Source") to if(context.optString("source")=="reader")tr("阅读页","Reader")else tr("应用页面","Application"),
-        book?.let {tr("书籍","Book") to it.optString("title")},
-        book?.let {array(it.optJSONArray("authors"))}?.takeIf {it.isNotBlank()}?.let {tr("作者","Authors") to it},
-        book?.let {array(it.optJSONArray("languages"))}?.takeIf {it.isNotBlank()}?.let {tr("原书语言","Book language") to it},
-        book?.let {tr("格式","Format") to it.optString("format")},
-        book?.let {tr("原书布局","Book layout") to if(it.optString("layout")=="fixed")tr("固定布局","Fixed")else tr("可重排","Reflowable")},
-        location?.optString("chapter")?.takeIf {it.isNotBlank()}?.let {tr("章节","Chapter") to it},
-        location?.optString("document")?.takeIf {it.isNotBlank()}?.let {tr("书内文档","Book document") to it},
-        location?.optJSONObject("focus")?.optJSONObject("range")?.optJSONObject("start")?.optString("node")?.let {tr("当前聚焦块","Focused block") to it},
-        location?.optString("anchor")?.takeIf {it.isNotBlank()}?.let {tr("章节锚点","Chapter anchor") to it},
-        location?.takeIf {it.has("page")}?.let {tr("PDF 页码","PDF page") to it.optInt("page").toString()},
-        reader?.let {tr("阅读模式","Reading mode") to if(it.optString("mode")=="focus")tr("专注模式","Focus mode")else tr("经典模式","Classic mode")},
-        reader?.let {tr("排版","Typesetting") to if(it.optString("typesetting")=="unified")tr("统一版式","Unified typesetting")else tr("原书版式","Original typesetting")},
-        reader?.optString("pdfReflow")?.takeIf {it.isNotBlank()}?.let {tr("PDF 视图","PDF view") to when(it){"local"->tr("本地重排","Local reflow");"ai"->tr("AI 重排","AI reflow");else->tr("原版","Original")}},
-        translation?.let {tr("翻译","Translation") to if(it.optBoolean("enabled"))tr("已开启","On")+" · "+it.optString("targetLanguage")else tr("已关闭","Off")},
-        tr("应用版本","App version") to app?.optString("version").orEmpty(),tr("设备","Device") to os?.optString("version").orEmpty(),
-        tr("系统架构","Architecture") to os?.optString("arch").orEmpty(),tr("屏幕尺寸","Display") to "${display?.optInt("width")} × ${display?.optInt("height")} px",
-        tr("显示缩放","Display scale") to "${((display?.optDouble("scale") ?: 1.0)*100).toInt()}%"
-    )
-    Column(Modifier.padding(horizontal=16.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-        rows.forEach {(label,text)->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){
-            Text(label,Modifier.width(88.dp),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(text,Modifier.weight(1f),fontSize=13.sp)
-        }}
-        if(focus!=null){
-            fun range(value:JSONObject?):String {
-                fun anchor(v:JSONObject?)="${v?.optString("spine")} / ${v?.optString("node")} : ${v?.optLong("textOffset")}"
-                return anchor(value?.optJSONObject("start"))+" → "+anchor(value?.optJSONObject("end"))
-            }
-            Text(tr("聚焦范围","Focus range"),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            androidx.compose.foundation.text.selection.SelectionContainer {Text(range(focus.optJSONObject("range")),fontSize=13.sp)}
-            var members by rememberSaveable {mutableStateOf(false)}
-            val ranges=focus.optJSONArray("ranges")
-            TextButton(onClick={members=!members}){Text(tr("成员范围","Member ranges")+" · ${ranges?.length() ?: 0}/${focus.optInt("totalRanges")}")}
-            if(members&&ranges!=null)androidx.compose.foundation.text.selection.SelectionContainer {Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                for(i in 0 until ranges.length())Text("${i+1}. "+range(ranges.optJSONObject(i)),fontSize=12.sp)
-            }}
-        }
-    }
-}
 @Composable private fun feedbackError(code:String)=when(code){
     "network"->tr("无法连接反馈服务，内容已保留，请检查网络后重试","Cannot reach the feedback service. Your report is preserved; check your connection and retry")
     "rate_limited"->tr("提交过于频繁，请稍后重试","Too many submissions. Please retry later")

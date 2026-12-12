@@ -1,3 +1,4 @@
+use crate::ui::ActionTipExt as _;
 use super::*;
 use rebook_publication::{PublicationUrl, TocEntry};
 
@@ -197,69 +198,18 @@ impl OpeningShell {
                             ui.disable();
                         }
                         crate::reader::chrome::dim_loading_controls(ui);
-                        let skeleton_circle_btn =
-                            |ui: &mut egui::Ui, ic: Icon, tooltip: &str| -> egui::Response {
-                                let is_dark = palette().background.r() < 128;
-                                let default_icon_color = if is_dark {
-                                    egui::Color32::from_rgb(148, 148, 156)
-                                } else {
-                                    egui::Color32::from_rgb(138, 138, 146)
-                                };
-                                let hover_circle_bg = if is_dark {
-                                    egui::Color32::from_white_alpha(20)
-                                } else {
-                                    egui::Color32::from_black_alpha(15)
-                                };
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::splat(32.0),
-                                    egui::Sense::click(),
-                                );
-                                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                crate::app::window_chrome::exclude(ui.ctx(), rect);
-                                let hovered = !blocked && resp.hovered();
-                                if hovered {
-                                    ui.painter().circle_filled(
-                                        rect.center(),
-                                        15.0,
-                                        hover_circle_bg,
-                                    );
-                                }
-                                crate::ui::paint_icon(
-                                    ui,
-                                    egui::Rect::from_center_size(
-                                        rect.center(),
-                                        Vec2::splat(16.0),
-                                    ),
-                                    ic,
-                                    if hovered {
-                                        palette().text
-                                    } else {
-                                        default_icon_color
-                                    },
-                                );
-                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tooltip)
-                            };
                         #[cfg(not(target_os = "macos"))]
                         ui.add_space(8.0);
-                        if skeleton_circle_btn(
-                            ui,
-                            Icon::PanelLeft,
-                            language.text("目录", "Contents"),
-                        )
+                        if icon_button(ui, Icon::PanelLeft)
+                            .action_tip(crate::ui::ActionTip::shortcut(language.text("目录", "Contents"), &shortcuts.toggle_left_sidebar))
                         .clicked()
                         {
                             self.sidebar.open = !self.sidebar.open;
                             self.sidebar_touched = true;
                         }
-                        #[cfg(target_os = "macos")]
-                        ui.add_space(2.0);
-                        #[cfg(not(target_os = "macos"))]
-                        ui.add_space(12.0);
-                        if skeleton_circle_btn(
-                            ui,
-                            Icon::ChevronLeft,
-                            &crate::preferences::tooltip_with_shortcut(
+                        ui.add_space(crate::ui::TOOLBAR_GAP);
+                        if icon_button(ui, Icon::ChevronLeft).action_tip(
+                            crate::ui::ActionTip::shortcut(
                                 language.text("返回", "Back"),
                                 &shortcuts.return_to_shelf,
                             ),
@@ -275,31 +225,23 @@ impl OpeningShell {
                 let menu_left = header.right();
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 let menu_left = header.right() - 44.0;
-                let right_sidebar_left =
-                    crate::reader::chrome::right_sidebar_button_left(screen.right(), menu_left);
-                let text_settings_left = right_sidebar_left - 32.0;
                 let is_focus = self.mode == crate::preferences::ReadingMode::Focus;
-                let extra_right_edge = if is_focus {
-                    text_settings_left
-                } else {
-                    text_settings_left - 32.0
-                };
-                let extra_count = 1.0 + crate::reader::chrome::pdf_toolbar_control_count(format);
-                let extra_rect = egui::Rect::from_min_size(
-                    egui::pos2(extra_right_edge - 32.0 * extra_count, header.top() + 6.0),
-                    Vec2::new(32.0 * extra_count, 32.0),
+                let slots = crate::reader::chrome::toolbar_slots(
+                    screen.right(), menu_left, header.top() + 6.0, is_focus,
+                    crate::reader::chrome::pdf_toolbar_control_count(format),
                 );
+                let extra_rect = slots.extras;
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(extra_rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.set_clip_rect(ui.clip_rect().intersect(extra_rect));
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.spacing_mut().item_spacing.x = crate::ui::TOOLBAR_GAP;
                         crate::reader::chrome::dim_loading_controls(ui);
                         if format == Some(rebook_formats::BookFormat::Pdf) {
                             ui.add_enabled_ui(false, |ui| {
-                                icon_button(ui, Icon::BookOpen).on_disabled_hover_text(
+                                icon_button(ui, Icon::BookOpen).disabled_action_tip(
                                     language.text(
                                         "正文加载后可生成 PDF 文字",
                                         "PDF text generation is available after the text loads",
@@ -315,7 +257,7 @@ impl OpeningShell {
                             );
                         }
                         ui.add_enabled_ui(false, |ui| {
-                            icon_button(ui, Icon::Languages).on_disabled_hover_text(language.text(
+                            icon_button(ui, Icon::Languages).disabled_action_tip(language.text(
                                 "正文加载后可使用翻译",
                                 "Translation is available after the text loads",
                             ));
@@ -326,7 +268,7 @@ impl OpeningShell {
                 if !is_focus {
                     right_placeholders.push((
                         Icon::TextSelect,
-                        text_settings_left - 32.0,
+                        slots.selection,
                         language.text(
                             "正文加载后可使用文字选择",
                             "Text selection is available after the text loads",
@@ -336,7 +278,7 @@ impl OpeningShell {
                 right_placeholders.extend([
                     (
                         Icon::FontSettings,
-                        text_settings_left,
+                        slots.font,
                         language.text(
                             "正文加载后可调整字体设置",
                             "Font settings are available after the text loads",
@@ -344,7 +286,7 @@ impl OpeningShell {
                     ),
                     (
                         Icon::PanelRight,
-                        right_sidebar_left,
+                        slots.sidebar,
                         language.text(
                             "正文加载后可展开右侧栏",
                             "The right sidebar is available after the text loads",
@@ -368,7 +310,7 @@ impl OpeningShell {
                         ui.set_clip_rect(ui.clip_rect().intersect(rect));
                         crate::reader::chrome::dim_loading_controls(ui);
                         ui.add_enabled_ui(false, |ui| {
-                            icon_button(ui, glyph).on_disabled_hover_text(hint);
+                            icon_button(ui, glyph).disabled_action_tip(hint);
                         });
                     });
                 }
@@ -387,12 +329,9 @@ impl OpeningShell {
                         ui.add_space(self.sidebar.reserved_width(self.mode) + 24.0);
                         ui.vertical(|ui| {
                             ui.colored_label(palette().error_text, error);
-                            if ui
-                                .add_enabled(
-                                    !blocked,
-                                    egui::Button::new(language.text("重试", "Retry")),
-                                )
-                                .clicked()
+                            if ui.add_enabled_ui(!blocked, |ui| {
+                                dialog_action_button(ui, language.text("重试", "Retry"), true)
+                            }).inner.clicked()
                             {
                                 action = Some(Action::Retry);
                             }
@@ -437,6 +376,7 @@ impl OpeningShell {
                             self.mode,
                             self.sidebar.pinned,
                             crate::reader::SidebarTab::Toc,
+                            &shortcuts.search,
                             false,
                             1.0,
                         )
@@ -464,13 +404,14 @@ impl OpeningShell {
                     if let Some(toc) = &self.toc {
                         let mut rows = Vec::new();
                         collect_toc_rows(toc, &self.expanded, &mut Vec::new(), &mut rows);
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         egui::ScrollArea::vertical()
                             .id_salt("opening-reader-toc")
                             .auto_shrink([false, false])
                             .max_height(ui.available_height().max(1.0))
                             .show_rows(
                                 ui,
-                                crate::reader::chrome::TOC_ROW_HEIGHT,
+                                crate::reader::chrome::toc_row_height(),
                                 rows.len(),
                                 |ui, visible| {
                                     ui.set_width((ui.available_width() - 12.0).max(1.0));
@@ -661,7 +602,7 @@ mod tests {
                 }
                 if let Some(toc) = toc {
                     assert!(toc.clip_rect.right() <= classic.width);
-                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == palette().surface && rect.rect.top() == 0.0)), "pinned directory covers the same full-height column as the loaded reader");
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == palette().sidebar && rect.rect.top() == 0.0)), "pinned directory covers the same full-height column as the loaded reader");
                 }
                 if pending_mode {
                     assert_eq!(covers.pending_decode_count(), 0);

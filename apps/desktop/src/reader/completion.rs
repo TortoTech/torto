@@ -222,17 +222,17 @@ impl DesktopReader {
                         ui.label(egui::RichText::new(if finished {language.text("已读完", "Finished")} else {language.text("全书完", "The End")}).size(32.0).strong().color(colors.text));
                         ui.add_space(20.0);
                         let (badge, _) = ui.allocate_exact_size(egui::vec2(156.0, 156.0), egui::Sense::hover());
-                        ui.painter().circle_filled(badge.center(), 78.0, if finished {colors.accent} else {colors.surface});
+                        ui.painter().circle_filled(badge.center(), 78.0, if finished {colors.accent_solid} else {colors.surface});
                         if finished {
-                            ui.painter().text(badge.center()+egui::vec2(0.0,-38.0), egui::Align2::CENTER_CENTER, language.text("累计读完", "Books finished"), egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                            ui.painter().text(badge.center()+egui::vec2(0.0,-38.0), egui::Align2::CENTER_CENTER, language.text("累计读完", "Books finished"), egui::FontId::proportional(14.0), colors.on_accent);
                             let count = summary.unwrap().finished_books;
                             let label = if language.resolved()==AppLanguage::SimplifiedChinese {format!("{count}本")} else {count.to_string()};
-                            ui.painter().text(badge.center()+egui::vec2(0.0,13.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(46.0), egui::Color32::WHITE);
+                            ui.painter().text(badge.center()+egui::vec2(0.0,13.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(46.0), colors.on_accent);
                         } else {
-                            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, language.text("完", "END"), egui::FontId::proportional(if language.resolved()==AppLanguage::SimplifiedChinese {92.0} else {42.0}), colors.accent);
+                            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, language.text("完", "END"), egui::FontId::proportional(if language.resolved()==AppLanguage::SimplifiedChinese {92.0} else {42.0}), colors.accent_text);
                             ui.add_space(10.0);
                             mark = ui.add_enabled(!blocked && page.pending.is_none() && summary.is_some() && !page.mark_requested,
-                                egui::Button::new(egui::RichText::new(language.text("标记读完", "Mark finished")).size(16.0).color(colors.accent)).frame(false)).clicked();
+                                egui::Button::new(egui::RichText::new(language.text("标记读完", "Mark finished")).size(16.0).color(colors.accent_text)).frame(false)).clicked();
                         }
                         ui.add_space(24.0);
                         egui::Frame::new().fill(colors.surface).corner_radius(16).inner_margin(20.0).show(ui, |ui| {
@@ -272,7 +272,9 @@ impl DesktopReader {
                             if let Some(error)=&page.error {
                                 ui.add_space(12.0);
                                 ui.colored_label(colors.error_text,error);
-                                retry=ui.add_enabled(!blocked && page.pending.is_none(),egui::Button::new(language.text("重新加载统计","Reload statistics"))).clicked();
+                                retry = ui.add_enabled_ui(!blocked && page.pending.is_none(), |ui| {
+                                    crate::ui::dialog_action_button(ui, language.text("重新加载统计", "Reload statistics"), false)
+                                }).inner.clicked();
                             }
                         });
                         ui.add_space(24.0);
@@ -285,7 +287,9 @@ impl DesktopReader {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
                     ui.add_space(8.0);
-                    exit=ui.add_enabled(!blocked,egui::Button::new(egui::RichText::new(language.text("退出阅读","Exit reading")).size(16.0).color(egui::Color32::WHITE)).fill(colors.accent).corner_radius(12).min_size(egui::vec2(width,44.0))).clicked();
+                    exit = ui.add_enabled_ui(!blocked, |ui| {
+                        crate::ui::wide_primary_button(ui, language.text("退出阅读", "Exit reading"), width)
+                    }).inner.clicked();
                 });
             });
         });

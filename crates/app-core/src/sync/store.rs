@@ -243,7 +243,7 @@ impl SyncStore {
         let Some(ticket) = self.wake.progress_ticket(book_id) else {
             return Ok(());
         };
-        let result = self.write_progress(book_id, locator);
+        let result = self.write_progress(book_id, locator, None);
         if result.is_ok() {
             self.wake.finish_progress(book_id, ticket);
         }
@@ -289,10 +289,37 @@ impl SyncStore {
         Ok(value.map(|v| v.max(0) as u64))
     }
 
-    fn write_progress(&self, book_id: &str, locator: &LocatorV1) -> SyncResult<()> {
+    /// Capture the movement that produced this locator before handing the
+    /// database work to a worker. Only protected, actively read books qualify.
+    pub fn prepare_scroll_save(
+        &self,
+        book_id: &str,
+        locator: LocatorV1,
+    ) -> Option<impl FnOnce() -> SyncResult<()> + Send + 'static> {
+        let ticket = self.wake.progress_ticket(book_id).filter(|ticket| *ticket != 0)?;
+        let store = self.clone();
+        let book_id = book_id.to_owned();
+        Some(move || {
+            store.write_progress(&book_id, &locator, Some(ticket))?;
+            store.wake.finish_progress(&book_id, ticket);
+            Ok(())
+        })
+    }
+
+    fn write_progress(
+        &self,
+        book_id: &str,
+        locator: &LocatorV1,
+        expected_ticket: Option<u64>,
+    ) -> SyncResult<()> {
         locator.validate()?;
         let mut connection = self.connection()?;
         let transaction = write_transaction(&mut connection)?;
+        // Check under the SQLite writer lock so that a delayed worker cannot
+        // overtake navigation, a more recent scroll, or a shutdown flush.
+        if expected_ticket.is_some() && self.wake.progress_ticket(book_id) != expected_ticket {
+            return Ok(());
+        }
         {
             let current: Option<String> = transaction
                 .query_row(
@@ -1921,6 +1948,25 @@ mod tests {
         store.record_reading_activity("book", &locator).unwrap();
         assert!(store.progress_activity_times().unwrap()["book"] > first);
         cleanup(&store);
+    }
+
+    #[test]
+    fn stale_scroll_save_cannot_overtake_navigation_or_a_reopened_book() {
+        let store = test_store("stale-scroll-save");
+        let wake = store.wake();
+        wake.protect_progress("book");
+        wake.allow_progress("book");
+        let old = store.prepare_scroll_save("book", locator("book", 0.1)).unwrap();
+        wake.allow_progress("book");
+        let moved = locator("book", 0.6);
+        store.save_progress("book", &moved).unwrap();
+        wake.protect_progress("book");
+        wake.allow_progress("book");
+        let current = store.prepare_scroll_save("book", locator("book", 0.3)).unwrap();
+        old().unwrap();
+        assert_eq!(store.load_progress("book").unwrap().unwrap().locator, moved);
+        current().unwrap();
+        assert_eq!(store.load_progress("book").unwrap().unwrap().locator, locator("book", 0.3));
     }
 
     #[test]

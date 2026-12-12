@@ -663,7 +663,7 @@ fn focus_location_round_trips_while_legacy_drafts_keep_their_exact_wire_shape() 
 }
 
 #[test]
-fn feedback_context_displays_focus_separately_from_chapter_anchor_and_handles_missing_focus() {
+fn feedback_preserves_focus_in_the_report_without_displaying_context() {
     let ctx = egui::Context::default();
     let mut context = OpenContext::shelf(&ctx).context;
     context.location = Some(serde_json::from_value(serde_json::json!({
@@ -685,49 +685,42 @@ fn feedback_context_displays_focus_separately_from_chapter_anchor_and_handles_mi
             target_language: "zh-CN".into(),
         },
     });
-    let render = |context: &model::Context| {
+    let mut report = draft();
+    report.payload.context = context;
+    let wire = serde_json::to_value(&report).unwrap();
+    let mut feature = FeedbackFeature {
+        visible: true,
+        loaded: true,
+        draft: Some(report),
+        ..Default::default()
+    };
+    for frame in 0..10 {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1400.0, 1600.0),
+                    egui::vec2(1200.0, 900.0),
                 )),
+                time: Some(frame as f64 / 30.0),
                 ..Default::default()
             },
-            |ui| show_context(ui, context, AppLanguage::English),
+            |ui| feature.overlay(ui.ctx(), AppLanguage::English),
         );
-        output.textures_delta.clear();
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
+        if frame == 9 {
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
                 _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    render(&context);
-    let text = render(&context);
-    for expected in [
-        "Chapter anchor",
-        "chapter-heading",
-        "Focused block",
-        "paragraph-8",
-        "Focus source range",
-        "1/2 (truncated)",
-    ] {
-        assert!(text.contains(expected), "missing {expected}: {text}");
+            }).collect();
+            assert!(labels.contains(&"Submit"));
+            for hidden in ["Included information", "Environment", "chapter-heading", "paragraph-8"] {
+                assert!(!labels.contains(&hidden), "unexpected context label {hidden}");
+            }
+        }
+        output.textures_delta.clear();
     }
-    let mut report = draft();
-    report.payload.context = context.clone();
-    let wire = serde_json::to_value(&report).unwrap();
     let restored: Draft = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), wire);
-    context.location.as_mut().unwrap().focus = None;
-    assert!(render(&context).contains("Focus location unavailable"));
-    context.reader.as_mut().unwrap().mode = "classic".into();
-    assert!(!render(&context).contains("Focused block"));
+    assert_eq!(serde_json::to_value(feature.draft.unwrap()).unwrap(), wire);
 }
 
 #[test]
