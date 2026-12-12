@@ -265,19 +265,6 @@ impl ShortcutBindings {
             .iter()
             .any(|shortcut| consume_exact_shortcut(input, shortcut))
     }
-
-    pub(crate) fn format_for_tooltip(&self) -> Option<String> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let labels: Vec<String> = self
-            .0
-            .iter()
-            .take(2)
-            .map(|shortcut| format_shortcut_label(*shortcut))
-            .collect();
-        Some(labels.join(" / "))
-    }
 }
 
 impl From<egui::KeyboardShortcut> for ShortcutBindings {
@@ -358,13 +345,6 @@ fn canonical_shortcut_modifiers(modifiers: egui::Modifiers) -> egui::Modifiers {
             modifiers.mac_cmd
         },
         command,
-    }
-}
-
-pub(crate) fn tooltip_with_shortcut(label: &str, bindings: &ShortcutBindings) -> String {
-    match bindings.format_for_tooltip() {
-        Some(shortcut) => format!("{label} ({shortcut})"),
-        None => label.to_string(),
     }
 }
 
@@ -1160,6 +1140,13 @@ const fn default_spread() -> StoredSpreadMode {
     StoredSpreadMode::Single
 }
 
+fn normalize_reading_typography(typography: &mut ReaderTypography) {
+    use rebook_app_core::reading::{FONT_SIZES, font_size_index};
+
+    typography.normalize();
+    typography.font_size = FONT_SIZES[font_size_index(typography.font_size)];
+}
+
 pub(crate) fn load_reader_preferences() -> PreferencesResult<ReaderPreferences> {
     load_from(settings_path()?)
 }
@@ -1197,7 +1184,7 @@ fn load_from(path: PathBuf) -> PreferencesResult<ReaderPreferences> {
     let mut interface_typography = stored.interface_typography;
     interface_typography.normalize();
     let mut typography = stored.typography;
-    typography.normalize();
+    normalize_reading_typography(&mut typography);
     let mut typesetting = stored.typesetting;
     typesetting.normalize();
     migrate_legacy_typesetting_defaults(&mut typesetting);
@@ -1239,7 +1226,7 @@ fn save_to(path: &Path, preferences: &ReaderPreferences) -> PreferencesResult<()
     let mut interface_typography = preferences.interface_typography.clone();
     interface_typography.normalize();
     let mut typography = preferences.typography.clone();
-    typography.normalize();
+    normalize_reading_typography(&mut typography);
     let mut typesetting = preferences.typesetting.clone();
     typesetting.normalize();
     let stored = StoredReaderPreferences {
@@ -1326,7 +1313,7 @@ mod tests {
             }),
             latin_cjk_font: Some("  Noto Serif SC  ".into()),
             monospace_font: "Fira Code".into(),
-            font_size: 18.0,
+            font_size: 27.0,
             minimum_font_size: 9.0,
             font_weight: 550,
         };
@@ -1381,7 +1368,7 @@ mod tests {
             loaded.typography.latin_cjk_font.as_deref(),
             Some("Noto Serif SC")
         );
-        assert!((loaded.typography.font_size - 18.0).abs() < f32::EPSILON);
+        assert!((loaded.typography.font_size - 27.0).abs() < f32::EPSILON);
         assert!((loaded.typography.minimum_font_size - 9.0).abs() < f32::EPSILON);
         assert_eq!(loaded.typography.font_weight, 550);
         assert_eq!(loaded.typesetting.mode, TypesettingMode::Unified);

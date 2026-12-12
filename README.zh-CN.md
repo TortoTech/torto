@@ -111,6 +111,8 @@ Torto（中文名“小龟阅读”）是一款围绕**专注模式**设计、�
 | Android，ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 或更高版本 |
 | Android，x86_64 | `Torto-*-android-x86_64.apk` | Android 8 或更高版本 |
 
+如 Windows 版在初始化显卡时闪退，请完全退出 Torto，在 `torto.exe` 所在目录打开命令提示符，依次运行 `set "TORTO_GPU_BACKEND=dx12"` 和 `torto.exe`。关闭该命令提示符即可取消设置。此选项还支持 `auto`（默认）和 `vulkan`。已发布的 v0.11.0 不支持此选项。
+
 如果现有 GitHub macOS 版使用旧 Bundle ID，请[手动安装一次新 DMG](docs/mac-app-store.md)，之后即可继续使用应用内更新。
 
 macOS 也支持[便携模式](docs/macos-portable.md)，直接使用普通应用：在可写文件夹中，

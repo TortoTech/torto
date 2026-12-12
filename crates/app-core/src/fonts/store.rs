@@ -6,9 +6,11 @@ use fontdb::{Database, Family, Query, Style, Weight};
 use peniko::Blob;
 use skrifa::raw::TableProvider;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 pub fn path(root: &Path, asset: &Asset) -> PathBuf {
@@ -20,6 +22,16 @@ pub fn path(root: &Path, asset: &Asset) -> PathBuf {
     root.join(&catalog().version).join(filename)
 }
 pub fn validate(asset: &Asset, bytes: Vec<u8>, pinned: bool) -> Result<Face, String> {
+    validate_for(asset, bytes, pinned, None, None)
+}
+
+fn validate_for(
+    asset: &Asset,
+    bytes: Vec<u8>,
+    pinned: bool,
+    family: Option<&str>,
+    usage: Option<rebook_layout::FontUsage>,
+) -> Result<Face, String> {
     if bytes.is_empty() || bytes.len() > 40 * 1024 * 1024 {
         return Err("字体文件大小无效 / Invalid font size".into());
     }
@@ -32,8 +44,9 @@ pub fn validate(asset: &Asset, bytes: Vec<u8>, pinned: bool) -> Result<Face, Str
         )
         .map_err(|_| "字体校验失败 / Font checksum mismatch".to_owned())?;
     }
+    let bytes = Arc::new(bytes);
     let mut db = Database::new();
-    db.load_font_data(bytes);
+    db.load_font_source(fontdb::Source::Binary(bytes.clone()));
     let id = db
         .query(&Query {
             families: &[Family::Name(&asset.family)],
@@ -46,7 +59,9 @@ pub fn validate(asset: &Asset, bytes: Vec<u8>, pinned: bool) -> Result<Face, Str
             ..Query::default()
         })
         .or_else(|| {
-            (!asset.preload).then(|| db.faces().next().map(|face| face.id)).flatten()
+            (!asset.preload)
+                .then(|| db.faces().next().map(|face| face.id))
+                .flatten()
         })
         .ok_or("字体名称无效 / Unexpected font family")?;
     if db
@@ -66,23 +81,73 @@ pub fn validate(asset: &Asset, bytes: Vec<u8>, pinned: bool) -> Result<Face, Str
             return Err("字体没有可用轮廓 / Font outlines unavailable".into());
         }
         Ok(Face {
-            data: Blob::new(Arc::new(data.to_vec())),
+            data: if let Some(usage) = usage {
+                rebook_layout::managed_font_blob(bytes.clone(), family, usage)
+            } else {
+                Blob::new(bytes.clone())
+            },
             index,
         })
     })
     .ok_or("字体数据无效 / Invalid font data")?
 }
-pub fn load_cached(root: &Path, asset: &Asset) -> Option<Face> {
-    let file = path(root, asset);
-    let len = fs::metadata(&file).ok()?.len();
-    if asset.size > 0 && len != asset.size as u64 {
+type FileStamp = (u64, SystemTime);
+static INVALID: LazyLock<Mutex<HashMap<PathBuf, FileStamp>>> = LazyLock::new(Default::default);
+
+fn cache_stamp(path: &Path, asset: &Asset) -> Option<FileStamp> {
+    let file = fs::metadata(path).ok()?;
+    let len = file.len();
+    if !file.is_file()
+        || len == 0
+        || len > 40 * 1024 * 1024
+        || asset.size > 0 && len != asset.size as u64
+    {
         return None;
     }
-    validate(asset, fs::read(file).ok()?, true).ok()
+    let stamp = (len, file.modified().ok()?);
+    let invalid = INVALID.lock().unwrap_or_else(|error| error.into_inner());
+    (invalid.get(path) != Some(&stamp)).then_some(stamp)
 }
-pub fn load(root: &Path, mut set: FontSet) -> FontSet {
-    // Include license records with external fonts without blocking offline use
-    // when a previously downloaded directory has since become read-only.
+
+pub fn cached(root: &Path, asset: &Asset) -> bool {
+    cache_stamp(&path(root, asset), asset).is_some()
+}
+
+pub fn scan(root: &Path) -> Vec<bool> {
+    catalog()
+        .fonts
+        .iter()
+        .map(|asset| cached(root, asset))
+        .collect()
+}
+
+pub fn load_cached(root: &Path, asset: &Asset) -> Option<Face> {
+    load_cached_for(root, asset, rebook_layout::FontUsage::Reader)
+}
+
+pub fn load_cached_for(
+    root: &Path,
+    asset: &Asset,
+    usage: rebook_layout::FontUsage,
+) -> Option<Face> {
+    let path = path(root, asset);
+    let stamp = cache_stamp(&path, asset)?;
+    let bytes = fs::read(&path).ok()?;
+    match validate_for(asset, bytes, true, Some(&asset.family), Some(usage)) {
+        Ok(face) => Some(face),
+        Err(_) => {
+            // Keep filenames intact and let the next download atomically repair
+            // this cache entry. A concurrent replacement has a different stamp.
+            INVALID
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(path, stamp);
+            None
+        }
+    }
+}
+
+pub fn write_licenses(root: &Path) {
     let _ = crate::persistence::write_bytes_atomic(
         &root.join("OFL-1.1.txt"),
         include_bytes!("../../../../assets/fonts/OFL-1.1.txt"),
@@ -91,33 +156,18 @@ pub fn load(root: &Path, mut set: FontSet) -> FontSet {
         &root.join("README.md"),
         include_bytes!("../../../../assets/fonts/README.md"),
     );
-    for (index, asset) in catalog().fonts.iter().enumerate() {
+}
+
+pub fn load_selected(root: &Path, indices: impl IntoIterator<Item = usize>) -> FontSet {
+    let mut set = FontSet::default();
+    for index in indices {
+        let Some(asset) = catalog().fonts.get(index) else {
+            continue;
+        };
         if set.faces[index].is_none() {
             set.faces[index] = load_cached(root, asset);
         }
-    }
-    if set.faces.iter().all(Option::is_some) {
-        return set;
-    }
-    let mut system = Database::new();
-    system.load_system_fonts();
-    for (index, asset) in catalog().fonts.iter().enumerate() {
-        if set.faces[index].is_some() {
-            continue;
-        }
-        if let Some(id) = system.query(&Query {
-            families: &[Family::Name(&asset.family)],
-            style: if asset.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            },
-            ..Query::default()
-        }) {
-            set.faces[index] = system
-                .with_face_data(id, |bytes, _| validate(asset, bytes.to_vec(), false).ok())
-                .flatten();
-        }
+        // A compatible installed face remains available through layout's system collection.
     }
     set
 }
@@ -125,7 +175,12 @@ pub fn save(root: &Path, asset: &Asset, bytes: Vec<u8>) -> Result<Face, String> 
     // Invalid downloads never replace a usable file. AtomicFile also provides
     // unique temporary files when two Torto processes download concurrently.
     let face = validate(asset, bytes, true)?;
-    crate::persistence::write_bytes_atomic(&path(root, asset), face.data.as_ref())
+    let path = path(root, asset);
+    crate::persistence::write_bytes_atomic(&path, face.data.as_ref())
         .map_err(|error| error.to_string())?;
+    INVALID
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&path);
     Ok(face)
 }

@@ -12,6 +12,7 @@ mod generated_metadata;
 mod generated_toc;
 mod highlights;
 mod http;
+mod instance;
 mod library;
 mod persistence;
 mod platform;
@@ -22,6 +23,8 @@ mod reader;
 mod settings;
 mod shelf;
 mod smoke;
+#[cfg(any(windows, test))]
+mod startup_watch;
 mod statistics;
 mod sync;
 mod ui;
@@ -42,6 +45,10 @@ static ALLOCATOR: rebook_windows_window_background::CountingAllocator =
     rebook_windows_window_background::CountingAllocator;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if startup_watch::dispatch() {
+        return ExitCode::SUCCESS;
+    }
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--torto-update-helper")) {
         return match env::args_os().nth(2).map(PathBuf::from)
@@ -51,7 +58,10 @@ fn main() -> ExitCode {
             Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
         };
     }
+    diagnostics::begin_startup();
     let result = run();
+    #[cfg(windows)]
+    startup_watch::handled();
     let error = result.as_ref().err().map(ToString::to_string);
     if profile::configured() { diagnostics::log(
         "app.exit",
@@ -67,50 +77,91 @@ fn main() -> ExitCode {
             eprintln!("torto failed: {error}");
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if !smoke::enabled() {
-                let error_text = error.to_string();
-                let choice = rfd::MessageDialog::new()
-                    .set_title("Torto")
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_description(format!(
-                        "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
-                    ))
-                    .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                        "上报问题".into(),
-                        "关闭".into(),
-                    ))
-                    .show();
-                if matches!(
-                    choice,
-                    rfd::MessageDialogResult::Ok
-                ) || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
-                {
-                    let result_message = match feedback::submit_startup_error(&error_text) {
-                        Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
-                        Err(submit_err) => format!("上报失败：{submit_err}"),
-                    };
-                    rfd::MessageDialog::new()
-                        .set_title("Torto")
-                        .set_level(rfd::MessageLevel::Info)
-                        .set_description(result_message)
-                        .show();
-                }
+                show_startup_error(&error.to_string());
             }
             ExitCode::FAILURE
         }
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn show_startup_error(error_text: &str) {
+    let choice = rfd::MessageDialog::new()
+        .set_title("Torto")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(format!(
+            "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            "上报问题".into(),
+            "关闭".into(),
+        ))
+        .show();
+    if matches!(choice, rfd::MessageDialogResult::Ok)
+        || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
+    {
+        let result_message = match feedback::submit_startup_error(error_text) {
+            Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
+            Err(submit_err) => format!("上报失败：{submit_err}"),
+        };
+        rfd::MessageDialog::new()
+            .set_title("Torto")
+            .set_level(rfd::MessageLevel::Info)
+            .set_description(result_message)
+            .show();
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let launch = parse_arguments()?;
-    let _profile = profile::initialize()?;
+    let (launch, bypass_update_lock) = parse_arguments()?;
+    let ipc_request = match &launch {
+        LaunchMode::Shelf => instance::InstanceRequest::activate(),
+        LaunchMode::Open(path) => instance::InstanceRequest::open_book(path),
+    };
+    let profile = match profile::initialize(ipc_request, bypass_update_lock)? {
+        profile::StartupOutcome::Ready(profile) => profile,
+        profile::StartupOutcome::Forwarded => return Ok(()),
+        profile::StartupOutcome::Updating => {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if !smoke::enabled() {
+                rfd::MessageDialog::new()
+                    .set_title("Torto")
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_description("Torto 正在更新，完成后会自动打开。")
+                    .show();
+            }
+            return Ok(());
+        }
+        profile::StartupOutcome::Busy(message) => {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if !smoke::enabled() {
+                rfd::MessageDialog::new()
+                    .set_title("Torto")
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_description(message)
+                    .show();
+            }
+            return Ok(());
+        }
+    };
+    diagnostics::startup_step("profile_ms");
     #[cfg(all(target_os = "windows", feature = "memory-profiling"))]
     if let Some(path) = env::var_os("TORTO_MEMORY_PROBE_BOOK") {
         credentials::initialize_core()?;
         return reader::probe_memory(PathBuf::from(path).as_path())
             .map_err(|error| io::Error::other(error.to_string()).into());
     }
+    #[cfg(windows)]
+    if !bypass_update_lock && !smoke::enabled()
+        && let Err(error) = startup_watch::install(&launch)
+    {
+        diagnostics::log("gpu.observer_failed", &[diagnostics::Field::Detail("error", &error.to_string())]);
+    }
+    diagnostics::startup_step("observer_ms");
     credentials::initialize_core()?;
+    diagnostics::startup_step("credentials_ms");
     diagnostics::install_panic_hook();
+    diagnostics::startup_step("logging_ms");
     rebook_formats::set_pdf_timing_sink(|book, stage, page, hit, elapsed_ms| {
         let thread = std::thread::current();
         diagnostics::log(
@@ -125,15 +176,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ],
         );
     });
-    let reader_fonts = fonts::reader_fonts();
+    if let Ok(root) = fonts::store::directory() {
+        fonts::configure_pdf_fallback(root);
+    }
+    diagnostics::startup_step("pdf_fonts_ms");
 
     let library =
         crate::library::load_default().map_err(|error| io::Error::other(error.to_string()))?;
-    let mut state = DesktopApp::new(library, Arc::clone(&reader_fonts));
+    diagnostics::startup_step("library_ms");
+    let mut state = DesktopApp::new(library, Arc::default());
+    diagnostics::startup_step("app_ms");
     if let LaunchMode::Open(path) = launch {
         state.open_book(&path);
     }
-    platform::run(state)
+    platform::run(state, &profile)
 }
 
 enum LaunchMode {
@@ -141,24 +197,27 @@ enum LaunchMode {
     Open(PathBuf),
 }
 
-fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
+fn parse_arguments() -> Result<(LaunchMode, bool), Box<dyn std::error::Error>> {
     let mut arguments = env::args_os();
     let executable = arguments
         .next()
         .and_then(|value| value.into_string().ok())
         .unwrap_or_else(|| "torto".into());
     let Some(mut first) = arguments.next() else {
-        return Ok(LaunchMode::Shelf);
+        return Ok((LaunchMode::Shelf, false));
     };
+    let mut bypass_update_lock = false;
     #[cfg(target_os = "windows")]
     if first == "--torto-portable-health" || first == "--torto-portable-rollback" {
+        bypass_update_lock = true;
         let path = arguments.next().ok_or("Missing portable update session")?;
         updater::portable::set_health_job(PathBuf::from(path), first == "--torto-portable-rollback").map_err(io::Error::other)?;
-        let Some(next) = arguments.next() else { return Ok(LaunchMode::Shelf); };
+        let Some(next) = arguments.next() else { return Ok((LaunchMode::Shelf, bypass_update_lock)); };
         first = next;
     }
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if first == "--torto-update-health" || first == "--torto-update-rollback" {
+        bypass_update_lock = true;
         let path = arguments.next().ok_or("Missing update session path")?;
         if first == "--torto-update-health" {
             updater::macos::set_health_job(PathBuf::from(path)).map_err(io::Error::other)?;
@@ -167,7 +226,7 @@ fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
         }
         // Normal relaunch opens the shelf. The existing smoke mode can follow
         // the prefix to verify the first-frame handshake in an isolated profile.
-        let Some(next) = arguments.next() else { return Ok(LaunchMode::Shelf); };
+        let Some(next) = arguments.next() else { return Ok((LaunchMode::Shelf, bypass_update_lock)); };
         first = next;
     }
     if first == "--smoke-test"
@@ -187,13 +246,13 @@ fn parse_arguments() -> Result<LaunchMode, Box<dyn std::error::Error>> {
             first == "--smoke-test-minimize",
             first == "--smoke-test-portable",
         )?;
-        return Ok(book.map_or(LaunchMode::Shelf, LaunchMode::Open));
+        return Ok((book.map_or(LaunchMode::Shelf, LaunchMode::Open), bypass_update_lock));
     }
     let launch = LaunchMode::Open(PathBuf::from(first));
     if arguments.next().is_some() {
         return Err(usage(&executable).into());
     }
-    Ok(launch)
+    Ok((launch, bypass_update_lock))
 }
 
 fn usage(executable: &str) -> String {

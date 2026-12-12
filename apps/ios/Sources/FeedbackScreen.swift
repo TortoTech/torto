@@ -19,7 +19,6 @@ struct FeedbackScreen: View {
     @State private var error: String?
     @State private var saveTask: Task<Void, Never>?
     @State private var waiting = false
-    @State private var showsContext = false
     @State private var previewIndex: UInt32?
     @State private var preview: CGImage?
 
@@ -54,13 +53,6 @@ struct FeedbackScreen: View {
                                 .padding(.horizontal, 16)
                         }
                         screenshots(report)
-                        MobileGroup {
-                            MobileRow(title: mobileText("附带信息", "Included information"),
-                                      value: showsContext ? mobileText("收起", "Hide") : mobileText("展开", "Show")) { showsContext.toggle() }
-                            if showsContext {
-                                FeedbackContextDetails(json: report.context)
-                            }
-                        }
                     }
                 }
                 VStack(spacing: 8) {
@@ -231,111 +223,5 @@ struct FeedbackScreen: View {
             }
             return result
         }
-    }
-}
-
-private struct FeedbackContextDetails: View {
-    let json: String
-    @Environment(\.colorScheme) private var scheme
-    @State private var showsRanges = false
-    @State private var context: Context?
-
-    private struct Context: Decodable {
-        struct App: Decodable { let version: String }
-        struct OS: Decodable { let name: String; let version: String; let arch: String }
-        struct Display: Decodable { let width: Int; let height: Int; let scale: Double }
-        struct Book: Decodable {
-            let title: String; let authors: [String]; let languages: [String]; let format: String; let layout: String
-        }
-        struct Location: Decodable {
-            let chapter: String?; let document: String?; let anchor: String?; let page: Int?
-            let focus: Focus?
-        }
-        struct Focus: Decodable {
-            let range: Range; let ranges: [Range]; let totalRanges: Int
-            struct Range: Decodable {
-                let start: Anchor; let end: Anchor
-                var display: String { "\(start.display) → \(end.display)" }
-            }
-            struct Anchor: Decodable {
-                let spine: String; let node: String; let textOffset: UInt64
-                var display: String { "\(spine) / \(node) : \(textOffset)" }
-            }
-        }
-        struct Reader: Decodable {
-            let mode: String; let typesetting: String; let pdfReflow: String?; let translation: Translation
-            struct Translation: Decodable { let enabled: Bool; let targetLanguage: String }
-        }
-        let source: String
-        let app: App; let os: OS; let display: Display
-        let book: Book?; let location: Location?; let reader: Reader?
-
-        var rows: [(String, String)] {
-            var fields = [(String, String)]()
-            func add(_ zh: String, _ en: String, _ value: String?) {
-                if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    fields.append((mobileText(zh, en), value))
-                }
-            }
-            add("来源", "Source", source == "reader" ? mobileText("阅读页", "Reader") : mobileText("应用页面", "Application"))
-            if let book {
-                add("书籍", "Book", book.title)
-                add("作者", "Authors", book.authors.joined(separator: ", "))
-                add("原书语言", "Book language", book.languages.joined(separator: ", "))
-                add("格式", "Format", book.format)
-                add("原书布局", "Book layout", book.layout == "fixed" ? mobileText("固定布局", "Fixed") : mobileText("可重排", "Reflowable"))
-            }
-            if let location {
-                add("章节", "Chapter", location.chapter)
-                add("书内文档", "Book document", location.document)
-                add("当前聚焦块", "Focused block", location.focus?.range.start.node)
-                add("章节锚点", "Chapter anchor", location.anchor)
-                add("PDF 页码", "PDF page", location.page?.formatted())
-            }
-            if let reader {
-                add("阅读模式", "Reading mode", reader.mode == "focus" ? mobileText("专注模式", "Focus mode") : mobileText("经典模式", "Classic mode"))
-                add("排版", "Typesetting", reader.typesetting == "unified" ? mobileText("统一版式", "Unified typesetting") : mobileText("原书版式", "Original typesetting"))
-                if let pdf = reader.pdfReflow {
-                    add("PDF 视图", "PDF view", pdf == "local" ? mobileText("本地重排", "Local reflow") :
-                        pdf == "ai" ? mobileText("AI 重排", "AI reflow") : mobileText("原版", "Original"))
-                }
-                let translation = reader.translation
-                add("翻译", "Translation", translation.enabled ? mobileText("已开启", "On") + " · " + translation.targetLanguage : mobileText("已关闭", "Off"))
-            }
-            add("应用版本", "App version", app.version)
-            add("系统版本", "System version", os.version)
-            add("系统架构", "Architecture", os.arch)
-            add("屏幕尺寸", "Display", "\(display.width) × \(display.height) px")
-            add("显示缩放", "Display scale", display.scale.formatted(.percent.precision(.fractionLength(0))))
-            return fields
-        }
-    }
-
-    var body: some View {
-        let palette = MobilePalette(scheme)
-        VStack(alignment: .leading, spacing: 10) {
-            if let context {
-                ForEach(Array(context.rows.enumerated()), id: \.offset) { _, row in
-                    HStack(alignment: .top, spacing: 12) {
-                        Text(row.0).foregroundStyle(palette.secondary).frame(width: 100, alignment: .leading)
-                        Text(row.1).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                if let focus = context.location?.focus {
-                    Text(mobileText("聚焦范围", "Focus range")).foregroundStyle(palette.secondary)
-                    Text(focus.range.display).textSelection(.enabled)
-                    DisclosureGroup(mobileText("成员范围", "Member ranges") + " · \(focus.ranges.count)/\(focus.totalRanges)", isExpanded: $showsRanges) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(focus.ranges.enumerated()), id: \.offset) { index, range in
-                                Text("\(index + 1). \(range.display)").textSelection(.enabled)
-                            }
-                        }.padding(.top, 8)
-                    }
-                }
-            } else {
-                Text(mobileText("暂无附带信息", "No information available")).foregroundStyle(palette.secondary)
-            }
-        }.font(.system(size: 13)).padding(.horizontal, 16).padding(.bottom, 16)
-            .task(id: json) { context = try? JSONDecoder().decode(Context.self, from: Data(json.utf8)) }
     }
 }

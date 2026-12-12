@@ -241,7 +241,18 @@ impl DesktopUpdater {
             UpdateTaskMessage::Download(message) => {
                 let release = self.download_task.complete(message.id)?;
                 match message.result {
-                    Ok(update) => self.state = UpdateState::Ready(update),
+                    Ok(update) => {
+                        if self.dialog_visible {
+                            self.check_task.cancel();
+                            self.history_task.cancel();
+                            self.manual_check = false;
+                            self.install_request = Some(InstallRequest { update });
+                            self.state = UpdateState::Installing;
+                            self.dialog_visible = false;
+                        } else {
+                            self.state = UpdateState::Ready(update);
+                        }
+                    }
                     Err(message) => {
                         self.state = UpdateState::DownloadFailed { release, message };
                     }
@@ -280,7 +291,12 @@ impl DesktopUpdater {
                 .show(ctx, |ui| {
                     ui.set_max_width(420.0);
                     ui.label(language.text("新版未能正常启动，已恢复到更新前的版本", "The update could not start. Your previous version has been restored"));
-                    if ui.button(language.text("知道了", "OK")).clicked() { self.rollback_notice = false; }
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if dialog_action_button(ui, language.text("知道了", "OK"), true).clicked() {
+                            self.rollback_notice = false;
+                        }
+                    });
                 });
             return;
         }
@@ -326,7 +342,7 @@ impl DesktopUpdater {
                         view.release().version
                     ))
                     .strong()
-                    .color(palette().accent),
+                    .color(palette().accent_text),
                 );
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
@@ -364,9 +380,9 @@ impl DesktopUpdater {
                                 "其他版本的更新内容暂时无法加载，仍可更新。",
                                 "Other release notes are unavailable. You can still update.",
                             ));
-                            retry_history = ui
-                                .small_button(language.text("重新加载", "Reload notes"))
-                                .clicked();
+                            retry_history = dialog_action_button(
+                                ui, language.text("重新加载", "Reload notes"), false,
+                            ).clicked();
                         }
                     });
                 if let Some(message) = view.message() {

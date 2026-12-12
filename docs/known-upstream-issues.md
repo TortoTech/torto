@@ -1,6 +1,6 @@
 # 核心依赖已知问题
 
-- 最近更新：2026-11-24
+- 最近更新：2026-12-11
 - 范围：当前工作区仍需跟踪的依赖问题、兼容措施和待验证事项；版本以 `Cargo.lock` 为准。
 - 维护方式：直接更新各条目的当前结论，不追加按日期排列的排查日志、旧版本快照和已完成的升级过程。已解决且无需兼容措施的问题删除。
 
@@ -17,7 +17,7 @@
 | Skrifa 0.44.0 | egui_system_font_provider / epaint 0.37.0、glifo 0.4.0、parley_engine 0.12.0、usvg 0.48.1、Vello / vello_encoding 0.11.0 |
 | Skrifa 0.46.2 | hayro-interpret 0.8.0 |
 | Skrifa 0.48.0 | Torto 桌面端、formats、layout 的直接依赖 |
-| fontdb 0.23.0 | mermaid-rs-renderer 0.3.1、ratex-unicode-font 0.1.14、system-fonts 0.1.2 |
+| fontdb 0.23.0 | mermaid-rs-renderer 0.3.1 |
 | fontdb 0.24.0 | Torto 桌面端、formats 的直接依赖，以及 usvg 0.48.1 |
 
 Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依赖清单，继续保留后台字体查询、缺字回退和原生彩色 Emoji。维护说明见 [provider 补丁](../third_party/egui_system_font_provider/PATCH.md)。
@@ -38,9 +38,11 @@ Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依�
 
 ### fontdb 的统一条件
 
-[Mermaid](https://github.com/1jehuang/mermaid-rs-renderer/blob/master/Cargo.toml)、[RaTeX Unicode 字体](https://github.com/erweixin/RaTeX/blob/main/crates/ratex-unicode-font/Cargo.toml) 和 [system-fonts](https://github.com/yijehyung/system-fonts/blob/main/Cargo.toml) 仍要求 fontdb 0.23；RaTeX 升级到 0.1.15 也不能消除该版本。尚未找到这三个组件迁移到 0.24 的现成发布版本。
+[Mermaid](https://github.com/1jehuang/mermaid-rs-renderer/blob/master/Cargo.toml) 仍使用 fontdb 0.23。升级该依赖后应回归 Mermaid 文字测量。
 
-候选方案是同时调整三个组件的依赖清单到 0.24。源码检查显示所用 API 基本保留，但尚未编译或运行验证；本轮不实施。未来验证重点是 Mermaid 文字测量、公式中文回退，以及 Windows/macOS 字体发现。RaTeX 与 Mermaid 仍直接使用 ttf-parser，统一 fontdb 不代表可同时移除 ttf-parser。
+## MathRax 0.1.0 兼容缺口
+
+当前版本的解析、属性和渲染缺口见 [复现清单](mathrax-0.1.0-gaps.md)。
 
 ## Vello：缓存场景重放时图片缺失
 
@@ -55,6 +57,28 @@ Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依�
 - 现象：宋体等含嵌入点阵表的字体可完成排版，但中文在绘制时消失。
 - 当前处理：`crates/layout/src/lib.rs::has_embedded_bitmap_glyphs` 保守过滤 EBDT/EBLC、CBDT/CBLC、bdat/bloc 字体，并修复不可用的已保存正文字体配置；界面字体管线独立。
 - 撤销条件：Vello 接通相应 mask 解码或可靠 outline 回退，并在 Windows 对宋体/新宋体、12–28 px、粗斜体、两种主题和阅读模式验证通过，再删除过滤及对应配置修复。
+
+## macOS 空闲时复制事件代理反复唤醒主线程
+
+winit 0.30.13 的 macOS 实现在每次复制 `EventLoopProxy` 时创建并注册新的 `CFRunLoopSource`，随后调用 `CFRunLoopWakeUp`。Torto 在 `about_to_wait` 中为后台任务准备回调时也会复制代理，导致书架和阅读窗口在空闲时持续占用约一个 CPU 核心。
+
+[本地补丁](../third_party/winit/src/platform_impl/macos/event_loop.rs) 让同一消息队列的代理副本复用唤醒源。发送消息时仍先入队，再发出信号并唤醒主线程。
+
+[0.30.x 维护分支](https://github.com/rust-windowing/winit/blob/e9809ef54b18499bb4f2cac945719ecc2a61061b/src/platform_impl/macos/event_loop.rs#L442-L470) 仍在复制时注册新源。[0.31.0-beta.5](https://github.com/rust-windowing/winit/blob/b3ae182325380e092d003f72c9268cda182df0b5/winit-core/src/event_loop/mod.rs#L501-L532) 通过 `Arc` 共享代理，使用 `wake_up` 和 `proxy_wake_up`。迁移时需同步适配 egui-winit 和应用的消息队列，确保多次唤醒被合并时仍能处理所有已入队的消息。
+
+在 Apple M6 上用普通 Release 构建启动后等待 18 秒，再采样 10 秒。本地补丁将书架、EPUB、原版和重排 PDF 的平均单核占用从约 100% 降至 0%～0.3%。另用 0.31.0-beta.5 独立测试事件循环，未复现空转，4 个线程发出的 600 条消息全部收到。Torto 尚未迁移至该版本。
+
+升级 winit 时，先确认复制代理不会唤醒主线程。移除补丁后，在 macOS 普通 Release 构建中复测书架、EPUB 和 PDF 的空闲占用，并检查并发任务完成后窗口能自动刷新。启动冒烟测试会定期主动唤醒窗口，不能用来测量静置占用。
+
+## Windows 自定义标题栏导致窗口每次重启变大
+
+在 96 DPI 的 Windows 测试环境中，将独立配置的 `window-state.json` 设为 `{"width":1000,"height":720}`。不调整窗口，每次正常退出后重新启动。修复前三次启动的客户区依次为 1016×759、1032×798、1048×837。每次增加的尺寸取决于系统边框和 DPI。
+
+winit 按原生标题栏和边框计算初始外框。[Torto 的自定义窗口框架](../crates/windows-window-background/src/frame.rs) 接管 `WM_NCCALCSIZE` 后，客户区填满外框。沿用初始外框会把系统边框计入下次保存的客户区尺寸。[windows_startup_rect](../apps/desktop/src/platform/application.rs) 在自定义框架安装后，将保存的逻辑尺寸按当前 DPI 转为物理尺寸，再按显示器工作区限制大小并居中。此处理保留用户上次保存的尺寸，不推算旧版累计增加的像素数。
+
+在 96 DPI 实机上，Vulkan 和 DX12 连续三次启动都保持 1000×720。调整为 1111×777 后，最小化还原、最大化还原及重启均保持该尺寸。超出工作区的窗口会缩至工作区范围。
+
+升级 winit 或更换自定义框架时，运行 `cargo test --locked -p rebook-desktop windows_startup_`，覆盖 100%、125%、150% 和 200% 缩放及工作区边界。准备撤销兼容处理时，须先用未包含该处理的构建在实机上重复上述测试，确认客户区尺寸稳定且窗口不超出工作区。
 
 ## Windows：全屏、输入法和窗口缩放时的黑帧
 

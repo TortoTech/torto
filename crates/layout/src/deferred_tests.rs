@@ -123,7 +123,6 @@ fn source_formula_images_defer_pixels_in_both_presentation_modes() {
 fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
     let source = Source::new("deferred-formula-pixels");
     let typography = ReaderTypography::default();
-    let options = resvg::usvg::Options::default();
     for (display, original) in [
         (false, None),
         (true, None),
@@ -140,13 +139,13 @@ fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
             TextBlockKind::Paragraph,
             vec![
                 Inline::Math(MathRun {
-                    latex: r"\frac{x_1+1}{2}".into(),
+                    source: rebook_publication::MathSource::from_latex(r"\frac{x_1+1}{2}".into()),
                     display,
                     original: original.clone(),
                     size_scale: 1.0,
                 }),
                 Inline::Math(MathRun {
-                    latex: r"y^2+z".into(),
+                    source: rebook_publication::MathSource::from_latex(r"y^2+z".into()),
                     display,
                     original,
                     size_scale: 1.0,
@@ -158,7 +157,7 @@ fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
             Rgba::BLACK,
             &typography,
             320.0,
-            &options,
+            formula_raster::Fonts::default(),
             false,
             true,
             false,
@@ -172,7 +171,7 @@ fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
             Rgba::BLACK,
             &typography,
             320.0,
-            &options,
+            formula_raster::Fonts::default(),
             false,
             true,
             false,

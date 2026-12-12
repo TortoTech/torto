@@ -17,7 +17,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::plugins::CHAT_CITATION_PREFIX;
 use crate::preferences::AppLanguage;
-use crate::ui::{Icon, icon_button, palette};
+use crate::ui::{ActionTipExt as _, Icon, icon_button, palette};
 
 use super::render::text_selection_fill;
 
@@ -125,7 +125,7 @@ impl ChatMarkdownState {
         for locator in &all_citation_locators {
             self.markdown_cache.add_link_hook(locator);
         }
-        let formula_assets = Arc::new(self.prepare_markdown_math(markdown));
+        let formula_assets = Arc::new(self.prepare_markdown_math(markdown, palette().text));
         let cache = &mut self.markdown_cache;
         let mut clicked = None;
         for (index, block) in layout_blocks.iter().enumerate() {
@@ -205,7 +205,7 @@ impl ChatMarkdownState {
                                 (Icon::Maximize2, language.text("放大预览", "Expand preview"))
                             };
                             if icon_button(ui, size_icon)
-                                .on_hover_text(size_label)
+                                .action_tip(size_label)
                                 .clicked()
                             {
                                 state.full_size = !state.full_size;
@@ -300,13 +300,13 @@ impl ChatMarkdownState {
         }
     }
 
-    fn prepare_markdown_math(&mut self, markdown: &str) -> HashMap<AssetKey, AssetStatus> {
+    fn prepare_markdown_math(&mut self, markdown: &str, foreground: Color32) -> HashMap<AssetKey, AssetStatus> {
         let mut keys = Vec::new();
         let mut collect_keys = |source: &str| {
             for event in Parser::new_ext(source, markdown_options()) {
                 let key = match event {
-                    Event::InlineMath(tex) => Some(AssetKey::formula(&tex, true)),
-                    Event::DisplayMath(tex) => Some(AssetKey::formula(&tex, false)),
+                    Event::InlineMath(tex) => Some(AssetKey::formula(&tex, true, foreground)),
+                    Event::DisplayMath(tex) => Some(AssetKey::formula(&tex, false, foreground)),
                     _ => None,
                 };
                 if let Some(key) = key {
@@ -397,8 +397,9 @@ fn show_commonmark_fragment(
         return;
     }
     let formula_assets = Arc::clone(formula_assets);
+    let foreground = palette().text;
     let math_renderer = move |ui: &mut egui::Ui, tex: &str, inline: bool| {
-        paint_asset(ui, &formula_assets, &AssetKey::formula(tex, inline), inline);
+        paint_asset(ui, &formula_assets, &AssetKey::formula(tex, inline, foreground), inline);
     };
     let html_renderer = |ui: &mut egui::Ui, html: &str| {
         if is_svg_markup(html) {
@@ -608,15 +609,16 @@ fn opaque_over(foreground: Color32, background: Color32) -> Color32 {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum AssetKey {
-    Formula { tex: String, inline: bool },
+    Formula { tex: String, inline: bool, foreground: Color32 },
     Mermaid(String),
 }
 
 impl AssetKey {
-    fn formula(tex: &str, inline: bool) -> Self {
+    fn formula(tex: &str, inline: bool, foreground: Color32) -> Self {
         Self::Formula {
             tex: tex.to_owned(),
             inline,
+            foreground,
         }
     }
 }
@@ -646,7 +648,7 @@ struct AssetResult {
 fn asset_worker(requests: &Receiver<AssetRequest>, results: &Sender<AssetResult>) {
     while let Ok(request) = requests.recv() {
         let status = match &request.key {
-            AssetKey::Formula { tex, inline } => render_formula(tex, *inline)
+            AssetKey::Formula { tex, inline, foreground } => render_formula(tex, *inline, *foreground)
                 .and_then(ready_svg_asset)
                 .unwrap_or_else(AssetStatus::Error),
             AssetKey::Mermaid(source) => mermaid_rs_renderer::render(source)
@@ -731,17 +733,12 @@ fn asset_display_size(
     (source * scale).max(Vec2::splat(1.0))
 }
 
-fn render_formula(tex: &str, inline: bool) -> Result<String, String> {
-    let font_size = if inline { 13.0 } else { 16.0 };
+fn render_formula(tex: &str, inline: bool, foreground: Color32) -> Result<String, String> {
+    let size = if inline { 13.0 } else { 16.0 };
     let padding = if inline { 1.0 } else { 4.0 };
-    let rendered = rebook_math::math::render_math(tex, font_size, "#262624", !inline)?;
-    let width = (rendered.width + padding * 2.0).max(1.0);
-    let height = (rendered.ascent + rendered.descent + padding * 2.0).max(1.0);
-    let view_y = -rendered.ascent - padding;
-    Ok(format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="{}" height="{}"><g transform="translate({}, 0)">{}</g></svg>"#,
-        -padding, view_y, width, height, width, height, padding, rendered.svg_fragment
-    ))
+    let [r, g, b, a] = foreground.to_srgba_unmultiplied();
+    rebook_math::math::render_math(tex, size, &format!("#{r:02x}{g:02x}{b:02x}{a:02x}"), !inline)
+        .map(|rendered| rendered.svg(padding))
 }
 
 fn paint_asset(
@@ -767,7 +764,11 @@ fn paint_asset(
             ui.add(image);
         }
         Some(AssetStatus::Error(error)) => {
-            preview_error(ui, error);
+            if let AssetKey::Formula { tex, .. } = key {
+                ui.add(egui::Label::new(tex).wrap().selectable(true));
+            } else {
+                preview_error(ui, error);
+            }
         }
         Some(AssetStatus::Pending { .. }) | None => {
             crate::ui::request_repaint_in(ui.ctx(), ASSET_REPAINT_INTERVAL);
@@ -1275,11 +1276,12 @@ fn cell_max_formula_height(
     source: &str,
     formula_assets: &Arc<HashMap<AssetKey, AssetStatus>>,
 ) -> f32 {
+    let foreground = palette().text;
     let mut max_height: f32 = 0.0;
     for event in Parser::new_ext(source, markdown_options()) {
         let (key, inline) = match event {
-            Event::InlineMath(tex) => (Some(AssetKey::formula(&tex, true)), true),
-            Event::DisplayMath(tex) => (Some(AssetKey::formula(&tex, false)), false),
+            Event::InlineMath(tex) => (Some(AssetKey::formula(&tex, true, foreground)), true),
+            Event::DisplayMath(tex) => (Some(AssetKey::formula(&tex, false, foreground)), false),
             _ => (None, false),
         };
         if let Some(key) = key
@@ -2043,10 +2045,18 @@ flowchart LR
 
     #[test]
     fn markdown_selection_fill_preserves_the_reader_green_when_precomposited() {
-        assert_eq!(
-            opaque_over(text_selection_fill(), Color32::WHITE),
-            Color32::from_rgb(202, 222, 212)
-        );
+        assert_eq!(text_selection_fill(), palette().selection_fill);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let p = crate::ui::theme_palette(theme);
+            let selected = opaque_over(p.selection_fill, p.surface);
+            assert_eq!(selected.a(), 255);
+            assert!(selected.g() > selected.r() && selected.g() > selected.b());
+            // Unpremultiplication can round a channel by one level.
+            let expected = p.surface.blend(p.selection_fill);
+            for (actual, expected) in selected.to_array().into_iter().zip(expected.to_array()) {
+                assert!(actual.abs_diff(expected) <= 1);
+            }
+        }
     }
 
     #[test]
@@ -2132,7 +2142,7 @@ flowchart LR
 
     #[test]
     fn formula_renderer_produces_a_standalone_svg() {
-        let svg = render_formula(r"\frac{a}{b}", false).unwrap();
+        let svg = render_formula(r"\frac{a}{b}", false, Color32::WHITE).unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
 
@@ -2145,7 +2155,7 @@ flowchart LR
 
     #[test]
     fn formula_renderer_supports_cjk_text_units_with_slashes() {
-        let svg = render_formula(r"4\text{千卡/克}", true).unwrap();
+        let svg = render_formula(r"4\text{千卡/克}", true, Color32::BLACK).unwrap();
 
         assert!(!svg.contains("PARSE ERROR"));
         let AssetStatus::Ready(asset) = ready_svg_asset(svg).unwrap() else {

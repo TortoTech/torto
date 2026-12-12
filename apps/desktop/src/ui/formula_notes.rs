@@ -1,10 +1,11 @@
 //! One lazily prepared formula + notes texture, shared by both preview paths.
 use crate::plugins::semantic_layout::enhancements::SymbolNote;
+use rebook_publication::MathSource;
 use std::sync::mpsc;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
-    latex: String,
+    math: MathSource,
     notes: Vec<rebook_publication::FormulaNote>,
 }
 struct Worker {
@@ -19,7 +20,7 @@ impl Default for Worker {
             .name("formula-notes-image".into())
             .spawn(move || {
                 while let Ok((key, ctx)) = receiver.recv() {
-                    let result = rebook_layout::formula_notes::preview(&key.latex, &key.notes).map(
+                    let result = rebook_layout::formula_notes::preview(&key.math, &key.notes).map(
                         |image| {
                             egui::ColorImage::from_rgba_premultiplied(
                                 [image.width as usize, image.height as usize],
@@ -47,11 +48,11 @@ impl FormulaNotesView {
     pub(crate) fn image(
         &mut self,
         ctx: &egui::Context,
-        latex: &str,
+        math: &MathSource,
         notes: &[SymbolNote],
     ) -> Option<(egui::TextureHandle, egui::Vec2)> {
         let key = Key {
-            latex: latex.into(),
+            math: math.clone(),
             notes: notes.iter().map(SymbolNote::render_note).collect(),
         };
         let worker = self.worker.get_or_insert_with(Worker::default);
@@ -90,9 +91,11 @@ mod tests {
             ..Default::default()
         };
         let ctx = egui::Context::default();
-        assert!(view.image(&ctx, "x", &[]).is_none());
+        let x = MathSource::from_latex("x".into());
+        let y = MathSource::from_latex("y".into());
+        assert!(view.image(&ctx, &x, &[]).is_none());
         let (old, _) = receiver.try_recv().unwrap();
-        assert!(view.image(&ctx, "y", &[]).is_none());
+        assert!(view.image(&ctx, &y, &[]).is_none());
         let (current, _) = receiver.try_recv().unwrap();
         sender
             .send((
@@ -100,7 +103,7 @@ mod tests {
                 Ok(egui::ColorImage::filled([8, 16], egui::Color32::WHITE)),
             ))
             .unwrap();
-        assert!(view.image(&ctx, "y", &[]).is_none());
+        assert!(view.image(&ctx, &y, &[]).is_none());
         assert!(
             receiver.try_recv().is_err(),
             "pending frames must not duplicate work"
@@ -111,9 +114,9 @@ mod tests {
                 Ok(egui::ColorImage::filled([12, 24], egui::Color32::WHITE)),
             ))
             .unwrap();
-        let (texture, size) = view.image(&ctx, "y", &[]).unwrap();
+        let (texture, size) = view.image(&ctx, &y, &[]).unwrap();
         assert_eq!(size, egui::vec2(12.0, 24.0));
-        assert_eq!(view.image(&ctx, "y", &[]).unwrap().0.id(), texture.id());
+        assert_eq!(view.image(&ctx, &y, &[]).unwrap().0.id(), texture.id());
         assert!(
             receiver.try_recv().is_err(),
             "settled previews reuse their combined image"

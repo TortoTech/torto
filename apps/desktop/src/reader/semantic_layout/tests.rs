@@ -514,7 +514,7 @@ fn formula_copy_uses_latex_and_ordinary_images_still_copy_pixels() {
     let mut image = rebook_reader::ReaderImage {
         source: None,
         origin: None,
-        formula: Some(r"\frac{a}{b}".into()),
+        formula: Some(rebook_publication::MathSource::from_latex(r"\frac{a}{b}".into())),
         position: rebook_reader::ReaderPosition {
             section_index: 0,
             segment_index: 0,
@@ -1378,6 +1378,32 @@ fn linked_note_translation_does_not_wait_behind_visible_chapter_batches() {
     );
     assert_eq!(super::next_translation_section([8, 8], &visible), Some(8));
     assert_eq!(super::next_translation_section([], &visible), None);
+}
+
+#[test]
+fn visible_sources_reuse_only_the_same_scroll_layout_and_viewport() {
+    let (mut reader, _, _) = fixture();
+    reader.translation.enabled = false;
+    let layout = reader.current_scroll_layout().unwrap();
+    let height = layout.content_height;
+    reader.scroll_viewport = Some(ScrollViewportState {
+        offset_y: reader.scroll_content_padding(height),
+        size: egui::vec2(800.0, height),
+    });
+    let visible = reader.current_content_request_ranges().unwrap();
+    assert!(!visible.is_empty());
+    let identity = reader.semantic_layout.visible_scroll_sources.as_ref().unwrap().layout.clone();
+    // Mark the cached result to distinguish a hit from recomputing the same ranges.
+    reader.semantic_layout.visible_scroll_sources.as_mut().unwrap().ranges.clear();
+    assert!(reader.current_content_request_ranges().unwrap().is_empty());
+    reader.scroll_viewport.as_mut().unwrap().offset_y += 1.0;
+    assert!(!reader.current_content_request_ranges().unwrap().is_empty());
+
+    reader.semantic_layout.visible_scroll_sources.as_mut().unwrap().ranges.clear();
+    reader.scroll_section = Some(Arc::new((*layout).clone()));
+    drop(layout);
+    assert!(identity.upgrade().is_none());
+    assert!(!reader.current_content_request_ranges().unwrap().is_empty());
 }
 
 #[test]

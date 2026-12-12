@@ -138,7 +138,10 @@ pub fn caption_text(text: &TextBlock) -> String {
         .map(|inline| match inline {
             Inline::Math(math) => math
                 .original_text()
-                .unwrap_or_else(|| format!("\\({}\\)", math.latex)),
+                .unwrap_or_else(|| math.source.as_latex().map_or_else(
+                    || math.source.readable_text().to_owned(),
+                    |latex| format!("\\({latex}\\)"),
+                )),
             Inline::Image(image) => image
                 .image
                 .formula
@@ -224,7 +227,9 @@ pub fn targets(section: &Section, index: usize) -> Vec<Target> {
                         break;
                     }
                 }
-                (Some(MediaKind::Table), texts)
+                // An AI-converted image table may carry its original Figure caption;
+                // accept both Table and Figure labels so Figure X.Y references keep resolving.
+                (None, texts)
             }
             Block::Text(text) if media_references::caption_label(&plain(text)).is_some() => {
                 // A label alone (e.g. a list of illustrations) is never a target.

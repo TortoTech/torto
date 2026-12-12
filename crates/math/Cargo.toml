@@ -10,15 +10,10 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
-ratex-layout.workspace = true
-ratex-parser.workspace = true
-ratex-svg.workspace = true
-ratex-types.workspace = true
-
-[target.'cfg(target_os = "android")'.dependencies]
-# RaTeX uses rust-embed for its KaTeX glyphs. Debug APKs must embed them too:
-# the build host's registry/font paths do not exist on the device.
-rust-embed = { version = "8.12.0", features = ["debug-embed"] }
+mathrax.workspace = true
+fontique.workspace = true
+unicode-script.workspace = true
+rebook-publication = { path = "../publication" }
 
 [lints]
 workspace = true

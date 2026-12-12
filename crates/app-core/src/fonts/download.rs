@@ -1,5 +1,4 @@
 use super::{
-    Face,
     catalog::{Asset, Source, sources},
     store,
 };
@@ -16,7 +15,7 @@ pub async fn fetch(
     root: PathBuf,
     asset: Asset,
     progress: impl FnMut(u8),
-) -> Result<Face, String> {
+) -> Result<(), String> {
     let sources = sources(&asset);
     fetch_sources(client, root, asset, &sources, progress).await
 }
@@ -26,7 +25,7 @@ pub async fn fetch_sources(
     asset: Asset,
     sources: &[Source],
     mut progress: impl FnMut(u8),
-) -> Result<Face, String> {
+) -> Result<(), String> {
     let mut last_error = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
@@ -37,10 +36,12 @@ pub async fn fetch_sources(
                 Ok(bytes) => {
                     let root = root.clone();
                     let asset = asset.clone();
-                    match tokio::task::spawn_blocking(move || store::save(&root, &asset, bytes))
-                        .await
+                    match tokio::task::spawn_blocking(move || {
+                        store::save(&root, &asset, bytes).map(drop)
+                    })
+                    .await
                     {
-                        Ok(Ok(face)) => return Ok(face),
+                        Ok(Ok(())) => return Ok(()),
                         Ok(Err(error)) => last_error = error,
                         Err(error) => last_error = error.to_string(),
                     }

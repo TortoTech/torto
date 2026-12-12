@@ -7,6 +7,20 @@ use crate::plugins::{
 use rebook_publication::{BookSource, RenditionLayout};
 use std::sync::Arc;
 
+/// Equally spaced slider stops for body text on all platforms.
+pub const FONT_SIZES: [f32; 12] = [
+    16.0, 17.0, 18.0, 19.0, 20.0, 22.0, 24.0, 27.0, 30.0, 33.0, 36.0, 40.0,
+];
+
+/// Map legacy preferences to the nearest stop, rounding ties up.
+pub fn font_size_index(size: f32) -> usize {
+    let size = if size.is_finite() { size } else { 20.0 };
+    FONT_SIZES
+        .windows(2)
+        .position(|pair| size < (pair[0] + pair[1]) * 0.5)
+        .unwrap_or(FONT_SIZES.len() - 1)
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct BookReadingPrefs {
     #[serde(default)]
@@ -237,6 +251,26 @@ impl BookSource for FragmentSource {
 mod tests {
     use super::*;
     use rebook_layout::*;
+
+    #[test]
+    fn reading_font_sizes_survive_layout_and_migrate_legacy_preferences() {
+        for (index, font_size) in FONT_SIZES.into_iter().enumerate() {
+            let mut typography = ReaderTypography {
+                font_size,
+                ..ReaderTypography::default()
+            };
+            typography.normalize();
+            assert_eq!(typography.font_size, font_size);
+            assert_eq!(font_size_index(font_size), index);
+        }
+        for (old, expected) in [
+            (12.0, 16.0), (23.0, 24.0), (26.0, 27.0), (28.0, 27.0),
+            (32.0, 33.0), (34.0, 33.0), (38.0, 40.0), (48.0, 40.0), (f32::NAN, 20.0),
+        ] {
+            assert_eq!(FONT_SIZES[font_size_index(old)], expected);
+        }
+    }
+
     #[test]
     #[ignore = "requires TORTO_TOC_PIPELINE_BOOK pointing to The Algorithm Design Manual; no model calls"]
     fn local_translated_pipeline_keeps_authored_toc_recovery() {

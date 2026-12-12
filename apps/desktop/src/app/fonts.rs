@@ -18,8 +18,8 @@ impl DesktopApp {
         let missing = reader.missing_font_resources();
         let ready = self.fonts.settled()
             && self.fonts.preload_ready()
-            && !reader.uses_fonts(&self.fonts.reader_fonts)
-            && (!missing || self.fonts.statuses.first() == Some(&crate::fonts::Status::Ready));
+            && reader.needs_available_fonts(&self.fonts.statuses)
+            && (!missing || self.fonts.is_family_ready("LXGW WenKai GB Screen"));
         if !ready && !missing {
             return;
         }

@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 
-use peniko::Blob;
-use rebook_layout::{
-    LayoutEngine, ReaderFontFamilies, ReaderTypesetting, ReaderTypography, SpreadMode,
-};
+use rebook_layout::{ReaderTypesetting, ReaderTypography, SpreadMode};
 use rebook_reader::SelectionGranularity;
 
 use crate::plugins::PluginSettings;
@@ -60,6 +57,13 @@ pub(crate) enum ReaderSettingsChange {
     MonospaceFont(String),
 }
 
+impl ReaderSettingsChange {
+    pub(crate) fn changes_font_family(&self) -> bool {
+        matches!(self, Self::CjkFont(_) | Self::LatinFont(_) | Self::CjkLatinFont(_)
+            | Self::LatinCjkFont(_) | Self::MonospaceFont(_))
+    }
+}
+
 pub(crate) struct SettingsFeature {
     pub(crate) font_statuses: Vec<crate::fonts::Status>,
     pub(crate) font_retry_requested: bool,
@@ -79,8 +83,6 @@ pub(crate) struct SettingsFeature {
     draft_shortcuts: ShortcutPreferences,
     draft_sync_settings: SyncSettings,
     draft_sync_password: String,
-    available_reader_font_families: ReaderFontFamilies,
-    available_interface_font_families: Vec<String>,
     applied: AppliedSettings,
     revision: u64,
     error: Option<String>,
@@ -114,7 +116,7 @@ struct UpdatePreferences {
 }
 
 impl SettingsFeature {
-    pub(crate) fn new(reader_fonts: &[Blob<u8>]) -> Self {
+    pub(crate) fn new() -> Self {
         let mut preferences = preferences::load_reader_preferences().unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to load reader preferences; using defaults");
             ReaderPreferences::default()
@@ -132,12 +134,7 @@ impl SettingsFeature {
             credential_error = Some(format!("无法读取安全凭据：{error}"));
             String::new()
         });
-        let mut available_reader_font_families =
-            LayoutEngine::with_fonts(reader_fonts.iter().cloned()).available_reader_font_families();
-        available_reader_font_families.include_downloadable_defaults();
         preferences.typography.normalize();
-        available_reader_font_families.include_configured(&preferences.typography);
-        let available_interface_font_families = crate::ui::available_interface_font_families();
         let applied = AppliedSettings {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
@@ -155,11 +152,7 @@ impl SettingsFeature {
             sync_settings,
             sync_password,
         };
-        let mut feature = Self::from_applied(
-            applied,
-            available_reader_font_families,
-            available_interface_font_families,
-        );
+        let mut feature = Self::from_applied(applied);
         feature.credential_error = credential_error;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -172,11 +165,7 @@ impl SettingsFeature {
         feature
     }
 
-    fn from_applied(
-        applied: AppliedSettings,
-        available_reader_font_families: ReaderFontFamilies,
-        available_interface_font_families: Vec<String>,
-    ) -> Self {
+    fn from_applied(applied: AppliedSettings) -> Self {
         Self {
             font_statuses: Default::default(),
             font_retry_requested: false,
@@ -196,8 +185,6 @@ impl SettingsFeature {
             draft_shortcuts: applied.shortcuts.clone(),
             draft_sync_settings: applied.sync_settings.clone(),
             draft_sync_password: applied.sync_password.clone(),
-            available_reader_font_families,
-            available_interface_font_families,
             applied,
             revision: 0,
             error: None,
@@ -1177,11 +1164,7 @@ mod tests {
         let mut changed = applied.clone();
         changed.focus_style = FocusStyle::BackgroundHighlight;
         assert!(settings_close_needs_apply(&changed, &applied));
-        let mut state = SettingsFeature::from_applied(
-            applied.clone(),
-            LayoutEngine::with_fonts(std::iter::empty()).available_reader_font_families(),
-            Vec::new(),
-        );
+        let mut state = SettingsFeature::from_applied(applied.clone());
         state.draft_focus_style = FocusStyle::BackgroundHighlight;
         state.draft_reading_mode = ReadingMode::Classic;
         assert_eq!(

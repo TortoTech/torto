@@ -311,7 +311,7 @@ fn complex_table_content_keeps_width_dependent_preparation() {
         .content
         .push(Inline::Math(rebook_publication::MathRun {
             original: None,
-            latex: "x^2".into(),
+            source: rebook_publication::MathSource::from_latex("x^2".into()),
             display: false,
             size_scale: 1.0,
         }));

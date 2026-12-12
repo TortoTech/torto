@@ -57,7 +57,12 @@ impl DesktopApp {
     pub(crate) fn complete_feedback_preview(&mut self, message: crate::feedback::screenshots::PreviewMessage) {
         self.feedback.complete_preview(message);
     }
-    pub(crate) fn sync_lifecycle(&mut self,foreground:bool) { self.shelf.sync_lifecycle(foreground); }
+    pub(crate) fn sync_lifecycle(&mut self,foreground:bool) {
+        self.shelf.sync_lifecycle(foreground);
+        if foreground && let Some(reader) = &mut self.reader {
+            reader.resume_after_focus();
+        }
+    }
     pub(crate) fn begin_exit(&mut self)->(Box<dyn FnOnce()->Result<(),String>+Send>,Option<crate::shelf::SyncTask>) {
         (self.update_save_job(),self.shelf.shutdown_sync())
     }
@@ -80,9 +85,11 @@ impl DesktopApp {
             .or_else(|| self.reader.as_ref().and_then(DesktopReader::startup_error))
     }
     pub(crate) fn new(library: LocalLibrary, reader_fonts: Arc<[Blob<u8>]>) -> Self {
-        let settings = SettingsFeature::new(&reader_fonts);
+        let settings = SettingsFeature::new();
+        crate::diagnostics::startup_step("settings_ms");
         let mut shelf = ShelfFeature::new(library, reader_fonts);
         shelf.apply_global_settings(settings.applied());
+        crate::diagnostics::startup_step("shelf_ms");
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let updater = crate::updater::DesktopUpdater::new(settings.accepts_beta_updates());
         Self {
@@ -109,6 +116,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn open_book(&mut self, path: &Path) {
+        self.pending_font_apply = None;
         self.pending_reader_notice = None;
         self.pending_reader_error = None;
         // A cancellable open must not invalidate the still-visible reader's
@@ -125,6 +133,7 @@ impl DesktopApp {
         runtime: &tokio::runtime::Runtime,
     ) {
         self.remember_reader_sidebar();
+        self.fonts.rescan();
         if self.shelf.complete_open(message, runtime)
             && let Some(current) = self.reader.take()
         {
@@ -259,10 +268,15 @@ impl DesktopApp {
             .reader
             .as_mut()
             .and_then(DesktopReader::take_settings_change_request)
-            && let Err(error) = self.settings.apply_reader_change(change)
-            && let Some(reader) = self.reader.as_mut()
         {
-            reader.report_settings_error(error);
+            if change.changes_font_family() {
+                self.pending_font_apply = None;
+            }
+            if let Err(error) = self.settings.apply_reader_change(change)
+                && let Some(reader) = self.reader.as_mut()
+            {
+                reader.report_settings_error(error);
+            }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -397,10 +411,18 @@ impl DesktopApp {
             );
         }
         self.memory_peak = self.memory_peak.max(working_set);
+        let font_memory = rebook_layout::font_backing_stats();
         log(
             "memory.caches",
             &[
                 Field::Bool("reader", reader_open),
+                Field::Usize("cached_catalog_fonts", self.fonts.catalog_count()),
+                Field::Usize("imported_fonts", self.fonts.custom_fonts.len()),
+                Field::Usize("active_reader_fonts", self.reader.as_ref().map_or(0, DesktopReader::active_font_count)),
+                Field::Usize("live_reader_fonts", font_memory.reader_count),
+                Field::Usize("reader_font_bytes", font_memory.reader_bytes),
+                Field::Usize("ui_font_bytes", font_memory.ui_bytes),
+                Field::Usize("pdf_font_bytes", font_memory.pdf_bytes),
                 Field::Usize("cover_bytes", covers),
                 Field::Usize("raster_cache_bytes", rasters.bytes),
                 Field::Usize("raster_images", rasters.images),
@@ -476,7 +498,7 @@ impl DesktopApp {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<std::time::Instant> {
         let started = std::time::Instant::now();
         self.fonts.spawn(runtime, proxy);
         if let Some(target) = self.pending_custom_font_import.take() {
@@ -507,9 +529,7 @@ impl DesktopApp {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.updater.spawn_pending_tasks(runtime, proxy);
         let settings_finished = started.elapsed();
-        if let Some(reader) = self.reader.as_mut() {
-            reader.spawn_pending_tasks(runtime, proxy);
-        }
+        let deadline = self.reader.as_mut().and_then(|reader| reader.spawn_pending_tasks(runtime, proxy));
         let finished = started.elapsed();
         if finished.as_millis() >= 100 {
             use crate::diagnostics::{Field, log};
@@ -524,17 +544,20 @@ impl DesktopApp {
                 ],
             );
         }
+        deadline
     }
 
     pub(crate) fn complete_feedback(&mut self, message: crate::feedback::Message) {
         self.feedback.complete(message);
     }
 
-    pub(crate) fn complete_fonts(&mut self, message: crate::fonts::Message, ctx: &egui::Context) {
+    pub(crate) fn complete_fonts(&mut self, message: crate::fonts::Message, _ctx: &egui::Context) {
+        let fallback_family = "LXGW WenKai GB Screen";
+        let had_pdf_fallback = self.fonts.is_family_ready(fallback_family);
         if self.fonts.complete(message) {
-            crate::fonts::install(self.fonts.fonts.clone());
-            self.shelf.set_reader_fonts(self.fonts.reader_fonts.clone());
-            crate::ui::font_resources_changed(ctx);
+            if !had_pdf_fallback && self.fonts.is_family_ready(fallback_family) {
+                self.shelf.retry_missing_covers();
+            }
             if self.settings.migrate_legacy_custom_fonts(&self.fonts.custom_fonts) {
                 self.shelf.apply_global_settings(self.settings.applied());
                 if let Some(reader) = self.reader.as_mut() {
@@ -549,11 +572,7 @@ impl DesktopApp {
                     self.reopen_text_settings_open = reader.is_text_settings_open();
                     reader.apply_downloaded_fonts();
                 }
-                if self.settings.apply_reader_change(change).is_ok()
-                    && let Some(reader) = self.reader.as_mut()
-                {
-                    reader.apply_global_settings(self.settings.applied());
-                }
+                let _ = self.settings.apply_reader_change(change);
             }
         }
         self.settings.font_statuses = self.fonts.statuses.clone();
@@ -562,15 +581,14 @@ impl DesktopApp {
     pub(crate) fn complete_custom_fonts_imported(
         &mut self,
         message: crate::fonts::CustomImportMessage,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
     ) {
         let language = self.settings.applied().language;
         match message.result {
             Ok(imported) if !imported.is_empty() => {
+                self.pending_font_apply = None;
                 let first_family = imported[0].id.clone();
                 self.fonts.add_custom_fonts(imported);
-                self.shelf.set_reader_fonts(self.fonts.reader_fonts.clone());
-                crate::ui::font_resources_changed(ctx);
                 let change = match message.target {
                     crate::fonts::CustomImportTarget::Cjk => {
                         crate::settings::ReaderSettingsChange::CjkFont(first_family)
@@ -592,11 +610,7 @@ impl DesktopApp {
                     self.reopen_text_settings_open = reader.is_text_settings_open();
                     reader.apply_downloaded_fonts();
                 }
-                if self.settings.apply_reader_change(change).is_ok()
-                    && let Some(reader) = self.reader.as_mut()
-                {
-                    reader.apply_global_settings(self.settings.applied());
-                }
+                let _ = self.settings.apply_reader_change(change);
             }
             Ok(_) => {}
             Err(_) => {
@@ -791,8 +805,10 @@ impl DesktopApp {
         if let Some((path, notice, error, locator)) = reopen {
             self.pending_reader_notice = notice;
             self.pending_reader_error = error;
-            self.reader = None;
-            rebook_layout::clear_raster_cache();
+            if locator.is_none() {
+                self.reader = None;
+                rebook_layout::clear_raster_cache();
+            }
             self.shelf.open_book(&path);
             if let Some(locator) = locator { self.shelf.restore_open_locator(locator); }
         }
@@ -805,6 +821,7 @@ impl DesktopApp {
                 reader.prepare_for_shutdown();
             }
             self.reader = None;
+            self.pending_font_apply = None;
             rebook_layout::clear_raster_cache();
             self.shelf.resume();
         }
@@ -814,6 +831,19 @@ impl DesktopApp {
 
     fn promote_opened_reader(&mut self) {
         if let Some(mut next_reader) = self.shelf.take_opened_reader() {
+            let applied = self.settings.applied().clone();
+            if next_reader.font_selection_changed(&applied.typography) {
+                // Settings may change while the opening worker is preparing
+                // the layout. Start a new generation before showing it.
+                next_reader.apply_downloaded_fonts();
+                if let Some(path) = next_reader.take_reopen_request() {
+                    self.shelf.open_book(&path);
+                    if let Some(locator) = next_reader.take_font_reopen_locator() {
+                        self.shelf.restore_open_locator(locator);
+                    }
+                }
+                return;
+            }
             if std::mem::take(&mut self.reopen_text_settings_open) {
                 next_reader.open_text_settings();
             }
@@ -822,7 +852,6 @@ impl DesktopApp {
                 current.prepare_for_shutdown();
             }
             next_reader.activate_sync_reader();
-            let applied = self.settings.applied().clone();
             next_reader.apply_global_settings(&applied);
             if let Some(error) = self.pending_reader_error.take() {
                 self.pending_reader_notice = None;
@@ -875,7 +904,12 @@ impl DesktopApp {
             if reader_dark != interface_dark {
                 crate::ui::set_active_dark(reader_dark);
             }
-            reader.apply_global_settings(&applied);
+            if reader.font_selection_changed(&applied.typography) {
+                self.reopen_text_settings_open = reader.is_text_settings_open();
+                reader.apply_downloaded_fonts();
+            } else {
+                reader.apply_global_settings(&applied);
+            }
             if reader_dark != interface_dark {
                 crate::ui::set_active_dark(interface_dark);
             }

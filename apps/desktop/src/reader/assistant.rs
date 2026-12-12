@@ -287,7 +287,8 @@ impl DesktopReader {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<std::time::Instant> {
+        self.save_settled_scroll(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
             let proxy = proxy.clone();
             let book_id = self.book_id.clone();
@@ -313,7 +314,7 @@ impl DesktopReader {
             self.pdf_ocr.availability_task.attach_worker(worker);
         }
         let tick_started = std::time::Instant::now();
-        self.tick_semantic_layout(runtime, proxy);
+        let deadline = self.tick_semantic_layout(runtime, proxy);
         if tick_started.elapsed().as_millis() >= 100 {
             crate::diagnostics::log(
                 "reader.background_tick_slow",
@@ -786,6 +787,7 @@ impl DesktopReader {
             });
             self.pdf_ocr.original_task.attach_worker(worker);
         }
+        deadline
     }
 
     fn spawn_pending_pdf_ocr(
@@ -2697,6 +2699,16 @@ impl DesktopReader {
         // the next UI tick; it owns debounce, preemption and batch selection.
     }
 
+    pub(crate) fn resume_after_focus(&mut self) {
+        if self.translation.enabled
+            && !self.translation.task.is_pending()
+            && !self.semantic_layout.failed.is_empty()
+        {
+            self.semantic_layout.failed.clear();
+            self.translation.clear_error();
+        }
+    }
+
     pub(super) fn queue_toc_translation(&mut self) {
         if !self.translation.enabled || self.translation.toc_task.is_pending() {
             return;
@@ -2927,39 +2939,6 @@ impl DesktopReader {
                 .collect());
         }
         self.reader.current_visible_content_sources()
-    }
-
-    pub(super) fn current_visible_ai_ranges(
-        &mut self,
-    ) -> Result<Vec<(usize, Vec<SourceRange>)>, rebook_reader::ReaderError> {
-        let sections = if self.is_scroll_mode() {
-            if let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
-            {
-                let top = viewport.offset_y - self.scroll_content_padding(viewport.size.y);
-                layout
-                    .pages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| {
-                        if layout.page_tops[i] + layout.page_heights[i] <= top
-                            || layout.page_tops[i] >= top + viewport.size.y
-                        {
-                            return None;
-                        }
-                        let local_top = top - layout.page_tops[i] + layout.page_origins[i];
-                        let ranges = entry
-                            .page
-                            .visible_content_sources(local_top, local_top + viewport.size.y);
-                        (!ranges.is_empty()).then_some((entry.position.section_index, ranges))
-                    })
-                    .collect()
-            } else {
-                self.reader.current_visible_content_sources()?
-            }
-        } else {
-            self.reader.current_visible_content_sources()?
-        };
-        Ok(sections)
     }
 
     fn set_translation_rendering(&mut self, enabled: bool) -> bool {

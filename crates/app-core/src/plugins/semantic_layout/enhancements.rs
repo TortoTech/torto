@@ -3,6 +3,7 @@
 use super::*;
 
 mod charts;
+pub(super) use charts::ChartFonts;
 const PROMPT: &str = include_str!("enhancements/prompt.md");
 pub(super) const REVISION: u32 = 2;
 pub(super) fn contract() -> Value {
@@ -45,18 +46,21 @@ fn standalone_formula(text: &TextBlock) -> bool {
     })
 }
 
-pub fn display_formula(block: &Block) -> Option<(SourceRange, String)> {
+pub fn display_formula(block: &Block) -> Option<(SourceRange, rebook_publication::MathSource)> {
     match block {
-        Block::Image(image) => Some((image.source.clone()?, image.formula.as_ref()?.latex.clone())),
+        Block::Image(image) => Some((
+            image.source.clone()?,
+            rebook_publication::MathSource::from_latex(image.formula.as_ref()?.latex.clone()),
+        )),
         Block::Text(text) => {
             let standalone = standalone_formula(text);
             text.content.iter().find_map(|i| match i {
                 Inline::Math(m) if standalone || m.display => {
-                    Some((text.source.clone()?, m.latex.clone()))
+                    Some((text.source.clone()?, m.source.clone()))
                 }
                 Inline::Image(run) if standalone => Some((
                     text.source.clone()?,
-                    run.image.formula.as_ref()?.latex.clone(),
+                    rebook_publication::MathSource::from_latex(run.image.formula.as_ref()?.latex.clone()),
                 )),
                 _ => None,
             })
@@ -170,6 +174,29 @@ impl SemanticLayoutSource {
         })
         .unwrap_or_default()
     }
+    pub fn formula_source_notes(
+        &self, source: &SourceRange, math: &rebook_publication::MathSource,
+    ) -> Vec<SymbolNote> {
+        if let Some(latex) = math.as_latex() {
+            return self.formula_notes(source, latex);
+        }
+        let rebook_publication::MathSource::PresentationMathMl { mathml, .. } = math else {
+            return Vec::new();
+        };
+        // Reconstruct the old key only when a persisted candidate exists at
+        // this anchor. Native layout and exports never need the converter.
+        let mut old_key = None;
+        self.with_derived(|annotation| {
+            if let Annotation::FormulaNotes { source: saved, latex, notes, .. } = annotation
+                && same(saved, source)
+                && old_key.get_or_insert_with(|| rebook_html::legacy_mathml_note_latex(mathml))
+                    .as_ref() == Some(latex)
+            {
+                return Some(notes.clone());
+            }
+            None
+        }).unwrap_or_default()
+    }
     pub fn chart_control(&self, source: &SourceRange) -> Option<(SourceRange, bool)> {
         let root = self.with_derived(|a| match a {
             Annotation::TableChart {
@@ -261,7 +288,7 @@ impl SemanticLayoutSource {
         href: &PublicationUrl,
     ) -> Option<Result<RasterResource, PublicationError>> {
         self.chart_resource(href)
-            .map(|resource| charts::raster(&resource.bytes, &self.chart_fonts))
+            .map(|resource| charts::raster(&resource.bytes, &self.chart_fonts.load()))
     }
     pub(super) fn apply_chart_views(&self, blocks: &mut [Block]) {
         fn visit(source: &SemanticLayoutSource, blocks: &mut [Block]) {
@@ -400,11 +427,12 @@ fn candidates(section: &Section) -> (Vec<Table<'_>>, Vec<Formula>) {
                         if let Inline::Math(math) = inline
                             && (math.display || standalone)
                             && let Some(source) = &text.source
+                            && let Some(latex) = math.source.as_latex()
                             && formulas.len() < 32
                         {
                             formulas.push(Formula {
                                 source: source.clone(),
-                                latex: math.latex.clone(),
+                                latex: latex.to_owned(),
                                 context: cx.into(),
                             });
                         }

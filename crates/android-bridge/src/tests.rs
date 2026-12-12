@@ -636,7 +636,7 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
             let hit = rebook_reader::ReaderImage {
                 source: None,
                 origin: None,
-                formula: Some(r"\frac{1}{2}".into()),
+                formula: Some(rebook_publication::MathSource::from_latex(r"\frac{1}{2}".into())),
                 position: rebook_reader::ReaderPosition {
                     section_index: 0,
                     segment_index: 0,
@@ -1697,7 +1697,7 @@ async fn media_and_presentation(core:&Arc<MobileCore>,root:&std::path::Path) {
     reader.with(|s|{
         let original=s.pipeline.rewrite.parse_section(0).map_err(error)?;
         let table=original.blocks.iter().find_map(|b|if let Block::Table(t)=b{t.source.clone()}else{None}).unwrap();
-        let (formula,latex)=original.blocks.iter().flat_map(Block::text_blocks).find_map(|t|t.content.iter().find_map(|i|if let Inline::Math(m)=i{Some((t.source.clone().unwrap(),m.latex.clone()))}else{None})).unwrap();
+        let (formula,latex)=original.blocks.iter().flat_map(Block::text_blocks).find_map(|t|t.content.iter().find_map(|i|if let Inline::Math(m)=i{Some((t.source.clone().unwrap(),m.source.copy_text().to_owned()))}else{None})).unwrap();
         let fingerprint=plugins::semantic_layout::fingerprint(&original);
         let recognition=serde_json::from_value(serde_json::json!({"fingerprint":fingerprint,"formulas_checked":true,"image_text_revision":999,"annotations":[
             {"TableChart":{"source":table,"members":[table],"svg":"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect width='180' height='80' fill='green'/></svg>","language":"简体中文"}},

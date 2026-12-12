@@ -328,14 +328,14 @@ struct ReaderFontStylePanel: View {
                         Text(tabTitle(tab))
                             .font(.system(size: 13))
                             .lineLimit(1)
-                            .foregroundStyle(selected ? palette.ink : palette.muted)
+                            .foregroundStyle(selected ? palette.ink : palette.secondary)
                             .frame(maxWidth: .infinity, minHeight: 30)
                             .background(selected ? palette.surface : .clear, in: RoundedRectangle(cornerRadius: 13))
                     }.buttonStyle(.plain)
                 }
             }
             .padding(3)
-            .background(palette.surfaceMuted, in: RoundedRectangle(cornerRadius: 16))
+            .background(palette.subtle, in: RoundedRectangle(cornerRadius: 16))
 
             if let cat = catalog, let opts = options {
                 let current = currentFamily(opts)
@@ -350,14 +350,14 @@ struct ReaderFontStylePanel: View {
                                 Text(text)
                                     .font(.system(size: 12))
                                     .lineLimit(1)
-                                    .foregroundStyle(selected ? palette.ink : palette.muted)
+                                    .foregroundStyle(selected ? palette.ink : palette.secondary)
                                     .frame(maxWidth: .infinity, minHeight: 26)
                                     .background(selected ? palette.surface : .clear, in: RoundedRectangle(cornerRadius: 11))
                             }.buttonStyle(.plain)
                         }
                     }
                     .padding(3)
-                    .background(palette.surfaceMuted, in: RoundedRectangle(cornerRadius: 14))
+                    .background(palette.subtle, in: RoundedRectangle(cornerRadius: 14))
                 }
 
                 let showImport = activeTab == .code || activeGroupId == "system" || activeGroupId == "builtin"
@@ -397,7 +397,7 @@ struct ReaderFontStylePanel: View {
                                     if isImported && !downloading {
                                         Text(mobileText("导入", "Custom"))
                                             .font(.system(size: 9, weight: .medium))
-                                            .foregroundStyle(selected ? palette.accent : palette.muted)
+                                            .foregroundStyle(selected ? palette.accent : palette.secondary)
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
                                             .background(
@@ -412,7 +412,7 @@ struct ReaderFontStylePanel: View {
                                     }
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke((selected || downloading) ? palette.accent : palette.border, lineWidth: (selected || downloading) ? 1.5 : 1))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke((selected || downloading) ? palette.accent : palette.outline, lineWidth: (selected || downloading) ? 1.5 : 1))
                             }.buttonStyle(.plain).disabled(busy)
                         }
                         if showImport {
@@ -428,7 +428,7 @@ struct ReaderFontStylePanel: View {
                                 .padding(.horizontal, 6)
                                 .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.outline, lineWidth: 1))
                             }.buttonStyle(.plain).disabled(busy)
                         }
                     }

@@ -293,7 +293,8 @@ struct ReadingCapsuleSlider: View {
     let range: ClosedRange<Double>
     var step: Double? = nil
     let label: String
-    var fontSize = false
+    var thumbText: String? = nil
+    private var fontSize: Bool { thumbText != nil }
     var commit: (Double) -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var enabled
@@ -314,8 +315,8 @@ struct ReadingCapsuleSlider: View {
                         .shadow(color: .black.opacity(0.14), radius: 3, y: 2)
                         .frame(width: 32, height: 32)
                         .overlay {
-                            if fontSize {
-                                Text("\(Int(value))").font(.system(size: 14, weight: .medium))
+                            if let thumbText {
+                                Text(thumbText).font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(MobilePalette.hex(0x252a32)).monospacedDigit()
                             }
                         }
@@ -332,7 +333,7 @@ struct ReadingCapsuleSlider: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(label)
                 .accessibilityIdentifier(fontSize ? "reading-font-size" : "reading-brightness")
-                .accessibilityValue(fontSize ? "\(Int(value))" : value.formatted(.percent.precision(.fractionLength(0))))
+                .accessibilityValue(thumbText ?? value.formatted(.percent.precision(.fractionLength(0))))
                 .accessibilityAdjustableAction { direction in
                     switch direction {
                     case .increment: adjust(step ?? 0.05)
@@ -349,7 +350,7 @@ struct ReadingCapsuleSlider: View {
     }
 
     private func endpoint(decrease: Bool) -> some View {
-        Button { adjust(decrease ? -(step ?? 2) : (step ?? 2)) } label: {
+        Button { adjust(decrease ? -1 : 1) } label: {
             Text("A").font(.system(size: decrease ? 12 : 18))
                 .foregroundStyle(MobilePalette(scheme).icon)
                 .frame(width: 40, height: 48).contentShape(Rectangle())

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use kurbo::Affine;
 use kurbo::Rect;
 use peniko::ImageData;
+use rebook_publication::SourceRange;
 use rebook_renderer::PageDisplayList;
 use vello::Scene;
 
@@ -17,6 +18,7 @@ pub(crate) enum LayerContent {
     Images {
         page: Arc<PageDisplayList>,
         offset_x: f32,
+        focused_ranges: Option<Arc<[SourceRange]>>,
     },
 }
 
@@ -37,12 +39,18 @@ impl ReaderLayer {
     pub(crate) fn paint(&self, clip: Rect) -> (Arc<Scene>, Vec<ImageData>) {
         match &self.content {
             LayerContent::Scene(scene) => (Arc::clone(scene), Vec::new()),
-            LayerContent::Images { page, offset_x } => {
+            LayerContent::Images {
+                page,
+                offset_x,
+                focused_ranges,
+            } => {
                 let mut scene = Scene::new();
-                let images = page.paint_image_layer_in(
+                let images = page.paint_image_layer_with_focus(
                     &mut VelloScene::new(&mut scene),
                     *offset_x,
                     Some(clip),
+                    None,
+                    focused_ranges.as_deref(),
                 );
                 (Arc::new(scene), images)
             }
@@ -583,6 +591,11 @@ impl DesktopReader {
             );
             let mut text_layers = LayeredReaderScene { layers: Vec::new() };
             let mut foreground_layers = LayeredReaderScene { layers: Vec::new() };
+            let focus_ranges: Option<Arc<[SourceRange]>> = self
+                .is_focus_mode()
+                .then(|| self.focus_units.get(self.focus_unit_index))
+                .flatten()
+                .map(|unit| Arc::from(unit.paint_ranges.as_slice()));
             for (index, entry) in layout.pages.iter().enumerate() {
                 let top = layout.page_tops[index] + padding;
                 let bottom = top + layout.page_heights[index];
@@ -598,11 +611,18 @@ impl DesktopReader {
                     f64::from(origin + layout.page_heights[index]),
                 );
                 let offset = (preview_x, f64::from(top - viewport.offset_y - origin));
+                let image_generation = match &focus_ranges {
+                    Some(ranges) => {
+                        cached.generation ^ entry.page.focus_image_state_hash(ranges)
+                    }
+                    None => cached.generation,
+                };
                 result.retained(
-                    (cached.generation, 0),
+                    (image_generation, 0),
                     LayerContent::Images {
                         page: Arc::clone(&entry.page),
                         offset_x: 0.0,
+                        focused_ranges: focus_ranges.clone(),
                     },
                     clip,
                     offset,
@@ -670,6 +690,7 @@ impl DesktopReader {
                         LayerContent::Images {
                             page: Arc::clone(&page),
                             offset_x,
+                            focused_ranges: None,
                         },
                         clip,
                         (0.0, 0.0),

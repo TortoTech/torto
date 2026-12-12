@@ -1,4 +1,5 @@
 //! Local-first reading history. Immutable events are merged by ID, never by summing counters.
+use crate::ui::{ActionTipExt as _, choice_button as choice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use chrono::{Datelike, Local, NaiveDate};
@@ -171,12 +172,7 @@ impl Page {
         cover_texture: &mut CoverTexture<'_>,
     ) {
         use crate::ui::palette;
-        let is_dark = palette().background.r() < 128;
-        let main_bg = if is_dark {
-            palette().background
-        } else {
-            egui::Color32::from_rgb(255, 255, 255)
-        };
+        let main_bg = palette().background;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -278,7 +274,7 @@ impl Page {
                     ),
                 };
                 if crate::ui::icon_button(ui, crate::ui::Icon::ChevronLeft)
-                    .on_hover_text(language.text(previous.0, previous.1))
+                    .action_tip(language.text(previous.0, previous.1))
                     .clicked()
                 {
                     self.period_offset -= 1;
@@ -299,7 +295,7 @@ impl Page {
                         crate::ui::icon_button(ui, crate::ui::Icon::ChevronRight)
                     })
                     .inner
-                    .on_hover_text(language.text(next.0, next.1))
+                    .action_tip(language.text(next.0, next.1))
                     .clicked()
                 {
                     self.period_offset += 1;
@@ -442,7 +438,7 @@ impl Page {
                         0.0,
                         egui::TextFormat {
                             font_id: font.clone(),
-                            color: palette().accent,
+                            color: palette().accent_text,
                             ..Default::default()
                         },
                     );
@@ -581,25 +577,6 @@ fn card() -> egui::Frame {
         .stroke(egui::Stroke::new(1.0, crate::ui::palette().border))
         .corner_radius(10)
         .inner_margin(18)
-}
-fn choice(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let colors = crate::ui::palette();
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(if selected {
-            colors.accent
-        } else {
-            colors.text
-        }))
-        .fill(if selected {
-            colors.accent_soft
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(6)
-        .min_size(egui::vec2(56.0, 32.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 fn empty_hint(ui: &mut egui::Ui, label: &str) {
     ui.add_space(12.0);

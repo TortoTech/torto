@@ -387,6 +387,7 @@ pub(crate) fn helper(dir: &Path) -> Result<(), String> {
         .ok_or("No installation directory")?
         .join(format!(".torto-update-{}", job.token));
     let mut parent_exited = false;
+    let mut _update_lock: Option<fs::File> = None;
     let result: Result<(), String> = (|| {
         verify_installer_file(&job.update)?;
         validate_target(&job.target)?;
@@ -425,6 +426,23 @@ pub(crate) fn helper(dir: &Path) -> Result<(), String> {
             return Err("请先关闭同一安装目录中运行的其他 Torto 窗口，再重试更新".into());
         }
         state(dir, "waiting", "")?;
+        if let Some(data) = job
+            .target
+            .parent()
+            .map(|root| root.join(crate::profile::MACOS_DATA))
+            .filter(|data| data.is_dir())
+        {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(data.join(crate::instance::UPDATE_LOCK))
+                .map_err(|e| format!("无法打开便携书库更新锁：{e}"))?;
+            file.try_lock()
+                .map_err(|_| "另一个更新进程正在更新此便携书库".to_string())?;
+            _update_lock = Some(file);
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         while alive(job.parent) {
             if Instant::now() >= deadline {

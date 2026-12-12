@@ -187,7 +187,7 @@ import org.tortotech.torto.core.*
             }
             if(customTarget)OutlinedTextField(customLanguage,{customLanguage=it.take(128);targetEdited=true},label={Text(tr("自定义语言","Custom language"))},singleLine=true,modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp))
             SettingToggle(tr("显示原文","Show original text"),draft.showOriginal,!state.busy){enabled->changeOptions {it.copy(showOriginal=enabled)}}
-            SettingToggle(tr("提取术语表","Extract glossary"),draft.expertTranslation,!state.busy){enabled->changeOptions {it.copy(expertTranslation=enabled)}}
+            SettingToggle(tr("提取术语","Extract terms"),draft.expertTranslation,!state.busy){enabled->changeOptions {it.copy(expertTranslation=enabled)}}
             }
         }
         if(!layout&&!translation){

@@ -24,12 +24,15 @@ class SettingsFeedbackTest {
     private fun clickable(start:AccessibilityNodeInfo?):AccessibilityNodeInfo? {var node=start;while(node!=null&&!node.isClickable)node=node.parent;return node}
     private fun click(value:String){
         fun target()=node {(it.text?.toString()==value||it.contentDescription?.toString()==value)&&clickable(it)!=null}
-        await("clickable action: $value"){target()!=null}
-        assertTrue(clickable(target())!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        await("$value accepts a click") {
+            clickable(target())?.let { it.isEnabled && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } == true
+        }
     }
     private fun shot(name:String){instrumentation.uiAutomation.takeScreenshot()?.let {bitmap->File(instrumentation.targetContext.cacheDir,name).outputStream().use {bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}}
     @Test fun simplifiedSettingsAndFeedbackRestoreDraftAndReadingPosition():Unit=runBlocking {
         val context=instrumentation.targetContext
+        val readingPrefs = context.getSharedPreferences("reading", 0)
+        val guideShown = readingPrefs.all["gestureOnboardingShown"] as? Boolean
         val directory=File(context.filesDir,"core/feedback").apply {mkdirs()}
         val names=listOf("editor.json","draft.json")
         val backup=names.associateWith {name->File(directory,name).takeIf {it.exists()}?.readBytes()}
@@ -54,6 +57,11 @@ class SettingsFeedbackTest {
             click("设置");await("settings opens"){label("关于")!=null}
             for(text in listOf("通用","智能功能","数据","其他","主题与界面语言","正文样式、字号与阅读字体","服务地址、密钥与模型","模型与目标语言","WebDAV 书籍与阅读进度"))assertNull(text,label(text))
             shot("settings-home-simplified.png")
+            click("翻译")
+            await("translation settings show the term extraction switch") { label("提取术语") != null }
+            shot("translation-terms.png")
+            click("返回")
+            await("settings returns from translation") { label("关于") != null }
             click("云同步");await("cloud fields load"){node {it.text?.toString()?.contains("设备名称")==true}!=null}
             assertNull(label("清除已保存的密码"));assertNull(label("后台同步由系统调度，省电模式下可能延后"))
             assertNull(label("查看云盘配置说明"));assertNull(label("立即同步"))
@@ -118,27 +126,37 @@ class SettingsFeedbackTest {
             shot("feedback-keyboard.png")
             android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("input keyevent 4")).use {it.readBytes()}
             await("keyboard closes without closing feedback"){keyboard()==null&&feedback!!.state.value.visible}
-            click("附带信息");await("environment appears"){label("设备")!=null}
+            assertNull(label("附带信息"))
+            assertNull(label("设备"))
             assertEquals("shelf",org.json.JSONObject(feedback!!.state.value.context).getString("source"));shot("feedback-form-light.png")
-            click("关闭反馈");await("feedback closes"){!feedback!!.state.value.visible}
+            click("返回");await("feedback closes"){!feedback!!.state.value.visible}
             click("反馈问题");await("draft restores"){feedback!!.state.value.visible&&!feedback!!.state.value.loading&&feedback!!.state.value.description==description}
-            click("关闭反馈");await("feedback closes again"){!feedback!!.state.value.visible}
+            click("返回");await("feedback closes again"){!feedback!!.state.value.visible}
             val fixture=File(context.cacheDir,"feedback-location.fb2");fixture.writeText("""<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Feedback location fixture</book-title><lang>en</lang></title-info></description><body><section><title><p>Chapter one</p></title><p>Reading position remains unchanged when reporting a problem.</p><p>A second paragraph is available for focus navigation.</p></section></body></FictionBook>""")
             val book=core.importBook(fixture.absolutePath).first {it.title=="Feedback location fixture"};imported=book.id;fixture.delete()
-            instrumentation.runOnMainSync {reader!!.open(book)};await("book opens"){val s=reader!!.state.value;if(s.error!=null)fail("Reader error: ${s.error}");s.frame!=null&&!s.busy}
+            instrumentation.runOnMainSync {
+                reader!!.dismissGestureOnboarding()
+                reader!!.open(book)
+            }
+            await("book opens"){val s=reader!!.state.value;if(s.error!=null)fail("Reader error: ${s.error}");s.frame!=null&&!s.busy}
             instrumentation.runOnMainSync {if(!reader!!.state.value.chromeVisible)reader!!.toggleChrome()};await("reader feedback action appears"){label("反馈问题")!=null}
             val frame=reader!!.state.value.frame!!
             click("反馈问题");await("reader context captures"){feedback!!.state.value.visible&&!feedback!!.state.value.loading}
+            assertNull(label("附带信息"))
             val payload=org.json.JSONObject(feedback!!.state.value.context)
             assertEquals("reader",payload.getString("source"));assertEquals(book.title,payload.getJSONObject("book").getString("title"))
             assertFalse(feedback!!.state.value.context.contains("apiKey")||feedback!!.state.value.context.contains("password"));assertEquals(description,feedback!!.state.value.description)
-            click("关闭反馈");await("reader feedback closes"){!feedback!!.state.value.visible}
+            click("返回");await("reader feedback closes"){!feedback!!.state.value.visible}
             assertEquals(frame.info.progress,reader!!.state.value.frame!!.info.progress,.000001);assertEquals(frame.info.section,reader!!.state.value.frame!!.info.section);assertEquals(frame.info.page,reader!!.state.value.frame!!.info.page)
         }finally {
             instrumentation.runOnMainSync {feedback?.close();reader?.back()};await("reader exits"){reader?.state?.value?.active==null&&reader?.state?.value?.busy!=true}
             core.saveAiOptions(originalAi);core.saveReadingOptions(originalReading)
             previous?.let {saved->instrumentation.runOnMainSync {reader!!.interfaceSettings(saved.appTheme,saved.language)};await("interface restores"){!reader!!.state.value.busy}}
             android.os.SystemClock.sleep(600);instrumentation.runOnMainSync {activity?.finish()};instrumentation.removeMonitor(monitor)
+            readingPrefs.edit().apply {
+                if (guideShown == null) remove("gestureOnboardingShown")
+                else putBoolean("gestureOnboardingShown", guideShown)
+            }.apply()
             imported?.let {core.removeBook(it)}
             names.forEach {name->val file=File(directory,name);backup[name]?.let {file.writeBytes(it)} ?: file.delete()}
         }

@@ -189,7 +189,7 @@ fn numeric_reference(block: &TextBlock, citation: &Citation) -> bool {
             Inline::Break => (1, false),
             Inline::Math(math) => (
                 math.original_text()
-                    .unwrap_or_else(|| math.latex.clone())
+                    .unwrap_or_else(|| math.source.copy_text().to_owned())
                     .chars()
                     .count(),
                 false,

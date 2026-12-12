@@ -344,7 +344,7 @@ fn generated_math_does_not_shift_source_offsets_when_expanding_a_highlight() {
         run(&original[..16]),
         Inline::Math(MathRun {
             original: None,
-            latex: "x^2".into(),
+            source: rebook_publication::MathSource::from_latex("x^2".into()),
             display: false,
             size_scale: 1.0,
         }),

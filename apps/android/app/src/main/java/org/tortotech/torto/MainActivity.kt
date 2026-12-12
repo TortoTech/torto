@@ -557,8 +557,47 @@ class MainActivity : ComponentActivity() {
             )
         }
         val pendingUpdate = state.appUpdate
+        var hiddenUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
+        var autoInstalledVersion by rememberSaveable { mutableStateOf<String?>(null) }
+        var requestedInstallPermissionVersion by rememberSaveable { mutableStateOf<String?>(null) }
+        val activityContext = LocalContext.current
+        val safeToAutoInstall =
+            state.active == null &&
+                tab == 0 &&
+                routes.isEmpty() &&
+                !shelfDialogOpen &&
+                !feedbackState.visible &&
+                !choicePages.isOpen &&
+                state.error == null
+        LaunchedEffect(
+            pendingUpdate?.version,
+            state.downloadedUpdate,
+            lifecycleState,
+            safeToAutoInstall,
+        ) {
+            val version = pendingUpdate?.version ?: return@LaunchedEffect
+            if (state.downloadedUpdate != null &&
+                lifecycleState == Lifecycle.State.RESUMED &&
+                safeToAutoInstall &&
+                autoInstalledVersion != version
+            ) {
+                val canInstall =
+                    android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+                        activityContext.packageManager.canRequestPackageInstalls()
+                if (canInstall) {
+                    autoInstalledVersion = version
+                    hiddenUpdateVersion = null
+                    model.prepareInstall(activityContext)
+                } else if (requestedInstallPermissionVersion != version) {
+                    requestedInstallPermissionVersion = version
+                    hiddenUpdateVersion = null
+                    model.prepareInstall(activityContext)
+                }
+            }
+        }
         if (pendingUpdate != null &&
             dismissedUpdateVersion != pendingUpdate.version &&
+            hiddenUpdateVersion != pendingUpdate.version &&
             state.active == null &&
             tab == 0 &&
             routes.isEmpty() &&
@@ -571,6 +610,7 @@ class MainActivity : ComponentActivity() {
                 state = state,
                 model = model,
                 onDismiss = { dismissedUpdateVersion = pendingUpdate.version },
+                onHide = { hiddenUpdateVersion = pendingUpdate.version },
             )
         }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}

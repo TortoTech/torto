@@ -23,6 +23,16 @@ pub trait BookSource: Send + Sync {
         self.inner_source()
             .map_or_else(Vec::new, |inner| inner.visible_formula_notes(source, latex))
     }
+    fn visible_math_source_notes(
+        &self, source: &SourceRange, math: &crate::MathSource,
+    ) -> Vec<FormulaNote> {
+        if let Some(latex) = math.as_latex() {
+            self.visible_formula_notes(source, latex)
+        } else {
+            self.inner_source().map_or_else(Vec::new, |inner| inner.visible_math_source_notes(source, math))
+        }
+    }
+
     /// Memory-only status: a render encountered an unavailable font resource.
     /// Wrappers forward this without forcing their lazy source to load.
     fn missing_font_resources(&self) -> bool {

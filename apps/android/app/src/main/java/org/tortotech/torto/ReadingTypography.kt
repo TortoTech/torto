@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.sp
 import org.tortotech.torto.core.FontOption
 import org.tortotech.torto.core.ReaderFontCatalog
 import org.tortotech.torto.core.ReadingOptions
+import org.tortotech.torto.core.readingFontSizeIndex
+import kotlin.math.roundToInt
 
 internal enum class ReadingFontSetting { Cjk, CjkLatin, Latin, LatinCjk, Code }
 
@@ -90,8 +92,8 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
 @Composable internal fun ReadingTypographyPanel(state:ScreenState,model:ReaderModel,open:(String)->Unit){
     var size by remember(state.fontSize){mutableFloatStateOf(readingFontSize(state.fontSize))}
     Column(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=16.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
-        ReadingFontSizeSlider(size,!state.busy,{size=readingFontSize(it)}){value->
-            size=readingFontSize(value)
+        ReadingFontSizeSlider(size,!state.busy,{size=it}){value->
+            size=value
             val current=model.state.value
             if(size!=current.fontSize)model.configure(size,current.unified,current.dark)
         }
@@ -119,11 +121,15 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     val sizeLabel=tr("字号","Font size")
     val decrease=tr("减小字号","Decrease font size")
     val increase=tr("增大字号","Increase font size")
-    ReadingCapsuleSlider(value,enabled,sizeLabel,readingFontSizeRange,steps=readingFontSizeSteps,thumbText=value.toInt().toString(),
-        onChange={onChange(readingFontSize(it))},onCommit={onCommit(readingFontSize(it))},leading={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=decrease}.clickable(enabled=enabled&&value>16f,role=Role.Button,onClickLabel=decrease){onCommit(value-2f)},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
+    val sizes=readingSizeStops
+    val index=remember(value){readingFontSizeIndex(value)}
+    fun sizeAt(position:Float)=sizes[position.roundToInt().coerceIn(sizes.indices)]
+    ReadingCapsuleSlider(index.toFloat(),enabled,sizeLabel,0f..sizes.lastIndex.toFloat(),
+        steps=sizes.size-2,thumbText=sizes[index].toInt().toString(),
+        onChange={onChange(sizeAt(it))},onCommit={onCommit(sizeAt(it))},leading={
+            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=decrease}.clickable(enabled=enabled&&index>0,role=Role.Button,onClickLabel=decrease){onCommit(sizes[index-1])},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
         },trailing={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=increase}.clickable(enabled=enabled&&value<40f,role=Role.Button,onClickLabel=increase){onCommit(value+2f)},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
+            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=increase}.clickable(enabled=enabled&&index<sizes.lastIndex,role=Role.Button,onClickLabel=increase){onCommit(sizes[index+1])},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
         })
 }
 

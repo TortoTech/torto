@@ -184,7 +184,7 @@ pub(super) fn append(
 }
 
 /// Called on preview workers. Uses the same notes geometry as the reader image.
-pub fn preview(latex: &str, notes: &[FormulaNote]) -> Result<RasterResource, String> {
+pub fn preview(math: &rebook_publication::MathSource, notes: &[FormulaNote]) -> Result<RasterResource, String> {
     let options = resvg::usvg::Options {
         fontdb: svg_font_database(),
         ..Default::default()
@@ -201,7 +201,7 @@ pub fn preview(latex: &str, notes: &[FormulaNote]) -> Result<RasterResource, Str
     };
     let formula = formula_raster::prepare(
         &MathRun {
-            latex: latex.into(),
+            source: math.clone(),
             display: true,
             original: None,
             size_scale: 1.0,
@@ -209,7 +209,7 @@ pub fn preview(latex: &str, notes: &[FormulaNote]) -> Result<RasterResource, Str
         &typography,
         color,
         776.0,
-        &options,
+        formula_raster::Fonts::default(),
         None,
     )?;
     let body = super::formula_images::padded_display_row(
@@ -265,7 +265,7 @@ impl LayoutEngine {
         if math.next().is_some() {
             return Ok(false);
         }
-        let notes = source.visible_formula_notes(origin, &run.latex);
+        let notes = source.visible_math_source_notes(origin, &run.source);
         if notes.is_empty() {
             return Ok(false);
         }
@@ -279,7 +279,7 @@ impl LayoutEngine {
             &style.typography,
             style.foreground,
             width,
-            &self.svg_options,
+            self.formula_fonts(),
             deferred,
         ) else {
             return Ok(false);
@@ -312,7 +312,7 @@ impl LayoutEngine {
         if let Some(PageItem::Image(image)) = paginator.items.last_mut() {
             image.formula_presentation = Some(FormulaPresentation {
                 original,
-                latex: run.latex.clone(),
+                source: run.source.clone(),
             });
         }
         Ok(true)
@@ -388,8 +388,11 @@ mod tests {
                 wide_column_x = Some(x);
             }
         }
-        let bare = preview(r"\mathrm{GPC}=\frac{|I S_{\varnothing}|}{|T|}", &[]).unwrap();
-        let annotated = preview(r"\mathrm{GPC}=\frac{|I S_{\varnothing}|}{|T|}", &notes).unwrap();
+        let source = rebook_publication::MathSource::from_latex(
+            r"\mathrm{GPC}=\frac{|I S_{\varnothing}|}{|T|}".into(),
+        );
+        let bare = preview(&source, &[]).unwrap();
+        let annotated = preview(&source, &notes).unwrap();
         assert!(annotated.height > bare.height);
         let below = &annotated.pixels[(bare.height as usize * annotated.width as usize * 4)..];
         assert!(

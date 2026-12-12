@@ -107,7 +107,13 @@ fn every_kind_uses_the_same_execution_timeout_and_releases_its_lane() {
 }
 #[test]
 fn ready_body_overtakes_contents_and_prefetch_and_duplicate_work_is_coalesced() {
-    runtime().block_on(async {
+    // The translation lane admits two tasks. Poll them on one thread so the
+    // first send after admission cannot race a later admission on another worker.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
         let scheduler = Scheduler::default();
         scheduler.update(vec![(0, vec![source("a")])], true);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

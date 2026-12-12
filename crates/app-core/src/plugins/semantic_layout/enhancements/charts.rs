@@ -243,32 +243,26 @@ fn pie(svg: &mut String, panel: &Panel, top: f64) {
     }
 }
 
-// Reuse downloaded reading fonts without copying their bytes or doing file I/O.
-// One retained generation bounds the derived font database; workers own this lock.
-fn reading_font_database(fonts: &[peniko::Blob<u8>]) -> std::sync::Arc<fontdb::Database> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    type Cached = Option<(Vec<u64>, Arc<fontdb::Database>)>;
-    static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
-    if fonts.is_empty() {
-        return rebook_layout::svg_font_database();
-    }
-    let key = fonts.iter().map(peniko::Blob::id).collect::<Vec<_>>();
-    let mut cached = CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some((previous, db)) = &*cached
-        && *previous == key
-    {
-        return db.clone();
-    }
-    let db = Arc::new(with_reading_fonts(
-        (*rebook_layout::svg_font_database()).clone(),
-        fonts,
-    ));
-    *cached = Some((key, db.clone()));
-    db
+pub(in crate::plugins::semantic_layout) struct ChartFonts {
+    pub(in crate::plugins::semantic_layout) fonts: std::sync::Arc<[peniko::Blob<u8>]>,
+    database: std::sync::OnceLock<std::sync::Arc<fontdb::Database>>,
 }
+
+impl ChartFonts {
+    pub(in crate::plugins::semantic_layout) fn new(fonts: std::sync::Arc<[peniko::Blob<u8>]>) -> Self {
+        Self { fonts, database: std::sync::OnceLock::new() }
+    }
+
+    fn database(&self) -> std::sync::Arc<fontdb::Database> {
+        if self.fonts.is_empty() {
+            return rebook_layout::svg_font_database();
+        }
+        self.database.get_or_init(|| std::sync::Arc::new(with_reading_fonts(
+            (*rebook_layout::svg_font_database()).clone(), &self.fonts,
+        ))).clone()
+    }
+}
+
 fn with_reading_fonts(mut db: fontdb::Database, fonts: &[peniko::Blob<u8>]) -> fontdb::Database {
     let mut preferred = None;
     for font in fonts {
@@ -298,9 +292,9 @@ fn with_reading_fonts(mut db: fontdb::Database, fonts: &[peniko::Blob<u8>]) -> f
 // background raster worker. The shared reader raster cache owns the pixels.
 pub(super) fn raster(
     svg: &[u8],
-    fonts: &[peniko::Blob<u8>],
+    fonts: &ChartFonts,
 ) -> Result<rebook_publication::RasterResource, rebook_publication::PublicationError> {
-    raster_with_database(svg, reading_font_database(fonts))
+    raster_with_database(svg, fonts.database())
 }
 fn raster_with_database(
     svg: &[u8],
