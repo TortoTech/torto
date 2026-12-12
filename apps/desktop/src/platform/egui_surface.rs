@@ -30,7 +30,7 @@ mod tests {
             (Bgra8Unorm, Bgra8Unorm),
         ] {
             assert_eq!(paint_format(surface), paint);
-            assert!(!paint.is_srgb());
+            assert!(!paint.has_srgb_suffix());
             let views = view_formats(surface);
             assert!(views.contains(&paint));
             assert_eq!(views.len(), if surface == paint { 1 } else { 2 });

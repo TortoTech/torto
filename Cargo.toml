@@ -21,6 +21,8 @@ exclude = [
     "third_party/egui",
     "third_party/egui_extras",
     "third_party/egui-wgpu",
+    "third_party/egui-wgpu-0.37.0",
+    "third_party/vello-0.11.0",
     "third_party/egui_commonmark",
     "third_party/egui_commonmark_backend",
     "third_party/egui_system_font_provider",
@@ -97,7 +99,7 @@ unicode-segmentation = "1.13.3"
 unicode-script = "0.5.8"
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
 vello = { version = "0.11.0", default-features = false, features = ["wgpu"] }
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
 winit = "0.30.13"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 keyring = { version = "4.1.5", default-features = false, features = ["v1"] }
@@ -144,3 +146,5 @@ egui_system_font_provider = { path = "third_party/egui_system_font_provider" }
 hayro = { path = "third_party/hayro" }
 # Keep winit 0.30's window API while excluding private AppKit and Core Graphics calls from store builds.
 winit = { path = "third_party/winit" }
+egui-wgpu = { path = "third_party/egui-wgpu-0.37.0" }
+vello = { path = "third_party/vello-0.11.0" }

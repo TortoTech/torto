@@ -34,6 +34,7 @@ impl LayerAudit {
         .unwrap();
         let retained = LayerRenderer::new(&device);
         let target = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("layer-audit-target"),
             size: wgpu::Extent3d {
                 width: size[0],

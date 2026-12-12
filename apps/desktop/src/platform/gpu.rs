@@ -230,7 +230,7 @@ impl GpuState {
             .formats
             .iter()
             .copied()
-            .find(TextureFormat::is_srgb)
+            .find(TextureFormat::has_srgb_suffix)
             .unwrap_or(capabilities.formats[0]);
         let mut surface_config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -919,6 +919,7 @@ impl GpuState {
             return false;
         }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("reader-vello-target"),
             size: wgpu::Extent3d {
                 width: size[0],
