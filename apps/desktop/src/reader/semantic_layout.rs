@@ -463,7 +463,7 @@ impl DesktopReader {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<Instant> {
         if let Some(source) = &self.media_preview.links {
             source.start(runtime, proxy);
             let ready = source.media_reference_revision();
@@ -494,10 +494,10 @@ impl DesktopReader {
             self.semantic_layout.enhancements = Default::default();
         }
         if !semantic && !self.translation.enabled {
-            return;
+            return None;
         }
         let Ok(demand) = self.current_content_request_ranges() else {
-            return;
+            return None;
         };
         let demand = canonical(demand);
         self.semantic_layout
@@ -563,10 +563,7 @@ impl DesktopReader {
         if let Some(deadline) = self.semantic_layout.settled
             && Instant::now() < deadline
         {
-            let _ = proxy.send_event(UserEvent::RepaintAfter(
-                deadline.saturating_duration_since(Instant::now()),
-            ));
-            return;
+            return Some(deadline);
         }
         if let Some(prepared) = self
             .semantic_layout
@@ -619,7 +616,7 @@ impl DesktopReader {
                     let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                 }));
             }
-            return;
+            return None;
         }
         if let Some(deadline) = self.semantic_layout.next_poll
             && Instant::now() < deadline
@@ -628,11 +625,9 @@ impl DesktopReader {
                 || self.translation.task.is_pending()
                 || !self.semantic_layout.groups.is_empty()
             {
-                let _ = proxy.send_event(UserEvent::RepaintAfter(
-                    deadline.saturating_duration_since(Instant::now()),
-                ));
+                return Some(deadline);
             }
-            return;
+            return None;
         }
         self.semantic_layout.next_poll = Some(Instant::now() + SETTLE);
         let demand = self.semantic_layout.expanded.clone();
@@ -867,7 +862,7 @@ impl DesktopReader {
                     if self.commit_ready_content(&demand, semantic) {
                         let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                     }
-                    return;
+                    return None;
                 }
                 let focused_blocks: Vec<usize> = self
                     .focus_units
@@ -910,7 +905,7 @@ impl DesktopReader {
                         if self.commit_ready_content(&demand, semantic) {
                             let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                         }
-                        return;
+                        return None;
                     }
                     let mut settings = self.plugin_settings.clone();
                     settings.target_language = settings.resolved_target_language(
@@ -940,6 +935,7 @@ impl DesktopReader {
         if content_changed || snapshots_changed {
             let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
         }
+        None
     }
 
     pub(super) fn cancel_translation_request(&mut self, reason: &str) {

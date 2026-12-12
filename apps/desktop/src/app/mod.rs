@@ -498,7 +498,7 @@ impl DesktopApp {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<std::time::Instant> {
         let started = std::time::Instant::now();
         self.fonts.spawn(runtime, proxy);
         if let Some(target) = self.pending_custom_font_import.take() {
@@ -529,9 +529,7 @@ impl DesktopApp {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.updater.spawn_pending_tasks(runtime, proxy);
         let settings_finished = started.elapsed();
-        if let Some(reader) = self.reader.as_mut() {
-            reader.spawn_pending_tasks(runtime, proxy);
-        }
+        let deadline = self.reader.as_mut().and_then(|reader| reader.spawn_pending_tasks(runtime, proxy));
         let finished = started.elapsed();
         if finished.as_millis() >= 100 {
             use crate::diagnostics::{Field, log};
@@ -546,6 +544,7 @@ impl DesktopApp {
                 ],
             );
         }
+        deadline
     }
 
     pub(crate) fn complete_feedback(&mut self, message: crate::feedback::Message) {

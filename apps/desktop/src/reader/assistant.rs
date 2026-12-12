@@ -287,7 +287,7 @@ impl DesktopReader {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<std::time::Instant> {
         self.save_settled_scroll(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
             let proxy = proxy.clone();
@@ -314,7 +314,7 @@ impl DesktopReader {
             self.pdf_ocr.availability_task.attach_worker(worker);
         }
         let tick_started = std::time::Instant::now();
-        self.tick_semantic_layout(runtime, proxy);
+        let deadline = self.tick_semantic_layout(runtime, proxy);
         if tick_started.elapsed().as_millis() >= 100 {
             crate::diagnostics::log(
                 "reader.background_tick_slow",
@@ -787,6 +787,7 @@ impl DesktopReader {
             });
             self.pdf_ocr.original_task.attach_worker(worker);
         }
+        deadline
     }
 
     fn spawn_pending_pdf_ocr(

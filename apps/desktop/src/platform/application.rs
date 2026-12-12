@@ -493,6 +493,16 @@ impl Application {
         }
     }
 
+    fn dispatch_pending_tasks(&mut self) {
+        // Sending a delayed event from about_to_wait wakes the loop immediately,
+        // which would enqueue the same event again until the deadline expires.
+        if !self.closing
+            && let Some(deadline) = self.app.spawn_pending_tasks(&self.runtime, &self.proxy)
+        {
+            self.repaint.external(deadline);
+        }
+    }
+
     fn update_repaint_schedule(&mut self, event_loop: &ActiveEventLoop) {
         let current = self.egui_ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
         if self.repaint.take_due(Instant::now(), current)
@@ -782,7 +792,7 @@ impl ApplicationHandler<UserEvent> for Application {
             );
         }
         // Worker admission is independent of rendering: minimized windows do not draw.
-        if !self.closing {self.app.spawn_pending_tasks(&self.runtime,&self.proxy);}
+        self.dispatch_pending_tasks();
         if let Some(window) = &self.window {
             window.window.request_redraw();
         }
@@ -985,7 +995,7 @@ impl ApplicationHandler<UserEvent> for Application {
                     state
                         .gpu
                         .prewarm_reader(&self.app, &self.runtime, &self.proxy);
-                    if !self.closing { self.app.spawn_pending_tasks(&self.runtime, &self.proxy); }
+                    self.dispatch_pending_tasks();
                     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
                     {
                         crate::updater::macos::confirm_health(&self.runtime);
@@ -1018,7 +1028,7 @@ impl ApplicationHandler<UserEvent> for Application {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.exit_requested&&!self.closing {self.begin_exit();}
-        if !self.closing { self.app.spawn_pending_tasks(&self.runtime, &self.proxy); }
+        self.dispatch_pending_tasks();
         if crate::smoke::enabled() {
             if let Some(state) = &self.window
                 && let Err(error) = crate::smoke::window_tick(&self.egui_ctx, &state.window)
