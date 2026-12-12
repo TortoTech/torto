@@ -37,6 +37,7 @@ mod imp {
                 | "memory.caches"
                 | "memory.fonts"
                 | "memory.gpu"
+                | "gpu.observer_failed"
                 | "gpu.instance"
                 | "gpu.surface"
                 | "gpu.adapter"

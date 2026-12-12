@@ -23,6 +23,8 @@ mod reader;
 mod settings;
 mod shelf;
 mod smoke;
+#[cfg(any(windows, test))]
+mod startup_watch;
 mod statistics;
 mod sync;
 mod ui;
@@ -43,6 +45,10 @@ static ALLOCATOR: rebook_windows_window_background::CountingAllocator =
     rebook_windows_window_background::CountingAllocator;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if startup_watch::dispatch() {
+        return ExitCode::SUCCESS;
+    }
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--torto-update-helper")) {
         return match env::args_os().nth(2).map(PathBuf::from)
@@ -53,6 +59,8 @@ fn main() -> ExitCode {
         };
     }
     let result = run();
+    #[cfg(windows)]
+    startup_watch::handled();
     let error = result.as_ref().err().map(ToString::to_string);
     if profile::configured() { diagnostics::log(
         "app.exit",
@@ -138,6 +146,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         credentials::initialize_core()?;
         return reader::probe_memory(PathBuf::from(path).as_path())
             .map_err(|error| io::Error::other(error.to_string()).into());
+    }
+    #[cfg(windows)]
+    if !bypass_update_lock && !smoke::enabled()
+        && let Err(error) = startup_watch::install(&launch)
+    {
+        diagnostics::log("gpu.observer_failed", &[diagnostics::Field::Detail("error", &error.to_string())]);
     }
     credentials::initialize_core()?;
     diagnostics::install_panic_hook();

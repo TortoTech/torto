@@ -90,6 +90,8 @@ impl Startup {
     }
 
     pub(super) fn record(&self, stage: Stage, detail: String) {
+        #[cfg(windows)]
+        crate::startup_watch::record(stage, &detail);
         let _ = self.tx.send((stage, detail));
     }
 
