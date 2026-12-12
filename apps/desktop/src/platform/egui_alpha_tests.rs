@@ -3,7 +3,7 @@ use egui::{Color32, Pos2, Rect, TextureId, Vec2};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 pub(crate) fn run_alpha_audit() {
-    let instance = wgpu::Instance::default();
+    let instance = crate::platform::gpu_startup::Backend::configured().unwrap().instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()

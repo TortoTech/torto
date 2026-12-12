@@ -13,6 +13,7 @@ use wgpu::{TextureFormat, TextureUsages};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
+use super::gpu_startup::{Backend, Stage, Startup};
 use super::reader_layers::LayerRenderer;
 use crate::app::DesktopApp;
 use crate::reader::{ReaderFramePlan, ReaderPageTexture, ReaderScene};
@@ -105,6 +106,7 @@ fn new_reader_renderer(device: &wgpu::Device) -> Result<VelloRenderer, String> {
 }
 
 pub(super) struct GpuState {
+    startup: Option<Startup>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -143,7 +145,10 @@ impl WindowFrameState {
 impl GpuState {
     pub(super) async fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::default();
+        let backend = Backend::configured()?;
+        let startup = Startup::new(backend);
+        let instance = backend.instance();
+        startup.record(Stage::Surface, String::new());
         let surface = instance
             .create_surface(window)
             .map_err(|error| error.to_string())?;
@@ -154,61 +159,22 @@ impl GpuState {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         };
-        let (adapter, device, queue) = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
+        let (adapter, device, queue) = match startup
+            .request(&instance, &surface, &device_descriptor, false)
             .await
         {
-            Ok(adapter) => match adapter.request_device(&device_descriptor).await {
-                Ok((device, queue)) => (adapter, device, queue),
-                Err(primary_device_error) => {
-                    tracing::warn!(%primary_device_error, "primary GPU device creation failed, trying software fallback");
-                    let fallback_adapter = instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            compatible_surface: Some(&surface),
-                            force_fallback_adapter: true,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|fallback_error| {
-                            format!("GPU device failed ({primary_device_error}); software fallback adapter unavailable ({fallback_error})")
-                        })?;
-                    let (device, queue) = fallback_adapter
-                        .request_device(&device_descriptor)
-                        .await
-                        .map_err(|fallback_device_error| {
-                            format!("GPU device failed ({primary_device_error}); software fallback device failed ({fallback_device_error})")
-                        })?;
-                    (fallback_adapter, device, queue)
-                }
-            },
-            Err(primary_error) => {
-                tracing::warn!(%primary_error, "primary GPU adapter unavailable, trying software fallback");
-                let fallback_adapter = instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::LowPower,
-                        compatible_surface: Some(&surface),
-                        force_fallback_adapter: true,
-                        ..Default::default()
-                    })
+            Ok(gpu) => gpu,
+            Err(primary) => {
+                tracing::warn!(%primary, "GPU initialization failed, trying software fallback");
+                startup
+                    .request(&instance, &surface, &device_descriptor, true)
                     .await
-                    .map_err(|fallback_error| {
-                        format!("GPU adapter initialization failed (primary: {primary_error}; fallback: {fallback_error})")
-                    })?;
-                let (device, queue) = fallback_adapter
-                    .request_device(&device_descriptor)
-                    .await
-                    .map_err(|fallback_device_error| {
-                        format!("GPU adapter unavailable ({primary_error}); software fallback device failed ({fallback_device_error})")
-                    })?;
-                (fallback_adapter, device, queue)
+                    .map_err(|fallback| {
+                        format!("GPU initialization failed (primary: {primary}; software fallback: {fallback})")
+                    })?
             }
         };
+        startup.record(Stage::Configure, String::new());
         let capabilities = surface.get_capabilities(&adapter);
         let info = adapter.get_info();
         crate::diagnostics::log(
@@ -231,7 +197,8 @@ impl GpuState {
             .iter()
             .copied()
             .find(TextureFormat::has_srgb_suffix)
-            .unwrap_or(capabilities.formats[0]);
+            .or_else(|| capabilities.formats.first().copied())
+            .ok_or_else(|| "当前 GPU 不支持窗口 Surface 格式".to_owned())?;
         let mut surface_config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| "当前 GPU 不支持窗口 Surface".to_owned())?;
@@ -241,6 +208,7 @@ impl GpuState {
         surface_config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &surface_config);
 
+        startup.record(Stage::Renderer, String::new());
         let egui_renderer = Renderer::new(
             &device,
             super::egui_surface::paint_format(format),
@@ -250,6 +218,7 @@ impl GpuState {
         // than on the user's first scroll or first selection after opening.
         let layer_renderer = Some(LayerRenderer::new(&device));
         Ok(Self {
+            startup: Some(startup),
             surface,
             device,
             queue,
@@ -728,6 +697,9 @@ impl GpuState {
             [extent.width, extent.height],
         )?;
         self.queue.present(frame);
+        if let Some(startup) = self.startup.take() {
+            startup.record(Stage::FirstPresent, String::new());
+        }
         #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
         crate::updater::macos::frame_presented();
         #[cfg(target_os = "windows")]

@@ -6,6 +6,7 @@ mod egui_alpha_tests;
 mod native_text_input_tests;
 mod egui_surface;
 mod gpu;
+pub(crate) mod gpu_startup;
 mod reader_layers;
 #[cfg(test)]
 pub(crate) use reader_layers::tests::LayerAudit;
