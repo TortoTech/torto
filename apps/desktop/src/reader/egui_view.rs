@@ -10528,6 +10528,7 @@ mod reference_suggestion_label_tests {
     fn pdf_header_buttons_keep_their_slots_from_opening_through_loaded_source_states() {
         use crate::app::window_chrome;
         use crate::preferences::ReadingMode;
+        use crate::ui::TOOLBAR_STEP;
         use rebook_formats::BookFormat;
         for format in [
             BookFormat::Pdf,
@@ -10601,9 +10602,11 @@ mod reference_suggestion_label_tests {
                         },
                     );
                     output.textures_delta.clear();
-                    let menu_left = 1200.0 - window_chrome::reserve_width(&ctx) - 44.0;
-                    let switch_center = menu_left - 144.0;
-                    for center in [menu_left - 176.0, switch_center] {
+                    // Count back from the menu through sidebar, font, selection and translation.
+                    let menu_center = 1200.0 - window_chrome::reserve_width(&ctx)
+                        - 12.0 - TOOLBAR_CONTROL_SIZE * 0.5;
+                    let switch_center = menu_center - 5.0 * TOOLBAR_STEP;
+                    for center in [switch_center - TOOLBAR_STEP, switch_center] {
                         let present = window_chrome::geometry(&ctx).excluded.iter().any(|rect| {
                             rect.size() == Vec2::splat(32.0)
                                 && (rect.center().x - center).abs() < 1.0
@@ -10937,10 +10940,12 @@ mod reference_suggestion_label_tests {
                                     })
                                     .unwrap();
                                 assert!(
-                                    (menu.left() - right.right()).abs() < 1.0,
-                                    "the menu is adjacent to the right sidebar toggle"
+                                    (menu.left() - right.right() - crate::ui::TOOLBAR_GAP).abs() < 1.0,
+                                    "menu {menu:?} and sidebar toggle {right:?} must use the toolbar gap"
                                 );
-                                for x in [body.left() + 24.0, body.left() + 68.0] {
+                                let toggle = body.left() + f32::from(SIDEBAR_PADDING)
+                                    + TOOLBAR_CONTROL_SIZE * 0.5;
+                                for x in [toggle, toggle + crate::ui::TOOLBAR_STEP] {
                                     assert!(geometry.excluded.iter().any(|rect| {
                                         (rect.width() - 32.0).abs() < 1.0
                                             && (rect.center().x - x).abs() < 1.0

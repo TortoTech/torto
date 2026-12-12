@@ -622,6 +622,7 @@ mod tests {
     fn opening_header_title_is_centered_from_first_frame_and_clear_of_controls() {
         use crate::app::window_chrome;
         use crate::preferences::ReadingMode;
+        use crate::ui::{ICON_BUTTON_SIZE, TOOLBAR_STEP};
         for width in [720.0, 1200.0, 2560.0] {
             for fullscreen in [false, true] {
                 for (mode, sidebar_open) in [
@@ -651,20 +652,28 @@ mod tests {
                             });
                             output.textures_delta.clear();
                             let left = shell.sidebar.reserved_width(mode);
-                            let right = width - window_chrome::reserve_width(&ctx) - 44.0;
+                            let half = ICON_BUTTON_SIZE * 0.5;
+                            let right = width - window_chrome::reserve_width(&ctx) - 12.0 - ICON_BUTTON_SIZE;
                             let expected_center = (left + width) * 0.5;
                             let title_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
                                 egui::Shape::Text(text) if text.pos.y < 44.0 && Some(text.galley.text()) == shell.header_title.as_deref() => Some((shape, text)),
                                 _ => None,
                             });
                             let geometry = window_chrome::geometry(&ctx);
-                            let controls = [left + 24.0, left + 68.0, right - 80.0, right - 48.0, right - 16.0, right + 16.0];
-                            let classic_translate = (mode == ReadingMode::Classic).then_some(right - 112.0);
-                            for control_center_x in controls.into_iter().chain(classic_translate) {
-                                assert!(geometry.excluded.iter().any(|rect| (rect.center().x - control_center_x).abs() < 1.0 && (rect.center().y - 22.0).abs() < 1.0), "loading control at x={control_center_x} is present on frame={frame}, width={width}, mode={mode:?}");
+                            let toggle = left + 8.0 + half;
+                            let menu = right + half;
+                            // Focus omits the text selection button between font and translation.
+                            let last_slot = if mode == ReadingMode::Classic { 4 } else { 3 };
+                            let right_controls = (0..=last_slot).map(|i| menu - i as f32 * TOOLBAR_STEP);
+                            for x in [toggle, toggle + TOOLBAR_STEP].into_iter().chain(right_controls) {
+                                assert!(geometry.excluded.iter().any(|rect| {
+                                    rect.size() == Vec2::splat(ICON_BUTTON_SIZE)
+                                        && (rect.center().x - x).abs() < 1.0
+                                        && (rect.center().y - window_chrome::HEIGHT * 0.5).abs() < 1.0
+                                }), "missing loading control at x={x}, frame={frame}, width={width}, mode={mode:?}");
                             }
-                            let first_right_control = if mode == ReadingMode::Classic { right - 112.0 } else { right - 80.0 };
-                            if expected_center >= first_right_control - 16.0 - 8.0 {
+                            let first_right_control = menu - last_slot as f32 * TOOLBAR_STEP;
+                            if expected_center >= first_right_control - half - 8.0 {
                                 assert!(title_shape.is_none(), "no centered title fits between the action groups");
                             } else {
                                 let (shape, title) = title_shape.unwrap_or_else(|| panic!("title is missing on frame={frame}, width={width}, mode={mode:?}, sidebar_open={sidebar_open}, fullscreen={fullscreen}"));
