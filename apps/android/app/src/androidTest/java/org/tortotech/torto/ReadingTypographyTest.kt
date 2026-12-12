@@ -47,9 +47,12 @@ class ReadingTypographyTest {
     }
     private fun label(text:String)=node {it.text?.toString()==text||it.contentDescription?.toString()==text}
     private fun click(text:String){
-        fun action():AccessibilityNodeInfo? {var target=label(text);while(target!=null&&!target.isClickable)target=target.parent;return target}
-        await("$text is actionable"){action()?.isEnabled==true}
-        assertTrue(action()!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        // Compose can replace a node between checking it and looking it up again.
+        await("$text accepts a click") {
+            var target = label(text)
+            while (target != null && !target.isClickable) target = target.parent
+            target?.let { it.isEnabled && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } == true
+        }
         instrumentation.waitForIdleSync()
     }
     private fun clickNode(node:AccessibilityNodeInfo){

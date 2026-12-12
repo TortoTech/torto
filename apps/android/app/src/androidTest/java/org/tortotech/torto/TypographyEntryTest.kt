@@ -34,10 +34,13 @@ class TypographyEntryTest {
         return visit(instrumentation.uiAutomation.rootInActiveWindow)
     }
     private fun click(text:String){
-        await("$text appears"){label(text)!=null}
-        var node=label(text)
-        while(node!=null&&!node.isClickable)node=node.parent
-        assertNotNull("$text is actionable",node);assertTrue(node!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        // Compose can replace a node between checking it and looking it up again.
+        await("$text accepts a click") {
+            var target = label(text)
+            while (target != null && !target.isClickable) target = target.parent
+            target?.let { it.isEnabled && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } == true
+        }
+        instrumentation.waitForIdleSync()
     }
     @Test fun coldAndWarmTypographyEntryKeepControlsEnabledDuringMetadataLoading(){
         val monitor=instrumentation.addMonitor(MainActivity::class.java.name,null,false)

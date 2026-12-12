@@ -24,8 +24,9 @@ class SettingsFeedbackTest {
     private fun clickable(start:AccessibilityNodeInfo?):AccessibilityNodeInfo? {var node=start;while(node!=null&&!node.isClickable)node=node.parent;return node}
     private fun click(value:String){
         fun target()=node {(it.text?.toString()==value||it.contentDescription?.toString()==value)&&clickable(it)!=null}
-        await("clickable action: $value"){target()!=null}
-        assertTrue(clickable(target())!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        await("$value accepts a click") {
+            clickable(target())?.let { it.isEnabled && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } == true
+        }
     }
     private fun shot(name:String){instrumentation.uiAutomation.takeScreenshot()?.let {bitmap->File(instrumentation.targetContext.cacheDir,name).outputStream().use {bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}}
     @Test fun simplifiedSettingsAndFeedbackRestoreDraftAndReadingPosition():Unit=runBlocking {
