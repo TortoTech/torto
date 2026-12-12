@@ -176,7 +176,29 @@ fn compositor_fullscreen_bounds(
     )
 }
 
-fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
+#[cfg(any(target_os = "windows", test))]
+fn windows_startup_rect(
+    requested: LogicalSize<f64>,
+    scale: f64,
+    work_area: (i32, i32, u32, u32),
+) -> (i32, i32, u32, u32) {
+    // winit created a decorated HWND. After WindowFrame handles WM_NCCALCSIZE,
+    // the client fills the outer rect, so reusing the creation size would add
+    // the native frame to the persisted client size on every launch.
+    let size = requested.to_physical::<u32>(scale);
+    let (left, top, work_width, work_height) = work_area;
+    let width = size.width.min(work_width);
+    let height = size.height.min(work_height);
+    let x = left + ((work_width - width) / 2) as i32;
+    let y = top + ((work_height - height) / 2) as i32;
+    (x, y, width, height)
+}
+
+fn center_window_in_work_area(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
+    _requested: LogicalSize<f64>,
+) {
     if window.is_maximized() || window.fullscreen().is_some() {
         return;
     }
@@ -187,25 +209,15 @@ fn center_window_in_work_area(window: &Window, event_loop: &ActiveEventLoop) {
     else {
         return;
     };
-    let (work_left, work_top, work_width, work_height) = monitor_work_area(&monitor);
-    let win_size = window.outer_size();
+    let work_area = monitor_work_area(&monitor);
     #[cfg(target_os = "windows")]
-    {
-        let final_outer_w = win_size.width.min(work_width.max(1));
-        let final_outer_h = win_size.height.min(work_height.max(1));
-        let x = (work_left + ((work_width as i32) - (final_outer_w as i32)) / 2).max(work_left);
-        let y = (work_top + ((work_height as i32) - (final_outer_h as i32)) / 2).max(work_top);
-        if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
-            rebook_windows_window_background::set_outer_rect(
-                handle.hwnd.get(),
-                x,
-                y,
-                final_outer_w,
-                final_outer_h,
-            );
-            return;
-        }
+    if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
+        let (x, y, width, height) = windows_startup_rect(_requested, window.scale_factor(), work_area);
+        rebook_windows_window_background::set_outer_rect(handle.hwnd.get(), x, y, width, height);
+        return;
     }
+    let (work_left, work_top, work_width, work_height) = work_area;
+    let win_size = window.outer_size();
     let inner_size = window.inner_size();
     let frame_w = win_size.width.saturating_sub(inner_size.width);
     let frame_h = win_size.height.saturating_sub(inner_size.height);
@@ -521,11 +533,12 @@ impl ApplicationHandler<UserEvent> for Application {
         }
         let (initial_width, initial_height) = crate::preferences::load_window_size()
             .unwrap_or((f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)));
+        let initial_size = LogicalSize::new(initial_width, initial_height);
         let attributes = Window::default_attributes()
             .with_title("Torto")
             .with_window_icon(app_icon())
             .with_theme(native_window_theme(self.app.theme()))
-            .with_inner_size(LogicalSize::new(initial_width, initial_height))
+            .with_inner_size(initial_size)
             .with_min_inner_size(LogicalSize::new(720_u32, 520_u32));
         #[cfg(target_os = "macos")]
         let attributes = {
@@ -589,7 +602,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
             }
         };
-        center_window_in_work_area(&window, event_loop);
+        center_window_in_work_area(&window, event_loop, initial_size);
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -1087,6 +1100,28 @@ mod tests {
         assert!(!is_paste_key(&key("x"), v, pressed, false, command));
         // An untranslated key still counts through its physical position.
         assert!(is_paste_key(&Key::Dead(None), v, pressed, false, command));
+    }
+
+    #[test]
+    fn windows_startup_preserves_client_size_across_restarts() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut saved = LogicalSize::new(1000.0, 720.0);
+            let expected = saved.to_physical::<u32>(scale);
+            for _ in 0..5 {
+                let (_, _, width, height) = windows_startup_rect(saved, scale, (0, 0, 2560, 1600));
+                let client = PhysicalSize::new(width, height);
+                assert_eq!(client, expected);
+                saved = client.to_logical(scale);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_startup_clamps_and_centers_on_the_target_work_area() {
+        assert_eq!(
+            windows_startup_rect(LogicalSize::new(1000.0, 720.0), 1.25, (-1600, 40, 1600, 860)),
+            (-1425, 40, 1250, 860)
+        );
     }
 
     #[cfg(target_os = "windows")]
