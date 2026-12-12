@@ -2940,39 +2940,6 @@ impl DesktopReader {
         self.reader.current_visible_content_sources()
     }
 
-    pub(super) fn current_visible_ai_ranges(
-        &mut self,
-    ) -> Result<Vec<(usize, Vec<SourceRange>)>, rebook_reader::ReaderError> {
-        let sections = if self.is_scroll_mode() {
-            if let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
-            {
-                let top = viewport.offset_y - self.scroll_content_padding(viewport.size.y);
-                layout
-                    .pages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| {
-                        if layout.page_tops[i] + layout.page_heights[i] <= top
-                            || layout.page_tops[i] >= top + viewport.size.y
-                        {
-                            return None;
-                        }
-                        let local_top = top - layout.page_tops[i] + layout.page_origins[i];
-                        let ranges = entry
-                            .page
-                            .visible_content_sources(local_top, local_top + viewport.size.y);
-                        (!ranges.is_empty()).then_some((entry.position.section_index, ranges))
-                    })
-                    .collect()
-            } else {
-                self.reader.current_visible_content_sources()?
-            }
-        } else {
-            self.reader.current_visible_content_sources()?
-        };
-        Ok(sections)
-    }
-
     fn set_translation_rendering(&mut self, enabled: bool) -> bool {
         if self.translation.render_enabled == enabled {
             return true;

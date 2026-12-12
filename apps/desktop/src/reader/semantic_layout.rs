@@ -22,6 +22,16 @@ const SETTLE: Duration = rebook_app_core::reading_ai::SETTLE;
 const VIEWPORT_SETTLE: Duration = Duration::from_millis(120);
 type Key = (usize, usize, Option<usize>);
 type Demand = Vec<(usize, Vec<SourceRange>)>;
+
+/// Only retain the last viewport's source ranges. A weak layout identity lets
+/// reflow or segment eviction invalidate them without pinning any pages.
+struct VisibleScrollSources {
+    layout: std::sync::Weak<ScrollSectionLayout>,
+    top: f32,
+    height: f32,
+    ranges: Demand,
+}
+
 #[derive(Clone)]
 struct Job {
     id: String,
@@ -92,6 +102,7 @@ pub(super) struct SemanticLayoutState {
         Option<crate::plugins::AiProvider>,
     )>,
     demand: Demand,
+    visible_scroll_sources: Option<VisibleScrollSources>,
     settled: Option<Instant>,
     next_poll: Option<Instant>,
     worker: Option<tokio::task::JoinHandle<()>>,
@@ -201,11 +212,48 @@ impl DesktopReader {
         &mut self,
     ) -> Result<Demand, rebook_reader::ReaderError> {
         if self.translation.enabled {
-            self.current_translation_ranges()
-        } else {
-            self.current_visible_ai_ranges()
+            return self.current_translation_ranges();
         }
+        let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
+            .filter(|_| self.is_scroll_mode())
+        else {
+            return self.reader.current_visible_content_sources();
+        };
+        let height = viewport.size.y;
+        let top = viewport.offset_y - self.scroll_content_padding(height);
+        let identity = std::sync::Arc::downgrade(layout);
+        if let Some(cached) = &self.semantic_layout.visible_scroll_sources
+            && cached.layout.ptr_eq(&identity)
+            && cached.top == top
+            && cached.height == height
+        {
+            return Ok(cached.ranges.clone());
+        }
+
+        let ranges: Demand = layout
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                if layout.page_tops[i] + layout.page_heights[i] <= top
+                    || layout.page_tops[i] >= top + height
+                {
+                    return None;
+                }
+                let local_top = top - layout.page_tops[i] + layout.page_origins[i];
+                let ranges = entry.page.visible_content_sources(local_top, local_top + height);
+                (!ranges.is_empty()).then_some((entry.position.section_index, ranges))
+            })
+            .collect();
+        self.semantic_layout.visible_scroll_sources = Some(VisibleScrollSources {
+            layout: identity,
+            top,
+            height,
+            ranges: ranges.clone(),
+        });
+        Ok(ranges)
     }
+
     fn stage_semantic_group(&mut self, mut group: Group) {
         let mut results = Vec::new();
         if let Some(result) = group.result.take() {
