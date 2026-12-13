@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+use egui::text::LayoutJob;
 use egui::{Color32, FontId, Galley, Rect, Vec2};
 
 use crate::plugins::BookSearchResult;
@@ -35,8 +36,19 @@ struct LayoutKey {
 struct Card {
     top: f32,
     height: f32,
-    heading: Arc<Galley>,
-    preview: Arc<Galley>,
+    // Galleys reference atlas coordinates that can expire even with unchanged fonts.
+    // Keep the fitted jobs and let egui cache their galleys for the current atlas.
+    heading: Arc<LayoutJob>,
+    preview: Arc<LayoutJob>,
+}
+
+impl Card {
+    fn galleys(&self, fonts: &mut egui::epaint::text::FontsView<'_>) -> (Arc<Galley>, Arc<Galley>) {
+        (
+            fonts.layout_job((*self.heading).clone()),
+            fonts.layout_job((*self.preview).clone()),
+        )
+    }
 }
 
 impl SearchResults {
@@ -104,13 +116,11 @@ impl SearchResults {
                         egui::Stroke::new(1.0, border),
                         egui::StrokeKind::Inside,
                     );
+                    let (heading, preview) = ui.fonts_mut(|fonts| card.galleys(fonts));
                     let text_top = card_rect.min + PADDING;
-                    painter.galley(text_top, Arc::clone(&card.heading), colors.muted);
-                    painter.galley(
-                        text_top + Vec2::new(0.0, card.heading.size().y + TEXT_GAP),
-                        Arc::clone(&card.preview),
-                        colors.text,
-                    );
+                    let preview_top = text_top + Vec2::new(0.0, heading.size().y + TEXT_GAP);
+                    painter.galley(text_top, heading, colors.muted);
+                    painter.galley(preview_top, preview, colors.text);
                     if response.clicked() {
                         clicked = Some(index);
                     }
@@ -132,7 +142,7 @@ impl SearchResults {
             let definitions = fonts.definitions();
             let mut hash = DefaultHasher::new();
             definitions.families.hash(&mut hash);
-            // Hash identities, not font bytes. Fallback changes invalidate cached galleys.
+            // A new font definition can change preview fitting and card heights.
             for (name, data) in &definitions.font_data {
                 name.hash(&mut hash);
                 Arc::as_ptr(data).hash(&mut hash);
@@ -190,8 +200,8 @@ impl SearchResults {
                     let card = Card {
                         top,
                         height,
-                        heading,
-                        preview,
+                        heading: Arc::clone(&heading.job),
+                        preview: Arc::clone(&preview.job),
                     };
                     top += height + GAP;
                     card
@@ -214,7 +224,7 @@ fn layout_text(
     line_spacing: f32,
     rows: usize,
 ) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::default();
+    let mut job = LayoutJob::default();
     job.wrap.max_width = width;
     job.wrap.max_rows = rows;
     let format = egui::TextFormat {
@@ -223,7 +233,7 @@ fn layout_text(
         line_height: Some(fonts.row_height(font) + line_spacing),
         ..Default::default()
     };
-    let append = |job: &mut egui::text::LayoutJob, text: &str, background| {
+    let append = |job: &mut LayoutJob, text: &str, background| {
         let mut format = format.clone();
         format.background = background;
         job.append(text, 0.0, format);
@@ -469,12 +479,14 @@ mod tests {
             );
         }
         assert!(cards[0].right() <= 400.0 - 8.0 - 14.0);
-        for card in &cache.cards {
-            assert!(
-                card.height
-                    >= card.heading.size().y + card.preview.size().y + PADDING.y * 2.0 + TEXT_GAP
-            );
-        }
+        ctx.fonts_mut(|fonts| {
+            for card in &cache.cards {
+                let (heading, preview) = card.galleys(fonts);
+                assert!(
+                    card.height >= heading.size().y + preview.size().y + PADDING.y * 2.0 + TEXT_GAP
+                );
+            }
+        });
         let preview = Arc::clone(&cache.cards[0].preview);
         let output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -544,6 +556,43 @@ mod tests {
             output.drop_without_applying_deltas();
         }
         assert_eq!(selected, Some(100));
+    }
+
+    #[test]
+    fn visible_cards_use_current_glyphs_after_font_provider_reload() {
+        let ctx = egui::Context::default();
+        let mut cache = SearchResults::default();
+        let results = [result(
+            "Figure 10.15 Description of a complex flowchart",
+            7..12,
+        )];
+        let mut paint = || {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                cache.show(ui, &results, AppLanguage::English);
+            });
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(Arc::clone(&text.galley)),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            assert_eq!(text.len(), 2);
+            assert_eq!(highlighted(&text[1]), "10.15");
+            text
+        };
+        let before = paint();
+        // System font discovery reloads providers without changing FontDefinitions.
+        ctx.set_font_providers(vec![]);
+        let after = paint();
+        for (old, drawn) in before.iter().zip(&after) {
+            assert_eq!(old.job, drawn.job);
+            assert!(!Arc::ptr_eq(old, drawn));
+            let current = ctx.fonts_mut(|fonts| fonts.layout_job((*drawn.job).clone()));
+            assert!(Arc::ptr_eq(drawn, &current));
+        }
     }
 
     #[test]
