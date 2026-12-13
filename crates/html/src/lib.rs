@@ -764,7 +764,10 @@ impl<'a> ReadingIrParser<'a> {
         let group_start = self.blocks.len();
         let group_candidate = !self.inside_quote && !self.inside_note_definition
             && paragraph_groups::candidate(container);
-        let style = self.styles.block_style(container, BlockStyle::default());
+        let mut style = self.styles.block_style(container, BlockStyle::default());
+        if container.has_tag_name("div") && structured_figures::code_paragraph(container) {
+            style.code_role = Some(rebook_publication::CodeRole::Candidate);
+        }
         let text_style = self
             .styles
             .text_style_for_block(container, TextBlockKind::Paragraph);
@@ -1348,6 +1351,9 @@ impl<'a> ReadingIrParser<'a> {
                     {
                         style.indent = 0.0;
                     }
+                    if kind == TextBlockKind::Paragraph && structured_figures::code_paragraph(node) {
+                        style.code_role = Some(rebook_publication::CodeRole::Candidate);
+                    }
                     let start = self.blocks.len();
                     self.push_text_block(node, kind, style)?;
                     if kind == TextBlockKind::Paragraph {
@@ -1356,7 +1362,7 @@ impl<'a> ReadingIrParser<'a> {
                 }
             }
             "blockquote" => self.parse_semantic_quote(node)?,
-            "pre" => {
+            "pre" | "code" => {
                 let style = self.styles.block_style(
                     node,
                     BlockStyle {
@@ -1616,6 +1622,7 @@ impl<'a> ReadingIrParser<'a> {
         let last_name = last.tag_name().name().to_ascii_lowercase();
         let last_is_attribution = matches!(last_name.as_str(), "cite" | "footer")
             || (children.len() > 1
+                && !last.has_tag_name("pre")
                 && self.styles.block_style(last, BlockStyle::default()).align
                     == TextAlignment::End);
         let (body, attribution) = if last_is_attribution {
@@ -1683,7 +1690,12 @@ impl<'a> ReadingIrParser<'a> {
                 // when the outer quote collects text blocks.
                 self.queue_node_anchors(node);
                 let style = self.styles.block_style(node, BlockStyle::default());
-                self.push_text_block(node, TextBlockKind::Paragraph, style)?;
+                let kind = if node.has_tag_name("pre") {
+                    TextBlockKind::Preformatted
+                } else {
+                    TextBlockKind::Paragraph
+                };
+                self.push_text_block(node, kind, style)?;
             }
             Ok(())
         })();
@@ -1717,7 +1729,9 @@ impl<'a> ReadingIrParser<'a> {
             .into_iter()
             .filter_map(|block| match block {
                 Block::Text(mut block) => {
-                    block.kind = TextBlockKind::Blockquote;
+                    if block.kind != TextBlockKind::Preformatted {
+                        block.kind = TextBlockKind::Blockquote;
+                    }
                     if semantic_blockquote {
                         apply_default_blockquote_margin(&mut block.style);
                     }

@@ -1,7 +1,7 @@
 //! AI classification acts on the complete authored container. Text and source
 //! boundaries are retained; syntax recognition runs on the composition worker.
 use super::*;
-use rebook_publication::{BlockStyle, SyntaxColors, TextRun};
+use rebook_publication::{BlockStyle, CodeRole, SyntaxColors, TextRun};
 
 mod highlight;
 pub(super) const PROMPT: &str = include_str!("code_blocks/prompt.md");
@@ -28,7 +28,7 @@ fn image_text(text: &TextBlock) -> bool {
         })
 }
 
-fn literal_text(text: &TextBlock) -> String {
+pub(super) fn literal_text(text: &TextBlock) -> String {
     if !text
         .content
         .iter()
@@ -50,18 +50,18 @@ fn literal_text(text: &TextBlock) -> String {
         .collect()
 }
 
+fn candidate(t: &TextBlock) -> bool {
+    matches!(
+        t.kind,
+        TextBlockKind::Blockquote | TextBlockKind::Preformatted
+    ) || (t.kind == TextBlockKind::Paragraph && t.style.code_role == Some(CodeRole::Candidate))
+        || image_text(t)
+}
+
 pub(super) fn body(block: &Block) -> Option<&[TextBlock]> {
     match block {
         Block::Quote(q) if !q.body.is_empty() && anchor(block).is_some() => Some(&q.body),
-        Block::Text(t)
-            if (matches!(
-                t.kind,
-                TextBlockKind::Blockquote | TextBlockKind::Preformatted
-            ) || image_text(t))
-                && t.source.is_some() =>
-        {
-            Some(std::slice::from_ref(t))
-        }
+        Block::Text(t) if t.source.is_some() && candidate(t) => Some(std::slice::from_ref(t)),
         _ => None,
     }
 }
@@ -72,14 +72,7 @@ pub(super) fn anchor(block: &Block) -> Option<&SourceRange> {
             .source
             .as_ref()
             .or_else(|| q.body.iter().find_map(|t| t.source.as_ref())),
-        Block::Text(t)
-            if (matches!(
-                t.kind,
-                TextBlockKind::Blockquote | TextBlockKind::Preformatted
-            ) || image_text(t)) =>
-        {
-            t.source.as_ref()
-        }
+        Block::Text(t) if candidate(t) => t.source.as_ref(),
         _ => None,
     }
 }
@@ -87,8 +80,14 @@ pub(super) fn anchor(block: &Block) -> Option<&SourceRange> {
 pub(super) fn input(index: usize, block: &Block) -> Option<Value> {
     let body = body(block)?;
     let missing_credit = !matches!(block, Block::Quote(q) if q.attribution.is_some());
+    let kind = match block {
+        Block::Text(t) if image_text(t) => "recognized_image_text",
+        Block::Text(t) if t.kind == TextBlockKind::Preformatted => "authored_preformatted",
+        Block::Text(t) if t.style.code_role == Some(CodeRole::Candidate) => "standalone_code_element",
+        _ => "authored_quote",
+    };
     Some(
-        json!({"id":index,"type":if matches!(block,Block::Text(t) if image_text(t)) {"recognized_image_text"} else if matches!(block,Block::Text(t) if t.kind==TextBlockKind::Preformatted) {"authored_preformatted"} else {"authored_quote"},
+        json!({"id":index,"type":kind,
         "body":body.iter().enumerate().map(|(i,t)| json!({"index":i,"text":literal_text(t),
             "attribution_eligible":missing_credit && i>0 && i+1==body.len() && t.source.is_some()})).collect::<Vec<_>>(),
         "attribution":match block {Block::Quote(q)=>q.attribution.as_ref().map(text_block_text),_=>None}}),
@@ -457,6 +456,7 @@ fn compose_in(
         Presentation::Quote => {
             for t in &mut body_text {
                 t.kind = TextBlockKind::Blockquote;
+                t.style.code_role = None;
                 t.style.literal_links = true;
             }
             let attribution = if before.is_empty()
@@ -474,7 +474,7 @@ fn compose_in(
             })]
         }
     };
-    if in_figure && presentation == Presentation::Code {
+    if in_figure {
         let mut replacement: Vec<_> = before.into_iter().map(Block::Text).collect();
         replacement.append(&mut content);
         replacement.extend(after.into_iter().map(Block::Text));
@@ -526,6 +526,7 @@ fn prepare_code(body: &mut [TextBlock], language: Option<&str>) {
             }
         }
         t.kind = TextBlockKind::Preformatted;
+        t.style.code_role = Some(CodeRole::Confirmed);
         t.style.literal_links = true;
         t.style.paragraph_group = None;
         t.style.margin_start = (t.style.margin_start - base_indent).max(0.0);

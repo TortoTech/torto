@@ -270,6 +270,17 @@ pub fn equation_target(block: &crate::Block) -> Option<MediaKey> {
     }
 }
 
+/// Only for a caption adjacent to a literal block or excerpt. These labels
+/// must not become global image/table references or navigation targets.
+pub fn excerpt_label_end(text: &str) -> Option<usize> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^\s*(?:(?:listing|code\s+(?:listing|snippet)|program|example|excerpt|quote)\s+|(?:代码清单|程序清单|代码示例|示例|摘录|引文)\s*)(?:{NUMBER})"
+        )).unwrap()
+    });
+    LABEL.find(text).map(|m| m.end())
+}
+
 pub fn caption_label(text: &str) -> Option<MediaReference> {
     references(text)
         .into_iter()

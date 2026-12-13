@@ -743,6 +743,14 @@ impl ReaderTypography {
         self.monospace_stack_for(WritingSystem::Cjk)
     }
 
+    fn block_stack(&self, block: &TextBlock, writing_system: WritingSystem) -> String {
+        if block.style.code_role == Some(rebook_publication::CodeRole::Confirmed) {
+            self.monospace_stack_for(writing_system)
+        } else {
+            self.default_stack_for(writing_system)
+        }
+    }
+
     fn monospace_stack_for(&self, writing_system: WritingSystem) -> String {
         font_stack(
             [
@@ -3629,11 +3637,7 @@ impl LayoutEngine {
                     .is_some_and(|line| line.text_range().start < end)
             })
         });
-        let font_stack = if block.kind == TextBlockKind::Preformatted {
-            typography.monospace_stack_for(reader_style.writing_system)
-        } else {
-            typography.default_stack_for(reader_style.writing_system)
-        };
+        let font_stack = typography.block_stack(block, reader_style.writing_system);
         let mut ruby = Vec::new();
         for spec in &ruby_specs {
             let make_block = |runs: &[TextRun]| TextBlock {
@@ -5179,7 +5183,7 @@ fn resolve_text_block_with_caption_emphasis<'a>(
         }
     }
     web_links::detect(&mut resolved.content);
-    if block.kind == TextBlockKind::Preformatted {
+    if block.style.code_role == Some(rebook_publication::CodeRole::Confirmed) {
         for inline in &mut resolved.content {
             if let Inline::Text(run) = inline {
                 if let Some(colors) = run.style.syntax_colors {
@@ -5187,15 +5191,12 @@ fn resolve_text_block_with_caption_emphasis<'a>(
                 }
             }
         }
-        // AI code containers retain line indentation and deliberate blank
-        // lines, without changing the paragraph profile of other native pre's.
-        if block.style.literal_links {
-            resolved.style.margin_start = block.style.margin_start.max(0.0);
-            resolved.style.indent = block.style.indent.max(0.0);
-            resolved.style.margin_before = block.style.margin_before;
-            resolved.style.margin_after = block.style.margin_after
-                + if block.style.hard_break_after { base_size * line_height } else { 0.0 };
-        }
+        // Preserve code indentation and deliberate blank lines.
+        resolved.style.margin_start = block.style.margin_start.max(0.0);
+        resolved.style.indent = block.style.indent.max(0.0);
+        resolved.style.margin_before = block.style.margin_before;
+        resolved.style.margin_after = block.style.margin_after
+            + if block.style.hard_break_after { base_size * line_height } else { 0.0 };
     }
     if matches!(
         block.kind,
@@ -7565,6 +7566,23 @@ mod tests {
     }
 
     #[test]
+    fn preformatted_only_uses_monospace_after_code_confirmation() {
+        let mut block = TextBlock {
+            kind: TextBlockKind::Preformatted,
+            content: vec![],
+            style: rebook_publication::BlockStyle { literal_links: true, ..Default::default() },
+            source: None,
+        };
+        let fonts = ReaderTypography::default();
+        for script in [WritingSystem::Latin, WritingSystem::Cjk] {
+            block.style.code_role = Some(rebook_publication::CodeRole::Candidate);
+            assert_eq!(fonts.block_stack(&block, script), fonts.default_stack_for(script));
+            block.style.code_role = Some(rebook_publication::CodeRole::Confirmed);
+            assert_eq!(fonts.block_stack(&block, script), fonts.monospace_stack_for(script));
+        }
+    }
+
+    #[test]
     fn syntax_colors_follow_theme_while_code_spacing_and_sources_are_unchanged() {
         let colors = rebook_publication::SyntaxColors {
             light: Rgba { red: 180, green: 20, blue: 90, alpha: 255,
@@ -7576,7 +7594,7 @@ mod tests {
             kind: TextBlockKind::Preformatted,
             content: vec![Inline::Text(TextRun { text: "  let x = 1;\n".into(), link: None, style: TextStyle { syntax_colors: Some(colors), ..Default::default() },
             })],
-            style: rebook_publication::BlockStyle { literal_links: true, margin_start: 16.0, margin_after: 0.0, ..Default::default() }, source: None,
+            style: rebook_publication::BlockStyle { code_role: Some(rebook_publication::CodeRole::Confirmed), literal_links: true, margin_start: 16.0, margin_after: 0.0, ..Default::default() }, source: None,
         };
         for (foreground, expected) in [(Rgba::BLACK, colors.light), (Rgba { red: 255, green: 255, blue: 255, alpha: 255,
                 }, colors.dark,

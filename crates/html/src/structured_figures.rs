@@ -2,6 +2,97 @@
 use super::*;
 use rebook_publication::media_references::{self, MediaKind};
 
+// A code element covering a whole paragraph is a classification candidate.
+// A code span alongside prose must never change the paragraph's role.
+pub(super) fn code_paragraph(node: Node<'_, '_>) -> bool {
+    if !matches!(node.tag_name().name(), "p" | "div") {
+        return false;
+    }
+    let mut children = visible_children(node);
+    children
+        .next()
+        .is_some_and(|n| n.has_tag_name("code") && node_has_visible_text(n))
+        && children.next().is_none()
+}
+
+fn visible_children<'a, 'input>(node: Node<'a, 'input>) -> impl Iterator<Item = Node<'a, 'input>> {
+    node.children().filter(|n| {
+        n.is_text() && n.text().is_some_and(|s| !s.trim().is_empty())
+            || n.is_element()
+                && !(n.has_tag_name("a") && !node_has_visible_text(*n) && !has_descendant_image(*n))
+    })
+}
+
+fn excerpt_body(mut node: Node<'_, '_>) -> bool {
+    // Only unwrap containers that have no intervening content.
+    while node.has_tag_name("div") {
+        let mut children = visible_children(node);
+        let Some(child) = children.next() else {
+            return false;
+        };
+        if children.next().is_some() {
+            return false;
+        }
+        node = child;
+    }
+    (matches!(node.tag_name().name(), "pre" | "blockquote" | "code") && node_has_visible_text(node))
+        || code_paragraph(node)
+}
+
+fn excerpt_pair(caption: Node<'_, '_>, content: Node<'_, '_>) -> bool {
+    // Avoid scanning two ordinary paragraphs for a numbered label.
+    match content.tag_name().name() {
+        "p" => code_paragraph(content) && excerpt_caption(caption),
+        "pre" | "blockquote" | "code" | "div" => excerpt_caption(caption) && excerpt_body(content),
+        _ => false,
+    }
+}
+
+fn excerpt_caption(node: Node<'_, '_>) -> bool {
+    if node.has_tag_name("figcaption") {
+        return true;
+    }
+    if !node.has_tag_name("p") || has_descendant_image(node) {
+        return false;
+    }
+    let value = node_text(node);
+    let Some(end) = media_references::excerpt_label_end(&value) else {
+        return false;
+    };
+    let suffix = &value[end..];
+    let title = suffix.trim_start();
+    if title.is_empty() || title.starts_with([':', '：', '.', '—', '–', '-']) {
+        return true;
+    }
+    // "Listing 1.2 shows ..." and "代码清单1.2中的 ..." refer to an
+    // example in surrounding prose, even if the example happens to follow.
+    if suffix == title {
+        return false;
+    }
+    let lower = title.to_ascii_lowercase();
+    ![
+        "is ",
+        "was ",
+        "in ",
+        "contains ",
+        "demonstrates ",
+        "describes ",
+        "uses ",
+        "gives ",
+        "presents ",
+        "provides ",
+        "has ",
+        "can ",
+        "中的",
+        "中所",
+        "给出",
+        "说明了",
+    ]
+    .iter()
+    .any(|cue| lower.starts_with(cue))
+        && caption_title_suffix(title)
+}
+
 fn source_text(text: &str) -> bool {
     rebook_publication::media_notes::is_annotation(text)
 }
@@ -201,10 +292,16 @@ impl ReadingIrParser<'_> {
             self.finish_structured_figure(start, node);
             return Ok(());
         }
+        let mut visible = visible_children(node);
+        let pair = match (visible.next(), visible.next(), visible.next()) {
+            (Some(a), Some(b), None) if excerpt_pair(a, b) => Some(a),
+            (Some(a), Some(b), None) if excerpt_pair(b, a) => Some(b),
+            _ => None,
+        };
         for child in node.children().filter(Node::is_element) {
             let child_start = self.blocks.len();
             self.parse_node(child)?;
-            let caption = child.has_tag_name("figcaption");
+            let caption = child.has_tag_name("figcaption") || Some(child) == pair;
             let source = source_text(&node_text(child));
             if caption || source {
                 for text in self.blocks[child_start..]
@@ -283,7 +380,13 @@ impl ReadingIrParser<'_> {
         // chance to claim the next figure's caption. After-caption sequences
         // still work when parsing begins at the body.
         let caption_first = label(first);
-        if !caption_first && !body(first) {
+        if !caption_first
+            && !body(first)
+            && !matches!(
+                first.tag_name().name(),
+                "p" | "blockquote" | "code" | "figcaption"
+            )
+        {
             return Ok(None);
         }
         let Some((at, next)) = nodes.iter().copied().enumerate().skip(1).find(|(_, node)| {
@@ -292,14 +395,19 @@ impl ReadingIrParser<'_> {
             }
             node.is_element()
                 && !(matches!(node.tag_name().name(), "a" | "span")
-                    && !node_has_visible_text(*node))
+                    && !node_has_visible_text(*node)
+                    && !has_descendant_image(*node))
         }) else {
             return Ok(None);
         };
-        let (content, caption) = if caption_first && body(next) {
-            (next, first)
-        } else if !caption_first && label(next) {
-            (first, next)
+        let (content, caption, excerpt) = if caption_first && body(next) {
+            (next, first, false)
+        } else if !caption_first && body(first) && label(next) {
+            (first, next, false)
+        } else if excerpt_pair(first, next) {
+            (next, first, true)
+        } else if excerpt_pair(next, first) {
+            (first, next, true)
         } else {
             return Ok(None);
         };
@@ -310,7 +418,11 @@ impl ReadingIrParser<'_> {
             return Ok(None);
         }
         // The adjacent caption qualifies the candidate before scanning its tree.
-        if has_descendant_image(content)
+        if (!excerpt && has_descendant_image(content))
+            || is_semantic_footnote_definition(content)
+            || is_semantic_footnote_definition(caption)
+            || self.styles.visually_hidden(content)
+            || self.styles.visually_hidden(caption)
             || content.descendants().any(|node| {
                 node.is_element()
                     && matches!(
@@ -324,6 +436,12 @@ impl ReadingIrParser<'_> {
         let start = self.blocks.len();
         for node in nodes[..=at].iter().copied().filter(Node::is_element) {
             let child_start = self.blocks.len();
+            if excerpt && node == caption && node.has_tag_name("p") {
+                self.queue_node_anchors(node);
+                let style = self.styles.block_style(node, BlockStyle::default());
+                self.push_text_block(node, TextBlockKind::Caption, style)?;
+                continue;
+            }
             self.parse_node(node)?;
             if node == caption {
                 for text in self.blocks[child_start..]
@@ -519,6 +637,10 @@ pub(super) fn numbered_caption_text(value: &str) -> bool {
     if trimmed.starts_with([':', '：', '.', '—', '–', '-']) {
         return true;
     }
+    caption_title_suffix(trimmed)
+}
+
+fn caption_title_suffix(trimmed: &str) -> bool {
     let lower = trimmed.to_lowercase();
     !["shows ", "illustrates ", "depicts ", "所示", "展示了"]
         .iter()
@@ -597,6 +719,92 @@ mod tests {
             .flat_map(Inline::text_runs)
             .map(|r| r.text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn excerpt_titles_preserve_anchors_and_never_confirm_code() {
+        for title in [
+            "Listing 1.2 Binary representation in Java",
+            "Code snippet 3: A program",
+            "Program 2",
+            "代码清单1.2：示例",
+            "Example\u{a0}2-1.\u{a0}Data",
+            "Code Listing 3-1",
+        ] {
+            let s = parse(&format!(
+                "<p><a id='title'/>{title}</p><a id='body'/><div><pre class='programlisting' data-type='programlisting'><code>  one\n    two</code></pre></div>"
+            ));
+            let [Block::Figure(f)] = s.blocks.as_slice() else {
+                panic!("{title}: {:?}", s.blocks)
+            };
+            assert_eq!(f.caption_position, CaptionPosition::Before);
+            let [Block::Text(c), Block::Text(t)] = f.body.as_slice() else {
+                panic!()
+            };
+            assert_eq!(c.kind, TextBlockKind::Caption);
+            assert_eq!(t.kind, TextBlockKind::Preformatted);
+            assert!(c.style.code_role.is_none() && t.style.code_role.is_none());
+            assert_eq!(s.anchors.len(), 2);
+            assert!(plain(t).contains("    two"));
+        }
+    }
+
+    #[test]
+    fn excerpt_titles_and_credits_keep_their_own_roles() {
+        let s = parse(
+            "<blockquote><p>A thought.</p><cite>Someone</cite></blockquote><p>Excerpt 2.3 The passage</p>",
+        );
+        let [Block::Figure(f)] = s.blocks.as_slice() else {
+            panic!("{:?}", s.blocks)
+        };
+        assert_eq!(f.caption_position, CaptionPosition::After);
+        assert!(matches!(f.body.as_slice(),[Block::Quote(q), Block::Text(c)]
+            if q.attribution.as_ref().unwrap().kind == TextBlockKind::QuoteAttribution
+            && c.kind == TextBlockKind::Caption));
+        let s = parse("<figure><p>Listing 2</p><pre>abc</pre></figure>");
+        assert!(
+            matches!(s.blocks.as_slice(), [Block::Figure(f)] if f.body.len() == 2
+            && f.caption_blocks().count() == 1)
+        );
+        let s = parse("<blockquote><pre>    hello\n  there</pre></blockquote>");
+        assert!(
+            matches!(&s.blocks[0],Block::Quote(q) if q.body[0].kind == TextBlockKind::Preformatted
+            && q.body[0].style.code_role.is_none() && plain(&q.body[0]).contains("  there"))
+        );
+    }
+
+    #[test]
+    fn excerpt_labels_do_not_capture_prose_or_inline_code() {
+        for html in [
+            "<p>Listing 1.2 shows the answer.</p><pre>x</pre>",
+            "<p>代码清单1.2中的代码</p><pre>x</pre>",
+            "<p>Program 3</p><p>Call <code>run()</code> here.</p><pre>x</pre>",
+            "<p>Example 2</p><hr/><blockquote>x</blockquote>",
+            "<p>Example 2</p><div><p>Intro</p><pre>x</pre></div>",
+            "<p>Listing 1</p><p>Ordinary text</p><pre>x</pre>",
+        ] {
+            assert!(
+                parse(html)
+                    .blocks
+                    .iter()
+                    .all(|b| !matches!(b, Block::Figure(_))),
+                "{html}"
+            );
+        }
+        let p = parse("<p><code>A caption or code</code></p><p>Call <code>x</code> here</p>");
+        assert!(
+            matches!(p.blocks.as_slice(), [Block::Text(a), Block::Text(b)]
+            if a.kind == TextBlockKind::Paragraph && a.style.code_role == Some(rebook_publication::CodeRole::Candidate)
+            && b.kind == TextBlockKind::Paragraph && b.style.code_role.is_none())
+        );
+        let s = parse(
+            "<p>Listing 1</p><p><code>x()</code></p><p>Text <code>x</code></p><pre>hello</pre><p>Listing 2</p>",
+        );
+        assert!(
+            matches!(s.blocks.as_slice(),[Block::Figure(first),Block::Text(t),Block::Figure(last)]
+            if first.caption_position == CaptionPosition::Before && last.caption_position == CaptionPosition::After
+            && t.kind == TextBlockKind::Paragraph)
+        );
     }
 
     #[test]

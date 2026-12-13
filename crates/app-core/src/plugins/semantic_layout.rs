@@ -918,6 +918,7 @@ fn paragraph(block: &Block) -> Option<&TextBlock> {
     match block {
         Block::Text(text)
             if text.kind == TextBlockKind::Paragraph
+                && text.style.code_role.is_none()
                 && text.source.is_some()
                 && !text_block_text(text).trim().is_empty() =>
         {

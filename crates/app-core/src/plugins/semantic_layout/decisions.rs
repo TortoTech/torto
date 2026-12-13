@@ -4,6 +4,8 @@ use super::*;
 use citations::WindowCandidate;
 use std::ops::Range;
 
+mod languages;
+
 const MAX_QUESTIONS: usize = 16;
 const YES: f64 = 0.80;
 const NO: f64 = 0.20;
@@ -158,7 +160,7 @@ pub(super) async fn probe_model(
                 "criteria": {"true": "The number equals 2.", "false": "The number differs from 2."}
             }}
         });
-        let protocol = match request_result(&endpoint, &body, Duration::from_secs(5)).await {
+        let protocol = match request_result::<Answer>(&endpoint, &body, Duration::from_secs(5)).await {
             Ok(answers) if answers.len() == 1 && answers.get("probe").is_some_and(|answer| {
                 answer.kind == "noul" && (0.0..=1.0).contains(&answer.noul)
             }) => Decision,
@@ -203,7 +205,7 @@ const GROUP_LIST_FALSE: &str = "引文、格言、诗句、对话或连续叙事
 impl Endpoint<'_> {
     pub(super) fn figure_identity(&self) -> Value {
         json!([
-            "window-decisions-v3",
+            "window-decisions-v5",
             self.provider.id,
             self.model,
             self.url.as_str(),
@@ -211,6 +213,7 @@ impl Endpoint<'_> {
             FIGURE_TRUE,
             FIGURE_FALSE,
             CODE_QUESTION,
+            languages::question("code"),
             QUOTE_ATTR_QUESTION,
             GROUP_QUOTE_QUESTION,
             GROUP_LIST_QUESTION,
@@ -397,14 +400,14 @@ enum DecisionError {
     Failed,
 }
 
-async fn request_result(
+async fn request_result<T: serde::de::DeserializeOwned>(
     endpoint: &Endpoint<'_>,
     body: &Value,
     timeout: Duration,
-) -> Result<BTreeMap<String, Answer>, DecisionError> {
+) -> Result<BTreeMap<String, T>, DecisionError> {
     #[derive(Deserialize)]
-    struct Response {
-        answers: BTreeMap<String, Answer>,
+    struct Response<T> {
+        answers: BTreeMap<String, T>,
     }
     static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
         crate::http::builder()
@@ -448,7 +451,7 @@ async fn request_result(
             return Err(format!("Decision API returned HTTP {status}"));
         }
         response
-            .json::<Response>()
+            .json::<Response<T>>()
             .await
             .map_err(|error| error.to_string())
     })
@@ -560,26 +563,22 @@ pub(super) async fn resolve_window(
     }
 
     if config.quotes {
-        match resolve_structural_groups(
-            endpoint,
-            section,
-            target.clone(),
-            context.clone(),
-            code_only,
-            &used,
-        )
-        .await
+        for batch in structural_batches(section, target.clone(), context.clone(), code_only, &used)
         {
-            Some(groups) => {
-                for group in groups {
-                    let ids = proposal_ids(&group);
-                    if ids.iter().all(|id| !used.contains(id)) {
-                        used.extend(ids);
-                        result.groups.push(group);
-                    }
-                }
-            }
-            None => result.skipped_groups += 1,
+            let body = json!({
+                "model": endpoint.model,
+                "state": batch.state,
+                "questions": batch.questions
+            });
+            // Decode individual answers separately. A malformed optional choice
+            // must not discard the rest of the batch or trigger another request.
+            let Ok(answers) =
+                request_result::<Value>(endpoint, &body, Duration::from_secs(12)).await
+            else {
+                result.skipped_groups += 1;
+                continue;
+            };
+            apply_structural_answers(batch.tasks, &answers, &mut result);
         }
     }
 
@@ -657,7 +656,7 @@ async fn resolve_figures_relaxed(
 }
 
 enum StructuralTask {
-    CodeBlock { id: String, block: usize },
+    CodeBlock { id: String, language_id: String, block: usize },
     QuoteAttrExternal { id: String, quote: usize, attr: usize },
     QuoteAttrInternal { id: String, quote: usize, body_index: usize },
     ParagraphGroup { q_id: String, l_id: String, range: Range<usize>, ordered: bool },
@@ -665,24 +664,40 @@ enum StructuralTask {
     AdjacentQuote { id: String, body: usize, attr: usize },
 }
 
-async fn resolve_structural_groups(
-    endpoint: &Endpoint<'_>,
+#[derive(Default)]
+struct StructuralBatch {
+    state: serde_json::Map<String, Value>,
+    questions: serde_json::Map<String, Value>,
+    tasks: Vec<StructuralTask>,
+}
+
+// Reserve a complete task before adding any of its questions. Code/language
+// and paragraph/list pairs must never be split across requests.
+fn reserve_task(batches: &mut Vec<StructuralBatch>, slots: usize) -> &mut StructuralBatch {
+    if batches
+        .last()
+        .is_none_or(|b| b.questions.len() + slots > MAX_QUESTIONS)
+    {
+        batches.push(StructuralBatch::default());
+    }
+    batches.last_mut().unwrap()
+}
+
+fn structural_batches(
     section: &Section,
     target: Range<usize>,
     context: Range<usize>,
     code_only: bool,
     used: &HashSet<usize>,
-) -> Option<Vec<Proposal>> {
-    let mut state = serde_json::Map::new();
-    let mut questions = serde_json::Map::new();
-    let mut tasks = Vec::new();
+) -> Vec<StructuralBatch> {
+    let mut batches = Vec::new();
     let mut claimed = used.clone();
 
     // Detect runs of 2+ consecutive unattributed Quote blocks first (e.g. "15 Money Tips")
     // using a single question per run, before per-block CodeBlock classification can claim them.
     if !code_only {
         let mut cursor = context.start;
-        while cursor < context.end && questions.len() < MAX_QUESTIONS {
+        while cursor < context.end {
             if !claimed.contains(&cursor) && unattributed_quote_body(&section.blocks[cursor]).is_some() {
                 let run_start = cursor;
                 while cursor < context.end
@@ -710,6 +725,7 @@ async fn resolve_structural_groups(
                             !h.is_empty() && h.len() <= 4 && h.chars().all(|c| c.is_ascii_digit())
                         })
                     });
+                    let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 1);
                     let l_id = format!("ql_{run_start}");
                     state.insert(l_id.clone(), json!({"items": items}));
                     questions.insert(
@@ -731,16 +747,14 @@ async fn resolve_structural_groups(
 
     let eligible_code = code_blocks::eligible_ids(section);
     for i in target.clone() {
-        if questions.len() >= MAX_QUESTIONS {
-            break;
-        }
         if !claimed.contains(&i) && eligible_code.contains(&i) {
             if let Some(body) = code_blocks::body(&section.blocks[i]) {
                 let text = body
                     .iter()
-                    .map(text_block_text)
+                    .map(code_blocks::literal_text)
                     .collect::<Vec<_>>()
                     .join("\n");
+                let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 2);
                 let id = format!("code_{i}");
                 state.insert(id.clone(), json!({"target": text}));
                 questions.insert(
@@ -751,7 +765,9 @@ async fn resolve_structural_groups(
                         "criteria": {"true": CODE_TRUE, "false": CODE_FALSE}
                     }),
                 );
-                tasks.push(StructuralTask::CodeBlock { id, block: i });
+                let language_id = format!("lang_{i}");
+                questions.insert(language_id.clone(), languages::question(&id));
+                tasks.push(StructuralTask::CodeBlock { id, language_id, block: i });
                 claimed.insert(i);
             }
         }
@@ -759,9 +775,6 @@ async fn resolve_structural_groups(
 
     if !code_only {
         for i in target.clone() {
-            if questions.len() >= MAX_QUESTIONS {
-                break;
-            }
             if claimed.contains(&i) {
                 continue;
             }
@@ -777,6 +790,7 @@ async fn resolve_structural_groups(
                 if let Some(attr) = attribution_text(&section.blocks[i + 1]) {
                     let attr_text = text_block_text(attr);
                     if quote_sources::credit_like(&attr_text) {
+                        let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 1);
                         let id = format!("qa_ext_{i}");
                         state.insert(id.clone(), json!({"quote": quote_text, "credit": attr_text}));
                         questions.insert(
@@ -802,6 +816,7 @@ async fn resolve_structural_groups(
                 let last_idx = body.len() - 1;
                 let last_text = text_block_text(&body[last_idx]);
                 if body[last_idx].source.is_some() && quote_sources::credit_like(&last_text) {
+                    let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 1);
                     let id = format!("qa_int_{i}");
                     state.insert(id.clone(), json!({"quote": quote_text, "credit": last_text}));
                     questions.insert(
@@ -825,9 +840,6 @@ async fn resolve_structural_groups(
         let refs: Vec<_> = section.blocks.iter().collect();
         let paragraph_groups = rebook_layout::semantic_paragraph_groups(&refs);
         for range in paragraph_groups {
-            if questions.len() + 2 > MAX_QUESTIONS {
-                break;
-            }
             if range.len() < 2
                 || !range.clone().any(|id| target.contains(&id))
                 || !range.clone().all(|id| context.contains(&id) && !claimed.contains(&id) && paragraph(&section.blocks[id]).is_some())
@@ -843,6 +855,7 @@ async fn resolve_structural_groups(
                 t.split_once(['.', ')', '、'])
                     .is_some_and(|(h, _)| !h.is_empty() && h.len() <= 4 && h.chars().all(|c| c.is_ascii_digit()))
             });
+            let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 2);
             let q_id = format!("pg_q_{}", range.start);
             let l_id = format!("pg_l_{}", range.start);
             state.insert(q_id.clone(), json!({"items": items}));
@@ -873,9 +886,6 @@ async fn resolve_structural_groups(
         }
 
         for i in target.clone() {
-            if questions.len() >= MAX_QUESTIONS {
-                break;
-            }
             if i + 1 >= context.end || claimed.contains(&i) || claimed.contains(&(i + 1)) {
                 continue;
             }
@@ -889,6 +899,7 @@ async fn resolve_structural_groups(
             if !quote_sources::credit_like(&attr_text) {
                 continue;
             }
+            let StructuralBatch { state, questions, tasks } = reserve_task(&mut batches, 1);
             let id = format!("adj_q_{i}");
             state.insert(
                 id.clone(),
@@ -912,39 +923,75 @@ async fn resolve_structural_groups(
         }
     }
 
-    if questions.is_empty() {
-        return Some(Vec::new());
-    }
+    batches
+}
 
-    let body = json!({"model": endpoint.model, "state": state, "questions": questions});
-    let answers = request(endpoint, &body, Duration::from_secs(12)).await?;
-    let mut proposals = Vec::new();
+fn apply_structural_answers(
+    tasks: Vec<StructuralTask>,
+    answers: &BTreeMap<String, Value>,
+    result: &mut WindowResult,
+) {
+    let score = |id: &str| {
+        let answer = answers.get(id)?;
+        if answer["type"] != "noul" {
+            return None;
+        }
+        answer["noul"].as_f64().filter(|n| (0.0..=1.0).contains(n))
+    };
     for task in tasks {
+        let id = match &task {
+            StructuralTask::CodeBlock { id, .. }
+            | StructuralTask::QuoteAttrExternal { id, .. }
+            | StructuralTask::QuoteAttrInternal { id, .. }
+            | StructuralTask::AdjacentQuote { id, .. } => id,
+            StructuralTask::QuoteListRun { l_id, .. } => l_id,
+            StructuralTask::ParagraphGroup { q_id, .. } => q_id,
+        };
+        let Some(verdict) = score(id) else {
+            result.skipped_groups += 1;
+            continue;
+        };
         match task {
-            StructuralTask::CodeBlock { id, block } => {
-                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
-                    proposals.push(Proposal::CodeOrQuote {
-                        body: vec![block],
-                        presentation: code_blocks::Presentation::Code,
-                        language: None,
-                        captions: Vec::new(),
-                        sources: Vec::new(),
-                        body_index: None,
-                    });
+            StructuralTask::CodeBlock {
+                language_id, block, ..
+            } => {
+                if verdict < YES {
+                    continue;
                 }
+                let language = match answers
+                    .get(&language_id)
+                    .ok_or(())
+                    .and_then(languages::selected)
+                {
+                    Ok(language) => language,
+                    Err(()) => {
+                        result.skipped_groups += 1;
+                        None
+                    }
+                };
+                result.groups.push(Proposal::CodeOrQuote {
+                    body: vec![block],
+                    presentation: code_blocks::Presentation::Code,
+                    language,
+                    captions: Vec::new(),
+                    sources: Vec::new(),
+                    body_index: None,
+                });
             }
-            StructuralTask::QuoteAttrExternal { id, quote, attr } => {
-                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
-                    proposals.push(Proposal::QuoteAttribution {
+            StructuralTask::QuoteAttrExternal { quote, attr, .. } => {
+                if verdict >= YES {
+                    result.groups.push(Proposal::QuoteAttribution {
                         quote,
                         attribution: Some(attr),
                         body_index: None,
                     });
                 }
             }
-            StructuralTask::QuoteAttrInternal { id, quote, body_index } => {
-                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
-                    proposals.push(Proposal::QuoteAttribution {
+            StructuralTask::QuoteAttrInternal {
+                quote, body_index, ..
+            } => {
+                if verdict >= YES {
+                    result.groups.push(Proposal::QuoteAttribution {
                         quote,
                         attribution: None,
                         body_index: Some(body_index),
@@ -952,41 +999,40 @@ async fn resolve_structural_groups(
                 }
             }
             StructuralTask::ParagraphGroup {
-                q_id,
                 l_id,
                 range,
                 ordered,
+                ..
             } => {
-                let q = answers.get(&q_id).map(|a| a.noul).unwrap_or(0.0);
-                let l = answers.get(&l_id).map(|a| a.noul).unwrap_or(0.0);
+                let q = verdict;
+                let Some(l) = score(&l_id) else {
+                    result.skipped_groups += 1;
+                    continue;
+                };
                 if l >= YES && q < YES {
-                    proposals.push(Proposal::List {
+                    result.groups.push(Proposal::List {
                         items: range.collect(),
                         ordered,
                     });
                 } else if q >= YES && l < YES {
-                    proposals.push(Proposal::Quote {
+                    result.groups.push(Proposal::Quote {
                         body: range.collect(),
                         attribution: None,
                         alignment: None,
                     });
                 }
             }
-            StructuralTask::QuoteListRun {
-                l_id,
-                range,
-                ordered,
-            } => {
-                if answers.get(&l_id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
-                    proposals.push(Proposal::List {
+            StructuralTask::QuoteListRun { range, ordered, .. } => {
+                if verdict >= YES {
+                    result.groups.push(Proposal::List {
                         items: range.collect(),
                         ordered,
                     });
                 }
             }
-            StructuralTask::AdjacentQuote { id, body, attr } => {
-                if answers.get(&id).is_some_and(|a| a.kind == "noul" && a.noul >= YES) {
-                    proposals.push(Proposal::Quote {
+            StructuralTask::AdjacentQuote { body, attr, .. } => {
+                if verdict >= YES {
+                    result.groups.push(Proposal::Quote {
                         body: vec![body],
                         attribution: Some(attr),
                         alignment: None,
@@ -995,7 +1041,6 @@ async fn resolve_structural_groups(
             }
         }
     }
-    Some(proposals)
 }
 
 #[cfg(test)]
@@ -1138,6 +1183,166 @@ mod tests {
     use super::*;
     use crate::plugins::semantic_layout::tests::{image, section, text};
     use crate::plugins::{AiModelConfig, AiProvider};
+
+    fn pre(index: usize, value: &str) -> Block {
+        let Block::Text(mut t) = text(&format!("n{index}"), value) else {
+            unreachable!()
+        };
+        t.kind = TextBlockKind::Preformatted;
+        Block::Text(t)
+    }
+
+    #[test]
+    fn one_request_classifies_code_and_language_without_local_filtering() {
+        let java =
+            "public class BinaryCalculator { public static void f() { System.out.println(1); } }";
+        let s = section(vec![
+            text("title", "Listing 1.2"),
+            pre(1, java),
+            pre(2, "isMember ? 'a' : 'b'"),
+            pre(3, "An ordinary letter."),
+            pre(4, "unknown language"),
+            pre(5, "short example"),
+        ]);
+        let (address, server) = decision_server(move |request| {
+            assert_eq!(request["state"].as_object().unwrap().len(), 5);
+            assert_eq!(request["state"]["code_1"]["target"], java);
+            let questions = request["questions"].as_object().unwrap();
+            assert_eq!(questions.len(), 10);
+            for i in 1..=5 {
+                let target = format!("code_{i}");
+                assert_eq!(questions[&target]["type"], "noul");
+                assert_eq!(
+                    questions[&format!("lang_{i}")],
+                    languages::question(&target)
+                );
+            }
+            json!({"answers":{
+                "code_1":{"type":"noul","noul":0.99},
+                "lang_1":{"type":"choice","choice":"java","confidence":0.86},
+                "code_2":{"type":"noul","noul":0.8},
+                "lang_2":{"type":"choice","choice":"js","confidence":0.9},
+                "code_3":{"type":"noul","noul":0.2},
+                "lang_3":{"type":"choice","choice":"py","confidence":1.0},
+                "code_4":{"type":"noul","noul":0.99},
+                "lang_4":{"type":"choice","choice":"other","confidence":0.92},
+                "code_5":{"type":"noul","noul":0.96},
+                "lang_5":{"type":"choice","choice":"cpp","confidence":0.79}
+            }})
+        });
+        let provider = AiProvider {
+            base_url: format!("http://{address}/v1"),
+            ..Default::default()
+        };
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(resolve_window(
+                &endpoint(&provider, FIGURE_MODEL).unwrap(),
+                "test",
+                "test",
+                &s,
+                &RecognitionRoles::default(),
+                0..6,
+                0..6,
+                true,
+                &[],
+                &[],
+            ));
+        server.join().unwrap();
+        assert_eq!(result.skipped_groups, 0);
+        let mut blocks = s.blocks.clone();
+        let mut outcomes = Vec::new();
+        for group in &result.groups {
+            let Proposal::CodeOrQuote { body, language, .. } = group else {
+                panic!()
+            };
+            outcomes.push((body[0], language.as_deref()));
+            super::super::compose(&mut blocks, &annotation(group, &s));
+        }
+        assert_eq!(
+            outcomes,
+            vec![(1, Some("java")), (2, Some("js")), (4, None), (5, None)]
+        );
+        for i in 1..=5 {
+            let t = blocks[i].text_blocks().next().unwrap();
+            assert_eq!(t.source, s.blocks[i].text_blocks().next().unwrap().source);
+            assert_eq!(
+                t.style.code_role == Some(rebook_publication::CodeRole::Confirmed),
+                i != 3
+            );
+            assert_eq!(
+                t.content
+                    .iter()
+                    .flat_map(Inline::text_runs)
+                    .any(|r| r.style.syntax_colors.is_some()),
+                i <= 2
+            );
+        }
+        assert_eq!(
+            text_block_text(blocks[1].text_blocks().next().unwrap()),
+            java
+        );
+    }
+
+    #[test]
+    fn incomplete_choice_preserves_code_without_caching_a_failed_decision() {
+        let s = section(vec![pre(0, "x"), pre(1, "y"), pre(2, "z")]);
+        let batch = structural_batches(&s, 0..3, 0..3, true, &HashSet::new())
+            .pop()
+            .unwrap();
+        let answers = serde_json::from_value(json!({
+            "code_0":{"type":"noul","noul":0.92},
+            "code_1":{"type":"noul","noul":0.93},
+            "lang_1":{"type":"choice","choice":"java","confidence":"bad"},
+            "lang_2":{"type":"choice","choice":"py","confidence":0.99}
+        }))
+        .unwrap();
+        let mut result = WindowResult::default();
+        apply_structural_answers(batch.tasks, &answers, &mut result);
+        assert_eq!(result.skipped_groups, 3);
+        assert_eq!(result.groups.len(), 2);
+        assert!(
+            result
+                .groups
+                .iter()
+                .all(|g| matches!(g, Proposal::CodeOrQuote { language: None, .. }))
+        );
+    }
+
+    #[test]
+    fn structural_batches_keep_pairs_intact_and_cover_the_tail() {
+        let mut blocks = vec![pre(0, "a"), pre(1, "b")];
+        for block in &mut blocks {
+            let Block::Text(t) = block else {
+                unreachable!()
+            };
+            t.kind = TextBlockKind::Blockquote;
+        }
+        blocks.extend((2..20).map(|i| pre(i, "data")));
+        let s = section(blocks);
+        let batches = structural_batches(&s, 0..20, 0..20, false, &HashSet::new());
+        assert_eq!(
+            batches
+                .iter()
+                .map(|b| b.questions.len())
+                .collect::<Vec<_>>(),
+            [15, 16, 6]
+        );
+        assert!(batches[0].questions.contains_key("ql_0"));
+        for i in 2..20 {
+            let id = format!("code_{i}");
+            let pair = format!("lang_{i}");
+            assert_eq!(
+                batches
+                    .iter()
+                    .filter(|b| b.state.contains_key(&id)
+                        && b.questions.contains_key(&id)
+                        && b.questions.contains_key(&pair))
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn decision_endpoint_preserves_the_layout_providers_origin() {

@@ -1531,6 +1531,16 @@ pub enum TextDirection {
 pub enum ListMarkerFormat { LowerAlpha, UpperAlpha,
 }
 
+/// Whitespace preservation belongs to Preformatted. This role never follows
+/// from the font, the caption, or the presence of highlighting colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodeRole {
+    /// A standalone code element in an otherwise ordinary paragraph.
+    Candidate,
+    /// Semantic layout classified this block as code.
+    Confirmed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BlockStyle {
     /// Scalars in an authored floating label, or in its joined display prefix.
@@ -1542,6 +1552,8 @@ pub struct BlockStyle {
     /// Right-floated, authored label of a standalone equation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub right_equation_number: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_role: Option<CodeRole>,
     /// Keep authored URL text visible inside technical/quotation groups.
     #[serde(default)]
     pub literal_links: bool,
@@ -1613,6 +1625,7 @@ impl Default for BlockStyle {
             floating_label: None,
             clear_floats: 0,
             right_equation_number: false,
+            code_role: None,
             literal_links: false,
             reference_owner: None,
             paragraph_group: None,

@@ -362,18 +362,19 @@ fn local_accessibility_adjacent_code_and_quote_groups_keep_all_sources() {
     let opened =
         rebook_formats::open_file(std::env::var("TORTO_ACCESSIBILITY_BOOK").unwrap()).unwrap();
     let source = opened.source();
-    // Source indexes are asserted against this edition to catch parser changes.
+    // Use this edition's source anchors: grouping earlier captions can change
+    // the top-level block index without moving any text in the book.
     let cases = [
-        ("-6.xhtml", 9, 1, 1, Presentation::Quote, None),
-        ("-6.xhtml", 124, 3, 0, Presentation::Code, Some("css")),
-        ("-8.xhtml", 219, 2, 0, Presentation::Quote, None),
-        ("-8.xhtml", 222, 4, 0, Presentation::Quote, None),
-        ("-8.xhtml", 242, 13, 0, Presentation::Code, None),
-        ("-9.xhtml", 107, 5, 0, Presentation::Code, Some("html")),
-        ("-9.xhtml", 141, 14, 0, Presentation::Code, Some("html")),
-        ("-11.xhtml", 17, 2, 1, Presentation::Quote, None),
+        ("-6.xhtml", "n10", 1, 1, Presentation::Quote, None),
+        ("-6.xhtml", "n129", 3, 0, Presentation::Code, Some("css")),
+        ("-8.xhtml", "n254", 2, 0, Presentation::Quote, None),
+        ("-8.xhtml", "n257", 4, 0, Presentation::Quote, None),
+        ("-8.xhtml", "n279", 13, 0, Presentation::Code, None),
+        ("-9.xhtml", "n125", 5, 0, Presentation::Code, Some("html")),
+        ("-9.xhtml", "n163", 14, 0, Presentation::Code, Some("html")),
+        ("-11.xhtml", "n17", 2, 1, Presentation::Quote, None),
     ];
-    for (case, (suffix, start, count, credits, presentation, language)) in
+    for (case, (suffix, node, count, credits, presentation, language)) in
         cases.into_iter().enumerate()
     {
         let si = source
@@ -383,6 +384,9 @@ fn local_accessibility_adjacent_code_and_quote_groups_keep_all_sources() {
             .position(|s| s.href.path().ends_with(suffix))
             .unwrap();
         let mut s = source.parse_section(si).unwrap();
+        let start = s.blocks.iter().position(|block| {
+            anchor(block).is_some_and(|range| range.start.node == node)
+        }).unwrap_or_else(|| panic!("missing {suffix}#{node}"));
         s.blocks = s.blocks[start..start + count + credits].to_vec();
         let original = retained(&s.blocks);
         let p:Proposal=serde_json::from_value(json!({"kind":"code_or_quote","body":(0..count).collect::<Vec<_>>(),
@@ -462,4 +466,55 @@ fn local_accessibility_adjacent_code_and_quote_groups_keep_all_sources() {
     println!(
         "Verified 8 real-book groups: WHO, RNIB, dialogue, stage directions, CSS, HTML, embedded CSS and WEBVTT"
     );
+}
+
+#[test]
+fn standalone_code_candidate_keeps_caption_when_classified_or_left_alone() {
+    let mut candidate = text("n17", "public class Example {}");
+    let Block::Text(t) = &mut candidate else {
+        unreachable!()
+    };
+    t.style.code_role = Some(CodeRole::Candidate);
+    let mut caption = text("n16", "Listing 1.2 A sample");
+    let Block::Text(c) = &mut caption else {
+        unreachable!()
+    };
+    c.kind = TextBlockKind::Caption;
+    let scope = section(vec![caption, candidate]);
+    assert_eq!(
+        input(1, &scope.blocks[1]).unwrap()["type"],
+        "standalone_code_element"
+    );
+    assert!(paragraph(&scope.blocks[1]).is_none());
+    let original = retained(&scope.blocks);
+    for presentation in [Presentation::Quote, Presentation::Code] {
+        let mut proposal = group(vec![1], presentation, vec![]);
+        if let Proposal::CodeOrQuote { captions, .. } = &mut proposal {
+            captions.push(0);
+        }
+        validate(&proposal, &scope).unwrap();
+        let mut outer = vec![Block::Figure(FigureBlock {
+            body: scope.blocks.clone(),
+            images: vec![],
+            captions: vec![],
+            caption_position: CaptionPosition::Before,
+            style: BlockStyle::default(),
+            source: None,
+        })];
+        super::super::compose(&mut outer, &annotation(&proposal, &scope));
+        let Block::Figure(figure) = &outer[0] else {
+            panic!()
+        };
+        assert_eq!(retained(&figure.body), original);
+        assert_eq!(figure.caption_blocks().count(), 1);
+        assert_eq!(figure.body.len(), 2);
+        let body = figure.body[1].text_blocks().next().unwrap();
+        if presentation == Presentation::Code {
+            assert_eq!(body.style.code_role, Some(CodeRole::Confirmed));
+            assert_eq!(body.kind, TextBlockKind::Preformatted);
+        } else {
+            assert_eq!(body.style.code_role, None);
+            assert_eq!(body.kind, TextBlockKind::Blockquote);
+        }
+    }
 }

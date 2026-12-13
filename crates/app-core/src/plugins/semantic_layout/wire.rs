@@ -105,6 +105,7 @@ const ENUMS: &[(&str, &str)] = &[
     ("list", "ls"),
     ("authored_quote", "aq"),
     ("authored_preformatted", "ap"),
+    ("standalone_code_element", "sce"),
     ("recognized_image_text", "itx"),
     ("quote", "q"),
     ("quote_before", "qb"),
