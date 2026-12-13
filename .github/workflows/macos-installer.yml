@@ -54,11 +54,11 @@ jobs:
         with:
           ref: ${{ inputs.release_tag || github.ref }}
 
-      - name: Use workflow signing script for tagged rebuild
+      - name: Use workflow signing and smoke scripts for tagged rebuild
         if: inputs.release_tag != ''
         run: |
           git fetch --depth=1 origin "${{ github.sha }}"
-          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh scripts/smoke/macos-portable.py
+          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh scripts/smoke/macos-portable.py scripts/smoke/macos-update.py
 
       - name: Restore Cargo registry cache
         uses: actions/cache@v5

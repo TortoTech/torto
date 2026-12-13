@@ -102,7 +102,9 @@ def scenario(
     target = app(directory / "installed", "0.0.1", True)
     portable = target.parent / "torto-portable-data"
     (portable / "config").mkdir(parents=True)
-    (portable / ".instance.lock").touch()
+    # Normal portable startup opens both lock files before an update can run.
+    for lock in (".instance.lock", ".update.lock"):
+        (portable / lock).touch()
     (portable / "config/credentials.json").write_text(json.dumps({"version":1,"entries":{}}))
     (portable / "pending-reading.fixture").write_bytes(b"unsent portable progress and annotations")
     portable_before = {str(path.relative_to(portable)): path.read_bytes() for path in portable.rglob("*") if path.is_file()}
