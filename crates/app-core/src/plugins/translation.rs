@@ -3176,13 +3176,13 @@ mod tests {
     fn translation_preserves_structured_math_without_exposing_latex() {
         let first = rebook_publication::MathRun {
             original: None,
-            latex: r"E=mc^2".into(),
+            source: rebook_publication::MathSource::from_latex(r"E=mc^2".into()),
             display: false,
             size_scale: 1.0,
         };
         let second = rebook_publication::MathRun {
             original: None,
-            latex: r"\int_0^1 x\,dx".into(),
+            source: rebook_publication::MathSource::from_latex(r"\int_0^1 x\,dx".into()),
             display: true,
             size_scale: 1.25,
         };
@@ -3238,7 +3238,7 @@ mod tests {
             }),
             Inline::Math(rebook_publication::MathRun {
                 original: None,
-                latex: r"E=mc^2".into(),
+                source: rebook_publication::MathSource::from_latex(r"E=mc^2".into()),
                 display: false,
                 size_scale: 1.0,
             }),
@@ -3298,7 +3298,7 @@ mod tests {
             }),
             Inline::Math(rebook_publication::MathRun {
                 original: None,
-                latex: "x".into(),
+                source: rebook_publication::MathSource::from_latex("x".into()),
                 display: false,
                 size_scale: 1.0,
             }),
@@ -3396,7 +3396,7 @@ mod tests {
             kind: TextBlockKind::Paragraph,
             content: vec![Inline::Math(rebook_publication::MathRun {
                 original: None,
-                latex: r"\sum_{i=1}^n i".into(),
+                source: rebook_publication::MathSource::from_latex(r"\sum_{i=1}^n i".into()),
                 display: true,
                 size_scale: 1.0,
             })],

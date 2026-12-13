@@ -58,7 +58,7 @@ pub(super) fn inlines(content: &[Inline]) -> Value {
     let formulas: Vec<_> = content
         .iter()
         .filter_map(|inline| match inline {
-            Inline::Math(run) => Some(run.latex.chars().take(120).collect::<String>()),
+            Inline::Math(run) => Some(run.source.copy_text().chars().take(120).collect::<String>()),
             _ => None,
         })
         .collect();
@@ -164,7 +164,7 @@ mod tests {
                 .content
                 .push(Inline::Math(rebook_publication::MathRun {
                     original: None,
-                    latex: "x".into(),
+                    source: rebook_publication::MathSource::from_latex("x".into()),
                     display: false,
                     size_scale: 1.0,
                 }));

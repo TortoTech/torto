@@ -32,3 +32,35 @@ pub(crate) fn process_memory() -> (usize, usize) {
 pub(crate) fn process_memory() -> (usize, usize) {
     (0, 0)
 }
+
+/// Collect startup intervals on the event-loop thread. The existing GPU log
+/// worker writes the batch, so measurements don't add synchronous disk access.
+#[derive(Default)]
+struct StartupTiming {
+    last: Option<std::time::Instant>,
+    intervals: Vec<Field<'static>>,
+}
+
+thread_local! {
+    static STARTUP: std::cell::RefCell<StartupTiming> = Default::default();
+}
+
+pub(crate) fn begin_startup() {
+    STARTUP.with_borrow_mut(|timing| timing.last = Some(std::time::Instant::now()));
+}
+
+pub(crate) fn startup_step(name: &'static str) {
+    STARTUP.with_borrow_mut(|timing| {
+        if let Some(last) = timing.last.as_mut() {
+            let now = std::time::Instant::now();
+            timing
+                .intervals
+                .push(Field::U64(name, (now - *last).as_millis() as u64));
+            *last = now;
+        }
+    });
+}
+
+pub(crate) fn take_startup_timings() -> Vec<Field<'static>> {
+    STARTUP.take().intervals
+}

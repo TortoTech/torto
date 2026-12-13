@@ -932,14 +932,65 @@ pub enum InlineImageAlignment {
     Sub,
 }
 
-/// A LaTeX formula embedded in a text block.
+/// An authored or recognized formula, independent of its rendering engine.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MathSource {
+    Latex { latex: String },
+    PresentationMathMl {
+        mathml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tex_annotation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<String>,
+    },
+}
+
+impl MathSource {
+    pub fn from_latex(latex: String) -> Self {
+        Self::Latex { latex }
+    }
+
+    pub fn as_latex(&self) -> Option<&str> {
+        match self {
+            Self::Latex { latex } => Some(latex),
+            Self::PresentationMathMl { tex_annotation, .. } => tex_annotation.as_deref(),
+        }
+    }
+
+    pub fn readable_text(&self) -> &str {
+        match self {
+            Self::Latex { latex } => latex,
+            Self::PresentationMathMl { fallback, tex_annotation, .. } => {
+                fallback.as_deref().or(tex_annotation.as_deref()).unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn copy_text(&self) -> &str {
+        self.as_latex().unwrap_or_else(|| self.readable_text())
+    }
+
+    pub fn source_bytes(&self) -> usize {
+        match self {
+            Self::Latex { latex } => latex.len(),
+            Self::PresentationMathMl { mathml, tex_annotation, fallback } => {
+                mathml.len()
+                    + tex_annotation.as_ref().map_or(0, String::len)
+                    + fallback.as_ref().map_or(0, String::len)
+            }
+        }
+    }
+}
+
+/// A formula embedded in a text block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MathRun {
     /// Original styled text for an AI-generated formula; absent for authored math.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<Vec<TextRun>>,
-    /// LaTeX source without Markdown delimiters.
-    pub latex: String,
+    #[serde(flatten)]
+    pub source: MathSource,
     /// Whether the author requested display-style math.
     pub display: bool,
     /// Font-size multiplier inherited from the surrounding text.

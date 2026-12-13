@@ -4378,7 +4378,7 @@ mod tests {
             .text
             .content
             .iter()
-            .any(|inline| matches!(inline, rebook_publication::Inline::Math(math) if math.latex == "E=mc^2")));
+            .any(|inline| matches!(inline, rebook_publication::Inline::Math(math) if math.source.as_latex() == Some("E=mc^2"))));
     }
 
     #[test]
@@ -4432,7 +4432,7 @@ mod tests {
                 .content
                 .iter()
                 .any(|inline| matches!(inline,
-                    rebook_publication::Inline::Math(math) if math.latex == "x < 2"
+                    rebook_publication::Inline::Math(math) if math.source.as_latex() == Some("x < 2")
                 ))
         );
     }
@@ -4491,7 +4491,7 @@ mod tests {
         assert!(caption
             .content
             .iter()
-            .any(|inline| matches!(inline, rebook_publication::Inline::Math(math) if math.latex == r"\lambda")));
+            .any(|inline| matches!(inline, rebook_publication::Inline::Math(math) if math.source.as_latex() == Some(r"\lambda"))));
     }
 
     #[test]
@@ -4900,7 +4900,7 @@ mod tests {
             {
                 total += 1;
                 match rebook_math::math::render_math(
-                    &formula.latex,
+                    formula.source.copy_text(),
                     16.0,
                     "#262624",
                     formula.display,
@@ -4916,7 +4916,7 @@ mod tests {
                                 .join(" | ");
                             failures.push((
                                 page_index + 1,
-                                formula.latex.clone(),
+                                formula.source.copy_text().to_owned(),
                                 format!("partial parser error: {parse_errors}"),
                             ));
                             continue;
@@ -4932,13 +4932,13 @@ mod tests {
                         {
                             failures.push((
                                 page_index + 1,
-                                formula.latex.clone(),
+                                formula.source.copy_text().to_owned(),
                                 format!("SVG parse error: {error}"),
                             ));
                         }
                     }
                     Err(error) => {
-                        failures.push((page_index + 1, formula.latex.clone(), error));
+                        failures.push((page_index + 1, formula.source.copy_text().to_owned(), error));
                     }
                 }
             }

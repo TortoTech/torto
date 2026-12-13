@@ -1,6 +1,8 @@
 //! Reader session with section, layout, and display-list caches.
 pub mod fixed_viewport;
 mod toc_navigation;
+mod scroll;
+pub use scroll::ScrollNeighbor;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -272,7 +274,7 @@ pub struct ReaderImage {
     /// Authored identity distinguishes repeated uses of the same image resource.
     pub source: Option<SourceRange>,
     pub origin: Option<rebook_layout::RasterOrigin>,
-    pub formula: Option<String>,
+    pub formula: Option<rebook_publication::MathSource>,
     pub position: ReaderPosition,
     /// Left edge in the coordinate space used for the image query.
     pub x: f32,
@@ -604,7 +606,10 @@ struct PrefetchKey {
     segment: SegmentKey,
 }
 
+type PrefetchWake = std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>;
+
 struct PrefetchWorker {
+    wake: Arc<PrefetchWake>,
     requests: Option<Sender<PrefetchRequest>>,
     results: Mutex<Receiver<PrefetchResult>>,
     active_generation: Arc<AtomicU64>,
@@ -629,6 +634,8 @@ impl PrefetchWorker {
         let worker_generation = Arc::clone(&active_generation);
         let worker_active_request = Arc::clone(&active_request);
         let worker_cancelled = Arc::clone(&cancelled);
+        let wake = Arc::new(PrefetchWake::new());
+        let worker_wake = Arc::clone(&wake);
         let handle = thread::Builder::new()
             .name("rebook-prefetch".into())
             .spawn(move || {
@@ -692,10 +699,14 @@ impl PrefetchWorker {
                     {
                         break;
                     }
+                    if let Some(notify) = worker_wake.get() {
+                        notify();
+                    }
                 }
             })
             .map_err(ReaderError::PrefetchWorkerStart)?;
         Ok(Self {
+            wake,
             requests: Some(request_sender),
             results: Mutex::new(result_receiver),
             active_generation,
@@ -1118,6 +1129,16 @@ impl ReaderSession {
 
     pub fn style(&self) -> ReaderStyle {
         self.style.clone()
+    }
+
+    pub fn font_snapshot(&self) -> Arc<[ReaderFontBlob]> {
+        self.fonts.clone()
+    }
+
+    pub fn render_formula(
+        &self, source: &rebook_publication::MathSource, size: f32, color: &str,
+    ) -> Result<rebook_layout::MathResult, String> {
+        self.layout_engine.render_formula(source, size, color, &self.style.typography)
     }
 
     pub fn available_font_families(&mut self) -> Vec<String> {
@@ -1626,7 +1647,7 @@ impl ReaderSession {
                     pages.extend(self.section_pages(section_index)?);
                     continue;
                 };
-                if let Some(cached) = self.cached_fixed_section_pages(section_index) {
+                if let Some(cached) = self.cached_segment_pages(SegmentKey { section_index, segment_index: 0 }) {
                     pages.extend(cached);
                 } else {
                     let layout = self.layout_engine.layout_fixed_page_placeholder(
@@ -2085,11 +2106,7 @@ impl ReaderSession {
         Ok(pages)
     }
 
-    fn cached_fixed_section_pages(&self, section_index: usize) -> Option<Vec<ReaderSectionPage>> {
-        let key = SegmentKey {
-            section_index,
-            segment_index: 0,
-        };
+    fn cached_segment_pages(&self, key: SegmentKey) -> Option<Vec<ReaderSectionPage>> {
         let segment = self.cache.get(&key)?;
         Some(
             segment
@@ -2098,8 +2115,8 @@ impl ReaderSession {
                 .enumerate()
                 .map(|(page_index, page)| ReaderSectionPage {
                     position: ReaderPosition {
-                        section_index,
-                        segment_index: 0,
+                        section_index: key.section_index,
+                        segment_index: key.segment_index,
                         page_index,
                     },
                     page: Arc::clone(page),
@@ -3945,7 +3962,10 @@ impl ReaderSession {
                 return;
             }
         };
-        if self.cache.insert(result.key, segment).is_none() {
+        // A concurrent navigation may already have materialized this key.
+        // Retain its display-list identity for pinned scrolling viewports.
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entry(result.key) {
+            entry.insert(segment);
             self.touch(result.key);
             self.evict();
         }
@@ -8222,6 +8242,52 @@ mod tests {
         panic!("reader did not reach the later fragment TOC anchor");
     }
 
+    fn ready_scroll_neighbor(
+        reader: &mut ReaderSession,
+        page: &ReaderSectionPage,
+        direction: PageDirection,
+    ) -> ReaderSectionPage {
+        for _ in 0..3 {
+            match reader.try_scroll_neighbor(page.position, direction, || {}).unwrap() {
+                ScrollNeighbor::Ready(pages) => return pages.into_iter().next().unwrap(),
+                ScrollNeighbor::Pending => reader.wait_for_prefetch().unwrap(),
+                ScrollNeighbor::Boundary => panic!("expected another segment"),
+            }
+        }
+        panic!("neighbour never became ready");
+    }
+
+    #[test]
+    fn scroll_prefetch_wakes_without_navigation_and_rejects_stale_pages() {
+        let source = CountingSource::with_background_delay(
+            &["first".into(), "second".into()],
+            Duration::from_millis(200),
+        );
+        let mut reader = ReaderSession::open(source, viewport(600, 400), ReaderStyle {
+            spread: SpreadMode::Scroll,
+            ..ReaderStyle::default()
+        }).unwrap();
+        let first = reader.current_scroll_segment().remove(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let next = reader.try_scroll_neighbor(first.position, PageDirection::Next, move || {
+            let _ = tx.send(());
+        }).unwrap();
+        assert!(matches!(next, ScrollNeighbor::Pending));
+        assert!(started.elapsed() < Duration::from_millis(150));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = ready_scroll_neighbor(&mut reader, &first, PageDirection::Next);
+        assert_eq!(reader.current_position(), first.position);
+        assert_eq!(second.position.section_index, 1);
+        assert!(matches!(reader.try_scroll_neighbor(second.position, PageDirection::Next, || {}).unwrap(), ScrollNeighbor::Boundary));
+        reader.set_scroll_position(&second).unwrap();
+        let previous = ready_scroll_neighbor(&mut reader, &second, PageDirection::Previous);
+        assert!(Arc::ptr_eq(&first.page, &previous.page));
+        reader.set_scroll_position(&previous).unwrap();
+        reader.refresh_source().unwrap();
+        assert!(reader.set_scroll_position(&previous).is_err());
+    }
+
     #[test]
     fn adjacent_prefetch_never_blocks_the_caller_thread() {
         let source = CountingSource::with_background_delay(
@@ -8635,6 +8701,13 @@ mod tests {
             ReadingUnitLocation { index: 0, count: 3 }
         );
         assert_eq!(reader.location().segment_count, 3);
+        let start = reader.current_scroll_segment().remove(0);
+        let a = ready_scroll_neighbor(&mut reader, &start, PageDirection::Next);
+        let b = ready_scroll_neighbor(&mut reader, &a, PageDirection::Next);
+        assert_eq!(reader.reading_unit_location().index, 0);
+        assert_eq!(reader.set_scroll_position(&b).unwrap().active_toc_id.as_deref(), Some("0/1"));
+        assert_eq!(reader.reading_unit_location().index, 2);
+        reader.set_scroll_position(&start).unwrap();
         let prelude_ranges = reader.current_reading_unit_source_ranges().unwrap();
         assert_eq!(prelude_ranges.len(), 1);
         assert_eq!(prelude_ranges[0].start.node, "intro");
@@ -9019,6 +9092,15 @@ mod tests {
             ReadingUnitLocation { index: 0, count: 4 }
         );
         assert_eq!(reader.current_reading_unit_pages().unwrap().len(), 1);
+
+        let start = reader.current_scroll_segment().remove(0);
+        let a = ready_scroll_neighbor(&mut reader, &start, PageDirection::Next);
+        let b = ready_scroll_neighbor(&mut reader, &a, PageDirection::Next);
+        let c = ready_scroll_neighbor(&mut reader, &b, PageDirection::Next);
+        assert_eq!(reader.reading_unit_location().index, 0);
+        reader.set_scroll_position(&c).unwrap();
+        assert_eq!(reader.reading_unit_location().index, 2);
+        reader.set_scroll_position(&start).unwrap();
 
         reader
             .go_to_adjacent_reading_unit(PageDirection::Next)

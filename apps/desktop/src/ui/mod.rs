@@ -1,13 +1,20 @@
+mod action_tip;
+pub(crate) use action_tip::{ActionTip, ActionTipExt};
+mod dialog_button;
+pub(crate) use dialog_button::{
+    dialog_action_button, dialog_danger_button, dialog_submit_button, wide_primary_button,
+};
 mod http_loader;
 pub(crate) mod formula_notes;
 pub(crate) mod image_preview;
 mod icons;
 mod interface_fonts;
-pub(crate) use interface_fonts::resources_changed as font_resources_changed;
+pub(crate) use interface_fonts::{
+    available_interface_font_families, resources_changed as font_resources_changed,
+};
 mod loading_spinner;
 mod svg_loader;
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use egui::emath::GuiRounding;
@@ -22,7 +29,7 @@ pub(crate) use icons::{Icon, IconWidget, paint_icon};
 pub(crate) use loading_spinner::{LoadingSpinner, request_repaint_in};
 
 use crate::preferences::{
-    AppLanguage, AppTheme, DEFAULT_INTERFACE_FONT_SIZE, InterfaceTypography, SYSTEM_INTERFACE_FONT,
+    AppLanguage, AppTheme, DEFAULT_INTERFACE_FONT_SIZE, InterfaceTypography,
 };
 
 /// Space available to page overlays, excluding the Windows caption row.
@@ -85,12 +92,21 @@ pub(crate) enum ToastKind {
 pub(crate) struct Palette {
     pub(crate) dark: bool,
     pub(crate) background: Color32,
+    pub(crate) sidebar: Color32,
+    pub(crate) icon: Color32,
+    pub(crate) accent_text: Color32,
     pub(crate) surface: Color32,
     pub(crate) surface_muted: Color32,
     pub(crate) text: Color32,
     pub(crate) muted: Color32,
     pub(crate) border: Color32,
+    /// Charts, outlines, and small indicators on neutral surfaces.
     pub(crate) accent: Color32,
+    /// Switch tracks and slider thumbs, which do not carry text.
+    pub(crate) control_active: Color32,
+    /// Filled badges and shortcut capture have a paired foreground.
+    pub(crate) accent_solid: Color32,
+    pub(crate) on_accent: Color32,
     pub(crate) accent_soft: Color32,
     pub(crate) hovered_fill: Color32,
     pub(crate) hovered_weak_fill: Color32,
@@ -111,60 +127,74 @@ pub(crate) struct Palette {
 
 impl Palette {
     fn light() -> Self {
+        let control_active = Color32::from_rgb(7, 193, 96);
         Self {
             dark: false,
-            background: Color32::from_rgb(246, 244, 239),
+            background: Color32::from_rgb(255, 255, 255),
             surface: Color32::from_rgb(255, 255, 255),
-            surface_muted: Color32::from_rgb(240, 238, 233),
-            text: Color32::from_rgb(38, 38, 36),
-            muted: Color32::from_rgb(118, 116, 109),
-            border: Color32::from_rgb(218, 215, 207),
-            accent: Color32::from_rgb(68, 137, 103),
-            accent_soft: Color32::from_rgb(222, 237, 228),
-            hovered_fill: Color32::from_rgb(231, 235, 228),
-            hovered_weak_fill: Color32::from_rgb(237, 240, 235),
-            hovered_stroke: Color32::from_rgb(171, 184, 174),
-            active_fill: Color32::from_rgb(219, 229, 221),
-            active_weak_fill: Color32::from_rgb(228, 237, 230),
-            open_fill: Color32::from_rgb(237, 240, 235),
-            selection_fill: Color32::from_rgba_unmultiplied(68, 137, 103, 64),
+            surface_muted: Color32::from_rgb(243, 243, 244),
+            text: Color32::from_rgb(37, 37, 37),
+            muted: Color32::from_rgb(108, 108, 108),
+            border: Color32::from_rgb(232, 232, 232),
+            accent: Color32::from_rgb(10, 166, 91),
+            control_active,
+            accent_solid: Color32::from_rgb(0, 130, 72),
+            on_accent: Color32::WHITE,
+            accent_soft: Color32::from_rgb(228, 247, 236),
+            hovered_fill: Color32::from_rgb(239, 239, 239),
+            hovered_weak_fill: Color32::from_rgb(239, 239, 239),
+            hovered_stroke: Color32::from_rgb(196, 196, 196),
+            active_fill: Color32::from_rgb(225, 225, 225),
+            active_weak_fill: Color32::from_rgb(225, 225, 225),
+            open_fill: Color32::from_rgb(239, 239, 239),
+            selection_fill: control_active.gamma_multiply(64.0 / 255.0),
             error: Color32::from_rgb(180, 55, 55),
             error_fill: Color32::from_rgb(252, 239, 238),
             error_stroke: Color32::from_rgb(226, 180, 176),
             error_text: Color32::from_rgb(151, 54, 50),
-            card_fill: Color32::from_rgb(251, 250, 247),
-            accent_border: Color32::from_rgb(177, 209, 190),
-            pill_fill: Color32::from_rgb(231, 235, 242),
-            pill_stroke: Color32::from_rgb(220, 223, 228),
+            card_fill: Color32::from_rgb(250, 250, 250),
+            accent_border: Color32::from_rgb(161, 224, 190),
+            pill_fill: Color32::from_rgb(237, 237, 238),
+            pill_stroke: Color32::from_rgb(223, 223, 224),
+            sidebar: Color32::from_rgb(247, 247, 248),
+            icon: Color32::from_rgb(99, 99, 99),
+            accent_text: Color32::from_rgb(0, 117, 64),
         }
     }
 
     fn dark() -> Self {
+        let control_active = Color32::from_rgb(37, 199, 120);
         Self {
             dark: true,
-            background: Color32::from_rgb(32, 31, 28),
-            surface: Color32::from_rgb(42, 41, 37),
-            surface_muted: Color32::from_rgb(52, 50, 45),
-            text: Color32::from_rgb(232, 230, 225),
-            muted: Color32::from_rgb(150, 147, 138),
-            border: Color32::from_rgb(64, 62, 56),
-            accent: Color32::from_rgb(88, 148, 114),
-            accent_soft: Color32::from_rgb(44, 62, 52),
-            hovered_fill: Color32::from_rgb(52, 57, 51),
-            hovered_weak_fill: Color32::from_rgb(46, 49, 44),
-            hovered_stroke: Color32::from_rgb(90, 102, 92),
-            active_fill: Color32::from_rgb(48, 58, 51),
-            active_weak_fill: Color32::from_rgb(44, 54, 48),
-            open_fill: Color32::from_rgb(46, 49, 44),
-            selection_fill: Color32::from_rgba_unmultiplied(88, 148, 114, 72),
+            background: Color32::from_rgb(23, 23, 23),
+            surface: Color32::from_rgb(44, 44, 44),
+            surface_muted: Color32::from_rgb(34, 34, 36),
+            text: Color32::from_rgb(242, 242, 242),
+            muted: Color32::from_rgb(170, 170, 170),
+            border: Color32::from_rgb(64, 64, 64),
+            accent: control_active,
+            control_active,
+            accent_solid: control_active,
+            on_accent: Color32::from_rgb(16, 40, 27),
+            accent_soft: Color32::from_rgb(25, 60, 42),
+            hovered_fill: Color32::from_rgb(54, 54, 56),
+            hovered_weak_fill: Color32::from_rgb(54, 54, 56),
+            hovered_stroke: Color32::from_rgb(87, 87, 89),
+            active_fill: Color32::from_rgb(69, 69, 71),
+            active_weak_fill: Color32::from_rgb(69, 69, 71),
+            open_fill: Color32::from_rgb(54, 54, 56),
+            selection_fill: control_active.gamma_multiply(72.0 / 255.0),
             error: Color32::from_rgb(219, 120, 111),
             error_fill: Color32::from_rgb(64, 40, 38),
             error_stroke: Color32::from_rgb(110, 64, 60),
             error_text: Color32::from_rgb(224, 138, 130),
-            card_fill: Color32::from_rgb(47, 46, 42),
-            accent_border: Color32::from_rgb(62, 94, 78),
-            pill_fill: Color32::from_rgb(54, 53, 48),
-            pill_stroke: Color32::from_rgb(72, 70, 64),
+            card_fill: Color32::from_rgb(48, 48, 50),
+            accent_border: Color32::from_rgb(51, 109, 78),
+            pill_fill: Color32::from_rgb(52, 52, 54),
+            pill_stroke: Color32::from_rgb(68, 68, 70),
+            sidebar: Color32::from_rgb(32, 33, 35),
+            icon: Color32::from_rgb(182, 182, 182),
+            accent_text: Color32::from_rgb(87, 220, 153),
         }
     }
 }
@@ -224,7 +254,11 @@ pub(crate) fn theme() -> egui::Theme {
 }
 
 pub(crate) fn palette() -> Palette {
-    match theme() {
+    theme_palette(theme())
+}
+
+pub(crate) fn theme_palette(theme: egui::Theme) -> Palette {
+    match theme {
         egui::Theme::Light => Palette::light(),
         egui::Theme::Dark => Palette::dark(),
     }
@@ -263,6 +297,8 @@ pub(crate) fn configure(
         // Application chrome should not behave like selectable document text.
         // Reader text selection is handled by the Vello-backed reader itself.
         style.interaction.selectable_labels = false;
+        style.interaction.tooltip_delay = 0.4;
+        style.interaction.tooltip_grace_time = 0.2;
         // egui 0.36's debug-only rect/id diagnostic has known false positives for
         // right-to-left child layouts and virtualized/animated regions (#8343,
         // #8092), painting bright red boxes into otherwise valid frames.
@@ -316,6 +352,9 @@ pub(crate) fn apply_interface_typography(
         for font_id in style.text_styles.values_mut() {
             font_id.size = scaled_font_size(font_id.size);
         }
+        if let Some(title) = style.text_styles.get_mut(&TextStyle::Heading) {
+            title.size = interface_size(18.0);
+        }
         style.spacing.extra_text_line_spacing = extra_text_line_spacing;
     });
     ctx.request_repaint();
@@ -326,23 +365,14 @@ pub(crate) fn scaled_font_size(nominal_size: f32) -> f32 {
     nominal_size * configured / EGUI_BASE_FONT_SIZE
 }
 
-fn interface_extra_text_line_spacing(font_size: f32) -> f32 {
-    EGUI_BASE_EXTRA_TEXT_LINE_SPACING * font_size / EGUI_BASE_FONT_SIZE
+/// Design sizes are specified at the default desktop body size, whereas
+/// egui's built-in styles are specified relative to a 13 point body.
+pub(crate) fn interface_size(size: f32) -> f32 {
+    size * scaled_font_size(EGUI_BASE_FONT_SIZE) / crate::preferences::DEFAULT_INTERFACE_FONT_SIZE
 }
 
-pub(crate) fn available_interface_font_families() -> Vec<String> {
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
-    let mut families = database
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
-        .filter(|family| !family.trim().is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    families.retain(|family| family != SYSTEM_INTERFACE_FONT);
-    families.insert(0, SYSTEM_INTERFACE_FONT.into());
-    families
+fn interface_extra_text_line_spacing(font_size: f32) -> f32 {
+    EGUI_BASE_EXTRA_TEXT_LINE_SPACING * font_size / EGUI_BASE_FONT_SIZE
 }
 
 #[cfg(target_os = "windows")]
@@ -385,29 +415,33 @@ pub(crate) fn apply_visuals(ctx: &egui::Context, palette: &Palette) {
     visuals.panel_fill = palette.background;
     visuals.window_fill = palette.surface;
     visuals.window_stroke = Stroke::new(1.0, palette.border);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.hyperlink_color = palette.accent;
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.widgets.noninteractive.fg_stroke.color = palette.text;
+    visuals.hyperlink_color = palette.accent_text;
     visuals.text_edit_bg_color = Some(palette.surface);
     visuals.widgets.inactive.bg_fill = palette.surface_muted;
     visuals.widgets.inactive.weak_bg_fill = palette.surface_muted;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.hovered.bg_fill = palette.hovered_fill;
     visuals.widgets.hovered.weak_bg_fill = palette.hovered_weak_fill;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.hovered_stroke);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = palette.active_fill;
     visuals.widgets.active.weak_bg_fill = palette.active_weak_fill;
     // Interaction outlines are painted inside the widget rectangle. Keep them
     // exactly one logical pixel so 100% Windows DPI never rasterizes a half-pixel
     // edge into the dark, fuzzy fringe visible around open selectors.
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open.bg_fill = palette.open_fill;
     visuals.widgets.open.weak_bg_fill = palette.open_fill;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+    visuals.widgets.open.expansion = 0.0;
     visuals.text_cursor.stroke = Stroke::new(1.5, palette.accent);
     visuals.selection.bg_fill = palette.selection_fill;
     // TextEdit focus rings reuse `selection.stroke`; using the text color here
@@ -469,7 +503,7 @@ fn show_toast_content(
             Icon::CheckCircle,
             palette.accent_soft,
             palette.accent_border,
-            palette.accent,
+            palette.accent_text,
         ),
         ToastKind::Error => (
             Icon::AlertCircle,
@@ -552,8 +586,45 @@ fn show_toast_content(
 ///
 /// Avoiding egui's native button frame prevents its global stroke from leaving
 /// anti-aliased corner fragments around transparent and selected icon buttons.
+pub(crate) const TOOLBAR_GAP: f32 = 2.0;
+pub(crate) const TOOLBAR_STEP: f32 = ICON_BUTTON_SIZE + TOOLBAR_GAP;
+
+/// Use translucent overlays so feedback is visible on canvas, sidebar and
+/// selected rows without replacing the selection color.
+pub(crate) fn action_fill(response: &Response, selected: bool) -> Color32 {
+    let p = palette();
+    let base = if selected { p.accent_soft } else { Color32::TRANSPARENT };
+    let pressed = response.is_pointer_button_down_on();
+    if !response.enabled() || !(pressed || response.hovered() || response.has_focus()) {
+        return base;
+    }
+    let overlay = if p.dark {
+        Color32::from_white_alpha(if pressed { 34 } else { 19 })
+    } else {
+        Color32::from_black_alpha(if pressed { 25 } else { 14 })
+    };
+    base.blend(overlay)
+}
+
+/// Selection and hover share a single neutral overlay, even when both apply.
+pub(crate) fn navigation_fill(response: &Response, selected: bool) -> Color32 {
+    let pressed = response.enabled() && response.is_pointer_button_down_on();
+    let hovered = response.enabled() && (response.hovered() || response.has_focus());
+    navigation_overlay(palette().dark, selected, hovered, pressed)
+}
+
+fn navigation_overlay(dark: bool, selected: bool, hovered: bool, pressed: bool) -> Color32 {
+    if !(selected || hovered || pressed) {
+        Color32::TRANSPARENT
+    } else if dark {
+        Color32::from_white_alpha(if pressed { 34 } else { 20 })
+    } else {
+        Color32::from_black_alpha(if pressed { 25 } else { 13 })
+    }
+}
+
 pub(crate) fn icon_button(ui: &mut Ui, glyph: Icon) -> Response {
-    painted_icon_button(ui, glyph, false)
+    selectable_icon_button(ui, glyph, false)
 }
 
 pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> Response {
@@ -561,20 +632,8 @@ pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::exclude(ui.ctx(), rect);
     let palette = palette();
-    let fill = if spinning {
-        Color32::TRANSPARENT
-    } else if response.is_pointer_button_down_on() {
-        ui.visuals().widgets.active.weak_bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let foreground = if spinning {
-        palette.accent
-    } else {
-        palette.text
-    };
+    let fill = if spinning { Color32::TRANSPARENT } else { action_fill(&response, false) };
+    let foreground = if spinning { palette.accent } else { palette.icon };
     let angle = if spinning {
         ui.ctx().request_repaint();
         ((ui.input(|i| i.time) / 0.9) * std::f64::consts::TAU) as f32
@@ -583,11 +642,11 @@ pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> 
     };
     if ui.is_rect_visible(rect) {
         if fill != Color32::TRANSPARENT {
-            paint_compact_rounded_background(ui, rect, 6.0, fill);
+            paint_compact_rounded_background(ui, rect, rect.height() / 2.0, fill);
         }
         icons::paint_icon_rotated(
             ui,
-            Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
             glyph,
             foreground,
             angle,
@@ -606,25 +665,42 @@ pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> 
 pub(crate) const SMALL_ICON_BUTTON_SIZE: f32 = 28.0;
 
 pub(crate) fn small_icon_button(ui: &mut Ui, glyph: Icon) -> Response {
-    painted_icon_button_sized(ui, glyph, false, SMALL_ICON_BUTTON_SIZE, 15.0)
+    painted_icon_button(ui, glyph, IconState::Action(false), SMALL_ICON_BUTTON_SIZE, 15.0)
 }
 
-/// Icon action used as a tab. The selected state uses a quiet accent surface
-/// instead of the high-contrast fill intended for primary actions.
-pub(crate) fn selectable_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -> Response {
-    painted_icon_button(ui, glyph, selected)
+/// A help or status glyph uses the same hover surface as a small action,
+/// while leaving clicks and keyboard focus to actual buttons.
+pub(crate) fn hint_icon(ui: &mut Ui, glyph: Icon, color: Color32, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(SMALL_ICON_BUTTON_SIZE), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let fill = action_fill(&response, false);
+        if fill != Color32::TRANSPARENT {
+            paint_compact_rounded_background(ui, rect, rect.height() / 2.0, fill);
+        }
+        paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), glyph, color);
+    }
+    response.on_hover_cursor(egui::CursorIcon::Help).action_tip(label)
 }
 
 pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;
 
-fn painted_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -> Response {
-    painted_icon_button_sized(ui, glyph, selected, ICON_BUTTON_SIZE, 18.0)
+enum IconState {
+    Action(bool),
+    Navigation(bool),
 }
 
-fn painted_icon_button_sized(
+pub(crate) fn selectable_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -> Response {
+    painted_icon_button(ui, glyph, IconState::Action(selected), ICON_BUTTON_SIZE, 16.0)
+}
+
+pub(crate) fn navigation_icon_button(ui: &mut Ui, glyph: Icon, selected: bool) -> Response {
+    painted_icon_button(ui, glyph, IconState::Navigation(selected), ICON_BUTTON_SIZE, 16.0)
+}
+
+fn painted_icon_button(
     ui: &mut Ui,
     glyph: Icon,
-    selected: bool,
+    state: IconState,
     button_size: f32,
     icon_size: f32,
 ) -> Response {
@@ -632,25 +708,21 @@ fn painted_icon_button_sized(
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::exclude(ui.ctx(), rect);
     let palette = palette();
-    let fill = if selected {
-        palette.accent_soft
-    } else if response.is_pointer_button_down_on() {
-        ui.visuals().widgets.active.weak_bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else {
-        Color32::TRANSPARENT
+    let fill = match state {
+        IconState::Action(selected) => action_fill(&response, selected),
+        IconState::Navigation(selected) => navigation_fill(&response, selected),
     };
-    let foreground = if selected {
-        palette.accent
-    } else {
-        palette.text
+    let foreground = match state {
+        IconState::Action(true) => palette.accent_text,
+        IconState::Navigation(true) => palette.text,
+        _ if response.hovered() || response.is_pointer_button_down_on() => palette.text,
+        _ => palette.icon,
     };
     let label = glyph.name();
 
     if ui.is_rect_visible(rect) {
         if fill != Color32::TRANSPARENT {
-            paint_compact_rounded_background(ui, rect, 6.0, fill);
+            paint_compact_rounded_background(ui, rect, rect.height() / 2.0, fill);
         }
         let mut icon_center = rect.center();
         if glyph == Icon::Send {
@@ -712,24 +784,11 @@ pub(crate) fn visually_centered_text_y(center: f32, galley: &egui::Galley) -> f3
 pub(crate) fn navigation_button(ui: &mut Ui, glyph: Icon, label: &str, selected: bool) -> Response {
     let desired_size = Vec2::new(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
-    let palette = palette();
-    let fill = if selected {
-        palette.accent_soft
-    } else if response.is_pointer_button_down_on() {
-        ui.visuals().widgets.active.bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let foreground = if selected {
-        palette.accent
-    } else {
-        palette.text
-    };
+    let fill = navigation_fill(&response, selected);
+    let foreground = palette().text;
 
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 6.0, fill);
+        ui.painter().rect_filled(rect, 8.0, fill);
         paint_icon(
             ui,
             Rect::from_min_size(
@@ -756,24 +815,11 @@ pub(crate) fn navigation_button(ui: &mut Ui, glyph: Icon, label: &str, selected:
 pub(crate) fn navigation_text_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let desired_size = Vec2::new(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
-    let palette = palette();
-    let fill = if selected {
-        palette.accent_soft
-    } else if response.is_pointer_button_down_on() {
-        ui.visuals().widgets.active.bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let foreground = if selected {
-        palette.accent
-    } else {
-        palette.text
-    };
+    let fill = navigation_fill(&response, selected);
+    let foreground = palette().text;
 
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 6.0, fill);
+        ui.painter().rect_filled(rect, 8.0, fill);
         let content = rect.shrink2(Vec2::new(10.0, 0.0));
         if content.is_positive() && ui.is_rect_visible(content) {
             let mut job = egui::text::LayoutJob::simple(
@@ -794,36 +840,18 @@ pub(crate) fn navigation_text_button(ui: &mut Ui, label: &str, selected: bool) -
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Text action used in modal footers. Primary and secondary actions share the
-/// same dimensions and corner treatment used by the Settings dialog.
-pub(crate) fn dialog_action_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
-    let palette = palette();
-    let button = egui::Button::new(RichText::new(label).color(if primary {
-        Color32::WHITE
-    } else {
-        palette.text
-    }))
-    .min_size(Vec2::new(68.0, 32.0))
-    .corner_radius(6);
-    let button = if primary {
-        button.fill(palette.accent).stroke(Stroke::NONE)
-    } else {
-        button.frame_when_inactive(false)
-    };
-    ui.add(button)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Destructive action used in modal footers. It deliberately shares the same
-/// geometry as the regular dialog actions while using the theme's error color.
-pub(crate) fn dialog_danger_button(ui: &mut Ui, label: &str) -> Response {
-    let button = egui::Button::new(RichText::new(label).color(Color32::WHITE))
-        .min_size(Vec2::new(68.0, 32.0))
-        .corner_radius(6)
-        .fill(palette().error)
-        .stroke(Stroke::NONE);
-    ui.add(button)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+pub(crate) fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let color = if selected { palette().accent_text } else { palette().text };
+    let text = ui.painter().layout_no_wrap(
+        label.into(), TextStyle::Button.resolve(ui.style()), color,
+    );
+    let size = (text.size() + egui::vec2(16.0, 8.0)).max(Vec2::new(56.0, 32.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    ui.painter().rect_filled(rect, 8.0, action_fill(&response, selected));
+    let y = visually_centered_text_y(rect.center().y, &text);
+    ui.painter().galley(egui::pos2(rect.center().x - text.size().x * 0.5, y), text, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(crate) fn decode_color_image(bytes: &[u8]) -> Result<ColorImage, image::ImageError> {
@@ -834,6 +862,22 @@ pub(crate) fn decode_color_image(bytes: &[u8]) -> Result<ColorImage, image::Imag
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navigation_selection_and_hover_share_one_neutral_layer() {
+        use super::*;
+        for (dark, expected) in [
+            (false, Color32::from_black_alpha(13)),
+            (true, Color32::from_white_alpha(20)),
+        ] {
+            assert_eq!(navigation_overlay(dark, false, false, false), Color32::TRANSPARENT);
+            assert_eq!(navigation_overlay(dark, true, false, false), expected);
+            assert_eq!(navigation_overlay(dark, false, true, false), expected);
+            assert_eq!(navigation_overlay(dark, true, true, false), expected);
+            assert!(navigation_overlay(dark, true, true, true).a() > expected.a());
+        }
+    }
+
+
     #[cfg(target_os = "windows")]
     #[test]
     fn modal_backdrop_is_not_clipped_below_the_caption() {
@@ -893,24 +937,44 @@ mod tests {
                     output = Some(frame);
                 }
                 let output = output.unwrap();
-                let backdrop = output.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).expect("actual modal backdrop paint");
+                let tint = Color32::BLACK.gamma_multiply(0.46 * progress);
+                let (backdrop_index, backdrop) = output
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, shape)| matches!(
+                        &shape.shape,
+                        egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == tint
+                    ))
+                    .expect("actual modal backdrop paint");
                 assert!(
                     backdrop.clip_rect.contains_rect(screen),
                     "modal backdrop clipping must include the header and all caption buttons: {:?}",
                     backdrop.clip_rect
                 );
-                if !fullscreen {
-                    let controls = Rect::from_min_size(
-                        egui::pos2(screen.right() - window_chrome::CONTROLS_WIDTH, 0.0),
-                        egui::vec2(window_chrome::CONTROLS_WIDTH, window_chrome::HEIGHT),
-                    );
-                    let backdrop_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).unwrap();
-                    let caption_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == palette().background)).expect("opaque caption background");
-                    let dim_index = output.shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == controls && rect.fill == Color32::BLACK.gamma_multiply(0.46 * progress))).expect("caption and modal backdrop share opacity while opening and closing");
-                    assert!(
-                        backdrop_index < caption_index && caption_index < dim_index,
-                        "modal dimming cannot be painted over already dimmed caption controls"
-                    );
+                let controls = Rect::from_min_size(
+                    egui::pos2(screen.right() - window_chrome::CONTROLS_WIDTH, 0.0),
+                    egui::vec2(window_chrome::CONTROLS_WIDTH, window_chrome::HEIGHT),
+                );
+                let mut captions = output.shapes.iter().enumerate().filter_map(|(index, shape)| {
+                    match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.rect == controls => Some((index, rect.fill)),
+                        _ => None,
+                    }
+                });
+                if fullscreen {
+                    assert!(captions.next().is_none(), "fullscreen hides the caption");
+                    continue;
+                }
+                // Windows paints the already dimmed caption above the modal in one pass.
+                let (index, fill) = captions.next().expect("visible caption background");
+                assert!(index > backdrop_index);
+                assert!(captions.next().is_none(), "caption must not be dimmed twice");
+                assert_eq!(fill.a(), 255);
+                let expected = palette().background.blend(tint);
+                // The backdrop quantizes opacity to u8 before blending, the caption after.
+                for (actual, expected) in fill.to_array().into_iter().zip(expected.to_array()) {
+                    assert!(actual.abs_diff(expected) <= 1, "{fill:?} should match {expected:?}");
                 }
             }
         }
@@ -1122,6 +1186,27 @@ mod tests {
                 }
             });
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn green_labels_remain_legible_on_each_theme_and_active_fill() {
+        fn luminance(color: Color32) -> f32 {
+            let [r, g, b, _] = egui::Rgba::from(color).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        for p in [Palette::light(), Palette::dark()] {
+            for (ink, fill) in [
+                (p.accent_text, p.surface),
+                (p.accent_text, p.accent_soft),
+                (p.on_accent, p.accent_solid),
+            ] {
+                let (a, b) = (luminance(ink), luminance(fill));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{ink:?} on {fill:?} has contrast {contrast}");
+            }
+            assert_eq!(luminance(p.control_active) > luminance(p.accent_soft), p.dark);
         }
     }
 

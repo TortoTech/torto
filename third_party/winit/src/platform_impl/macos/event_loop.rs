@@ -9,10 +9,10 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFIndex, CFRelease};
+use core_foundation::base::{CFIndex, TCFType};
 use core_foundation::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopSourceContext,
-    CFRunLoopSourceCreate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
+    CFRunLoopSource, CFRunLoopSourceCreate, CFRunLoopSourceSignal, CFRunLoopWakeUp,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -461,23 +461,17 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
 
 pub struct EventLoopProxy<T> {
     sender: mpsc::Sender<T>,
-    source: CFRunLoopSourceRef,
+    source: CFRunLoopSource,
 }
 
 unsafe impl<T: Send> Send for EventLoopProxy<T> {}
 unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
 
-impl<T> Drop for EventLoopProxy<T> {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.source as _);
-        }
-    }
-}
-
 impl<T> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
-        EventLoopProxy::new(self.sender.clone())
+        // All senders share one queue, drained by map_user_event. Registering a new
+        // source here would wake the loop even for idle clones in about_to_wait.
+        Self { sender: self.sender.clone(), source: self.source.clone() }
     }
 }
 
@@ -502,8 +496,12 @@ impl<T> EventLoopProxy<T> {
                 cancel: None,
                 perform: event_loop_proxy_handler,
             };
-            let source = CFRunLoopSourceCreate(ptr::null_mut(), CFIndex::MAX - 1, &mut context);
-            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+            let source = CFRunLoopSource::wrap_under_create_rule(CFRunLoopSourceCreate(
+                ptr::null_mut(),
+                CFIndex::MAX - 1,
+                &mut context,
+            ));
+            CFRunLoopAddSource(rl, source.as_concrete_TypeRef(), kCFRunLoopCommonModes);
             CFRunLoopWakeUp(rl);
 
             EventLoopProxy { sender, source }
@@ -514,10 +512,22 @@ impl<T> EventLoopProxy<T> {
         self.sender.send(event).map_err(|mpsc::SendError(x)| EventLoopClosed(x))?;
         unsafe {
             // let the main thread know there's a new event
-            CFRunLoopSourceSignal(self.source);
+            CFRunLoopSourceSignal(self.source.as_concrete_TypeRef());
             let rl = CFRunLoopGetMain();
             CFRunLoopWakeUp(rl);
         }
         Ok(())
     }
+}
+
+#[test]
+fn proxy_clones_share_the_wake_source_and_can_outlive_the_original() {
+    let (sender, receiver) = mpsc::channel();
+    let proxy = EventLoopProxy::new(sender);
+    let worker = proxy.clone();
+    assert_eq!(worker.source.as_concrete_TypeRef(), proxy.source.as_concrete_TypeRef());
+    drop(proxy);
+
+    std::thread::spawn(move || worker.send_event(42).unwrap()).join().unwrap();
+    assert_eq!(receiver.try_recv().unwrap(), 42);
 }

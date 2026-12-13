@@ -146,6 +146,16 @@ impl State {
         self.offset
     }
 
+    /// Rebase a virtualized list after inserting or removing content above the
+    /// viewport. Keep wheel inertia and in-flight keyboard animations intact.
+    pub fn rebase_vertical(&mut self, delta: f32, max_offset: f32) {
+        self.offset.y += delta;
+        self.max_offset.y = max_offset.max(0.0);
+        if let Some(target) = &mut self.offset_target[1] {
+            target.target_offset += delta;
+        }
+    }
+
     /// Set a programmatic scroll offset (e.g. selection autoscroll or TOC restore).
     /// The next ScrollArea pass applies the normal content bounds.
     pub fn set_offset(&mut self, offset: Vec2) {

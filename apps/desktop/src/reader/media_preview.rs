@@ -19,6 +19,7 @@ use std::{
 const INDEX_BUDGET: usize = 2 * 1024 * 1024;
 const PIXEL_BUDGET: usize = 32 * 1024 * 1024;
 
+use crate::ui::{ActionTip, ActionTipExt as _};
 pub(super) use crate::ui::image_preview::PreviewMotion;
 
 pub(super) use rebook_app_core::media::{Target, adjacent_captions, authored_link, caption_text, chapter_scope, image_target, plain,
@@ -209,6 +210,7 @@ fn table_preview_width(available: f32) -> u32 {
 }
 
 struct Job {
+    fonts: Arc<[rebook_layout::ReaderFontBlob]>,
     generation: u64,
     source: Arc<dyn BookSource>,
     catalog: Option<Arc<super::media_links::Source>>,
@@ -221,7 +223,7 @@ struct Job {
     ctx: egui::Context,
 }
 struct Ready {
-    formula: Option<(SourceRange, String)>,
+    formula: Option<(SourceRange, rebook_publication::MathSource)>,
     table: Option<SourceRange>,
     image: egui::ColorImage,
     size: [usize; 2],
@@ -445,7 +447,7 @@ fn render(job: &Job, target: Target, needed: &impl Fn() -> bool) -> Result<Ready
         1400
     };
     let mut engine =
-        LayoutEngine::with_fonts(crate::fonts::reader_fonts().iter().cloned());
+        LayoutEngine::with_fonts(job.fonts.iter().cloned());
     engine.set_deferred_images(true);
     engine.set_formula_notes_visible(false);
     let layout = engine
@@ -670,7 +672,7 @@ struct PreviewItem {
 }
 
 struct Preview {
-    formula: Option<(SourceRange, String)>,
+    formula: Option<(SourceRange, rebook_publication::MathSource)>,
     table: Option<SourceRange>,
     notes: Vec<crate::plugins::semantic_layout::enhancements::SymbolNote>,
     notes_view: crate::ui::formula_notes::FormulaNotesView,
@@ -746,7 +748,7 @@ impl super::DesktopReader {
                 active
                     .formula
                     .as_ref()
-                    .map(|(_, latex)| latex.clone())
+                    .map(|(_, math)| math.copy_text().to_owned())
                     .unwrap_or_else(|| active.captions.join("\n")),
             );
         }
@@ -952,6 +954,7 @@ impl super::DesktopReader {
         active.next = None;
         let generation = worker.generation.fetch_add(1, Ordering::AcqRel) + 1;
         worker.pending.store(Some(Arc::new(Job {
+            fonts: self.reader.font_snapshot(),
             generation,
             source: self.source.clone(),
             catalog: self.media_preview.links.clone(),
@@ -1028,7 +1031,17 @@ impl super::DesktopReader {
             }
         });
         if direction != 0 {
-            self.step_media_item(ctx, direction);
+            let part_cursor = self
+                .media_preview
+                .active
+                .as_ref()
+                .filter(|active| !active.loading)
+                .and_then(|active| if direction < 0 { active.previous } else { active.next });
+            if let Some(cursor) = part_cursor {
+                self.request_media_page(ctx, cursor);
+            } else {
+                self.step_media_item(ctx, direction);
+            }
         }
         let part = ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) { -1 }
@@ -1091,12 +1104,12 @@ impl super::DesktopReader {
                         active.notes = ready
                             .formula
                             .as_ref()
-                            .map(|(source, latex)| {
-                                self.semantic_source.formula_notes(source, latex)
+                            .map(|(source, math)| {
+                                self.semantic_source.formula_source_notes(source, math)
                             })
                             .unwrap_or_default();
-                        active.notes_open = ready.formula.as_ref().is_some_and(|(source, latex)| {
-                                !self.semantic_source.visible_formula_notes(source, latex).is_empty()
+                        active.notes_open = ready.formula.as_ref().is_some_and(|(source, math)| {
+                                !self.semantic_source.visible_math_source_notes(source, math).is_empty()
                             });
                         active.formula = ready.formula;
                         active.table = ready.table;
@@ -1187,7 +1200,7 @@ impl super::DesktopReader {
             screen.shrink(32.0)
         };
         let annotated = active.formula.as_ref().filter(|_| active.notes_open && !active.notes.is_empty())
-            .and_then(|(_, latex)| active.notes_view.image(ctx, latex, &active.notes));
+            .and_then(|(_, math)| active.notes_view.image(ctx, math, &active.notes));
         let mut close = false;
         let mut navigate = None;
         let mut item_direction = 0;
@@ -1300,67 +1313,66 @@ impl super::DesktopReader {
                     close |= backdrop.clicked();
                 }
                 let mut over_navigation = false;
-                if active.items.len() > 1 {
-                    for (direction, x, glyph, hint) in [
+                if active.items.len() > 1 || active.multipart {
+                    for (direction, x, glyph, hint, key) in [
                         (-1_isize, screen.left() + 28.0, crate::ui::Icon::ChevronLeft,
-                            language.text("上一个引用（←）", "Previous reference (←)"),
+                            language.text("上一张", "Previous"), egui::Key::ArrowLeft,
                         ),
                         (1, screen.right() - 28.0, crate::ui::Icon::ChevronRight,
-                            language.text("下一个引用（→）", "Next reference (→)"),
+                            language.text("下一张", "Next"), egui::Key::ArrowRight,
                         ),
                     ] {
-                        if active.item_index.checked_add_signed(direction).is_none_or(|i| i >= active.items.len()) { continue; }
+                        let part_cursor = if direction < 0 { active.previous } else { active.next }
+                            .filter(|_| !active.loading);
+                        let has_item = active
+                            .item_index
+                            .checked_add_signed(direction)
+                            .is_some_and(|i| i < active.items.len());
+                        if part_cursor.is_none() && !has_item {
+                            continue;
+                        }
                         let rect = egui::Rect::from_center_size(egui::pos2(x, screen.center().y), egui::vec2(40.0, 56.0),
                         );
-                        let response = ui.interact(rect, ui.scope_id().with(("reference", direction)), egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::NONE, key);
+                        let response = ui
+                            .interact(rect, ui.scope_id().with(("reference", direction)), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .action_tip(ActionTip::keys(hint, &[shortcut]));
                         ui.painter().rect_filled(rect, 20.0, egui::Color32::from_black_alpha(if response.hovered() { 110 } else { 55 }),
                         );
                         crate::ui::paint_icon(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(26.0, 26.0)), glyph,
                             egui::Color32::from_white_alpha(if response.hovered() { 255 } else { 180 }),
                         );
                         over_navigation |= response.hovered() || response.clicked();
-                        if response.clicked() { item_direction = direction; }
+                        if response.clicked() {
+                            if let Some(cursor) = part_cursor {
+                                navigate = Some(cursor);
+                            } else {
+                                item_direction = direction;
+                            }
+                        }
                     }
-                    let shown = active.items.get(active.displayed_index);
-                    if let Some(shown) = shown {
-                        let kind = match shown.key.kind {
-                            MediaKind::Figure => language.text("图", "Figure"),
-                            MediaKind::Table => language.text("表", "Table"),
-                            MediaKind::Equation => language.text("公式", "Equation"),
-                        };
-                        ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 42.0), egui::Align2::CENTER_CENTER,
-                            format!("{kind} {} · {} / {}", shown.key.number, active.displayed_index + 1, active.items.len()),
-                            egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(210),
-                        );
+                    if active.items.len() > 1 {
+                        let shown = active.items.get(active.displayed_index);
+                        if let Some(shown) = shown {
+                            let kind = match shown.key.kind {
+                                MediaKind::Figure => language.text("图", "Figure"),
+                                MediaKind::Table => language.text("表", "Table"),
+                                MediaKind::Equation => language.text("公式", "Equation"),
+                            };
+                            ui.painter().text(egui::pos2(screen.center().x, screen.bottom() - 42.0), egui::Align2::CENTER_CENTER,
+                                format!("{kind} {} · {} / {}", shown.key.number, active.displayed_index + 1, active.items.len()),
+                                egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(210),
+                            );
+                        }
                     }
                 }
                 if active.multipart {
                     let y = screen.bottom() - 18.0;
                     ui.painter().text(egui::pos2(screen.center().x, y), egui::Align2::CENTER_CENTER,
-                        format!("{} {}", language.text("部分／页", "Part / page"), active.position),
-                        egui::FontId::proportional(12.0), egui::Color32::from_white_alpha(190),
+                        active.position.clone(),
+                        egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(210),
                     );
-                    for (cursor, x, glyph, hint) in [
-                        (active.previous, screen.center().x - 145.0, crate::ui::Icon::ChevronLeft,
-                            language.text("上一部分（PageUp）", "Previous part (PageUp)"),
-                        ),
-                        (active.next, screen.center().x + 145.0, crate::ui::Icon::ChevronRight,
-                            language.text("下一部分（PageDown）", "Next part (PageDown)"),
-                        ),
-                    ] {
-                        let Some(cursor) = cursor.filter(|_| !active.loading) else { continue;
-                        };
-                        let rect = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(32.0, 24.0));
-                        let response = ui.interact(rect, ui.scope_id().with(("part", x.to_bits())), egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
-                        crate::ui::paint_icon(ui, rect.shrink2(egui::vec2(6.0, 2.0)), glyph, egui::Color32::WHITE,
-                        );
-                        over_navigation |= response.hovered() || response.clicked();
-                        if response.clicked() { navigate = Some(cursor); }
-                    }
                 }
                 if active.loading && active.texture.is_some() {
                     ui.painter().text(egui::pos2(screen.center().x, screen.top() + 18.0), egui::Align2::CENTER_CENTER,
@@ -1404,12 +1416,12 @@ impl super::DesktopReader {
     pub(super) fn refresh_preview_formula_notes(&mut self) {
         let semantic = &self.semantic_source;
         if let Some(preview) = &mut self.image_preview
-            && let (Some(source), Some(latex)) = (&preview.formula_source, &preview.copy_text) {
-            preview.formula_notes = semantic.formula_notes(source, latex);
+            && let Some((source, math)) = &preview.formula {
+            preview.formula_notes = semantic.formula_source_notes(source, math);
         }
         if let Some(preview) = &mut self.media_preview.active
-            && let Some((source, latex)) = &preview.formula {
-            preview.notes = semantic.formula_notes(source, latex);
+            && let Some((source, math)) = &preview.formula {
+            preview.notes = semantic.formula_source_notes(source, math);
         }
     }
 }

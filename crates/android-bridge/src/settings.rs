@@ -115,34 +115,7 @@ pub struct ImportedFont {
 
 const CUSTOM_FONT_FAMILY_PREFIX: &str = "torto-import-";
 
-struct CustomMobileFont {
-    family: String,
-    source_family: String,
-    display_name: String,
-    is_cjk: bool,
-    data: peniko::Blob<u8>,
-}
-
-fn custom_font_render_family(bytes: &[u8]) -> (String, String) {
-    let hex = blake3::hash(bytes).to_hex();
-    let short_hash = hex[..16].to_string();
-    (format!("{CUSTOM_FONT_FAMILY_PREFIX}{short_hash}"), short_hash)
-}
-
-fn custom_font_storage_file_name(original_name: &str, short_hash: &str) -> String {
-    let path = std::path::Path::new(original_name);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("custom-font");
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .unwrap_or("ttf");
-    format!("{stem}-{short_hash}.{ext}")
-}
+use rebook_app_core::fonts::custom::{self, Alias, CustomFont as CustomMobileFont};
 
 fn is_builtin_catalog_family(family: &str) -> bool {
     rebook_app_core::fonts::catalog::catalog()
@@ -164,14 +137,14 @@ fn migrate_legacy_custom_font_field(field: &mut String, custom: &[CustomMobileFo
     }
     let mut matches = custom
         .iter()
-        .filter(|f| f.source_family.eq_ignore_ascii_case(trimmed));
+        .filter(|f| f.family.eq_ignore_ascii_case(trimmed));
     let Some(first) = matches.next() else {
         return false;
     };
     if matches.next().is_some() {
         return false;
     }
-    *field = first.family.clone();
+    *field = first.id.clone();
     true
 }
 
@@ -189,62 +162,30 @@ fn migrate_legacy_custom_fonts(options: &mut ReadingOptions, custom: &[CustomMob
 }
 
 fn load_custom_fonts(root: &std::path::Path) -> Vec<CustomMobileFont> {
-    let dir = root.join("fonts").join("custom");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut list: Vec<CustomMobileFont> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if let Some((source_family, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes) {
-            let (family, _) = custom_font_render_family(&bytes);
-            let data = peniko::Blob::new(Arc::new(bytes));
-            rebook_layout::register_font_blob_family_override(data.id(), family.clone());
-            if !list
-                .iter()
-                .any(|item| item.family.eq_ignore_ascii_case(&family))
-            {
-                list.push(CustomMobileFont {
-                    family,
-                    source_family,
-                    display_name,
-                    is_cjk,
-                    data,
-                });
-            }
-        }
-    }
-    list.sort_by(|a, b| {
-        a.display_name
-            .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
-    });
-    list
+    custom::scan(&root.join("fonts"), Alias::Mobile)
 }
 
-pub(crate) fn load_all_reader_fonts(root: &std::path::Path) -> Arc<[peniko::Blob<u8>]> {
-    let fonts = rebook_app_core::fonts::store::load(&root.join("fonts"), Default::default());
-    rebook_app_core::fonts::install(Arc::new(fonts.clone()));
-    let custom = load_custom_fonts(root);
-    let mut blobs: Vec<peniko::Blob<u8>> = fonts.reader_fonts().iter().cloned().collect();
-    for font in custom {
-        rebook_layout::register_font_blob_family_override(font.data.id(), font.family.clone());
-        if !blobs.iter().any(|blob| blob.id() == font.data.id()) {
-            blobs.push(font.data);
-        }
-    }
-    blobs.into()
+pub(crate) fn load_selected_reader_fonts(
+    root: &std::path::Path, style: &ReaderStyle,
+) -> Arc<[peniko::Blob<u8>]> {
+    rebook_app_core::fonts::selected_fonts(
+        &root.join("fonts"), &style.typography, style.writing_system,
+        &load_custom_fonts(root),
+    )
 }
+
+pub(crate) fn log_font_memory(fonts: usize) {
+    use rebook_app_core::diagnostics::{log, Field};
+    let memory = rebook_layout::font_backing_stats();
+    log("memory.fonts", &[
+        Field::Usize("active_reader_fonts", fonts),
+        Field::Usize("live_reader_fonts", memory.reader_count),
+        Field::Usize("reader_font_bytes", memory.reader_bytes),
+        Field::Usize("ui_font_bytes", memory.ui_bytes),
+        Field::Usize("pdf_font_bytes", memory.pdf_bytes),
+    ]);
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct ProviderKind {
     pub id: String,
@@ -385,12 +326,30 @@ impl MobileCore {
     }
     pub async fn font_families(self: Arc<Self>) -> Result<FontFamilies> {
         work(move || {
-            let fonts =
-                rebook_app_core::fonts::store::load(&self.root.join("fonts"), Default::default());
-            let mut engine =
-                rebook_layout::LayoutEngine::with_fonts(fonts.reader_fonts().iter().cloned());
-            let mut found = engine.available_reader_font_families();
+            let mut found = rebook_layout::ReaderFontFamilies::default();
             found.include_downloadable_defaults();
+            let fonts_root = self.root.join("fonts");
+            for font in load_custom_fonts(&self.root) {
+                if font.is_cjk {
+                    found.chinese.push(font.id);
+                } else {
+                    found.other.push(font.id.clone());
+                    found.monospace.push(font.id);
+                }
+            }
+            for asset in &rebook_app_core::fonts::catalog::catalog().fonts {
+                if !rebook_app_core::fonts::store::cached(&fonts_root, asset) {
+                    continue;
+                }
+                let families = match asset.group.as_str() {
+                    "latin" | "latin-extra" => &mut found.other,
+                    "code" => &mut found.monospace,
+                    _ => &mut found.chinese,
+                };
+                if !families.contains(&asset.family) {
+                    families.push(asset.family.clone());
+                }
+            }
             found.monospace.push("monospace".into());
             found.chinese.extend(["sans-serif".into(), "serif".into()]);
             let mut latin = found.serif;
@@ -689,6 +648,7 @@ impl MobileReader {
             self.with(|s| {
                 let locator = s.session.current_locator();
                 let mut style = s.session.style();
+                let previous_typography = style.typography.clone();
                 apply_typography(&mut style, &options);
                 s.pipeline
                     .structure
@@ -697,21 +657,47 @@ impl MobileReader {
                     .translation
                     .set_enabled(options.translated)
                     .map_err(error)?;
-                s.options = options;
                 style.spread = if s.focus {
                     SpreadMode::Scroll
                 } else {
                     SpreadMode::Single
                 };
-                let reader_fonts = load_all_reader_fonts(&s.root);
-                s.session = ReaderSession::open_with_fonts_at_locator(
-                    s.source.clone(),
-                    s.session.viewport(),
-                    style,
-                    reader_fonts,
-                    &locator,
-                )
-                .map_err(error)?;
+                let old_fonts = s.session.font_snapshot();
+                let changed = previous_typography.selected_families(style.writing_system)
+                    != style.typography.selected_families(style.writing_system);
+                let refresh = rebook_app_core::fonts::has_unloaded_cached_fonts(
+                    &s.root.join("fonts"), &style.typography, style.writing_system, &old_fonts,
+                );
+                let reader_fonts = if changed || refresh {
+                    load_selected_reader_fonts(&s.root, &style)
+                } else {
+                    old_fonts.clone()
+                };
+                let replace_fonts = !s.session.uses_fonts(&reader_fonts);
+                if replace_fonts {
+                    s.pipeline.semantic.set_chart_fonts(reader_fonts.clone());
+                }
+                let active_fonts = reader_fonts.len();
+                let session = ReaderSession::open_with_fonts_at_locator(
+                    s.source.clone(), s.session.viewport(), style, reader_fonts, &locator,
+                );
+                s.session = match session {
+                    Ok(session) => session,
+                    Err(err) => {
+                        if replace_fonts {
+                            s.pipeline.semantic.set_chart_fonts(old_fonts);
+                        }
+                        let _ = s.pipeline.translation.set_enabled(s.options.translated);
+                        return Err(error(err));
+                    }
+                };
+                s.options = options;
+                if replace_fonts {
+                    s.document = None;
+                    rebook_layout::retire_publication_rasters(s.source.book().id.as_str(), false);
+                }
+                drop(old_fonts);
+                log_font_memory(active_fonts);
                 s.session
                     .set_cache_policy(rebook_reader::ReaderCachePolicy {
                         layout_bytes: 24 * 1024 * 1024,
@@ -791,12 +777,15 @@ impl MobileCore {
     }
     pub async fn reader_font_catalog(self: Arc<Self>) -> Result<ReaderFontCatalog> {
         work(move || {
-            let fonts =
-                rebook_app_core::fonts::store::load(&self.root.join("fonts"), Default::default());
+            let cached = rebook_app_core::fonts::store::scan(&self.root.join("fonts"));
             let custom = load_custom_fonts(&self.root);
+            rebook_app_core::diagnostics::log("memory.fonts", &[
+                rebook_app_core::diagnostics::Field::Usize("cached_catalog_fonts", cached.iter().filter(|&&ready| ready).count()),
+                rebook_app_core::diagnostics::Field::Usize("imported_fonts", custom.len()),
+            ]);
             let is_downloaded = |family: &str| {
                 let indices = rebook_app_core::fonts::catalog::indices_for_family(family);
-                !indices.is_empty() && indices.iter().all(|&i| fonts.faces[i].is_some())
+                !indices.is_empty() && indices.iter().all(|&i| cached[i])
             };
 
             let mut cjk_system = vec![
@@ -814,7 +803,7 @@ impl MobileCore {
             ];
             for f in custom.iter().filter(|f| f.is_cjk) {
                 cjk_system.push(FontOption {
-                    family: f.family.clone(),
+                    family: f.id.clone(),
                     label: f.display_name.clone(),
                     downloaded: true,
                 });
@@ -858,7 +847,7 @@ impl MobileCore {
             ];
             for f in custom.iter().filter(|f| !f.is_cjk) {
                 latin_builtin.push(FontOption {
-                    family: f.family.clone(),
+                    family: f.id.clone(),
                     label: f.display_name.clone(),
                     downloaded: true,
                 });
@@ -893,10 +882,10 @@ impl MobileCore {
             for f in custom.iter().filter(|f| !f.is_cjk) {
                 if !monospace
                     .iter()
-                    .any(|item| item.family.eq_ignore_ascii_case(&f.family))
+                    .any(|item| item.family.eq_ignore_ascii_case(&f.id))
                 {
                     monospace.push(FontOption {
-                        family: f.family.clone(),
+                        family: f.id.clone(),
                         label: f.display_name.clone(),
                         downloaded: true,
                     });
@@ -929,7 +918,7 @@ impl MobileCore {
                 progress.on_progress(0);
                 for (step, index) in indices.into_iter().enumerate() {
                     let asset = catalog.fonts[index].clone();
-                    if rebook_app_core::fonts::store::load_cached(&fonts_root, &asset).is_some() {
+                    if rebook_app_core::fonts::store::cached(&fonts_root, &asset) {
                         progress.on_progress((((step + 1) * 100) / total).min(100) as u8);
                         continue;
                     }
@@ -954,25 +943,12 @@ impl MobileCore {
     }
     pub async fn import_custom_font(self: Arc<Self>, path: String) -> Result<ImportedFont> {
         work(move || {
-            let src = std::path::PathBuf::from(&path);
-            let bytes = std::fs::read(&src).map_err(error)?;
-            let Some((_, display_name, is_cjk)) = rebook_layout::inspect_font_bytes(&bytes)
-            else {
-                return Err(error("不支持或无效的字体文件"));
-            };
-            let (family, short_hash) = custom_font_render_family(&bytes);
-            let dir = self.root.join("fonts").join("custom");
-            std::fs::create_dir_all(&dir).map_err(error)?;
-            let file_name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("custom-font.ttf");
-            let stored_name = custom_font_storage_file_name(file_name, &short_hash);
-            std::fs::write(dir.join(stored_name), &bytes).map_err(error)?;
+            let font = custom::import(&self.root.join("fonts"), std::path::Path::new(&path), Alias::Mobile)
+                .map_err(error)?;
             Ok(ImportedFont {
-                family,
-                label: display_name,
-                is_cjk,
+                family: font.id,
+                label: font.display_name,
+                is_cjk: font.is_cjk,
             })
         })
         .await

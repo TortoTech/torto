@@ -1,7 +1,8 @@
-use super::{FontSet, catalog::{self, catalog}, store};
+use super::{catalog::{self, catalog}, store};
+use rebook_app_core::fonts::custom::{self, Alias};
+pub(crate) use custom::CustomFont;
 pub(super) use rebook_app_core::fonts::service::Update;
 use crate::{platform::UserEvent, preferences::AppLanguage};
-use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -39,16 +40,6 @@ pub(crate) enum CustomImportTarget {
     Monospace,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CustomFont {
-    pub(crate) id: String,
-    pub(crate) family: String,
-    pub(crate) display_name: String,
-    pub(crate) file_name: String,
-    pub(crate) is_cjk: bool,
-    pub(crate) data: peniko::Blob<u8>,
-}
-
 pub(crate) const CUSTOM_FONT_ID_PREFIX: &str = "torto-import-";
 
 pub(crate) fn is_custom_font_id(family: &str) -> bool {
@@ -63,15 +54,15 @@ pub(crate) struct CustomImportMessage {
 pub(crate) struct Message {
     generation: u64,
     pub(super) update: Update,
+    custom_fonts: Option<Vec<CustomFont>>,
 }
 
 pub(crate) struct FontService {
-    pub(crate) fonts: Arc<FontSet>,
     pub(crate) custom_fonts: Vec<CustomFont>,
-    pub(crate) reader_fonts: Arc<[peniko::Blob<u8>]>,
     pub(crate) statuses: Vec<Status>,
     generation: u64,
     requested: bool,
+    rescan_requested: bool,
     pending_indices: Vec<usize>,
     running: bool,
     worker: Option<JoinHandle<()>>,
@@ -80,16 +71,12 @@ pub(crate) struct FontService {
 }
 impl Default for FontService {
     fn default() -> Self {
-        let custom_fonts = load_custom_fonts();
-        let fonts = Arc::new(FontSet::default());
-        let reader_fonts = merge_reader_fonts(&fonts, &custom_fonts);
         Self {
-            fonts,
-            custom_fonts,
-            reader_fonts,
+            custom_fonts: Vec::new(),
             statuses: vec![Status::Pending; catalog().fonts.len()],
             generation: 0,
             requested: true,
+            rescan_requested: false,
             pending_indices: Vec::new(),
             running: false,
             worker: None,
@@ -107,6 +94,10 @@ impl FontService {
             .into_iter()
             .all(|index| self.statuses.get(index) == Some(&Status::Ready))
     }
+    pub(crate) fn rescan(&mut self) {
+        self.rescan_requested = true;
+    }
+
     pub(crate) fn retry(&mut self) {
         if !self.running
             || self
@@ -152,54 +143,41 @@ impl FontService {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
     ) {
-        if !self.requested || self.running {
+        if self.running || !(self.requested || self.rescan_requested) {
             return;
         }
-        self.requested = false;
+        let download = std::mem::take(&mut self.requested);
+        self.rescan_requested = false;
         self.running = true;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let previous = self.fonts.as_ref().clone();
         let proxy = proxy.clone();
         let mut indices = std::mem::take(&mut self.pending_indices);
-        if indices.is_empty() {
+        if download && indices.is_empty() {
             indices = catalog::preload_indices();
         }
         self.worker = Some(runtime.spawn(async move {
-            let send = |update| {
-                use crate::diagnostics::{Field, log};
-                match &update {
-                    Update::Loaded(fonts) => log(
-                        "font.local_loaded",
-                        &[Field::Usize("ready", fonts.faces.iter().flatten().count())],
-                    ),
-                    Update::Finished(index, result) => log(
-                        "font.download_finished",
-                        &[
-                            Field::Text("font", &catalog().fonts[*index].id),
-                            Field::Bool("success", result.is_ok()),
-                        ],
-                    ),
-                    _ => {}
-                }
-                let _ = proxy.send_event(UserEvent::Fonts(Message { generation, update }));
-            };
-            // Worker starts only after the first displayed frame. Neither disk
-            // reads nor system discovery can block startup's UI/event thread.
             let root = match store::directory() {
                 Ok(root) => root,
                 Err(error) => {
                     for index in &indices {
-                        send(Update::Finished(*index, Err(error.clone())));
+                        let _ = proxy.send_event(UserEvent::Fonts(Message {
+                            generation, update: Update::Finished(*index, Err(error.clone())), custom_fonts: None,
+                        }));
                     }
-                    send(Update::Stopped);
+                    let _ = proxy.send_event(UserEvent::Fonts(Message { generation, update: Update::Stopped, custom_fonts: None }));
                     return;
                 }
             };
+            let custom_root = root.clone();
+            let custom = tokio::task::spawn_blocking(move || custom::scan(&custom_root, Alias::Desktop)).await.unwrap_or_default();
+            let send = |update| {
+                let custom_fonts = matches!(&update, Update::Loaded(_)).then(|| custom.clone());
+                let _ = proxy.send_event(UserEvent::Fonts(Message { generation, update, custom_fonts }));
+            };
             rebook_app_core::fonts::service::run_indices(
                 root,
-                previous,
-                !crate::smoke::enabled(),
+                download && !crate::smoke::enabled(),
                 indices,
                 send,
             )
@@ -208,68 +186,52 @@ impl FontService {
     }
 
     /// Reject stale progress and completion, including after a retry/profile switch.
-    /// Returns true only when the immutable font collection actually changes.
+    /// Returns true when metadata or the terminal state changes.
     pub(crate) fn complete(&mut self, message: Message) -> bool {
         if message.generation != self.generation || !self.running {
             return false;
         }
-        let mut changed = false;
-        match message.update {
-            Update::Loaded(fonts) => {
+        let changed = match message.update {
+            Update::Loaded(cached) => {
                 self.initialized = true;
-                for (index, face) in fonts.faces.iter().enumerate() {
-                    if let Some(slot) = self.statuses.get_mut(index) {
-                        *slot = if face.is_some() {
-                            Status::Ready
-                        } else if !matches!(slot, Status::Failed(_) | Status::Downloading(_)) {
-                            Status::Pending
-                        } else {
-                            slot.clone()
-                        };
+                if let Some(custom_fonts) = message.custom_fonts {
+                    self.custom_fonts = custom_fonts;
+                }
+                for (index, cached) in cached.into_iter().enumerate() {
+                    if cached {
+                        self.statuses[index] = Status::Ready;
+                    } else if matches!(self.statuses[index], Status::Ready) {
+                        self.statuses[index] = Status::Pending;
                     }
                 }
-                changed = fonts
-                    .faces
-                    .iter()
-                    .zip(&self.fonts.faces)
-                    .any(|(next, previous)| {
-                        next.as_ref().map(|face| face.data.id())
-                            != previous.as_ref().map(|face| face.data.id())
-                    });
-                self.fonts = fonts;
+                true
             }
             Update::Progress(index, percent) => {
-                if let Some(slot) = self.statuses.get_mut(index) {
-                    *slot = Status::Downloading(percent);
-                }
+                self.statuses[index] = Status::Downloading(percent);
+                false
             }
-            Update::Finished(index, result) => match result {
-                Ok(face) => {
-                    if let Some(slot) = Arc::make_mut(&mut self.fonts).faces.get_mut(index) {
-                        *slot = Some(face);
-                    }
-                    if let Some(slot) = self.statuses.get_mut(index) {
-                        *slot = Status::Ready;
-                    }
-                    changed = true;
-                }
-                Err(error) => {
-                    if let Some(slot) = self.statuses.get_mut(index) {
-                        *slot = Status::Failed(error);
-                    }
-                }
-            },
+            Update::Finished(index, result) => {
+                self.statuses[index] = match result {
+                    Ok(()) => Status::Ready,
+                    Err(error) => Status::Failed(error),
+                };
+                true
+            }
             Update::Stopped => {
                 self.initialized = true;
                 self.running = false;
                 self.worker = None;
+                true
             }
-        }
+        };
         if changed {
             self.revision = self.revision.wrapping_add(1);
-            self.reader_fonts = merge_reader_fonts(&self.fonts, &self.custom_fonts);
         }
         changed
+    }
+
+    pub(crate) fn catalog_count(&self) -> usize {
+        self.statuses.iter().filter(|status| matches!(status, Status::Ready)).count()
     }
 
     pub(crate) fn add_custom_fonts(&mut self, imported: Vec<CustomFont>) {
@@ -287,7 +249,6 @@ impl FontService {
         self.custom_fonts
             .sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
         self.revision = self.revision.wrapping_add(1);
-        self.reader_fonts = merge_reader_fonts(&self.fonts, &self.custom_fonts);
     }
 
     pub(crate) fn spawn_custom_import(
@@ -318,133 +279,9 @@ impl FontService {
     }
 }
 
-fn custom_directory() -> Result<std::path::PathBuf, String> {
-    store::directory().map(|dir| dir.join("custom"))
-}
-
-fn sha256_short_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn stored_custom_file_name(original: &str, short_hash: &str) -> String {
-    let path = std::path::Path::new(original);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("custom-font");
-    let suffix = format!("-{short_hash}");
-    let clean_stem = stem.strip_suffix(&suffix).unwrap_or(stem);
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => format!("{clean_stem}-{short_hash}.{ext}"),
-        _ => format!("{clean_stem}-{short_hash}.ttf"),
-    }
-}
-
-fn original_custom_file_name(stored_name: &str, short_hash: &str) -> String {
-    let path = std::path::Path::new(stored_name);
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return stored_name.to_owned();
-    };
-    let suffix = format!("-{short_hash}");
-    let Some(original_stem) = stem.strip_suffix(&suffix) else {
-        return stored_name.to_owned();
-    };
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => format!("{original_stem}.{ext}"),
-        _ => original_stem.to_owned(),
-    }
-}
-
-fn parse_custom_font_bytes(bytes: Vec<u8>, stored_file_name: &str) -> Option<CustomFont> {
-    let (family, display_name, is_cjk) = rebook_layout::inspect_font_bytes(&bytes)?;
-    let short_hash = sha256_short_hex(&bytes);
-    let id = format!("{CUSTOM_FONT_ID_PREFIX}{short_hash}");
-    let file_name = original_custom_file_name(stored_file_name, &short_hash);
-    let data = peniko::Blob::new(Arc::new(bytes));
-    rebook_layout::register_font_blob_family_override(data.id(), id.clone());
-    Some(CustomFont {
-        id,
-        family,
-        display_name,
-        file_name,
-        is_cjk,
-        data,
-    })
-}
-
-fn load_custom_fonts() -> Vec<CustomFont> {
-    let Ok(dir) = custom_directory() else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut list: Vec<CustomFont> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let stored_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("custom-font.ttf");
-        if let Some(font) = parse_custom_font_bytes(bytes, stored_name)
-            && !list.iter().any(|item| item.id == font.id)
-        {
-            list.push(font);
-        }
-    }
-    list.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
-    list
-}
-
 fn import_custom_font_files(paths: &[std::path::PathBuf]) -> Result<Vec<CustomFont>, String> {
-    let dir = custom_directory()?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create custom font dir: {e}"))?;
-    let mut imported = Vec::new();
-    for path in paths {
-        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read font file: {e}"))?;
-        let original_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("custom-font.ttf");
-        let short_hash = sha256_short_hex(&bytes);
-        let stored_name = stored_custom_file_name(original_name, &short_hash);
-        let Some(font) = parse_custom_font_bytes(bytes.clone(), &stored_name) else {
-            return Err("Invalid or unsupported font file".to_owned());
-        };
-        let dest = dir.join(&stored_name);
-        std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to save font file: {e}"))?;
-        imported.push(font);
-    }
-    Ok(imported)
-}
-
-fn merge_reader_fonts(fonts: &FontSet, custom_fonts: &[CustomFont]) -> Arc<[peniko::Blob<u8>]> {
-    let mut blobs: Vec<peniko::Blob<u8>> = fonts.reader_fonts().iter().cloned().collect();
-    for font in custom_fonts {
-        rebook_layout::register_font_blob_family_override(font.data.id(), font.id.clone());
-        if !blobs.iter().any(|blob| blob.id() == font.data.id()) {
-            blobs.push(font.data.clone());
-        }
-    }
-    blobs.into()
+    let root = store::directory()?;
+    paths.iter().map(|path| custom::import(&root, path, Alias::Desktop)).collect()
 }
 impl Drop for FontService {
     fn drop(&mut self) {
@@ -683,6 +520,7 @@ mod tests {
         assert_eq!(service.generation, 2);
         service.complete(Message {
             generation: 2,
+            custom_fonts: None,
             update: Update::Stopped,
         });
         assert!(!service.running);
@@ -699,25 +537,30 @@ mod tests {
         assert!(!service.requested);
         assert!(!service.complete(Message {
             generation: 1,
+            custom_fonts: None,
             update: Update::Stopped
         }));
         assert!(service.running);
         assert!(!service.complete(Message {
             generation: 1,
+            custom_fonts: None,
             update: Update::Progress(0, 90)
         }));
         assert_eq!(service.statuses[0], Status::Pending);
-        assert!(!service.complete(Message {
+        assert!(service.complete(Message {
             generation: 2,
-            update: Update::Loaded(Arc::new(FontSet::default()))
+            custom_fonts: None,
+            update: Update::Loaded(vec![false; catalog().fonts.len()])
         }));
         assert!(service.initialized);
         service.complete(Message {
             generation: 2,
+            custom_fonts: None,
             update: Update::Finished(0, Err("offline".into())),
         });
         service.complete(Message {
             generation: 2,
+            custom_fonts: None,
             update: Update::Stopped,
         });
         assert!(service.settled());

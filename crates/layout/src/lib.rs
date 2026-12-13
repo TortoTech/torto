@@ -20,6 +20,7 @@ mod figure_typesetting_tests;
 mod formula_images;
 pub mod formula_notes;
 mod formula_raster;
+pub use rebook_math::math::MathResult;
 mod headings;
 mod hyphen_cache;
 #[cfg(test)]
@@ -46,7 +47,10 @@ pub use raster_cache::{
     raster_cache_stats, retire_publication_rasters,
 };
 pub use semantic_lists::semantic_list_groups;
-pub use semantic_paragraphs::{FocusGroupScope, focus_group_scopes, semantic_paragraph_groups};
+pub use semantic_paragraphs::{
+    FocusGroupScope, count_distinct_visual_lines, focus_group_scopes, semantic_paragraph_groups,
+    should_split_focus_list,
+};
 
 /// Avoid copying blocks without footnotes, especially image-heavy chapters.
 pub fn numbered_semantic_footnotes(block: &Block) -> Cow<'_, Block> {
@@ -550,10 +554,25 @@ impl ReaderTypography {
         }
         normalize_family(&mut self.monospace_font, &defaults.monospace_font);
         self.minimum_font_size = finite_clamp(self.minimum_font_size, 1.0, 120.0, 12.0);
-        let clamped_font_size = finite_clamp(self.font_size, self.minimum_font_size, 120.0, 20.0);
-        let even_font_size = (clamped_font_size / 2.0).round() * 2.0;
-        self.font_size = even_font_size.clamp(self.minimum_font_size, 120.0);
+        self.font_size = finite_clamp(self.font_size, self.minimum_font_size, 120.0, 20.0);
         self.font_weight = self.font_weight.clamp(200, 900);
+    }
+
+    /// Named reading faces needed by this book's normalized settings.
+    pub fn selected_families(&self, writing_system: WritingSystem) -> [&str; 3] {
+        let (cjk, western) = match writing_system {
+            WritingSystem::Cjk => (
+                self.default_cjk_font.as_str(),
+                self.cjk_default_font.as_ref().map_or_else(
+                    || self.default_western_family(), |choice| choice.family.as_str(),
+                ),
+            ),
+            _ => (
+                self.latin_cjk_font.as_deref().unwrap_or(&self.default_cjk_font),
+                self.default_western_family(),
+            ),
+        };
+        [cjk, western, &self.monospace_font]
     }
 
     #[must_use]
@@ -602,7 +621,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Serif SC",
                     "Source Han Serif SC",
                     "Songti SC",
@@ -618,7 +636,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -632,7 +649,6 @@ impl ReaderTypography {
                 [
                     cjk_family,
                     western_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -673,7 +689,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Serif SC",
                     "Source Han Serif SC",
                     "Songti SC",
@@ -689,7 +704,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -703,7 +717,6 @@ impl ReaderTypography {
                 [
                     western_family,
                     cjk_family,
-                    "LXGW WenKai GB Screen",
                     "Noto Sans SC",
                     "Source Han Sans SC",
                     "PingFang SC",
@@ -727,11 +740,14 @@ impl ReaderTypography {
 
     #[must_use]
     pub fn monospace_stack(&self) -> String {
+        self.monospace_stack_for(WritingSystem::Cjk)
+    }
+
+    fn monospace_stack_for(&self, writing_system: WritingSystem) -> String {
         font_stack(
             [
                 self.monospace_font.as_str(),
-                self.default_cjk_font.as_str(),
-                "LXGW WenKai GB Screen",
+                self.selected_families(writing_system)[0],
             ],
             "monospace",
         )
@@ -1366,7 +1382,7 @@ pub struct RasterImage {
 #[derive(Clone)]
 pub struct FormulaPresentation {
     pub original: RasterImage,
-    pub latex: String,
+    pub source: rebook_publication::MathSource,
 }
 
 /// Positioned raster image.
@@ -1411,6 +1427,7 @@ pub struct SeparatorPlacement {
 
 /// Stateful layout engine. Font discovery and shaping caches live for the reader session.
 pub struct LayoutEngine {
+    formula_fonts: Vec<rebook_math::math::TextFont>,
     page_text_start: Option<PageTextStart>,
     font_context: FontContext,
     layout_context: LayoutContext<TextBrush>,
@@ -1418,6 +1435,7 @@ pub struct LayoutEngine {
     svg_options: resvg::usvg::Options<'static>,
     formula_notes_visible: bool,
     publication_languages: Vec<String>,
+    publication_writing_system: WritingSystem,
     raster_target: [u32; 2],
     raster_generation: u64,
     deferred_images: bool,
@@ -1663,27 +1681,9 @@ pub fn svg_font_database() -> Arc<resvg::usvg::fontdb::Database> {
     }).clone()
 }
 
-fn font_blob_family_overrides() -> &'static std::sync::RwLock<HashMap<u64, String>> {
-    static OVERRIDES: std::sync::OnceLock<std::sync::RwLock<HashMap<u64, String>>> =
-        std::sync::OnceLock::new();
-    OVERRIDES.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-}
-
-/// Associates a font blob id with an explicit OpenType family name override so
-/// distinct font files that share an internal family name (e.g. Tsanger 04/05)
-/// can be registered and selected independently.
-pub fn register_font_blob_family_override(blob_id: u64, family_name: impl Into<String>) {
-    if let Ok(mut map) = font_blob_family_overrides().write() {
-        map.insert(blob_id, family_name.into());
-    }
-}
-
-fn font_blob_family_override(blob_id: u64) -> Option<String> {
-    font_blob_family_overrides()
-        .read()
-        .ok()
-        .and_then(|map| map.get(&blob_id).cloned())
-}
+mod font_backing;
+pub use font_backing::{FontUsage, FontBackingStats, managed_font_blob, font_backing_stats};
+pub use font_backing::font_blob_family_override as managed_font_family;
 
 impl LayoutEngine {
     pub fn new() -> Self {
@@ -1702,12 +1702,14 @@ impl LayoutEngine {
         };
         Self {
             font_context,
+            formula_fonts: Vec::new(),
             page_text_start: None,
             layout_context: LayoutContext::new(),
             hyphen_glyphs: hyphen_cache::HyphenGlyphCache::default(),
             svg_options,
             formula_notes_visible: true,
             publication_languages: Vec::new(),
+            publication_writing_system: WritingSystem::Unknown,
             raster_target: [2048, 2048],
             raster_generation: raster_cache::generation(),
             deferred_images: false,
@@ -1719,19 +1721,43 @@ impl LayoutEngine {
         let _timing = timing::stage(timing::TimingStage::Fonts);
         let mut engine = Self::new();
         for font in fonts {
-            let override_family = font_blob_family_override(font.id());
+            let override_family = managed_font_family(font.id());
             let info_override = override_family.as_deref().map(|name| {
                 parley::fontique::FontInfoOverride {
                     family_name: Some(name),
                     ..Default::default()
                 }
             });
-            engine
-                .font_context
-                .collection
-                .register_fonts(font, info_override);
+            let registered = engine.font_context.collection.register_fonts(font.clone(), info_override);
+            for (id, mut faces) in registered {
+                faces.sort_by_key(|face| (
+                    face.style() != parley::fontique::FontStyle::Normal,
+                    (face.weight().value() - 400.0).abs().to_bits(),
+                ));
+                if let Some(family) = engine.font_context.collection.family_name(id) {
+                    engine.formula_fonts.extend(faces.into_iter().map(|face| {
+                        rebook_math::math::TextFont { family: family.to_owned(), data: font.clone(), index: face.index() }
+                    }));
+                }
+            }
         }
         engine
+    }
+
+    fn formula_fonts(&self) -> formula_raster::Fonts<'_> {
+        formula_raster::Fonts {
+            active: &self.formula_fonts,
+            language: self.publication_languages.first().map(String::as_str),
+            writing_system: self.publication_writing_system,
+        }
+    }
+
+    /// Render at preview resolution with the same font selection as the page.
+    pub fn render_formula(
+        &self, source: &rebook_publication::MathSource, size: f32, color: &str,
+        typography: &ReaderTypography,
+    ) -> Result<rebook_math::math::MathResult, String> {
+        self.formula_fonts().render(source, size, color, true, typography)
     }
 
     /// A book's foreground, prefetch and delayed refresh work share one cache
@@ -2065,6 +2091,7 @@ impl LayoutEngine {
         self.raster_target = [physical(viewport.width), physical(viewport.height)];
         self.publication_languages
             .clone_from(&source.book().metadata.languages);
+        self.publication_writing_system = source.book().metadata.writing_system();
         let page_width = viewport.width as f32;
         let page_height = viewport.height as f32;
         let geometry = resolve_page_geometry(page_width, page_height, reader_style);
@@ -2568,7 +2595,7 @@ impl LayoutEngine {
                         .flatten()
                         .map(|formula| FormulaPresentation {
                             original: raster.clone(),
-                            latex: formula.latex.clone(),
+                            source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
                         });
                     let fit = (reader_style.typesetting.fit_block_images && source.book().metadata.layout == RenditionLayout::Reflowable)
                         .then_some(((paginator.width - paginator.media_start_offset).max(1.0), paginator.bottom - paginator.top));
@@ -3584,7 +3611,7 @@ impl LayoutEngine {
                 reader_style.foreground,
                 typography,
                 available_width,
-                &self.svg_options,
+                self.formula_fonts(),
                 reader_style.focus_footnote_icons,
                 reader_style.typesetting.mode == TypesettingMode::Unified,
                 reader_style.typesetting.mode == TypesettingMode::Unified
@@ -3603,7 +3630,7 @@ impl LayoutEngine {
             })
         });
         let font_stack = if block.kind == TextBlockKind::Preformatted {
-            typography.monospace_stack()
+            typography.monospace_stack_for(reader_style.writing_system)
         } else {
             typography.default_stack_for(reader_style.writing_system)
         };
@@ -5945,7 +5972,7 @@ fn prepare_inline_content(
     fallback_color: Rgba,
     typography: &ReaderTypography,
     available_width: f32,
-    svg_options: &resvg::usvg::Options<'_>,
+    formula_fonts: formula_raster::Fonts<'_>,
     focus_footnote_icons: bool,
     unified_math: bool,
     website_icons: bool,
@@ -6215,7 +6242,7 @@ fn prepare_inline_content(
                     typography,
                     fallback_color,
                     (available_width - 2.0 * pad_x).max(1.0),
-                    svg_options,
+                    formula_fonts,
                     formula_context,
                 )
                 .and_then(|prepared| {
@@ -6249,7 +6276,7 @@ fn prepare_inline_content(
                         // as formulas recognized from text or images.
                         formula_presentation: Some(FormulaPresentation {
                             original: image.0.clone(),
-                            latex: run.latex.clone(),
+                            source: run.source.clone(),
                         }),
                         id,
                         index: text.len(),
@@ -6300,9 +6327,13 @@ fn prepare_inline_content(
                     }
                 } else {
                     let start = text.len();
-                    text.push('$');
-                    text.push_str(&run.latex);
-                    text.push('$');
+                    if let rebook_publication::MathSource::Latex { latex } = &run.source {
+                        text.push('$');
+                        text.push_str(latex);
+                        text.push('$');
+                    } else {
+                        text.push_str(run.source.readable_text());
+                    }
                     spans.push(StyledRange {
                         ruby: None,
                         range: start..text.len(),
@@ -6340,7 +6371,7 @@ fn prepare_inline_content(
                         typography,
                         fallback_color,
                         available_width,
-                        svg_options,
+                        formula_fonts,
                         image.clone(),
                         id,
                         text.len(),
@@ -6356,7 +6387,7 @@ fn prepare_inline_content(
                 if !unified_math && let Some(formula) = &run.image.formula {
                     prepared.formula_presentation = Some(FormulaPresentation {
                         original: prepared.image.clone(),
-                        latex: formula.latex.clone(),
+                        source: rebook_publication::MathSource::from_latex(formula.latex.clone()),
                     });
                 }
                 inline_images.push(prepared);
@@ -7987,7 +8018,7 @@ mod tests {
                 Rgba::BLACK,
                 &ReaderTypography::default(),
                 320.0,
-                &resvg::usvg::Options::default(),
+                formula_raster::Fonts::default(),
                 true,
                 true,
                 true,
@@ -8070,14 +8101,13 @@ mod tests {
             style: rebook_publication::BlockStyle::default(),
             source: None,
         };
-        let svg_options = resvg::usvg::Options::default();
 
         let (focus_text, spans, _, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &ReaderTypography::default(),
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             true,
             false,
             false,
@@ -8106,7 +8136,7 @@ mod tests {
             Rgba::BLACK,
             &ReaderTypography::default(),
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -8144,7 +8174,7 @@ mod tests {
         for unified in [false, true] {
             let (value, spans, _, _, _, _, _) = prepare_inline_content(
                 &block, Rgba::BLACK, &ReaderTypography::default(), 320.0,
-                &resvg::usvg::Options::default(), true, unified, false, &[], &mut [], None,
+                formula_raster::Fonts::default(), true, unified, false, &[], &mut [], None,
             );
             assert_eq!(spans.iter().filter(|span| span.footnote_reference_group != 0).count(), 1);
             assert_eq!(value.chars().count(), 6);
@@ -8364,14 +8394,13 @@ mod tests {
             pixels: vec![0; 200 * 100 * 4].into(),
         };
         let typography = ReaderTypography::default();
-        let svg_options = resvg::usvg::Options::default();
 
         let (text, _, images, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &typography,
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -8424,14 +8453,13 @@ mod tests {
             pixels: vec![0; 12 * 12 * 4].into(),
         };
         let typography = ReaderTypography::default();
-        let svg_options = resvg::usvg::Options::default();
 
         let (_, _, images, _, _, _, _) = prepare_inline_content(
             &block,
             Rgba::BLACK,
             &typography,
             320.0,
-            &svg_options,
+            formula_raster::Fonts::default(),
             false,
             false,
             false,
@@ -10238,6 +10266,33 @@ mod tests {
     }
 
     #[test]
+    fn selected_cjk_fonts_replace_wenkai_in_every_stack() {
+        let typography = ReaderTypography {
+            default_cjk_font: "CJK Primary".into(),
+            latin_cjk_font: Some("CJK for Latin".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            typography.selected_families(WritingSystem::Cjk),
+            ["CJK Primary", "Literata", default_monospace_font()],
+        );
+        assert_eq!(
+            typography.selected_families(WritingSystem::Latin),
+            ["CJK for Latin", "Literata", default_monospace_font()],
+        );
+        for stack in [
+            typography.default_stack_for(WritingSystem::Cjk),
+            typography.default_stack_for(WritingSystem::Latin),
+            typography.serif_stack(),
+            typography.sans_serif_stack(),
+            typography.monospace_stack(),
+            typography.monospace_stack_for(WritingSystem::Latin),
+        ] {
+            assert!(!stack.contains("LXGW"), "{stack}");
+        }
+    }
+
+    #[test]
     fn typography_selects_independent_cjk_and_latin_book_stacks() {
         let typography = ReaderTypography {
             default_font: ReaderDefaultFont::Serif,
@@ -11524,7 +11579,7 @@ mod tests {
                     }),
                     Inline::Math(MathRun {
                         original: None,
-                        latex: r"E=mc^2".into(),
+                        source: rebook_publication::MathSource::from_latex(r"E=mc^2".into()),
                         display: false,
                         size_scale: 1.0,
                     }),
@@ -11804,7 +11859,7 @@ mod tests {
                     kind: TextBlockKind::Paragraph,
                     content: vec![Inline::Math(MathRun {
                         original: None,
-                        latex: "E=mc^2".into(),
+                        source: rebook_publication::MathSource::from_latex("E=mc^2".into()),
                         display: false,
                         size_scale: 1.0,
                     })],

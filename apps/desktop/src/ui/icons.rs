@@ -12,7 +12,8 @@ macro_rules! asset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
     Chart,
-    ChartFilled,
+    ReadingStats,
+    ReadingStatsFilled,
     Table,
     AlertCircle,
     AtSign,
@@ -44,6 +45,7 @@ pub(crate) enum Icon {
     Library,
     LibraryFilled,
     ListTree,
+    WandSparkles,
     Mail,
     Maximize2,
     Menu,
@@ -79,9 +81,10 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 63] = [
+    const ALL: [Self; 65] = [
         Self::Chart,
-        Self::ChartFilled,
+        Self::ReadingStats,
+        Self::ReadingStatsFilled,
         Self::Table,
         Self::AlertCircle,
         Self::AtSign,
@@ -113,6 +116,7 @@ impl Icon {
         Self::Library,
         Self::LibraryFilled,
         Self::ListTree,
+        Self::WandSparkles,
         Self::Mail,
         Self::Maximize2,
         Self::Menu,
@@ -178,9 +182,11 @@ impl Icon {
             Self::Library => asset!("library"),
             Self::LibraryFilled => asset!("library-filled"),
             Self::ListTree => asset!("list-tree"),
+            Self::WandSparkles => asset!("wand-sparkles"),
             Self::Mail => asset!("mail"),
             Self::Chart => asset!("chart-column"),
-            Self::ChartFilled => asset!("chart-filled"),
+            Self::ReadingStats => asset!("reading-stats"),
+            Self::ReadingStatsFilled => asset!("chart-filled"),
             Self::Table => asset!("table"),
             Self::Maximize2 => asset!("maximize-2"),
             Self::Menu => asset!("menu"),

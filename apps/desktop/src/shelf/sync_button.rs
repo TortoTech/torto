@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::preferences::AppLanguage;
 use crate::sync::SyncStage;
-use crate::ui::{Icon, LoadingSpinner, icon_button, palette};
+use crate::ui::{ActionTipExt as _, Icon, LoadingSpinner, icon_button, palette};
 
 #[derive(Default)]
 pub(crate) enum SyncButtonState {
@@ -144,9 +144,9 @@ impl SyncButtonState {
             response
         } else if pending {
             // Match the reader's OCR control: disabled during work, with live hover progress.
-            response.on_disabled_hover_text(self.hover_text(language))
+            response.disabled_action_tip(&self.hover_text(language))
         } else {
-            response.on_hover_text(self.hover_text(language))
+            response.action_tip(self.hover_text(language).as_str())
         }
     }
 }

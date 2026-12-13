@@ -81,6 +81,8 @@ pub(crate) use egui_view::paint_toolbar_title;
 #[cfg(test)]
 mod citation_tests;
 mod completion;
+mod continuous_scroll;
+use continuous_scroll::ClassicWindow;
 mod egui_view;
 mod focus_lists;
 mod focus_wheel;
@@ -107,34 +109,24 @@ pub(crate) use render::LayeredReaderScene;
 pub(crate) use render::ReaderScene;
 use render::{PageSceneKey, PageSceneLayers};
 
-// Reader page colors follow the app theme; the light pair matches
-// ReaderStyle::default so existing books keep their warm paper look.
+// Both the opening shell and the loaded book use the desktop canvas.
 pub(crate) fn apply_theme_colors(style: &mut ReaderStyle, theme: egui::Theme) {
-    match theme {
-        egui::Theme::Light => {
-            style.foreground = Rgba::BLACK;
-            style.background = Rgba {
-                red: 250,
-                green: 248,
-                blue: 243,
-                alpha: 255,
-            };
-        }
-        egui::Theme::Dark => {
-            style.foreground = Rgba {
-                red: 210,
-                green: 207,
-                blue: 200,
-                alpha: 255,
-            };
-            style.background = Rgba {
-                red: 24,
-                green: 23,
-                blue: 21,
-                alpha: 255,
-            };
-        }
-    }
+    let canvas = crate::ui::theme_palette(theme).background;
+    style.background = Rgba {
+        red: canvas.r(),
+        green: canvas.g(),
+        blue: canvas.b(),
+        alpha: 255,
+    };
+    style.foreground = match theme {
+        egui::Theme::Light => Rgba::BLACK,
+        egui::Theme::Dark => Rgba {
+            red: 210,
+            green: 207,
+            blue: 200,
+            alpha: 255,
+        },
+    };
 }
 
 #[cfg(any(test, all(target_os = "windows", feature = "memory-profiling")))]
@@ -388,6 +380,15 @@ pub(crate) fn open_reader_staged(
             std::io::Error::new(std::io::ErrorKind::Interrupted, "superseded book open").into(),
         );
     };
+    let reader_fonts = if reader_fonts.is_empty() {
+        crate::fonts::store::directory().map_or_else(|_| Arc::default(), |root| {
+            let custom = crate::fonts::custom::scan(&root, crate::fonts::custom::Alias::Desktop);
+            crate::fonts::selected_fonts(&root, &reader_preferences.typography,
+                canonical_source.book().metadata.writing_system(), &custom)
+        })
+    } else {
+        reader_fonts
+    };
     let fixed_page = canonical_source.book().metadata.layout == RenditionLayout::PrePaginated;
     let media_original = canonical_source.clone();
     let pipeline = rebook_app_core::reading::ReadingPipeline::new(canonical_source, &book_id, &plugin_settings, reader_fonts.clone());
@@ -516,20 +517,17 @@ pub(crate) fn open_reader_staged(
             None,
         )?
     };
-    // Prepare the complete visible reading unit on the opening worker. The UI
-    // must not discover and compile its remaining segments on the first frame.
-    let scroll_section =
-        if reading_mode == ReadingMode::Focus || reader.style().spread == SpreadMode::Scroll {
-            let pages = reader.current_reading_unit_pages()?;
-            Some(Arc::new(ScrollSectionLayout::new(
-                reader.current_reading_unit_sections().start,
-                reader.reading_unit_location().index,
-                pages,
-                format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original,
-            )))
-        } else {
-            None
-        };
+    // Focus needs the whole unit. Classic scroll extends the active segment
+    // asynchronously once the actual viewport dimensions are known.
+    let scroll_section = if reading_mode == ReadingMode::Focus || reader.style().spread == SpreadMode::Scroll {
+        Some(Arc::new(ScrollSectionLayout::initial(
+            &mut reader,
+            reading_mode != ReadingMode::Focus,
+            format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original,
+        )?))
+    } else {
+        None
+    };
     let breakdown = timing_scope.map(rebook_layout::timing::TimingScope::finish);
     let initial_layout_ms = initial_layout_started.elapsed().as_secs_f32() * 1_000.0;
     if let Some(breakdown) = breakdown {
@@ -662,7 +660,7 @@ pub(crate) fn probe_memory(path: &Path) -> Result<(), Box<dyn std::error::Error 
     let book = library.books().iter().find(|book| book.path == path);
     let settings = SyncSettings::load_default()?;
     let store = SyncStore::open_default(settings.device_id)?;
-    let fonts = crate::fonts::reader_fonts();
+    let fonts = Arc::default();
     memory_checkpoint("library_loaded");
     for cycle in 0..3 {
         println!("cycle={cycle}");
@@ -951,6 +949,7 @@ pub(super) struct DesktopReader {
     page_scenes: HashMap<PageSceneKey, Arc<PageSceneLayers>>,
     page_scene_lru: VecDeque<PageSceneKey>,
     scroll_section: Option<Arc<ScrollSectionLayout>>,
+    scroll_save_due: Option<Instant>,
     scroll_viewport: Option<ScrollViewportState>,
     scroll_target_position: Option<ReaderPosition>,
     scroll_target_source: Option<SourceRange>,
@@ -1017,7 +1016,7 @@ enum ImagePointerState {
 
 struct SelectedImage {
     origin: Option<rebook_layout::RasterOrigin>,
-    formula: Option<String>,
+    formula: Option<rebook_publication::MathSource>,
     pixels: Arc<[u8]>,
     size: [usize; 2],
     position: ReaderPosition,
@@ -1027,6 +1026,7 @@ struct SelectedImage {
 
 #[derive(Clone)]
 struct ScrollSectionLayout {
+    classic: Option<ClassicWindow>,
     section_index: usize,
     reading_unit_index: usize,
     pages: Vec<ReaderSectionPage>,
@@ -1757,15 +1757,36 @@ fn focus_scroll_target(
 }
 
 impl ScrollSectionLayout {
+    fn initial(reader: &mut ReaderSession, classic: bool, physical: bool) -> Result<Self, rebook_reader::ReaderError> {
+        let pages = if classic {
+            reader.current_scroll_segment()
+        } else {
+            reader.current_reading_unit_pages()?
+        };
+        Ok(Self::build(
+            reader.current_reading_unit_sections().start,
+            reader.reading_unit_location().index,
+            pages,
+            physical,
+            classic.then(ClassicWindow::default),
+        ))
+    }
+
+    #[cfg(test)]
+    fn new(section: usize, unit: usize, pages: Vec<ReaderSectionPage>, physical: bool) -> Self {
+        Self::build(section, unit, pages, physical, None)
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "logical page dimensions are GPU-bounded and egui geometry uses f32"
     )]
-    fn new(
+    fn build(
         section_index: usize,
         reading_unit_index: usize,
         pages: Vec<ReaderSectionPage>,
         preserve_physical_pages: bool,
+        classic: Option<ClassicWindow>,
     ) -> Self {
         let mut source_pages: HashMap<(rebook_publication::SpineItemId, String), Vec<usize>> =
             HashMap::new();
@@ -1796,12 +1817,17 @@ impl ScrollSectionLayout {
                 .or_else(|| entry.page.content_bottom())
                 .unwrap_or(logical_height)
                 .clamp(content_top, logical_height);
-            let leading_gap =
-                if preserve_physical_pages || entry.visible_top.is_some() || index == 0 {
-                    0.0
-                } else {
-                    entry.page.leading_gap()
-                };
+            let leading_gap = if index == 0 || entry.visible_top.is_some() {
+                0.0
+            } else if preserve_physical_pages {
+                if classic.is_some() { 10.0 } else { 0.0 }
+            } else if classic.is_some()
+                && entry.position.section_index != pages[index - 1].position.section_index
+            {
+                entry.page.leading_gap().max(14.0)
+            } else {
+                entry.page.leading_gap()
+            };
             let page_origin = if preserve_physical_pages || entry.visible_top.is_some() || index > 0
             {
                 content_top
@@ -1836,6 +1862,7 @@ impl ScrollSectionLayout {
         Self {
             section_index,
             reading_unit_index,
+            classic,
             pages,
             source_pages,
             page_tops,
@@ -1871,12 +1898,9 @@ impl ScrollSectionLayout {
     }
 
     fn page_at_content_y(&self, y: f32) -> Option<(usize, f32)> {
-        self.pages.iter().enumerate().find_map(|(index, _)| {
-            let top = self.page_tops[index];
-            let local_y = y - top;
-            (local_y >= 0.0 && local_y < self.page_heights[index])
-                .then_some((index, local_y + self.page_origins[index]))
-        })
+        let index = self.page_tops.partition_point(|top| *top <= y).checked_sub(1)?;
+        let local_y = y - self.page_tops[index];
+        (local_y < self.page_heights[index]).then_some((index, local_y + self.page_origins[index]))
     }
 
     fn content_y(&self, index: usize, page_y: f32) -> f32 {
@@ -1945,11 +1969,8 @@ impl ScrollSectionLayout {
     }
 
     fn first_visible_page(&self, offset_y: f32) -> Option<ReaderPosition> {
-        self.pages
-            .iter()
-            .enumerate()
-            .find(|(index, _)| self.page_tops[*index] + self.page_heights[*index] > offset_y)
-            .map(|(_, entry)| entry.position)
+        self.page_at_content_y(offset_y.max(0.0))
+            .map(|(index, _)| self.pages[index].position)
     }
 
     fn visible_pages(&self, viewport: ScrollViewportState) -> Vec<ReaderPosition> {
@@ -2372,11 +2393,9 @@ impl DesktopReader {
         viewport_height: f32,
     ) -> Option<f32> {
         let anchor = self.focus_reflow_anchor.take()?;
-        if self.is_focus_mode()
-            || !self.is_scroll_mode()
-            || anchor.section_index != layout.section_index
-            || anchor.reading_unit_index != layout.reading_unit_index
-        {
+        // The range includes its spine id. A sliding window may now start
+        // in a different unit even though it contains the exact same source.
+        if self.is_focus_mode() || !self.is_scroll_mode() {
             return None;
         }
         let top = if anchor.uses_baseline {
@@ -2385,10 +2404,7 @@ impl DesktopReader {
             layout.source_top(&anchor.range)?
         };
         let padding = self.scroll_content_padding(viewport_height);
-        Some((top + padding - anchor.screen_y).clamp(
-            0.0,
-            (layout.content_height + padding * 2.0 - viewport_height).max(0.0),
-        ))
+        Some((top + padding - anchor.screen_y).max(0.0))
     }
 
     fn focus_mode_allowed(&self) -> bool {
@@ -2418,23 +2434,21 @@ impl DesktopReader {
     fn current_scroll_layout(
         &mut self,
     ) -> Result<Arc<ScrollSectionLayout>, rebook_reader::ReaderError> {
-        let section_index = self.reader.current_reading_unit_sections().start;
-        let reading_unit = self.reader.reading_unit_location();
-        let preserve_physical_pages =
-            self.format == BookFormat::Pdf && self.pdf_ocr.mode == PdfOcrViewMode::Original;
+        let physical = self.format == BookFormat::Pdf && self.pdf_ocr.mode == PdfOcrViewMode::Original;
+        let classic = !self.is_focus_mode() && self.is_scroll_mode();
         if let Some(layout) = &self.scroll_section
-            && (preserve_physical_pages || layout.section_index == section_index)
-            && layout.reading_unit_index == reading_unit.index
+            && layout.classic.is_some() == classic
+            && if classic {
+                let current = self.reader.current_page();
+                layout.pages.iter().any(|entry| std::ptr::eq(entry.page.as_ref(), current))
+            } else {
+                (physical || layout.section_index == self.reader.current_reading_unit_sections().start)
+                    && layout.reading_unit_index == self.reader.reading_unit_location().index
+            }
         {
             return Ok(Arc::clone(layout));
         }
-        let pages = self.reader.current_reading_unit_pages()?;
-        let layout = Arc::new(ScrollSectionLayout::new(
-            section_index,
-            reading_unit.index,
-            pages,
-            preserve_physical_pages,
-        ));
+        let layout = Arc::new(ScrollSectionLayout::initial(&mut self.reader, classic, physical)?);
         self.scroll_section = Some(Arc::clone(&layout));
         Ok(layout)
     }
@@ -3136,6 +3150,8 @@ impl DesktopReader {
             return;
         }
         self.close_thought_popup();
+        self.ui.focus_actions_visible = false;
+        self.annotation_note_draft = None;
         self.ui.focus_footnotes_visible = false;
         self.ui.focus_footnote_scroll_delta = 0.0;
         self.focus_toc_override = None;
@@ -3422,12 +3438,27 @@ impl DesktopReader {
             && position != current
             && !visible_is_pending
         {
-            match self.reader.set_visible_position(position) {
+            let updated = if let Some(entry) = self.scroll_section.as_ref()
+                .filter(|layout| layout.classic.is_some())
+                .and_then(|layout| layout.pages.iter().find(|entry| entry.position == position))
+            {
+                self.focus_toc_override = None;
+                self.reader.set_scroll_position(entry)
+            } else {
+                self.reader.set_visible_position(position)
+            };
+            match updated {
                 Ok(snapshot) => {
                     self.install_snapshot(snapshot);
-                    if previous_viewport.is_some_and(|previous| previous.size==viewport.size&&(previous.offset_y-viewport.offset_y).abs()>0.1)
-                        && let Some(store)=&self.progress_store {store.wake().allow_progress(&self.book_id);}
-                    self.persist_progress();
+                    if self.is_focus_mode() {
+                        if previous_viewport.is_some_and(|previous| previous.size == viewport.size
+                            && (previous.offset_y - viewport.offset_y).abs() > 0.1)
+                            && let Some(store) = &self.progress_store
+                        {
+                            store.wake().allow_progress(&self.book_id);
+                        }
+                        self.persist_progress();
+                    }
                 }
                 Err(error) => self.error = Some(format!("更新滑动阅读位置失败：{error}")),
             }
@@ -3490,8 +3521,28 @@ impl DesktopReader {
         if let Some(store)=&self.progress_store {let wake=store.wake();if wake.snapshot().active.as_deref()==Some(&self.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
     }
 
-    pub(crate) fn uses_fonts(&self, fonts: &[Blob<u8>]) -> bool {
-        self.reader.uses_fonts(fonts)
+    pub(crate) fn active_font_count(&self) -> usize {
+        self.reader.font_snapshot().len()
+    }
+
+    pub(crate) fn font_selection_changed(&self, typography: &rebook_layout::ReaderTypography) -> bool {
+        let style = self.reader.style();
+        style.typography.selected_families(style.writing_system)
+            != typography.selected_families(style.writing_system)
+    }
+
+    pub(crate) fn needs_available_fonts(&self, statuses: &[crate::fonts::Status]) -> bool {
+        let style = self.reader.style();
+        let current = self.reader.font_snapshot();
+        self.missing_font_resources()
+            || style.typography.selected_families(style.writing_system).into_iter().any(|family| {
+                let available = crate::fonts::catalog::indices_for_family(family).into_iter()
+                    .filter(|&index| statuses.get(index) == Some(&crate::fonts::Status::Ready))
+                    .count();
+                available != 0 && current.iter()
+                    .filter(|blob| rebook_layout::managed_font_family(blob.id()).as_deref() == Some(family))
+                    .count() < available
+            })
     }
 
     pub(crate) fn missing_font_resources(&self) -> bool { self.source.missing_font_resources() }
@@ -4481,6 +4532,7 @@ impl DesktopReader {
             });
         }
         let search = SearchUiState::default();
+        let footnote_fonts = reader.font_snapshot();
         let mut view = Self {
             reader,
             images: images::ImageLoader::default(),
@@ -4488,7 +4540,7 @@ impl DesktopReader {
             completion: None,
             semantic_layout: Default::default(),
             statistics: crate::statistics::Tracker::new(&book_id),
-            footnote_layout: Default::default(),
+            footnote_layout: footnote_layout::FootnoteRenderer::with_fonts(footnote_fonts),
             source,
             rewrite_source,
             translation_source,
@@ -4583,6 +4635,7 @@ impl DesktopReader {
             page_scenes: HashMap::new(),
             page_scene_lru: VecDeque::new(),
             scroll_section: None,
+            scroll_save_due: None,
             scroll_viewport: None,
             scroll_target_position,
             scroll_target_source,

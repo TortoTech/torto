@@ -192,6 +192,7 @@ impl LayerRenderer {
 
     fn texture(&self, device: &wgpu::Device, size: [u32; 2]) -> RasterTexture {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("reader-retained-raster"),
             size: wgpu::Extent3d {
                 width: size[0],

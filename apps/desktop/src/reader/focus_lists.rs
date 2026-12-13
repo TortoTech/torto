@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct ListGroup {
     pub range: SourceRange,
     pub rect: egui::Rect,
+    pub activation_rect: egui::Rect,
+    pub line_count: usize,
     pub split: bool,
     pub paint_ranges: Vec<SourceRange>,
     pub footnotes: Vec<FocusFootnote>,
@@ -11,9 +13,8 @@ pub(super) struct ListGroup {
     parts: Vec<FocusUnit>,
 }
 
-fn must_split(height: f32, viewport: f32, was_split: bool) -> bool {
-    // Match the reader's usable viewport, leaving room around the rounded card.
-    height > (viewport - 32.0).max(1.0) + if was_split { -1.0 } else { 1.0 }
+fn must_split(height: f32, viewport: f32, line_count: usize, was_split: bool) -> bool {
+    rebook_layout::should_split_focus_list(height, viewport, line_count, was_split)
 }
 
 fn emit(group: ListGroup, output: &mut Vec<FocusUnit>) {
@@ -26,7 +27,7 @@ fn emit(group: ListGroup, output: &mut Vec<FocusUnit>) {
             merge_focus_list_descendant(&mut whole, part.clone());
         }
         whole.rect = group.rect;
-        whole.rectangular_activation_rect = Some(group.rect);
+        whole.rectangular_activation_rect = Some(group.activation_rect);
         vec![whole]
     };
     for part in &mut parts {
@@ -72,28 +73,50 @@ pub(super) fn group(
             let bounds = focus_block_activation_geometry(layout, &part.paint_ranges)
                 .or_else(|| focus_unit_geometry(layout, &part.paint_ranges).map(|(r, _)| r))
                 .unwrap_or(part.rect);
-            part.rect = bounds;
+            part.rect = part
+                .heading_rect
+                .map_or(bounds, |heading| heading.union(bounds));
             part.rectangular_activation_rect = Some(bounds.expand2(egui::vec2(8.0, 4.0)));
         }
-        let rect = parts
+        let activation_rect = parts
             .iter()
             .filter_map(|p| p.rectangular_activation_rect)
             .reduce(|a, b| a.union(b))
             .unwrap();
+        let rect = parts
+            .iter()
+            .map(|p| p.rect)
+            .reduce(|a, b| a.union(b))
+            .unwrap()
+            .union(activation_rect);
         for part in &mut parts {
             let r = part.rectangular_activation_rect.as_mut().unwrap();
-            r.min.x = rect.min.x;
-            r.max.x = rect.max.x;
+            r.min.x = activation_rect.min.x;
+            r.max.x = activation_rect.max.x;
         }
         let mut range = parts[0].range.clone();
         range.end = parts.last().unwrap().range.end.clone();
-        let paint_ranges = parts.iter().flat_map(|p| p.paint_ranges.clone()).collect();
+        let paint_ranges: Vec<SourceRange> =
+            parts.iter().flat_map(|p| p.paint_ranges.clone()).collect();
         let footnotes = parts.iter().flat_map(|p| p.footnotes.iter().cloned()).collect();
+        let line_count = rebook_layout::count_distinct_visual_lines(
+            layout.pages.iter().enumerate().flat_map(|(index, page)| {
+                let page_y = page
+                    .visible_top
+                    .unwrap_or(index as f32 * 10_000.0);
+                page.page
+                    .source_rects(&paint_ranges)
+                    .into_iter()
+                    .map(move |r| (page_y + r.y0 as f32, page_y + r.y1 as f32))
+            }),
+        );
         emit(
             ListGroup {
                 range,
                 rect,
-                split: must_split(rect.height(), height, false),
+                activation_rect,
+                line_count,
+                split: must_split(activation_rect.height(), height, line_count, false),
                 parts,
                 paint_ranges,
                 footnotes,
@@ -110,7 +133,9 @@ impl DesktopReader {
         if !self.focus_units.iter().any(|u| {
             u.list_group
                 .as_ref()
-                .is_some_and(|g| must_split(g.rect.height(), height, g.split) != g.split)
+                .is_some_and(|g| {
+                    must_split(g.activation_rect.height(), height, g.line_count, g.split) != g.split
+                })
         }) {
             return false;
         }
@@ -126,7 +151,12 @@ impl DesktopReader {
                     continue;
                 }
                 let mut next = group.as_ref().clone();
-                next.split = must_split(next.rect.height(), height, next.split);
+                next.split = must_split(
+                    next.activation_rect.height(),
+                    height,
+                    next.line_count,
+                    next.split,
+                );
                 emit(next, &mut output);
                 last = Some(Arc::clone(group));
             } else {

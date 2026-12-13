@@ -12,7 +12,7 @@ pub(crate) struct LayerAudit {
 
 impl LayerAudit {
     pub(crate) fn new(size: [u32; 2]) -> Self {
-        let instance = wgpu::Instance::default();
+        let instance = crate::platform::gpu_startup::Backend::configured().unwrap().instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -34,6 +34,7 @@ impl LayerAudit {
         .unwrap();
         let retained = LayerRenderer::new(&device);
         let target = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("layer-audit-target"),
             size: wgpu::Extent3d {
                 width: size[0],

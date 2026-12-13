@@ -28,7 +28,7 @@ mod tests {
             "late-notes-test",
         );
         preview.copy_text = Some("x".into());
-        preview.formula_source = Some(range.clone());
+        preview.formula = Some((range.clone(), rebook_publication::MathSource::from_latex("x".into())));
         preview.notes_open = true;
         reader.image_preview = Some(preview);
         reader.refresh_semantic_layout();

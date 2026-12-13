@@ -80,7 +80,10 @@ impl SyncWake {
     pub fn allow_progress(&self, book: &str) {
         let mut intent = self.1.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, allowed)) = intent.iter_mut().find(|(id, _)| id == book) {
-            *allowed = allowed.wrapping_add(1).max(1);
+            // A completed or reopened book resets its ticket to zero. Never
+            // reuse an earlier queued write's ticket on the next gesture.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            *allowed = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
         }
     }
     pub(super) fn progress_ticket(&self, book: &str) -> Option<u64> {

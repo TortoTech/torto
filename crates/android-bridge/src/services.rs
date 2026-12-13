@@ -149,10 +149,9 @@ impl MobileCore {
             // different hosts/activities serialize and reuse the validated cache.
             let _guard = self.font_download_lock.lock().await;
             let report = rebook_app_core::fonts::service::run(
-                self.root.join("fonts"), Default::default(), true, |_| {},
+                self.root.join("fonts"), true, |_| {},
             ).await;
             let ready = report.ready();
-            rebook_app_core::fonts::install(report.fonts);
             Ok(ReadingFontDownload { downloaded: report.downloaded, ready, error: report.error })
         }).await.map_err(error)?
     }

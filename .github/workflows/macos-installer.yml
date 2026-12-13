@@ -156,6 +156,7 @@ jobs:
             --output-partial-info-plist "$RUNNER_TEMP/assetcatalog_generated_info.plist" \
             assets/macos/AppIcon.xcassets
           test -f "$app_bundle/Contents/Resources/Assets.car"
+          cp crates/math/LICENSE-NEWCM "$app_bundle/Contents/Resources/NewCM-LICENSE.txt"
           python3 scripts/release_version.py macos --plist "$app_bundle/Contents/Info.plist"
           plutil -lint "$app_bundle/Contents/Info.plist"
           bash scripts/prepare-macos-symbols.sh "$executable" "dist/symbols/macos-$ARCH" "target/$TARGET/release/torto.dSYM"

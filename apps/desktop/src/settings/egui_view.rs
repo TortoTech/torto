@@ -1,3 +1,4 @@
+use crate::ui::ActionTipExt as _;
 use egui::{Align2, Color32, Response, RichText, Vec2};
 use rebook_layout::{SpreadMode, TypesettingMode};
 
@@ -16,7 +17,7 @@ use crate::preferences::{
 use crate::shelf::SyncButtonState;
 use crate::sync::CloudProviderKind;
 use crate::ui::{
-    Icon, icon, icon_button, navigation_button, paint_icon, palette, small_icon_button,
+    Icon, hint_icon, icon_button, navigation_button, paint_icon, palette, small_icon_button,
 };
 
 const SETTINGS_SELECT_WIDTH: f32 = 156.0;
@@ -89,7 +90,7 @@ pub(crate) fn settings_overlay(
                 egui::Layout::left_to_right(egui::Align::Min),
                 |ui| {
                     egui::Frame::new()
-                        .fill(palette().background)
+                        .fill(palette().sidebar)
                         .corner_radius(egui::CornerRadius {
                             nw: 12,
                             ne: 0,
@@ -210,7 +211,7 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status:
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, Icon::X)
-                    .on_hover_text(state.draft_language.text("关闭", "Close"))
+                    .action_tip(state.draft_language.text("关闭", "Close"))
                     .clicked()
                 {
                     state.close_and_apply();
@@ -239,25 +240,17 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status:
             ui.add_space(12.0);
             if let Some(error) = &state.credential_error {
                 ui.colored_label(palette().error, error);
-                if ui
-                    .add_enabled(
-                        !state.credentials_task.is_pending(),
-                        egui::Button::new(
-                            state
-                                .draft_language
-                                .text("重试读取凭据", "Retry reading credentials"),
-                        ),
+                let language = state.draft_language;
+                if ui.add_enabled_ui(!state.credentials_task.is_pending(), |ui| {
+                    crate::ui::dialog_action_button(
+                        ui, language.text("重试读取凭据", "Retry reading credentials"), true,
                     )
-                    .clicked()
-                {
-                    state
-                        .credentials_task
-                        .begin(state.applied.sync_settings.clone());
+                }).inner.clicked() {
+                    state.credentials_task.begin(state.applied.sync_settings.clone());
                 }
-                if ui
-                    .button(state.draft_language.text("放弃更改", "Discard changes"))
-                    .clicked()
-                {
+                if crate::ui::dialog_danger_button(
+                    ui, language.text("放弃更改", "Discard changes"),
+                ).clicked() {
                     state.close_overlay();
                 }
                 ui.add_space(12.0);
@@ -373,7 +366,7 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     focus_shortcut_group(ui, state, language);
     ui.add_space(12.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if secondary_button(ui, language.text("恢复默认", "Restore defaults")).clicked() {
+        if choice_button(ui, language.text("恢复默认", "Restore defaults"), false).clicked() {
             state.draft_shortcuts = crate::preferences::ShortcutPreferences::default();
             state.capturing_shortcut = None;
             state.error = None;
@@ -522,19 +515,19 @@ fn shortcut_binding_row(
                 .add_sized(
                     [SHORTCUT_CONTROL_WIDTH, SHORTCUT_CONTROL_HEIGHT],
                     egui::Button::new(RichText::new(label).color(if capturing {
-                        palette().surface
+                        palette().on_accent
                     } else {
                         palette().text
                     }))
                     .fill(if capturing {
-                        palette().accent
+                        palette().accent_solid
                     } else {
                         palette().surface_muted
                     })
                     .stroke(egui::Stroke::new(
                         1.0,
                         if capturing {
-                            palette().accent
+                            palette().accent_solid
                         } else {
                             palette().border
                         },
@@ -558,37 +551,21 @@ fn shortcut_binding_row(
                             ui.scope_id().with(("shortcut-remove", action, index)),
                             egui::Sense::click(),
                         )
-                        .on_hover_text(language.text("移除此快捷键", "Remove shortcut"))
+                        .action_tip(language.text("移除此快捷键", "Remove shortcut"))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = badge_response.hovered();
-                    let painter = ui.painter();
-                    painter.circle(
+                    let colors = palette();
+                    let fill = colors.surface.blend(crate::ui::action_fill(&badge_response, false));
+                    ui.painter().circle(
                         badge_center,
                         7.5,
-                        if hovered {
-                            palette().error
-                        } else {
-                            palette().surface
-                        },
-                        egui::Stroke::new(
-                            1.0,
-                            if hovered {
-                                palette().error
-                            } else {
-                                palette().border
-                            },
-                        ),
+                        fill,
+                        egui::Stroke::new(1.0, colors.border),
                     );
-                    painter.text(
-                        badge_center,
-                        Align2::CENTER_CENTER,
-                        "×",
-                        egui::FontId::proportional(11.0),
-                        if hovered {
-                            palette().surface
-                        } else {
-                            palette().muted
-                        },
+                    paint_icon(
+                        ui,
+                        egui::Rect::from_center_size(badge_center, Vec2::splat(11.0)),
+                        Icon::X,
+                        if badge_response.hovered() { colors.text } else { colors.muted },
                     );
                     if badge_response.clicked() {
                         remove_index = Some(index);
@@ -604,44 +581,33 @@ fn shortcut_binding_row(
         if bindings.len() < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION {
             let add_target = ShortcutCaptureTarget { action, slot: None };
             let capturing_add = state.capturing_shortcut == Some(add_target);
-            let add_label = if capturing_add {
-                let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
-                shortcut_capture_label(ui.ctx(), language, modifiers)
-            } else if bindings.is_empty() {
-                language.text("未绑定", "Unbound").to_string()
+            let add_btn = if !capturing_add && !bindings.is_empty() {
+                small_icon_button(ui, Icon::Plus)
             } else {
-                "+".to_string()
-            };
-            let add_width = if capturing_add || bindings.is_empty() {
-                SHORTCUT_CONTROL_WIDTH
-            } else {
-                26.0
-            };
-            let add_btn = ui
-                .add_sized(
-                    [add_width, SHORTCUT_CONTROL_HEIGHT],
-                    egui::Button::new(RichText::new(add_label).color(if capturing_add {
-                        palette().surface
+                let label = if capturing_add {
+                    let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
+                    shortcut_capture_label(ui.ctx(), language, modifiers)
+                } else {
+                    language.text("未绑定", "Unbound").to_string()
+                };
+                let colors = palette();
+                ui.add_sized(
+                    [SHORTCUT_CONTROL_WIDTH, SHORTCUT_CONTROL_HEIGHT],
+                    egui::Button::new(RichText::new(label).color(if capturing_add {
+                        colors.on_accent
                     } else {
-                        palette().muted
+                        colors.muted
                     }))
-                    .fill(if capturing_add {
-                        palette().accent
-                    } else {
-                        palette().surface_muted
-                    })
+                    .fill(if capturing_add { colors.accent_solid } else { colors.surface_muted })
                     .stroke(egui::Stroke::new(
                         1.0,
-                        if capturing_add {
-                            palette().accent
-                        } else {
-                            palette().border
-                        },
+                        if capturing_add { colors.accent_solid } else { colors.border },
                     ))
                     .corner_radius(6),
                 )
-                .on_hover_text(language.text("添加快捷键", "Add shortcut"))
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+            }
+            .action_tip(language.text("添加快捷键", "Add shortcut"));
             if add_btn.clicked() {
                 state.capturing_shortcut = if capturing_add {
                     None
@@ -861,7 +827,7 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 super::UpdateCheckStatus::Idle | super::UpdateCheckStatus::Checking => {}
                 super::UpdateCheckStatus::UpToDate => {
                     ui.colored_label(
-                        palette().accent,
+                        palette().accent_text,
                         state
                             .draft_language
                             .text("当前已是最新版本。", "Torto is up to date."),
@@ -869,7 +835,7 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 }
                 super::UpdateCheckStatus::Available(version) => {
                     ui.colored_label(
-                        palette().accent,
+                        palette().accent_text,
                         format!(
                             "{} {version}",
                             state.draft_language.text("发现新版本", "Update available")
@@ -966,12 +932,13 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
 
+                let families = crate::ui::available_interface_font_families(ui.ctx());
                 font_family_row(
                     ui,
                     state.draft_language.text("界面字体", "Interface font"),
                     "settings-interface-font",
                     &mut state.draft_interface_typography.font_family,
-                    &state.available_interface_font_families,
+                    &families,
                     Some(state.draft_language),
                 );
                 settings_slider_row(
@@ -1277,7 +1244,7 @@ fn ai_provider_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                             });
                         if can_remove_provider
                             && icon_button(ui, Icon::Trash2)
-                                .on_hover_text(language.text("删除服务", "Remove provider"))
+                                .action_tip(language.text("删除服务", "Remove provider"))
                                 .clicked()
                         {
                             remove_provider = Some(index);
@@ -1374,7 +1341,7 @@ fn ai_provider_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         }
         state.draft_plugin_settings.remove_provider(index);
     }
-    if secondary_button(ui, language.text("添加提供商", "Add provider")).clicked() {
+    if choice_button(ui, language.text("添加提供商", "Add provider"), false).clicked() {
         state.draft_plugin_settings.add_provider();
     }
 }
@@ -1455,7 +1422,7 @@ fn provider_models_selector(
             }
         });
     let refresh_requested = crate::ui::spinning_icon_button(ui, Icon::RefreshCw, loading)
-        .on_hover_text(if loading {
+        .action_tip(if loading {
             language.text("正在刷新模型列表…", "Refreshing model list…")
         } else {
             language.text("刷新模型列表", "Refresh model list")
@@ -1465,8 +1432,7 @@ fn provider_models_selector(
     if !loading
         && let Some(error) = error
     {
-        ui.add(icon(Icon::AlertCircle).size(16.0).color(palette().error))
-            .on_hover_text(error);
+        hint_icon(ui, Icon::AlertCircle, palette().error, error);
     }
     refresh_requested
 }
@@ -1829,9 +1795,9 @@ fn translation_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
 
-                settings_row_label(ui, language.text("提取术语表", "Extract glossary"));
+                settings_row_label(ui, language.text("提取术语", "Extract terms"));
                 settings_row_control_sized(ui, 44.0, |ui| {
-                    toggle_switch(ui, &mut settings.expert_translation).on_hover_text(language.text(
+                    toggle_switch(ui, &mut settings.expert_translation).action_tip(language.text(
                         "自动积累本书的专业术语译法，用于后续翻译，保持术语一致。已有译文不会自动重译。",
                         "Remember this book's terminology for consistent future translations. Existing translations are kept.",
                     ));
@@ -2026,12 +1992,25 @@ fn font_family_label(family: &str, language: Option<AppLanguage>) -> String {
 }
 
 pub(crate) fn choice_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
+    settings_button(ui, text, selected, None)
+}
+
+fn secondary_button_sized(ui: &mut egui::Ui, text: &str, width: f32) -> Response {
+    settings_button(ui, text, false, Some(width))
+}
+
+fn settings_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    selected: bool,
+    fixed_width: Option<f32>,
+) -> Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
         .painter()
         .layout_no_wrap(text.into(), font, palette().text);
     let text_width = galley.mesh_bounds.width();
-    let width = choice_button_width(text_width, false);
+    let width = fixed_width.unwrap_or_else(|| choice_button_width(text_width, false));
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let (fill, stroke, color) = choice_button_visuals(&response, selected);
@@ -2054,7 +2033,7 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
         let track = if *value {
-            palette().accent
+            palette().control_active
         } else if response.hovered() && enabled {
             palette().hovered_stroke
         } else {
@@ -2095,24 +2074,18 @@ fn choice_icon_button(ui: &mut egui::Ui, glyph: Icon, text: &str, selected: bool
             .rect(rect, 6.0, fill, stroke, egui::StrokeKind::Inside);
         paint_centered_button_content(ui, rect, Some(glyph), galley, color);
     }
-    response
+    response.action_tip(text)
 }
 
 fn choice_button_visuals(response: &Response, selected: bool) -> (Color32, egui::Stroke, Color32) {
-    let fill = if selected {
-        palette().accent_soft
-    } else if response.hovered() || response.is_pointer_button_down_on() {
-        palette().surface_muted
-    } else {
-        palette().surface
-    };
+    let fill = palette().surface.blend(crate::ui::action_fill(response, selected));
     let stroke = if selected {
         egui::Stroke::new(1.0, palette().accent.gamma_multiply(0.38))
     } else {
         egui::Stroke::new(1.0, palette().border)
     };
     let color = if selected {
-        palette().accent
+        palette().accent_text
     } else {
         palette().text
     };
@@ -2265,7 +2238,7 @@ fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &
         match sync_status {
             SyncButtonState::Idle => (language.text("等待同步", "Waiting to sync").into(), colors.muted),
             SyncButtonState::Failed { .. } => (sync_status.hover_text(language), colors.error_text),
-            _ => (sync_status.hover_text(language), colors.accent),
+            _ => (sync_status.hover_text(language), colors.accent_text),
         }
     };
     settings_card(ui, |ui| {
@@ -2276,7 +2249,7 @@ fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &
 
 fn provider_credential_button(ui: &mut egui::Ui, url: &str, tooltip: &str) {
     if small_icon_button(ui, Icon::ExternalLink)
-        .on_hover_text(tooltip)
+        .action_tip(tooltip)
         .clicked()
     {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -2383,8 +2356,7 @@ fn settings_row_label_sized(ui: &mut egui::Ui, text: &str, width: f32, height: f
 }
 
 fn settings_help_icon(ui: &mut egui::Ui, text: &str) {
-    ui.add(icon(Icon::CircleHelp).size(16.0).color(palette().muted))
-        .on_hover_text(text);
+    hint_icon(ui, Icon::CircleHelp, palette().muted, text);
 }
 
 fn settings_row_control(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
@@ -2505,7 +2477,7 @@ pub(crate) fn smooth_numeric_slider(
         .rect_filled(track_rect, 3.0, palette().surface_muted);
     ui.painter()
         .rect_filled(filled_rect, 3.0, palette().accent_soft);
-    ui.painter().rect_filled(thumb_rect, 2.0, palette().accent);
+    ui.painter().rect_filled(thumb_rect, 2.0, palette().control_active);
     ui.painter().text(
         egui::pos2(rect.right(), rect.center().y),
         egui::Align2::RIGHT_CENTER,
@@ -2556,47 +2528,6 @@ fn text_field_sized_with_hint(
     )
 }
 
-fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
-    secondary_button_with_width(ui, text, None)
-}
-
-fn secondary_button_sized(ui: &mut egui::Ui, text: &str, width: f32) -> Response {
-    secondary_button_with_width(ui, text, Some(width))
-}
-
-fn secondary_button_with_width(
-    ui: &mut egui::Ui,
-    text: &str,
-    fixed_width: Option<f32>,
-) -> Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.into(), font, palette().accent);
-    let text_width = galley.mesh_bounds.width();
-    let width = fixed_width.unwrap_or_else(|| (text_width + 28.0).max(56.0));
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if response.is_pointer_button_down_on() {
-        palette().accent_soft.gamma_multiply(0.82)
-    } else if response.hovered() {
-        palette().accent_soft.gamma_multiply(0.92)
-    } else {
-        palette().accent_soft
-    };
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect(
-            rect,
-            6.0,
-            fill,
-            egui::Stroke::new(1.0, palette().accent.gamma_multiply(0.22)),
-            egui::StrokeKind::Inside,
-        );
-        paint_centered_button_content(ui, rect, None, galley, palette().accent);
-    }
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2630,12 +2561,7 @@ mod tests {
             sync_settings,
             sync_password: String::new(),
         };
-        let mut state = SettingsFeature::from_applied(
-            applied,
-            rebook_layout::LayoutEngine::with_fonts(std::iter::empty())
-                .available_reader_font_families(),
-            Vec::new(),
-        );
+        let mut state = SettingsFeature::from_applied(applied);
         state.open = true;
         for tab in [
             SettingsTab::System,
@@ -2744,7 +2670,7 @@ mod tests {
     #[test]
     fn secondary_buttons_keep_dynamic_and_fixed_widths_separate() {
         egui::__run_test_ui(|ui| {
-            let dynamic = secondary_button(ui, "Add provider");
+            let dynamic = choice_button(ui, "Restore defaults", false);
             let fixed = secondary_button_sized(ui, "Check", 72.0);
 
             assert!(dynamic.rect.width() > 0.0);

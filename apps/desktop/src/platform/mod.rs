@@ -6,6 +6,7 @@ mod egui_alpha_tests;
 mod native_text_input_tests;
 mod egui_surface;
 mod gpu;
+pub(crate) mod gpu_startup;
 mod reader_layers;
 #[cfg(test)]
 pub(crate) use reader_layers::tests::LayerAudit;
@@ -29,7 +30,7 @@ pub(crate) enum UserEvent {
         cumulative_pass_nr: u64,
         viewport_id: egui::ViewportId,
     },
-    #[cfg(target_os = "macos")]
+    ActivateInstance,
     OpenBook(std::path::PathBuf),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Update(crate::updater::UpdateTaskMessage),

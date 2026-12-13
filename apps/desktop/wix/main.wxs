@@ -126,6 +126,13 @@
                             KeyPath='yes'/>
                     </Component>
 
+                    <Component Id='NewCMFontNotices' Guid='*'>
+                        <File Id='NewCMFontLicense'
+                            Name='NewCM-LICENSE.txt'
+                            Source='crates\math\LICENSE-NEWCM'
+                            KeyPath='yes'/>
+                    </Component>
+
                     <Component Id='binary0' Guid='*'>
                         <File
                             Id='exe0'
@@ -236,6 +243,7 @@
               the license sidecar file from the installer.
             -->
             <ComponentRef Id='License'/>
+            <ComponentRef Id='NewCMFontNotices'/>
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='InstallLocationRegistry'/>

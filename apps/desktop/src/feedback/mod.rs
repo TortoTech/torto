@@ -4,10 +4,11 @@ pub(crate) mod screenshots;
 mod tests;
 mod transport;
 
+use crate::ui::ActionTipExt as _;
 use crate::async_task::{TaskResult, TaskSlot};
 use crate::platform::UserEvent;
 use crate::preferences::AppLanguage;
-use crate::ui::{Icon, dialog_action_button, icon_button, palette};
+use crate::ui::{Icon, dialog_action_button, dialog_submit_button, icon_button, palette};
 pub(crate) use model::{
     Book, FocusLocation, Location, OpenContext, Reader, Translation, book_document, clipped,
 };
@@ -409,7 +410,7 @@ impl FeedbackFeature {
                 ui.horizontal(|ui| {
                     ui.heading(language.text("反馈问题", "Report an issue"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close |= icon_button(ui, Icon::X).on_hover_text(language.text("关闭", "Close")).clicked();
+                        close |= icon_button(ui, Icon::X).action_tip(language.text("关闭", "Close")).clicked();
                     });
                 });
                 ui.add_space(12.0);
@@ -476,8 +477,8 @@ impl FeedbackFeature {
                                     language.text("最多添加三张截图，请先移除已有截图。", "Attach up to three screenshots. Remove an image first.")
                                 } else { language.text("无法读取截图，请选择有效的图片文件。", "Could not read this screenshot. Choose a valid image file.") });
                             }
-                            ui.add_space(8.0);
                             if draft.payload.kind == Kind::Bug && self.available_section_archive.is_some() {
+                                ui.add_space(8.0);
                                 ui.add_enabled_ui(!self.locked, |ui| {
                                     if ui.checkbox(
                                         &mut self.include_section_archive,
@@ -493,9 +494,7 @@ impl FeedbackFeature {
                                         };
                                     }
                                 });
-                                ui.add_space(6.0);
                             }
-                            egui::CollapsingHeader::new(language.text("附带信息", "Included information")).show(ui, |ui| show_context(ui, &draft.payload.context, language));
                         });
                     }
                 }
@@ -514,10 +513,14 @@ impl FeedbackFeature {
                 // Do not let the footer retain the Area's previous, taller form height.
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !submitted {
-                        let valid = self.draft.as_ref().is_some_and(|d| valid_description(&d.payload.description));
                         let busy = self.task.is_pending();
-                        send = ui.add_enabled_ui(valid && !busy && !self.image_task.is_pending() && wait.is_none(), |ui| submit_button(ui, language.text("提交", "Submit"), busy)).inner.clicked();
-                        if self.draft.is_none() && !self.task.is_pending() { prepare = dialog_action_button(ui, language.text("重试", "Retry"), true).clicked(); }
+                        if let Some(draft) = &self.draft {
+                            let valid = valid_description(&draft.payload.description);
+                            let enabled = valid && !self.image_task.is_pending() && wait.is_none();
+                            send = dialog_submit_button(ui, language.text("提交", "Submit"), enabled, busy).clicked();
+                        } else if !busy {
+                            prepare = dialog_action_button(ui, language.text("重试", "Retry"), true).clicked();
+                        }
                     }
                     close |= dialog_action_button(ui, if submitted { language.text("完成", "Done") } else { language.text("关闭", "Close") }, submitted).clicked();
                 });
@@ -618,8 +621,8 @@ fn screenshot_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, remova
     }
     let label = language.text("移除截图", "Remove screenshot");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && removable, label));
-    (preview.on_hover_text(language.text("预览截图", "Preview screenshot")).on_hover_cursor(egui::CursorIcon::PointingHand),
-     response.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand))
+    (preview.action_tip(language.text("预览截图", "Preview screenshot")).on_hover_cursor(egui::CursorIcon::PointingHand),
+     response.action_tip(label).on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
 fn screenshot_add_button(ui: &mut egui::Ui, busy: bool, label: &str) -> egui::Response {
@@ -637,24 +640,7 @@ fn screenshot_add_button(ui: &mut egui::Ui, busy: bool, label: &str) -> egui::Re
         }
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    response.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn submit_button(ui: &mut egui::Ui, label: &str, busy: bool) -> egui::Response {
-    let text = if busy {
-        format!("    {label}")
-    } else {
-        label.to_owned()
-    };
-    let response = dialog_action_button(ui, &text, true);
-    if busy {
-        let rect = egui::Rect::from_center_size(
-            egui::pos2(response.rect.left() + 15.0, response.rect.center().y),
-            egui::vec2(14.0, 14.0),
-        );
-        crate::ui::LoadingSpinner::new().color(egui::Color32::WHITE).paint_at(ui, rect);
-    }
-    response
+    response.action_tip(label).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn failure_text(failure: Failure, l: AppLanguage) -> &'static str {
@@ -715,230 +701,6 @@ fn description_editor(ui: &mut egui::Ui, description: &mut String, hint: &str) -
         );
     }
     response
-}
-
-fn show_context(ui: &mut egui::Ui, c: &model::Context, l: AppLanguage) {
-    if let Some(b) = &c.book {
-        context_group(
-            ui,
-            "feedback-book",
-            l.text("当前书籍", "Current book"),
-            |ui, width| {
-                context_row(ui, width, l.text("原书书名", "Original title"), &b.title);
-                if !b.authors.is_empty() {
-                    context_row(ui, width, l.text("作者", "Authors"), &b.authors.join(", "));
-                }
-                context_row(
-                    ui,
-                    width,
-                    l.text("格式", "Format"),
-                    &format!(
-                        "{} · {}",
-                        b.format,
-                        if b.layout == "fixed" {
-                            l.text("固定版式", "Fixed layout")
-                        } else {
-                            l.text("流式版式", "Reflowable layout")
-                        }
-                    ),
-                );
-                if !b.languages.is_empty() {
-                    context_row(
-                        ui,
-                        width,
-                        l.text("原书语言", "Book language"),
-                        &b.languages.join(", "),
-                    );
-                }
-            },
-        );
-    }
-    if c.reader.is_some() || c.location.is_some() {
-        context_group(
-            ui,
-            "feedback-reading",
-            l.text("阅读状态", "Reading state"),
-            |ui, width| {
-                if let Some(p) = &c.location {
-                    if let Some(chapter) = &p.chapter {
-                        context_row(ui, width, l.text("当前章节", "Chapter"), chapter);
-                    }
-                    if let Some(page) = p.page {
-                        context_row(ui, width, l.text("PDF 页码", "PDF page"), &page.to_string());
-                    }
-                }
-                if let Some(r) = &c.reader {
-                    context_row(
-                        ui,
-                        width,
-                        l.text("阅读模式", "Mode"),
-                        if r.mode == "focus" {
-                            l.text("专注模式", "Focus mode")
-                        } else {
-                            l.text("经典模式", "Classic mode")
-                        },
-                    );
-                    context_row(
-                        ui,
-                        width,
-                        l.text("排版", "Typesetting"),
-                        if r.typesetting == "unified" {
-                            l.text("统一版式", "Unified typesetting")
-                        } else {
-                            l.text("原书版式", "Original typesetting")
-                        },
-                    );
-                    if let Some(pdf) = &r.pdf_reflow {
-                        context_row(
-                            ui,
-                            width,
-                            l.text("PDF 视图", "PDF view"),
-                            match pdf.as_str() {
-                                "local" => l.text("本地重排", "Local reflow"),
-                                "ai" => l.text("AI 重排", "AI reflow"),
-                                _ => l.text("原版", "Original"),
-                            },
-                        );
-                    }
-                    context_row(
-                        ui,
-                        width,
-                        l.text("翻译", "Translation"),
-                        &if r.translation.enabled {
-                            format!(
-                                "{} · {}",
-                                l.text("已开启", "On"),
-                                r.translation.target_language
-                            )
-                        } else {
-                            l.text("已关闭", "Off").into()
-                        },
-                    );
-                }
-                if let Some(p) = &c.location {
-                    if let Some(document) = &p.document {
-                        context_row(ui, width, l.text("书内文档", "Document"), document);
-                    }
-                    if let Some(anchor) = &p.anchor {
-                        context_row(ui, width, l.text("章节锚点", "Chapter anchor"), anchor);
-                    }
-                    if let Some(focus) = &p.focus {
-                        context_row(
-                            ui,
-                            width,
-                            l.text("当前聚焦块", "Focused block"),
-                            &focus.range.start.node,
-                        );
-                        context_row(
-                            ui,
-                            width,
-                            l.text("聚焦范围", "Focus source range"),
-                            &focus.range.label(),
-                        );
-                        let count = format!(
-                            "{}/{}{}",
-                            focus.ranges.len(),
-                            focus.total_ranges,
-                            if focus.ranges.len() < focus.total_ranges {
-                                l.text("（已截断）", " (truncated)")
-                            } else {
-                                ""
-                            }
-                        );
-                        egui::CollapsingHeader::new(format!(
-                            "{} · {count}",
-                            l.text("成员范围", "Member ranges")
-                        ))
-                        .show(ui, |ui| {
-                            for (index, range) in focus.ranges.iter().enumerate() {
-                                context_row(ui, width, &(index + 1).to_string(), &range.label());
-                            }
-                        });
-                    } else if c
-                        .reader
-                        .as_ref()
-                        .is_some_and(|reader| reader.mode == "focus")
-                    {
-                        context_row(
-                            ui,
-                            width,
-                            l.text("当前聚焦块", "Focused block"),
-                            l.text("聚焦位置暂不可用", "Focus location unavailable"),
-                        );
-                    }
-                }
-            },
-        );
-    }
-    context_group(
-        ui,
-        "feedback-environment",
-        l.text("运行环境", "Environment"),
-        |ui, width| {
-            context_row(
-                ui,
-                width,
-                l.text("应用版本", "App version"),
-                &format!("Torto {}", c.app.version),
-            );
-            context_row(
-                ui,
-                width,
-                l.text("操作系统", "OS"),
-                &format!("{} {}", c.os.name, c.os.version),
-            );
-            context_row(ui, width, l.text("系统架构", "Architecture"), &c.os.arch);
-            context_row(
-                ui,
-                width,
-                l.text("窗口尺寸", "Window size"),
-                &format!("{} × {} px", c.display.width, c.display.height),
-            );
-            context_row(
-                ui,
-                width,
-                l.text("显示缩放", "Display scale"),
-                &format!("{:.0}%", c.display.scale * 100.0),
-            );
-        },
-    );
-}
-
-fn context_value_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() - 100.0).max(80.0)
-}
-
-fn context_group(ui: &mut egui::Ui, id: &str, title: &str, rows: impl FnOnce(&mut egui::Ui, f32)) {
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(title).strong());
-    ui.add_space(4.0);
-    let width = context_value_width(ui);
-    ui.push_id(id, |ui| rows(ui, width));
-    ui.add_space(10.0);
-}
-
-fn context_row(ui: &mut egui::Ui, width: f32, label: &str, value: &str) {
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.allocate_ui_with_layout(
-            egui::vec2(88.0, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(88.0);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).color(palette().muted)).truncate(),
-                );
-            },
-        );
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.add(egui::Label::new(value).truncate().selectable(true));
-            },
-        );
-    });
-    ui.add_space(2.0);
 }
 
 fn now_seconds()->u64 {rebook_app_core::feedback::store::now_seconds()}

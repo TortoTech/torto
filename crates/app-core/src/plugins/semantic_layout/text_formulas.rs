@@ -343,7 +343,7 @@ fn apply(text: &mut TextBlock, spans: &[Span]) {
             end,
             MathRun {
                 original: Some(original),
-                latex: span.latex.clone(),
+                source: rebook_publication::MathSource::from_latex(span.latex.clone()),
                 display: false,
                 size_scale: 1.0,
             },
@@ -498,7 +498,9 @@ fn formula_paragraph(text: &TextBlock) -> Option<TextBlock> {
             return None;
         }
         if !suffix.is_empty() {
-            formula.latex.push_str(&format!(r"\text{{{suffix}}}"));
+            if let rebook_publication::MathSource::Latex { latex } = &mut formula.source {
+                latex.push_str(&format!(r"\text{{{suffix}}}"));
+            }
         }
         formula.display = true;
         formula.original = Some(originals);

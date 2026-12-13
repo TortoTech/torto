@@ -72,6 +72,47 @@ fn validate(groups: &[Proposal], section: &Section) -> Result<(), String> {
 }
 
 #[test]
+fn restores_formula_notes_cached_under_the_old_mathml_fingerprint() {
+    use rebook_publication::{MathRun, MathSource};
+    let mut native = section(vec![text("math", "")]);
+    let Block::Text(block) = &mut native.blocks[0] else { panic!() };
+    let anchor = block.source.clone().unwrap();
+    let latex = r"\frac{a}{b}";
+    let math = MathSource::PresentationMathMl {
+        mathml: "<math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>".into(),
+        tex_annotation: None,
+        fallback: Some("a b".into()),
+    };
+    block.content = vec![Inline::Math(MathRun {
+        source: math.clone(), display: true, original: None, size_scale: 1.0,
+    })];
+
+    let hash = fingerprint(&native);
+    let legacy = legacy_mathml_fingerprint(&native).unwrap();
+    assert_ne!(hash, legacy);
+    let identity = json!(["mathml-note-migration", uuid::Uuid::new_v4().to_string()]);
+    let path = recognition_path(&identity, &legacy).unwrap();
+    crate::persistence::write_json_atomic(
+        &path,
+        &json!({
+            "fingerprint":legacy, "formulas_checked":true,
+            "annotations":[{"FormulaNotes":{
+                "source":anchor, "latex":latex, "language":"English",
+                "notes":[{"symbol":"a","meaning":"Numerator","unit":"","known":true,"evidence":"Numerator"}]
+            }}]
+        }),
+    ).unwrap();
+    let restored = load_recognition_with_hash(&native, &identity, &hash).unwrap();
+    assert_eq!(restored.fingerprint, hash);
+    assert_eq!(restored.annotations.len(), 1);
+    let source = original_source(native);
+    let overlay = SemanticLayoutSource::new(source.clone(), source);
+    assert!(overlay.install(0, restored));
+    assert_eq!(overlay.formula_source_notes(&anchor, &math)[0].meaning, "Numerator");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn old_image_policy_keeps_semantic_groups_and_accepts_current_partial_images() {
     let mut raw = section(vec![
         text("a", "First borrowed line"),

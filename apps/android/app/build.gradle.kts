@@ -44,7 +44,7 @@ val notices = tasks.register<Exec>("generateOpenSourceNotices") {
     val outputFile=layout.buildDirectory.file("generated/notices/assets/open-source.json")
     inputs.file(repositoryRoot.resolve("scripts/android-notices.py"))
     inputs.dir(rootProject.file("third_party/material-symbols"))
-    inputs.files(repositoryRoot.resolve("Cargo.lock"),repositoryRoot.resolve("Cargo.toml"),repositoryRoot.resolve("LICENSE"),file("build.gradle.kts"))
+    inputs.files(repositoryRoot.resolve("Cargo.lock"),repositoryRoot.resolve("Cargo.toml"),repositoryRoot.resolve("LICENSE"),repositoryRoot.resolve("crates/math/LICENSE-NEWCM"),file("build.gradle.kts"))
     outputs.file(outputFile)
     workingDir(repositoryRoot)
     doFirst {

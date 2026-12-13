@@ -180,7 +180,7 @@ fn inline_styles_formulas_links_references_and_source_ranges_survive_composition
     run.style.link_role = LinkRole::FootnoteReference;
     run.style.baseline = TextBaseline::Superscript;
     let formula = Inline::Math(MathRun {
-        latex: "x:y;z".into(),
+        source: rebook_publication::MathSource::from_latex("x:y;z".into()),
         original: None,
         display: false,
         size_scale: 1.0,

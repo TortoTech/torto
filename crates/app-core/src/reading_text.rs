@@ -332,7 +332,7 @@ pub fn text_block_focus_text(block: &TextBlock) -> String {
                 started |= !text.trim().is_empty();
                 Some(text.to_owned())
             }
-            Inline::Math(run) => Some(run.latex.clone()),
+            Inline::Math(run) => Some(run.source.copy_text().to_owned()),
             Inline::Image(run) => run
                 .image
                 .ocr_text
@@ -488,10 +488,14 @@ pub fn note_inline_markdown(inlines: &[Inline]) -> String {
                 out.push_str(&value);
             }
             Inline::Math(m) => {
-                if m.display {
-                    out.push_str(&format!("\n\n$${}$$\n\n", m.latex));
+                if let Some(latex) = m.source.as_latex() {
+                    if m.display {
+                        out.push_str(&format!("\n\n$${latex}$$\n\n"));
+                    } else {
+                        out.push_str(&format!("${latex}$"));
+                    }
                 } else {
-                    out.push_str(&format!("${}$", m.latex));
+                    out.push_str(&escape(m.source.readable_text()));
                 }
             }
             Inline::Ruby(r) => out.push_str(&escape(&r.base_text())),
@@ -608,7 +612,7 @@ mod popup_tests {
                 link: Some(PublicationUrl::website("https://example.com/note").unwrap()),
             }),
             Inline::Math(rebook_publication::MathRun {
-                latex: r"\frac{1}{2}".into(),
+                source: rebook_publication::MathSource::from_latex(r"\frac{1}{2}".into()),
                 display: false,
                 size_scale: 1.0,
                 original: None,

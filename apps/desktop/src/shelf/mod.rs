@@ -12,6 +12,7 @@ mod sync_schedule;
 pub(crate) use opening::{OpenHeaderMessage, OpenTaskMessage};
 pub(crate) use sync_monitor::SyncCheckMessage;
 
+use crate::ui::ActionTipExt as _;
 use background::BackgroundJob;
 use reading_activity::ReadingActivity;
 
@@ -427,8 +428,7 @@ struct ShelfRemoveConfirmation {
 }
 
 impl ShelfFeature {
-    pub(crate) fn set_reader_fonts(&mut self, fonts: Arc<[Blob<u8>]>) {
-        self.reader_fonts = fonts;
+    pub(crate) fn retry_missing_covers(&mut self) {
         // A cover omitted because its PDF lacked a CJK fallback can now retry.
         self.cover_attempts.clear();
     }
@@ -1316,35 +1316,14 @@ impl ShelfFeature {
         self.handle_navigation_shortcuts(&ctx, interaction_blocked);
 
         let is_dark = palette().background.r() < 128;
-        let main_bg = if is_dark {
-            palette().background
-        } else {
-            Color32::from_rgb(255, 255, 255)
-        };
+        let main_bg = palette().background;
         // Header and body share the page selected at the start of the frame.
         let statistics_open = self.statistics.open;
         let drawer_eased = shelf_drawer_progress(&ctx, self.shelf.sidebar_expanded, statistics_open);
         let drawer_top = root_ui.available_rect_before_wrap().top();
         let drawer_width = 210.0 * drawer_eased;
-        let rail_collapsed_bg = if is_dark {
-            palette().background
-        } else {
-            Color32::from_rgb(252, 252, 253)
-        };
-        let drawer_bg = if is_dark {
-            palette().surface
-        } else {
-            Color32::from_rgb(245, 246, 248)
-        };
-        let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
-            (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
-        };
-        let rail_bg = Color32::from_rgba_unmultiplied(
-            lerp_u8(rail_collapsed_bg.r(), drawer_bg.r(), drawer_eased),
-            lerp_u8(rail_collapsed_bg.g(), drawer_bg.g(), drawer_eased),
-            lerp_u8(rail_collapsed_bg.b(), drawer_bg.b(), drawer_eased),
-            255,
-        );
+        let drawer_bg = palette().sidebar;
+        let rail_bg = drawer_bg;
         let divider_color = if is_dark {
             Color32::from_white_alpha(24)
         } else {
@@ -1512,6 +1491,7 @@ impl ShelfFeature {
                         ui.horizontal(|ui| {
                             let resp = shelf_search_field(
                                 ui, &mut self.shelf.query, &search_hint, 184.0,
+                                crate::ui::ActionTip::shortcut(self.language.text("搜索", "Search"), &self.search_shortcut),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let cancel = self.shelf.multi_select_mode;
@@ -1639,30 +1619,10 @@ impl ShelfFeature {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 let row = ui.max_rect();
-                #[cfg(target_os = "macos")]
-                let left_start = (row.left() - 10.0).max(0.0);
-                #[cfg(not(target_os = "macos"))]
-                let left_start = (row.left() + 8.0).min(row.right());
-                let is_dark = palette().background.r() < 128;
-                let default_icon_color = if is_dark {
-                    Color32::from_rgb(148, 148, 156)
-                } else {
-                    Color32::from_rgb(138, 138, 146)
-                };
-                let disabled_icon_color = if is_dark {
-                    Color32::from_white_alpha(52)
-                } else {
-                    Color32::from_black_alpha(52)
-                };
-                let hover_circle_bg = if is_dark {
-                    Color32::from_white_alpha(20)
-                } else {
-                    Color32::from_black_alpha(15)
-                };
                 let header_circle_btn = |ui: &mut egui::Ui,
                                          ic: Icon,
                                          enabled: bool,
-                                         tooltip: &str|
+                                         tooltip: crate::ui::ActionTip<'_>|
                  -> egui::Response {
                     let sense = if enabled {
                         egui::Sense::click()
@@ -1676,25 +1636,25 @@ impl ShelfFeature {
                     } else {
                         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                     };
-                    if hovered {
-                        ui.painter().circle_filled(rect.center(), 15.0, hover_circle_bg);
+                    if enabled && !interaction_blocked {
+                        ui.painter().circle_filled(rect.center(), 16.0, crate::ui::action_fill(&resp, false));
                     }
                     paint_icon(
                         ui,
                         egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
                         ic,
                         if !enabled {
-                            disabled_icon_color
+                            palette().icon.gamma_multiply(0.38)
                         } else if hovered {
                             palette().text
                         } else {
-                            default_icon_color
+                            palette().icon
                         },
                     );
                     if interaction_blocked {
                         resp
                     } else {
-                        resp.on_hover_text(tooltip)
+                        resp.action_tip(tooltip)
                     }
                 };
 
@@ -1706,24 +1666,16 @@ impl ShelfFeature {
                     egui::pos2(left_start, row.top()),
                     Vec2::new(32.0, row.height()),
                 );
-                // ChatGPT desktop header positioning:
-                // - macOS collapsed: `< >` sit snugly next to `PanelLeft` (+2pt gap).
-                // - macOS expanded: `< >` slide to the inner right edge of the expanded sidebar.
-                // - Windows/Linux: `PanelLeft` centers over the 48pt rail (`x = 8pt`), and
-                //   `< >` stay at a fixed +12pt gap to its right in both states.
-                #[cfg(target_os = "macos")]
-                let nav_group_width = 32.0 + 32.0;
-                #[cfg(not(target_os = "macos"))]
-                let nav_group_width = 32.0 + 6.0 + 32.0;
+                let nav_group_width = 2.0 * crate::ui::ICON_BUTTON_SIZE + crate::ui::TOOLBAR_GAP;
                 #[cfg(target_os = "macos")]
                 let nav_left = {
-                    let collapsed_x = toggle_rect.right() + 2.0;
+                    let collapsed_x = toggle_rect.right() + crate::ui::TOOLBAR_GAP;
                     let sidebar_right = SHELF_ICON_RAIL_WIDTH + drawer_width;
                     let expanded_x = sidebar_right - nav_group_width - 10.0;
                     collapsed_x.max(expanded_x)
                 };
                 #[cfg(not(target_os = "macos"))]
-                let nav_left = toggle_rect.right() + 12.0;
+                let nav_left = toggle_rect.right() + crate::ui::TOOLBAR_GAP;
                 let nav_rect = egui::Rect::from_min_size(
                     egui::pos2(nav_left, row.top()),
                     Vec2::new(nav_group_width, row.height()),
@@ -1749,7 +1701,7 @@ impl ShelfFeature {
                                 self.language.text("收起侧边栏", "Collapse sidebar")
                             } else {
                                 self.language.text("展开侧边栏", "Expand sidebar")
-                            },
+                            }.into(),
                         )
                         .clicked()
                             && !interaction_blocked
@@ -1772,19 +1724,12 @@ impl ShelfFeature {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
                         ui.set_clip_rect(ui.clip_rect().union(nav_rect));
-                        #[cfg(target_os = "macos")]
-                        {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                        }
+                        ui.spacing_mut().item_spacing.x = crate::ui::TOOLBAR_GAP;
                         if header_circle_btn(
                             ui,
                             Icon::ChevronLeft,
                             can_back,
-                            &crate::preferences::tooltip_with_shortcut(
+                            crate::ui::ActionTip::shortcut(
                                 self.language.text("返回", "Back"),
                                 &self.return_to_shelf_shortcut,
                             ),
@@ -1798,7 +1743,7 @@ impl ShelfFeature {
                             ui,
                             Icon::ChevronRight,
                             can_forward,
-                            &crate::preferences::tooltip_with_shortcut(
+                            crate::ui::ActionTip::shortcut(
                                 self.language.text("前进", "Forward"),
                                 &self.shelf_forward_shortcut,
                             ),
@@ -1974,7 +1919,7 @@ impl ShelfFeature {
         let is_hovered = !interaction_blocked && response.hovered();
         let painter = ui.painter();
         if selected && !self.shelf.multi_select_mode {
-            painter.rect_filled(rect, 10.0, palette().accent_soft.gamma_multiply(0.65));
+            painter.rect_filled(rect, 10.0, crate::ui::navigation_fill(&response, true));
         }
         let slot_rect = egui::Rect::from_min_size(
             rect.min + Vec2::splat(f32::from(COVER_INSET)),
@@ -2436,22 +2381,14 @@ impl ShelfFeature {
     }
 
     fn shelf_icon_rail(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
-        let is_dark = palette().background.r() < 128;
-        let default_icon_color = if is_dark {
-            Color32::from_rgb(148, 148, 156)
-        } else {
-            Color32::from_rgb(138, 138, 146)
-        };
-        let circle_bg = if is_dark {
-            Color32::from_white_alpha(20)
-        } else {
-            Color32::from_black_alpha(15)
-        };
+        if interaction_blocked {
+            ui.disable();
+        }
         let rail_btn = |ui: &mut egui::Ui,
                         outline_icon: Icon,
                         filled_icon: Option<Icon>,
                         active: bool,
-                        tooltip: &str|
+                        tooltip: crate::ui::ActionTip<'_>|
          -> egui::Response {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
             let hovered = !interaction_blocked && resp.hovered();
@@ -2460,9 +2397,8 @@ impl ShelfFeature {
             } else {
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             };
-            if active || hovered {
-                ui.painter().circle_filled(rect.center(), 18.0, circle_bg);
-            }
+            let fill = crate::ui::navigation_fill(&resp, active);
+            ui.painter().circle_filled(rect.center(), 18.0, fill);
             let ic = if active {
                 filled_icon.unwrap_or(outline_icon)
             } else {
@@ -2471,18 +2407,18 @@ impl ShelfFeature {
             let color = if active || hovered {
                 palette().text
             } else {
-                default_icon_color
+                palette().icon
             };
             paint_icon(
                 ui,
-                egui::Rect::from_center_size(rect.center(), Vec2::splat(20.5)),
+                egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
                 ic,
                 color,
             );
             if interaction_blocked {
                 resp
             } else {
-                resp.on_hover_text(tooltip)
+                resp.rail_tip(tooltip)
             }
         };
 
@@ -2494,7 +2430,7 @@ impl ShelfFeature {
                 Icon::Library,
                 Some(Icon::LibraryFilled),
                 library_active,
-                self.language.text("书库", "Library"),
+                self.language.text("书架", "Library").into(),
             )
             .clicked()
                 && !interaction_blocked
@@ -2513,10 +2449,10 @@ impl ShelfFeature {
             let stats_active = self.statistics.open;
             if rail_btn(
                 ui,
-                Icon::Chart,
-                Some(Icon::ChartFilled),
+                Icon::ReadingStats,
+                Some(Icon::ReadingStatsFilled),
                 stats_active,
-                self.language.text("阅读统计", "Reading statistics"),
+                self.language.text("阅读统计", "Reading statistics").into(),
             )
             .clicked()
                 && !interaction_blocked
@@ -2535,7 +2471,7 @@ impl ShelfFeature {
                     Icon::Settings,
                     None,
                     false,
-                    &crate::preferences::tooltip_with_shortcut(
+                    crate::ui::ActionTip::shortcut(
                         self.language.text("设置", "Settings"),
                         &self.open_settings_shortcut,
                     ),
@@ -2550,7 +2486,7 @@ impl ShelfFeature {
                     Icon::Mail,
                     None,
                     false,
-                    &crate::preferences::tooltip_with_shortcut(
+                    crate::ui::ActionTip::shortcut(
                         self.language.text("反馈问题", "Report an issue"),
                         &self.open_feedback_shortcut,
                     ),
@@ -2589,37 +2525,23 @@ impl ShelfFeature {
         let mut cancel_rename = false;
         let mut delete_target: Option<String> = None;
 
+        if interaction_blocked {
+            ui.disable();
+        }
         ui.spacing_mut().item_spacing.y = 4.0;
         let mut trigger_import = false;
-        let is_dark = ui.visuals().dark_mode;
-        let group_section_color = if is_dark {
-            Color32::from_rgb(148, 148, 156)
-        } else {
-            Color32::from_rgb(138, 138, 146)
-        };
-        let empty_group_color = if is_dark {
-            Color32::from_rgb(106, 106, 114)
-        } else {
-            Color32::from_rgb(176, 178, 184)
-        };
-        let drawer_title_color = if is_dark {
-            palette().text
-        } else {
-            Color32::from_rgb(24, 24, 27)
-        };
-        let drawer_item_color = if is_dark {
-            palette().text
-        } else {
-            Color32::from_rgb(38, 38, 42)
-        };
+        let group_section_color = palette().muted;
+        let empty_group_color = palette().muted;
+        let drawer_title_color = palette().text;
+        let drawer_item_color = palette().text;
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 38.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.add_space(6.0);
-                let title_text = self.language.text("书库", "Library");
+                let title_text = self.language.text("书架", "Library");
                 let title_font = egui::FontId::new(
-                    crate::ui::scaled_font_size(16.5),
+                    crate::ui::interface_size(18.0),
                     egui::FontFamily::Name(egui_commonmark_backend::STRONG_FONT_FAMILY.into()),
                 );
                 let galley = ui
@@ -2629,30 +2551,12 @@ impl ShelfFeature {
                 ui.painter()
                     .galley(title_rect.min, galley, drawer_title_color);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                    if !interaction_blocked && resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, 6.0, palette().surface_muted);
-                    }
-                    paint_icon(
-                        ui,
-                        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
-                        Icon::Plus,
-                        if !interaction_blocked && resp.hovered() {
-                            palette().text
-                        } else {
-                            group_section_color
-                        },
-                    );
-                    if !interaction_blocked
-                        && resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(crate::preferences::tooltip_with_shortcut(
-                                self.language.text("导入书籍", "Import books"),
-                                &self.import_books_shortcut,
-                            ))
-                            .clicked()
+                    if crate::ui::small_icon_button(ui, Icon::Plus)
+                        .action_tip(crate::ui::ActionTip::shortcut(
+                            self.language.text("导入书籍", "Import books"),
+                            &self.import_books_shortcut,
+                        ))
+                        .clicked()
                         && !self.import_task.is_pending()
                     {
                         trigger_import = true;
@@ -2680,16 +2584,7 @@ impl ShelfFeature {
             } else {
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             };
-            if selected {
-                ui.painter().rect_filled(
-                    rect,
-                    7.0,
-                    palette().accent_soft.gamma_multiply(0.8),
-                );
-            } else if !interaction_blocked && resp.hovered() {
-                ui.painter()
-                    .rect_filled(rect, 7.0, palette().surface_muted);
-            }
+            ui.painter().rect_filled(rect, 8.0, crate::ui::navigation_fill(&resp, selected));
             let icon_size = match ic {
                 Icon::Library => 16.0,
                 Icon::CheckCircle => 16.0,
@@ -2703,11 +2598,7 @@ impl ShelfFeature {
                     Vec2::splat(icon_size),
                 ),
                 ic,
-                if selected {
-                    palette().accent
-                } else {
-                    palette().muted
-                },
+                if selected { drawer_item_color } else { palette().muted },
             );
             ui.painter().text(
                 egui::pos2(rect.left() + 32.0, rect.center().y),
@@ -2772,22 +2663,9 @@ impl ShelfFeature {
                     .color(group_section_color),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                if !interaction_blocked && resp.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, 6.0, palette().surface_muted);
-                }
-                paint_icon(
-                    ui,
-                    egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
-                    Icon::Plus,
-                    group_section_color,
-                );
-                if !interaction_blocked
-                    && resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(self.language.text("新建分组", "New group"))
-                        .clicked()
+                if crate::ui::small_icon_button(ui, Icon::Plus)
+                    .action_tip(self.language.text("新建分组", "New group"))
+                    .clicked()
                 {
                     open_create = true;
                 }
@@ -2859,16 +2737,7 @@ impl ShelfFeature {
                     } else {
                         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                     };
-                    if selected {
-                        ui.painter().rect_filled(
-                            rect,
-                            7.0,
-                            palette().accent_soft.gamma_multiply(0.8),
-                        );
-                    } else if hovered {
-                        ui.painter()
-                            .rect_filled(rect, 7.0, palette().surface_muted);
-                    }
+                    ui.painter().rect_filled(rect, 8.0, crate::ui::navigation_fill(&resp, selected));
 
                     let text_right = if hovered {
                         rect.right() - 50.0
@@ -3054,9 +2923,9 @@ impl ShelfFeature {
                         } else {
                             self.language.text("全选", "Select all")
                         };
-                        if ui
-                            .add_enabled(!interaction_blocked, egui::Button::new(select_all_label))
-                            .clicked()
+                        if ui.add_enabled_ui(!interaction_blocked, |ui| {
+                            dialog_action_button(ui, select_all_label, false)
+                        }).inner.clicked()
                         {
                             if all_visible_selected {
                                 for book in visible_books {
@@ -3074,7 +2943,7 @@ impl ShelfFeature {
                                 ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
                             let close_resp = close_resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(self.language.text("退出多选", "Exit selection"));
+                                .action_tip(self.language.text("退出多选", "Exit selection"));
                             if close_resp.hovered() {
                                 ui.painter().rect_filled(
                                     close_rect,
@@ -3715,6 +3584,7 @@ fn shelf_search_field(
     query: &mut String,
     hint: &str,
     toolbar_space: f32,
+    tip: crate::ui::ActionTip<'_>,
 ) -> egui::Response {
     let width = (ui.available_width() - toolbar_space).clamp(32.0, 260.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::hover());
@@ -3732,7 +3602,7 @@ fn shelf_search_field(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(inner));
-            ui.add(icon(Icon::Search).size(15.0).color(palette().muted));
+            ui.add(icon(Icon::Search).size(16.0).color(palette().icon)).action_tip(tip);
             ui.add(
                 egui::TextEdit::singleline(query)
                     .hint_text(hint)
@@ -3747,7 +3617,7 @@ fn shelf_search_field(
 }
 
 fn shelf_import_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    icon_button(ui, Icon::Plus).on_hover_text(label)
+    icon_button(ui, Icon::Plus).action_tip(label)
 }
 
 fn cover_contain_rect(slot: egui::Rect, image_size: Vec2) -> egui::Rect {
@@ -3813,8 +3683,8 @@ fn paint_book_selection_badge(painter: &egui::Painter, cover: egui::Rect, select
     ];
     let ink = if selected {
         painter.rect_filled(cover, COVER_RADIUS, Color32::from_black_alpha(82));
-        painter.circle_filled(center, RADIUS - 0.75, palette().accent);
-        Color32::WHITE
+        painter.circle_filled(center, RADIUS - 0.75, palette().accent_solid);
+        palette().on_accent
     } else {
         let shadow = Color32::from_black_alpha(45);
         painter.circle_stroke(center, RADIUS - 1.5, egui::Stroke::new(3.0, shadow));
@@ -4167,7 +4037,7 @@ mod tests {
         assert!(circles.iter().any(|circle| circle.center == unselected_center));
         assert!(circles.iter().filter(|circle| circle.center == unselected_center)
             .all(|circle| circle.fill == Color32::TRANSPARENT));
-        assert!(circles.iter().any(|circle| circle.center == selected_center && circle.fill == palette().accent));
+        assert!(circles.iter().any(|circle| circle.center == selected_center && circle.fill == palette().accent_solid));
     }
 
     #[test]
@@ -4256,7 +4126,7 @@ mod tests {
                         .max_rect(row)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
-                        let search = shelf_search_field(ui, &mut query, "Search books", 0.0);
+                        let search = shelf_search_field(ui, &mut query, "Search books", 0.0, "Search".into());
                         assert!(search.rect.top() >= 6.0 && search.rect.bottom() <= 38.0);
                     },
                 );
@@ -4265,7 +4135,7 @@ mod tests {
                         .max_rect(row.translate(Vec2::new(0.0, 48.0)))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     |ui| {
-                        let search = shelf_search_field(ui, &mut query, "Search books", 184.0);
+                        let search = shelf_search_field(ui, &mut query, "Search books", 184.0, "Search".into());
                         assert!(search.rect.right() <= row.right() - 184.0);
                     },
                 );

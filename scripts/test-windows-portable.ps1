@@ -17,16 +17,35 @@ function Build-Fixture($output, $source) {
     & $compiler /nologo /target:winexe ('/out:' + $output) $file
     Assert ($LASTEXITCODE -eq 0) 'Could not compile inert portable update fixture'
 }
-function Start-Reader($directory) {
-    $script:process = Start-Process -FilePath (Join-Path $directory 'torto.exe') -WorkingDirectory $root -PassThru
+function Start-Reader($directory, $backend = 'auto') {
+    $log = Join-Path $directory 'Data\logs\runtime.log'
+    # The moved profile still contains the first run's log. Never accept an old frame.
+    if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination ($log + '.previous') -Force }
+    $previous = $env:TORTO_GPU_BACKEND
+    try {
+        $env:TORTO_GPU_BACKEND = $backend
+        $script:process = Start-Process -FilePath (Join-Path $directory 'torto.exe') -WorkingDirectory $root -PassThru
+    } finally {
+        $env:TORTO_GPU_BACKEND = $previous
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
         $script:process.Refresh()
         Assert (-not $script:process.HasExited) 'Portable reader failed during startup'
-        if (Test-Path -LiteralPath (Join-Path $directory 'Data\config\webdav-sync.json')) { return }
+        if ((Test-Path -LiteralPath $log) -and (Test-Path -LiteralPath (Join-Path $directory 'Data\config\webdav-sync.json'))) {
+            $lines = Get-Content -LiteralPath $log -Encoding UTF8
+            $owner = ' pid=' + $script:process.Id + ' '
+            if ($lines -like ('*event=gpu.first_present' + $owner + '*')) {
+                if ($backend -eq 'dx12') {
+                    Assert ([bool]($lines -like ('*event=gpu.adapter_selected' + $owner + '*backend=Dx12*'))) 'DX12 override was ignored'
+                }
+                Assert (-not $script:process.WaitForExit(3500)) 'Reader crashed immediately after first presentation'
+                return
+            }
+        }
         Start-Sleep -Milliseconds 200
     }
-    throw 'Portable startup did not initialize its own settings'
+    throw "Portable startup did not present a frame and initialize settings ($backend)"
 }
 function Stop-Reader {
     if ($null -ne $script:process) {
@@ -57,7 +76,7 @@ try {
     [IO.File]::WriteAllText($fixture, 'untouched credential fixture')
     $moved = Join-Path $root 'Moved portable'
     Move-Item -LiteralPath $portable -Destination $moved
-    Start-Reader $moved
+    Start-Reader $moved 'dx12'
     Stop-Reader
     Assert ((Get-Content -LiteralPath (Join-Path $moved 'Data\config\webdav-sync.json') -Raw -Encoding UTF8) -eq $settings) 'Moving within the same machine changed sync settings'
     Assert ((Get-Content -LiteralPath (Join-Path $moved 'Data\config\credential-fixture.txt') -Raw) -eq 'untouched credential fixture') 'Moving changed profile data'

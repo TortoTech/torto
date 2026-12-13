@@ -12,6 +12,7 @@ pub(crate) struct State {
     interacting: bool,
     popup: bool,
     epoch: u64,
+    stop_generation: u64,
     version: u64,
     view_dirty: bool,
     replan: bool,
@@ -69,8 +70,9 @@ impl MobileReader {
         activity: ReaderAiActivity,
         listener: Arc<dyn ReaderAiListener>,
     ) -> Result<()> {
+        let generation = self.ai.lock().map_err(error)?.stop_generation;
         runtime()
-            .spawn(update(self, activity, listener))
+            .spawn(update(self, activity, listener, Some(generation)))
             .await
             .map_err(error)?
     }
@@ -83,7 +85,9 @@ impl MobileReader {
     pub fn stop_ai(&self) {
         self.scheduler.invalidate();
         if let Ok(mut state) = self.ai.lock() {
+            state.stop_generation = state.stop_generation.wrapping_add(1);
             state.active = false;
+            state.interacting = false;
             state.replan = false;
             state.listener = None;
             for work in state.requests.values() {
@@ -106,11 +110,19 @@ async fn update(
     reader: Arc<MobileReader>,
     activity: ReaderAiActivity,
     listener: Arc<dyn ReaderAiListener>,
+    expected_generation: Option<u64>,
 ) -> Result<()> {
     if !activity.active {
         reader.stop_ai();
         return Ok(());
     }
+    let start_generation = {
+        let current = reader.ai.lock().map_err(error)?.stop_generation;
+        if expected_generation.is_some_and(|expected| expected != current) {
+            return Ok(());
+        }
+        current
+    };
     let r = reader.clone();
     let (target, source, book, toc, settings, translated, revision, popup) =
         work(move || {
@@ -151,6 +163,10 @@ async fn update(
     } else { original_demand.clone() };
     let reset = {
         let mut state = reader.ai.lock().map_err(error)?;
+        // Reject stale async demand writes if stop_ai() ran or a newer UI epoch arrived while awaiting.
+        if state.stop_generation != start_generation || activity.ui_epoch < state.epoch {
+            return Ok(());
+        }
         let reset = state.context != context;
         if state.context != context {
             reader.scheduler.invalidate();
@@ -163,8 +179,10 @@ async fn update(
             state.error = None;
             state.context = context.clone();
         }
-        let resume =
-            (state.interacting && !activity.interacting) || state.epoch != activity.ui_epoch || state.popup != popup;
+        let resume = !state.active
+            || (state.interacting && !activity.interacting)
+            || state.epoch != activity.ui_epoch
+            || state.popup != popup;
         state.view_dirty |= resume;
         state.listener = Some(listener);
         state.active = true;
@@ -458,6 +476,7 @@ fn replan(reader: &Arc<MobileReader>) {
         let Some(listener) = state.listener.clone() else {
             return;
         };
+        let generation = state.stop_generation;
         state.replan = false;
         (
             ReaderAiActivity {
@@ -467,12 +486,13 @@ fn replan(reader: &Arc<MobileReader>) {
                 ui_epoch: state.epoch,
             },
             listener,
+            generation,
         )
     };
     let reader = reader.clone();
     let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
-            let _ = update(reader, activity.0, activity.1).await;
+            let _ = update(reader, activity.0, activity.1, Some(activity.2)).await;
         });
     runtime().spawn(task);
 }

@@ -379,7 +379,7 @@ mod tests {
                 .iter()
                 .map(|inline| match inline {
                     Inline::Text(run) => run.text.as_str(),
-                    Inline::Math(run) => run.latex.as_str(),
+                    Inline::Math(run) => run.source.copy_text(),
                     Inline::Ruby(_) | Inline::Image(_) => "",
                     Inline::Break => "\n",
                 })

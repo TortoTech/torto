@@ -136,6 +136,21 @@ mod tests {
     }
 
     #[test]
+    fn repeated_reader_ticks_wait_for_one_absolute_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(200);
+        let mut schedule = RepaintSchedule::default();
+        for pass in 0..100 {
+            schedule.external(deadline);
+            assert!(!schedule.take_due(now + Duration::from_millis(pass), pass));
+            assert_eq!(schedule.next_deadline(pass), Some(deadline));
+        }
+        assert!(schedule.take_due(deadline, 100));
+        schedule.on_redraw(deadline, 100);
+        assert_eq!(schedule.next_deadline(100), None);
+    }
+
+    #[test]
     fn external_notification_survives_unrelated_passes_and_merges_deadlines() {
         let now = Instant::now();
         let mut schedule = RepaintSchedule::default();

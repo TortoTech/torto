@@ -1,6 +1,14 @@
 import SwiftUI
 import UIKit
 
+enum ReadingFontSize {
+    static let stops = readingFontSizes().map { Int($0) }
+
+    static func index(for size: Int) -> Int {
+        Int(readingFontSizeIndex(size: Float(size)))
+    }
+}
+
 struct ReaderTypographyPanel: View {
     let size: Int
     let canFocus: Bool
@@ -10,19 +18,23 @@ struct ReaderTypographyPanel: View {
     let layout: () -> Void
     let mode: () -> Void
     @Environment(\.colorScheme) private var scheme
-    @State private var pending = 20.0
+    @State private var pending = 0.0
 
     var body: some View {
         VStack(spacing: 16) {
-            ReadingCapsuleSlider(value: $pending, range: 16...40, step: 2, label: mobileText("字号", "Font size"),
-                                 fontSize: true) { if Int($0) != size { change(Int($0)) } }
+            let sizes = ReadingFontSize.stops
+            ReadingCapsuleSlider(value: $pending, range: 0...Double(sizes.count - 1), step: 1,
+                                 label: mobileText("字号", "Font size"), thumbText: String(sizes[Int(pending)])) { index in
+                let next = sizes[Int(index)]
+                if next != size { change(next) }
+            }
             HStack(spacing: 10) {
                 pill(mobileText("字体样式", "Font styles"), fonts)
                 pill(mobileText("AI 排版", "AI layout"), layout)
                 if canFocus { pill(focused ? mobileText("专注模式", "Focus mode") : mobileText("经典模式", "Classic mode"), mode) }
             }
         }.padding(.horizontal, 20).padding(.vertical, 16)
-            .onChange(of: size, initial: true) { _, value in pending = Double(min(40, max(16, value / 2 * 2))) }
+            .onChange(of: size, initial: true) { _, value in pending = Double(ReadingFontSize.index(for: value)) }
     }
 
     private func pill(_ title: String, _ action: @escaping () -> Void) -> some View {

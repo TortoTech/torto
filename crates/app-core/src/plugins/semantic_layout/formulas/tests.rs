@@ -499,7 +499,7 @@ fn local_computational_formula_layout() {
                     .image_at(image.x + image.width / 2.0, image.y + image.height / 2.0)
                     .unwrap();
                 assert_eq!((preview.width, preview.height), (66, 58));
-                assert_eq!(preview.formula.as_deref(), Some(latex));
+                assert_eq!(preview.formula.as_ref().and_then(rebook_publication::MathSource::as_latex), Some(latex));
                 assert!(
                     image.width > 500.0,
                     "external A.2 label occupies the right side of the row"

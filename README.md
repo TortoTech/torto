@@ -111,6 +111,8 @@ Download the latest build from [GitHub Releases](https://github.com/TortoTech/to
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 
+If Torto crashes during graphics startup on Windows, quit all instances and open Command Prompt in the folder containing `torto.exe`. Run `set "TORTO_GPU_BACKEND=dx12"` followed by `torto.exe`. Close that prompt to discard the override. Builds with this option also accept `auto` (default) and `vulkan`. Version 0.11.0 ignores this setting.
+
 If your existing GitHub macOS installation uses the previous bundle ID, [install the new DMG once](docs/mac-app-store.md) to resume in-app updates.
 
 macOS also supports [portable mode](docs/macos-portable.md) using the same app:

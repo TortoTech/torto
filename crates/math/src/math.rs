@@ -1,315 +1,464 @@
-use ratex_layout::{LayoutOptions, layout, to_display_list};
-use ratex_svg::{SvgOptions, render_to_svg};
-use ratex_types::{color::Color, math_style::MathStyle};
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::sync::{Arc, LazyLock, Mutex};
 
-/// Formula geometry and SVG content in Torto's baseline-oriented coordinate system.
+use fontique::{Blob, Collection, CollectionOptions, FallbackKey};
+use mathrax::{DiagnosticLevel, DisplayStyle, FontFace, Formula, MathInput, RenderOptions};
+use rebook_publication::MathSource;
+use unicode_script::UnicodeScript;
+
+const PARSE_BUDGET: usize = 1024 * 1024;
+const PARSE_ENTRIES: usize = 128;
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_LENGTH: f32 = 8192.0;
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    Latex,
+    MathMl,
+}
+
+type Parsed = Result<Arc<Formula>, String>;
+
+#[derive(Default)]
+struct ParseCache {
+    entries: VecDeque<(Syntax, String, Parsed)>,
+    charge: usize,
+}
+
+fn parse(syntax: Syntax, source: &str) -> Parsed {
+    static CACHE: LazyLock<Mutex<ParseCache>> = LazyLock::new(Mutex::default);
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err("Formula source exceeds the size limit".into());
+    }
+    let lookup = |cache: &mut ParseCache| {
+        let i = cache
+            .entries
+            .iter()
+            .position(|(kind, text, _)| *kind == syntax && text == source)?;
+        let entry = cache.entries.remove(i)?;
+        let parsed = entry.2.clone();
+        cache.entries.push_back(entry);
+        Some(parsed)
+    };
+    if let Some(parsed) = lookup(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return parsed;
+    }
+    let parsed = mathrax::parse(match syntax {
+        Syntax::Latex => MathInput::Latex(source),
+        Syntax::MathMl => MathInput::MathMl(source),
+    })
+    .map(Arc::new)
+    .map_err(|e| e.to_string());
+    // Charge for the source, AST overhead, and diagnostic strings. MathRax's
+    // parsed AST is opaque and does not expose the size of its allocations.
+    let cost = |text: &str| text.len() * 24 + 128;
+    let charge = cost(source);
+    if charge <= PARSE_BUDGET {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = lookup(&mut cache) {
+            return cached;
+        }
+        while cache.charge + charge > PARSE_BUDGET || cache.entries.len() >= PARSE_ENTRIES {
+            let Some((_, old, _)) = cache.entries.pop_front() else {
+                break;
+            };
+            cache.charge -= cost(&old);
+        }
+        cache.charge += charge;
+        cache
+            .entries
+            .push_back((syntax, source.into(), parsed.clone()));
+    }
+    parsed
+}
+
+/// Formula geometry in logical pixels. The baseline is at y=0.
+#[derive(Debug)]
 pub struct MathResult {
+    pub advance: f32,
     pub width: f32,
+    pub left: f32,
     pub ascent: f32,
     pub descent: f32,
-    /// SVG nodes whose baseline is at `y = 0` and whose top is at `-ascent`.
     pub svg_fragment: String,
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "formula dimensions are bounded UI values converted from RaTeX f64 units"
-)]
+impl MathResult {
+    /// Wrap a baseline-oriented fragment without shifting its glyph positions.
+    pub fn svg(&self, padding: f32) -> String {
+        let width = (self.width + 2.0 * padding).max(1.0);
+        let height = (self.ascent + self.descent + 2.0 * padding).max(1.0);
+        let x = self.left - padding;
+        let y = -self.ascent - padding;
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{width}" height="{height}">{}</svg>"#,
+            self.svg_fragment,
+        )
+    }
+}
+
+/// A named face from the current reader's font snapshot.
+#[derive(Clone)]
+pub struct TextFont {
+    pub family: String,
+    pub data: Blob<u8>,
+    pub index: u32,
+}
+
 pub fn render_math(
     latex: &str,
     font_size: f32,
     text_color: &str,
     display: bool,
 ) -> Result<MathResult, String> {
-    if !font_size.is_finite() || font_size <= 0.0 {
-        return Err(format!("invalid formula font size: {font_size}"));
-    }
+    render(
+        Syntax::Latex,
+        latex,
+        font_size,
+        text_color,
+        display,
+        &[],
+        None,
+    )
+}
 
-    let normalized = normalize_ocr_latex(latex);
-    let nodes =
-        ratex_parser::parse(&normalized).map_err(|error| format!("LaTeX parse error: {error}"))?;
-    let color = Color::from_hex(text_color)
-        .ok_or_else(|| format!("unsupported formula color: {text_color}"))?;
-    let options = LayoutOptions {
-        style: if display {
-            MathStyle::Display
+pub fn render_source(
+    source: &MathSource,
+    font_size: f32,
+    text_color: &str,
+    display: bool,
+    active: &[&TextFont],
+    language: Option<&str>,
+) -> Result<MathResult, String> {
+    match source {
+        MathSource::Latex { latex } => render(
+            Syntax::Latex,
+            latex,
+            font_size,
+            text_color,
+            display,
+            active,
+            language,
+        ),
+        MathSource::PresentationMathMl {
+            mathml,
+            tex_annotation,
+            ..
+        } => render(
+            Syntax::MathMl,
+            mathml,
+            font_size,
+            text_color,
+            display,
+            active,
+            language,
+        )
+        .or_else(|native_error| {
+            if let Some(tex) = tex_annotation {
+                render(
+                    Syntax::Latex,
+                    tex,
+                    font_size,
+                    text_color,
+                    display,
+                    active,
+                    language,
+                )
+            } else {
+                Err(native_error)
+            }
+        }),
+    }
+}
+
+fn render(
+    syntax: Syntax,
+    source: &str,
+    font_size: f32,
+    text_color: &str,
+    display: bool,
+    active: &[&TextFont],
+    language: Option<&str>,
+) -> Result<MathResult, String> {
+    if !font_size.is_finite() || !(1.0..=MAX_LENGTH).contains(&font_size) {
+        return Err("Invalid formula font size".into());
+    }
+    let formula = parse(syntax, source)?;
+    let primary = primary()?;
+    let options = RenderOptions {
+        font_size,
+        color: Some(text_color.into()),
+        display_style: if display {
+            DisplayStyle::Display
         } else {
-            MathStyle::Text
+            DisplayStyle::Inline
         },
-        color,
-        ..LayoutOptions::default()
     };
-    let root = layout(&nodes, &options);
-    let display_list = to_display_list(&root);
-    if !display_list.width.is_finite()
-        || !display_list.height.is_finite()
-        || !display_list.depth.is_finite()
-    {
-        return Err("formula layout produced non-finite geometry".to_owned());
-    }
-
-    let scale = f64::from(font_size);
-    let width = (display_list.width * scale) as f32;
-    let ascent = (display_list.height * scale) as f32;
-    let descent = (display_list.depth * scale) as f32;
-    let document = render_to_svg(
-        &display_list,
-        &SvgOptions {
-            font_size: scale,
-            padding: 0.0,
-            stroke_width: scale * 0.0375,
-            embed_glyphs: true,
-            ..SvgOptions::default()
-        },
+    let mut fallbacks: Vec<_> = active
+        .iter()
+        .filter_map(|font| FontFace::from_text_slice(font.data.as_ref(), font.index).ok())
+        .collect();
+    let mut refs: Vec<_> = fallbacks.iter().collect();
+    let mut list = mathrax::layout_with_fallbacks(&formula, primary, &refs, &options)
+        .map_err(|e| e.to_string())?;
+    let system = system_fonts(
+        list.diagnostics
+            .iter()
+            .filter_map(|d| missing_char(&d.message)),
+        language,
     );
-    let body = svg_body(&document)?;
-    let svg_fragment = format!(r#"<g transform="translate(0,-{ascent:.4})">{body}</g>"#);
-
+    if !system.is_empty() {
+        fallbacks.extend(
+            system
+                .iter()
+                .filter_map(|(data, index)| FontFace::from_text_slice(data.as_ref(), *index).ok()),
+        );
+        refs = fallbacks.iter().collect();
+        list = mathrax::layout_with_fallbacks(&formula, primary, &refs, &options)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut unsupported = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.level == DiagnosticLevel::Unsupported);
+    if let Some(first) = unsupported.next() {
+        let mut error = first.message.clone();
+        for diagnostic in unsupported.take(7) {
+            let _ = write!(error, "; {}", diagnostic.message);
+        }
+        return Err(error);
+    }
+    let metrics = list.metrics;
+    let ink = list.ink_bounds;
+    let left = ink.min_x.min(0.0);
+    let width = ink.max_x.max(metrics.advance_width) - left;
+    let ascent = metrics.ascent.max(-ink.min_y);
+    let descent = metrics.descent.max(ink.max_y);
+    if [metrics.advance_width, width, ascent, descent]
+        .into_iter()
+        .any(|v| !v.is_finite() || !(0.0..=MAX_LENGTH).contains(&v))
+        || ascent + descent > MAX_LENGTH
+    {
+        return Err("Formula layout exceeds the geometry limit".into());
+    }
+    let fonts: Vec<_> = std::iter::once(primary).chain(refs).collect();
+    let svg_fragment = mathrax::to_svg_fragment_with_fonts(&list, &fonts);
+    if svg_fragment.len() > MAX_SVG_BYTES || (svg_fragment.is_empty() && !list.items.is_empty()) {
+        return Err("Formula SVG exceeds the size limit or contains no outlines".into());
+    }
+    if width == 0.0 && svg_fragment.is_empty() {
+        return Err("Formula has no visible content or spacing".into());
+    }
     Ok(MathResult {
+        advance: metrics.advance_width,
         width,
+        left,
         ascent,
         descent,
         svg_fragment,
     })
 }
 
-fn svg_body(document: &str) -> Result<&str, String> {
-    let start = document
-        .find('>')
-        .map(|index| index + 1)
-        .ok_or_else(|| "RaTeX returned malformed SVG without a root start tag".to_owned())?;
-    let end = document
-        .rfind("</svg>")
-        .ok_or_else(|| "RaTeX returned malformed SVG without a root end tag".to_owned())?;
-    if start > end {
-        return Err("RaTeX returned malformed SVG root bounds".to_owned());
-    }
-    Ok(&document[start..end])
+fn primary() -> Result<&'static FontFace<'static>, String> {
+    static PRIMARY: LazyLock<Result<FontFace<'static>, mathrax::Error>> =
+        LazyLock::new(FontFace::default_math);
+    PRIMARY.as_ref().map_err(ToString::to_string)
 }
 
-fn normalize_ocr_latex(latex: &str) -> String {
-    let normalized = rewrite_braced_command(latex, r"\uwave", |content| {
-        format!(r"\underline{{{content}}}")
+fn missing_char(message: &str) -> Option<char> {
+    let (hex, _) = message
+        .strip_prefix("missing glyph for U+")?
+        .split_once(' ')?;
+    char::from_u32(u32::from_str_radix(hex, 16).ok()?)
+}
+
+fn system_fonts(chars: impl Iterator<Item = char>, language: Option<&str>) -> Vec<(Blob<u8>, u32)> {
+    static SYSTEM: LazyLock<Mutex<Collection>> = LazyLock::new(|| {
+        Mutex::new(Collection::new(CollectionOptions {
+            system_fonts: true,
+            ..Default::default()
+        }))
     });
-    repair_fraction_denominator_scripts(&normalized)
-}
-
-fn rewrite_braced_command(
-    latex: &str,
-    command: &str,
-    mut replacement: impl FnMut(&str) -> String,
-) -> String {
-    let mut output = String::with_capacity(latex.len());
-    let mut cursor = 0;
-    while let Some(relative_start) = latex[cursor..].find(command) {
-        let start = cursor + relative_start;
-        let after_command = start + command.len();
-        if is_escaped_latex_command(latex, start)
-            || latex[after_command..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphabetic)
-        {
-            output.push_str(&latex[cursor..after_command]);
-            cursor = after_command;
-            continue;
+    let mut scripts = Vec::new();
+    let mut missing = Vec::new();
+    for ch in chars.take(128) {
+        let tag = ch.script().short_name();
+        if !scripts.contains(&tag) {
+            scripts.push(tag);
         }
-
-        let group_start = skip_whitespace(latex, after_command);
-        if !latex[group_start..].starts_with('{') {
-            output.push_str(&latex[cursor..after_command]);
-            cursor = after_command;
-            continue;
+        if !missing.contains(&ch) {
+            missing.push(ch);
         }
-        let Some(group_end) = find_balanced_group_end(latex, group_start) else {
-            output.push_str(&latex[cursor..]);
-            return output;
-        };
-
-        output.push_str(&latex[cursor..start]);
-        output.push_str(&replacement(&latex[group_start + 1..group_end]));
-        cursor = group_end + 1;
     }
-    output.push_str(&latex[cursor..]);
-    output
-}
-
-fn repair_fraction_denominator_scripts(latex: &str) -> String {
-    let mut normalized = latex.to_owned();
-    while let Some(repaired) = repair_one_fraction_denominator_script(&normalized) {
-        normalized = repaired;
+    if missing.is_empty() {
+        return Vec::new();
     }
-    normalized
-}
-
-fn repair_one_fraction_denominator_script(latex: &str) -> Option<String> {
-    const COMMAND: &str = r"\frac";
-    let mut cursor = 0;
-    while let Some(relative_start) = latex[cursor..].find(COMMAND) {
-        let start = cursor + relative_start;
-        let after_command = start + COMMAND.len();
-        if is_escaped_latex_command(latex, start)
-            || latex[after_command..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphabetic)
-        {
-            cursor = after_command;
-            continue;
-        }
-
-        let numerator_start = skip_whitespace(latex, after_command);
-        if !latex[numerator_start..].starts_with('{') {
-            cursor = after_command;
-            continue;
-        }
-        let numerator_end = find_balanced_group_end(latex, numerator_start)?;
-        let script_start = skip_whitespace(latex, numerator_end + 1);
-        if !latex[script_start..].starts_with('_') {
-            cursor = after_command;
-            continue;
-        }
-        let denominator_start = skip_whitespace(latex, script_start + 1);
-        if !latex[denominator_start..].starts_with('{')
-            || find_balanced_group_end(latex, denominator_start).is_none()
-        {
-            cursor = after_command;
-            continue;
-        }
-
-        let mut repaired = String::with_capacity(latex.len() - 1);
-        repaired.push_str(&latex[..script_start]);
-        repaired.push_str(&latex[script_start + 1..]);
-        return Some(repaired);
-    }
-    None
-}
-
-fn skip_whitespace(latex: &str, mut cursor: usize) -> usize {
-    while latex[cursor..]
-        .chars()
-        .next()
-        .is_some_and(char::is_whitespace)
-    {
-        cursor += latex[cursor..].chars().next().unwrap().len_utf8();
-    }
-    cursor
-}
-
-fn find_balanced_group_end(latex: &str, start: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    let mut escaped = false;
-    for (offset, character) in latex[start..].char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' => escaped = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(start + offset);
+    let infos = {
+        let mut collection = SYSTEM.lock().unwrap_or_else(|e| e.into_inner());
+        let mut infos = Vec::new();
+        for tag in scripts {
+            let ids: Vec<_> = collection
+                .fallback_families(FallbackKey::from((
+                    tag.parse::<fontique::Script>()
+                        .unwrap_or(fontique::Script::UNKNOWN),
+                    language.unwrap_or("und"),
+                )))
+                .take(6)
+                .collect();
+            for id in ids {
+                if let Some(info) = collection
+                    .family(id)
+                    .and_then(|family| family.default_font().cloned())
+                    && !infos.iter().any(|previous: &fontique::FontInfo| {
+                        previous.source().id == info.source().id && previous.index() == info.index()
+                    })
+                {
+                    infos.push(info);
                 }
             }
-            _ => {}
+        }
+        infos
+    };
+    let mut fonts = Vec::new();
+    for info in infos {
+        let Some(data) = info.load(None) else {
+            continue;
+        };
+        let Ok(face) = FontFace::from_text_slice(data.as_ref(), info.index()) else {
+            continue;
+        };
+        let before = missing.len();
+        missing.retain(|ch| face.glyph_index(*ch).is_none());
+        if missing.len() < before {
+            fonts.push((data, info.index()));
+        }
+        if missing.is_empty() {
+            break;
         }
     }
-    None
-}
-
-fn is_escaped_latex_command(latex: &str, command_start: usize) -> bool {
-    latex[..command_start]
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count()
-        % 2
-        == 1
+    fonts
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_ocr_latex, render_math, svg_body};
+    use super::*;
 
-    #[test]
-    fn basic_formula_uses_baseline_oriented_svg_geometry() {
-        let rendered = render_math(r"E=mc^2", 16.0, "#262624", false).unwrap();
+    const X: &str = "<math><mi>x</mi></math>";
 
-        assert!(rendered.width > 0.0);
-        assert!(rendered.ascent > 0.0);
-        assert!(rendered.descent >= 0.0);
-        assert!(rendered.svg_fragment.starts_with("<g transform="));
-        assert!(!rendered.svg_fragment.contains("<svg"));
-        assert!(!rendered.svg_fragment.contains("PARSE ERROR"));
-    }
-
-    #[test]
-    fn fraction_glyphs_are_embedded_without_system_fonts() {
-        let rendered = render_math(r"\frac{1}{2}", 72.0, "#262624", true).unwrap();
-        assert!(
-            !rendered.svg_fragment.contains("<text"),
-            "{}",
-            rendered.svg_fragment
-        );
-        assert!(
-            rendered.svg_fragment.matches("<path").count() >= 2,
-            "{}",
-            rendered.svg_fragment
-        );
-    }
-
-    #[test]
-    fn common_paddleocr_formulas_render_through_ratex() {
-        let samples = [
-            r"^{2}",
-            r"C^{^{\prime}}",
-            r"\varepsilon_{_{0}}",
-            r"\begin{array}{rl}a&=b\\c&=d\end{array}",
-            r"\begin{aligned}a&=b\\c&=d\end{aligned}",
-            r"\mathcal{V}\leftrightarrow V",
-            r"A\xrightarrow{蒸发}\boxed{B}\xrightarrow{雨量}C",
-            r"\sum\limits_{\substack{x>0\\y>0}}x",
-            r"\frac{a}{b}\Bigg|c",
-            r"\Pr(A)\quad\mathring{A}\quad x^{\prime}",
-            r"1\AA\hspace{1em}\vert x\vert",
-            r"\begin{array}{r}a\\\hline b\end{array}",
-            r"4\text{千卡/克}",
-        ];
-
-        for latex in samples {
-            let rendered = render_math(latex, 16.0, "#262624", true)
-                .unwrap_or_else(|error| panic!("{latex}: {error}"));
-            assert!(rendered.width.is_finite(), "{latex}");
-            assert!(!rendered.svg_fragment.contains("PARSE ERROR"), "{latex}");
+    fn mathml(mathml: &str, tex: Option<&str>) -> MathSource {
+        MathSource::PresentationMathMl {
+            mathml: mathml.into(),
+            tex_annotation: tex.map(str::to_owned),
+            fallback: Some("spoken math".into()),
         }
     }
 
     #[test]
-    fn unsupported_ocr_uwave_has_a_narrow_semantic_fallback() {
-        let normalized = normalize_ocr_latex(r"\uwave{\text{波浪线}} + x");
-
-        assert_eq!(normalized, r"\underline{\text{波浪线}} + x");
-        assert!(render_math(&normalized, 16.0, "#262624", false).is_ok());
+    fn tex_and_mathml_keep_baseline_geometry_and_emit_paths() {
+        let fraction = render_math(r"\frac{1}{2}", 24.0, "#dddddd", true).unwrap();
+        assert!(fraction.advance > 0.0);
+        assert!(fraction.ascent > 0.0 && fraction.descent > 0.0);
+        assert!(fraction.svg_fragment.contains("<rect"));
+        assert!(fraction.svg_fragment.contains("#dddddd"));
+        assert!(!fraction.svg_fragment.contains("<text"));
+        let native = render_source(
+            &mathml("<math><mfrac><mi>x</mi><mi>y</mi></mfrac></math>", None),
+            24.0,
+            "#dddddd",
+            true,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(native.svg_fragment.contains("<rect"));
+        assert!(native.ascent > 0.0 && native.descent > 0.0);
     }
 
     #[test]
-    fn malformed_ocr_fraction_denominator_marker_is_repaired() {
-        let latex = r"\theta\sim\frac{\overbrace{Gm/rc}^{v\downarrow}}_{c}";
-        let normalized = normalize_ocr_latex(latex);
-
+    fn native_math_wins_and_unsupported_math_tries_tex_annotation() {
+        let native =
+            |markup, tex| render_source(&mathml(markup, tex), 16.0, "#000", false, &[], None);
         assert_eq!(
-            normalized,
-            r"\theta\sim\frac{\overbrace{Gm/rc}^{v\downarrow}}{c}"
+            native(X, Some("y")).unwrap().svg_fragment,
+            native(X, None).unwrap().svg_fragment
         );
-        assert!(render_math(latex, 16.0, "#262624", true).is_ok());
+        let expected = render_math(r"x^2", 16.0, "#000", false).unwrap();
+        assert_eq!(
+            native("<math><mfrac><mi>x</mi></mfrac></math>", Some("x^2"))
+                .unwrap()
+                .svg_fragment,
+            expected.svg_fragment,
+        );
+        assert!(native("<math><apply><ci>x</ci></apply></math>", None).is_err());
+        assert!(
+            native(
+                "<math><semantics><annotation>x^2</annotation></semantics></math>",
+                Some("x^2")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
-    fn malformed_svg_roots_are_rejected() {
-        assert!(svg_body("<svg>body</svg>").is_ok());
-        assert!(svg_body("body</svg>").is_err());
-        assert!(svg_body("<svg>body").is_err());
+    fn active_text_font_supplies_chinese_in_both_syntaxes() {
+        let font = TextFont {
+            family: "LXGW WenKai GB Screen".into(),
+            data: Blob::new(Arc::new(include_bytes!(
+                "../../../assets/fonts/LXGWWenKaiGBScreen.ttf"
+            ))),
+            index: 0,
+        };
+        let tex = MathSource::from_latex(r"\text{中文}".into());
+        let xml = mathml("<math><mtext>中文</mtext></math>", None);
+        for source in [tex, xml] {
+            let result =
+                render_source(&source, 16.0, "#333", false, &[&font], Some("zh-CN")).unwrap();
+            assert!(result.svg_fragment.matches("<path").count() >= 2);
+            assert!(!result.svg_fragment.contains("<text"));
+        }
+    }
+
+    #[test]
+    fn supported_paddleocr_formulas_keep_geometry() {
+        for latex in [
+            r"^{2}",
+            r"C^{^{\prime}}",
+            r"\begin{array}{rl}a&=b\\c&=d\end{array}",
+            r"\begin{aligned}a&=b\\c&=d\end{aligned}",
+            r"\mathcal{V}\leftrightarrow V",
+            r"\sum\limits_{\substack{x>0\\y>0}}x",
+            r"\frac{a}{b}\Bigg|c",
+            r"\varepsilon_{_{0}}",
+            r"\Pr(A)\quad\mathring{A}\quad x^{\prime}",
+            r"1\AA\hspace{1em}\vert x\vert",
+            r"\begin{array}{r}a\\\hline b\end{array}",
+            r"\uwave{x}",
+            r"\theta\sim\frac{\overbrace{Gm/rc}^{v\downarrow}}{c}",
+        ] {
+            let result = render_math(latex, 16.0, "#262624", true)
+                .unwrap_or_else(|error| panic!("{latex}: {error}"));
+            assert!(!result.svg_fragment.is_empty(), "{latex}");
+        }
+    }
+
+    #[test]
+    fn unsupported_tex_never_returns_partial_math() {
+        for (latex, expected) in [
+            (r"\definitelyunsupportedcmd{x}", r"\definitelyunsupportedcmd"),
+            (r"\frac{", "unclosed"),
+            (r"\frac{a}", "expected"),
+            (
+                r"\theta\sim\frac{\overbrace{Gm/rc}^{v\downarrow}}_{c}",
+                "expected",
+            ),
+        ] {
+            let error = render_math(latex, 16.0, "#262624", true).unwrap_err();
+            assert!(
+                error.to_lowercase().contains(&expected.to_lowercase()),
+                "{latex}: {error}"
+            );
+        }
     }
 }

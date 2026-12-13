@@ -70,7 +70,7 @@ cat > "$build/output/Assets.xcassets/AboutLogo.imageset/Contents.json" <<'JSON'
 {"images":[{"filename":"Icon.png","idiom":"universal"}],"info":{"author":"xcode","version":1}}
 JSON
 mkdir -p "$build/output/Notices"
-cp apps/android/third_party/material-symbols/{NOTICE.md,LICENSE} "$build/output/Notices/"
+cp apps/android/third_party/material-symbols/{NOTICE.md,LICENSE} crates/math/LICENSE-NEWCM "$build/output/Notices/"
 rm -rf apps/ios/Generated
 mv "$build/output" apps/ios/Generated
 (cd apps/ios && xcodegen generate)

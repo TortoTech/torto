@@ -18,6 +18,11 @@ use thiserror::Error;
 mod font_size;
 mod drop_caps;
 mod mathml;
+
+/// Compatibility key for formula notes stored before native MathML.
+pub fn legacy_mathml_note_latex(markup: &str) -> Option<String> {
+    mathml::legacy_note_latex(markup)
+}
 mod page_markers;
 mod offscreen;
 mod recognized_tables;
@@ -2049,6 +2054,13 @@ impl<'a> ReadingIrParser<'a> {
                 let node_id = self.allocate_node();
                 let source = self.source_range(&node_id, text_len);
                 self.bind_pending_anchors(&source.start);
+                let authored_alignment = self.styles.table_cell_alignment(cell);
+                style.authored_alignment = authored_alignment;
+                if let Some(align) = authored_alignment {
+                    style.align = align;
+                } else if style.align == TextAlignment::Justify {
+                    style.align = TextAlignment::Start;
+                }
                 cells.push(TableCell {
                     text: TextBlock {
                         kind: TextBlockKind::Paragraph,
@@ -2056,7 +2068,7 @@ impl<'a> ReadingIrParser<'a> {
                         style,
                         source: Some(source),
                     },
-                    authored_alignment: self.styles.table_cell_alignment(cell),
+                    authored_alignment,
                     column_span: table_span(cell, "colspan"),
                     row_span: table_span(cell, "rowspan"),
                     header,
@@ -3006,9 +3018,13 @@ impl InlineCollector {
         if latex.is_empty() {
             return;
         }
+        self.push_formula(rebook_publication::MathSource::from_latex(latex), display, size_scale);
+    }
+
+    fn push_formula(&mut self, source: rebook_publication::MathSource, display: bool, size_scale: f32) {
         self.content.push(Inline::Math(MathRun {
             original: None,
-            latex,
+            source,
             display,
             size_scale,
         }));
@@ -3342,11 +3358,11 @@ fn collect_inline_node_with_block_boundaries(
         return;
     }
     if name == "math" {
-        if let Some(extracted) = mathml::extract_mathml(node) {
-            collector.push_math(&extracted.latex, extracted.display, inherited.size_scale);
-        } else if let Some(fallback) = mathml::mathml_fallback_text(node) {
-            collector.push_text(&fallback, inherited, link.cloned());
-        }
+        collector.push_formula(
+            mathml::extract_mathml(node),
+            mathml::is_display_mathml(node),
+            inherited.size_scale,
+        );
         return;
     }
     if name == "script" {
@@ -4284,7 +4300,7 @@ impl StyleSheet {
     }
 
     fn table_cell_alignment(&self, cell: Node<'_, '_>) -> Option<TextAlignment> {
-        self.inherited_text_alignment(cell).or_else(|| {
+        self.table_scoped_text_alignment(cell).or_else(|| {
             cell.descendants()
                 .skip(1)
                 .filter(|node| {
@@ -4292,6 +4308,31 @@ impl StyleSheet {
                         && is_block_boundary(node.tag_name().name().to_ascii_lowercase().as_str())
                 })
                 .find_map(|node| self.declared_text_alignment(node))
+        })
+    }
+
+    fn table_scoped_text_alignment(&self, cell: Node<'_, '_>) -> Option<TextAlignment> {
+        let mut ancestors = Vec::new();
+        for ancestor in cell.ancestors().filter(Node::is_element) {
+            let tag = ancestor.tag_name().name().to_ascii_lowercase();
+            ancestors.push(ancestor);
+            if tag == "table" {
+                break;
+            }
+        }
+        ancestors.reverse();
+        ancestors.into_iter().fold(None, |alignment, ancestor| {
+            if let Some(declared) = self.declared_text_alignment(ancestor) {
+                Some(declared)
+            } else if self
+                .cascaded_properties(ancestor)
+                .get("text-align")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("inherit"))
+            {
+                self.inherited_text_alignment(ancestor)
+            } else {
+                alignment
+            }
         })
     }
 
@@ -5459,7 +5500,7 @@ mod tests {
             .iter()
             .filter_map(|inline| match inline {
                 Inline::Text(run) => Some(run.text.as_str()),
-                Inline::Math(run) => Some(run.latex.as_str()),
+                Inline::Math(run) => Some(run.source.copy_text()),
                 Inline::Ruby(_) | Inline::Image(_) => None,
                 Inline::Break => Some("\n"),
             })
@@ -5476,6 +5517,31 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn captures_mathml_in_table_cells_and_keeps_tex_sources() {
+        let descriptor = SpineItem {
+            id: SpineItemId::new("chapter").unwrap(),
+            href: PublicationUrl::parse("OPS/chapter.xhtml").unwrap(),
+            media_type: "application/xhtml+xml".into(),
+            linear: true,
+            properties: Vec::new(),
+        };
+        let xml = r#"<html><body><table><tr><th><math display="block" alttext="one half">
+            <mfrac><mn>1</mn><mn>2</mn></mfrac>
+            </math></th><td><script type="math/tex">E=mc^2</script></td></tr></table></body></html>"#;
+        let section = parse_section(xml, &descriptor, |_| None).unwrap();
+        let formulas: Vec<_> = section.blocks.iter().flat_map(Block::text_blocks)
+            .flat_map(|text| text.content.iter()).filter_map(|inline| match inline {
+                Inline::Math(run) => Some(run),
+                _ => None,
+            }).collect();
+        assert_eq!(formulas.len(), 2);
+        assert!(formulas[0].display);
+        assert!(matches!(formulas[0].source, rebook_publication::MathSource::PresentationMathMl { .. }));
+        assert_eq!(formulas[0].source.readable_text(), "one half");
+        assert_eq!(formulas[1].source.as_latex(), Some("E=mc^2"));
     }
 
     #[test]

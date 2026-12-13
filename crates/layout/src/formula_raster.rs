@@ -12,7 +12,9 @@ const SCALE: f32 = 2.0;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
-    latex: String,
+    source: rebook_publication::MathSource,
+    fonts: Vec<(u64, u32)>,
+    language: Option<String>,
     size: u32,
     color: [u8; 4],
     display: bool,
@@ -34,18 +36,57 @@ struct GeometryCache {
 static GEOMETRY: LazyLock<Mutex<GeometryCache>> =
     LazyLock::new(|| Mutex::new(GeometryCache::default()));
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Fonts<'a> {
+    pub active: &'a [rebook_math::math::TextFont],
+    pub language: Option<&'a str>,
+    pub writing_system: WritingSystem,
+}
+
+impl<'a> Fonts<'a> {
+    fn select(self, typography: &ReaderTypography) -> Vec<&'a rebook_math::math::TextFont> {
+        let mut selected = Vec::new();
+        let cjk = if self.writing_system == WritingSystem::Cjk {
+            &typography.default_cjk_font
+        } else {
+            typography.latin_cjk_font.as_ref().unwrap_or(&typography.default_cjk_font)
+        };
+        for name in [cjk.as_str(), typography.default_western_family()] {
+            for font in self.active.iter().filter(|font| font.family.eq_ignore_ascii_case(name)) {
+                if !selected.iter().any(|other: &&rebook_math::math::TextFont| {
+                    other.data.id() == font.data.id() && other.index == font.index
+                }) {
+                    selected.push(font);
+                }
+            }
+        }
+        selected
+    }
+
+    pub(super) fn render(
+        self, source: &rebook_publication::MathSource, size: f32, color: &str, display: bool,
+        typography: &ReaderTypography,
+    ) -> Result<rebook_math::math::MathResult, String> {
+        rebook_math::math::render_source(source, size, color, display, &self.select(typography), self.language)
+    }
+}
+
 fn geometry(
     run: &MathRun,
     typography: &ReaderTypography,
     color: Rgba,
+    fonts: Fonts<'_>,
 ) -> Result<Arc<Geometry>, String> {
     let _timing = timing::stage(timing::TimingStage::FormulaLayout);
     let size = (typography.font_size
         * run.size_scale.clamp(0.5, 3.0)
         * if run.display { 1.12 } else { 1.0 })
     .max(typography.minimum_font_size);
+    let active = fonts.select(typography);
     let key = Key {
-        latex: run.latex.clone(),
+        source: run.source.clone(),
+        fonts: active.iter().map(|font| (font.data.id(), font.index)).collect(),
+        language: fonts.language.map(str::to_owned),
         size: size.to_bits(),
         color: [color.red, color.green, color.blue, color.alpha],
         display: run.display,
@@ -59,16 +100,20 @@ fn geometry(
             return result.clone();
         }
     }
-    let result = rebook_math::math::render_math(&run.latex, size,
-        &format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue), run.display)
+    let result = rebook_math::math::render_source(&run.source, size,
+        &format!("#{:02x}{:02x}{:02x}{:02x}", color.red, color.green, color.blue, color.alpha),
+        run.display, &active, fonts.language)
         .map(|rendered| {
             let width = (rendered.width + PADDING * 2.0).max(1.0);
             let height = (rendered.ascent + rendered.descent + PADDING * 2.0).max(1.0);
-            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="{}" height="{}">{}</svg>"#,
-                -PADDING, -rendered.ascent - PADDING, width, height, width, height, rendered.svg_fragment);
-            Arc::new(Geometry { svg: svg.into(), width, height, descent: rendered.descent, size })
+            Arc::new(Geometry {
+                svg: rendered.svg(PADDING).into(),
+                width, height, descent: rendered.descent, size,
+            })
         });
-    let bytes = key.latex.len() + result.as_ref().map_or_else(|e| e.len(), |g| g.svg.len()) + 128;
+    let bytes = key.source.source_bytes() + key.fonts.len() * 16
+        + key.language.as_ref().map_or(0, String::len)
+        + result.as_ref().map_or_else(|e| e.len(), |g| g.svg.len()) + 128;
     let mut cache = GEOMETRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((existing, _, _)) = cache.entries.get(&key) {
         return existing.clone();
@@ -254,29 +299,33 @@ pub(super) fn prepare(
     typography: &ReaderTypography,
     color: Rgba,
     available_width: f32,
-    options: &resvg::usvg::Options<'_>,
+    fonts: Fonts<'_>,
     deferred: Option<(&dyn BookSource, u64)>,
 ) -> Result<PreparedFormula, String> {
-    let geometry = geometry(run, typography, color)?;
+    let geometry = geometry(run, typography, color, fonts)?;
     let scale = (available_width / geometry.width).min(1.0);
     let width = (geometry.width * scale).max(1.0);
     let height = (geometry.height * scale).max(1.0);
+    let raster_scale = SCALE
+        .min(4096.0 / width.max(height))
+        .min((4_194_304.0 / (width * height)).sqrt());
     let dimensions = [
-        (width * SCALE).ceil().max(1.0) as u32,
-        (height * SCALE).ceil().max(1.0) as u32,
+        (width * raster_scale).ceil().max(1.0) as u32,
+        (height * raster_scale).ceil().max(1.0) as u32,
     ];
+    // Generated formulas carry paths. Their deferred rasters have no need
+    // to retain any reader-session or system font backing.
+    static EMPTY_FONTS: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(Arc::default);
     let task = Arc::new(FormulaTask {
         geometry: geometry.clone(),
         dimensions,
-        fonts: options.fontdb.clone(),
-        family: options.font_family.clone(),
+        fonts: EMPTY_FONTS.clone(),
+        family: String::new(),
     });
     let image = if let Some((source, generation)) = deferred {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         geometry.svg.hash(&mut hash);
-        options.font_family.hash(&mut hash);
-        // Font discovery is immutable and shared across layout workers.
-        (Arc::as_ptr(&options.fontdb) as usize).hash(&mut hash);
+
         raster_cache::prepare_generated(source, hash.finish(), dimensions, task, generation)
     } else {
         // The task does not access the source for embedded formula SVGs.

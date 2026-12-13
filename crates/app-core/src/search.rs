@@ -210,7 +210,7 @@ pub fn text_block_text(block: &TextBlock) -> String {
         .map(|inline| match inline {
             Inline::Text(run) => run.text.clone(),
             Inline::Ruby(run) => run.base_text(),
-            Inline::Math(run) => run.original_text().unwrap_or_else(|| run.latex.clone()),
+            Inline::Math(run) => run.original_text().unwrap_or_else(|| run.source.copy_text().to_owned()),
             Inline::Image(image) => image
                 .image
                 .ocr_text
@@ -302,7 +302,7 @@ fn text_block_match_range(block: &TextBlock, byte_start: usize, byte_end: usize)
             Inline::Ruby(r) => (r.source_char_len(), r.source_char_len()),
             Inline::Math(r) => (
                 r.original_text()
-                    .unwrap_or_else(|| r.latex.clone())
+                    .unwrap_or_else(|| r.source.copy_text().to_owned())
                     .chars()
                     .count(),
                 r.source_char_len(),

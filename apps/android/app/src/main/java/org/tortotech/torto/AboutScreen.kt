@@ -79,14 +79,19 @@ import org.tortotech.torto.core.updateReleaseNotes
     }
 }
 
-@Composable fun UpdatePromptDialog(state: ScreenState, model: ReaderModel, onDismiss: () -> Unit) {
+@Composable fun UpdatePromptDialog(
+    state: ScreenState,
+    model: ReaderModel,
+    onDismiss: () -> Unit,
+    onHide: () -> Unit = onDismiss,
+) {
     val update = state.appUpdate ?: return
     val context = LocalContext.current
     val cache = remember { AssistantAssetCache() }
     val language = tr("zh-CN", "en")
     val notes = remember(update.notes, language) { updateReleaseNotes(update.notes, language) }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = if (state.downloadingUpdate) onHide else onDismiss,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(tr("发现新版本", "Update available"))
@@ -155,12 +160,12 @@ import org.tortotech.torto.core.updateReleaseNotes
                     Text(tr("安装更新", "Install update"))
                 }
                 else -> TextButton(onClick = model::downloadUpdate) {
-                    Text(tr("下载更新", "Download update"))
+                    Text(tr("更新", "Update"))
                 }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = if (state.downloadingUpdate) onHide else onDismiss) {
                 Text(
                     if (state.downloadingUpdate) tr("后台下载", "Hide")
                     else tr("稍后", "Later"),

@@ -1,5 +1,6 @@
 use super::SettingsFeature;
-use crate::{fonts::Status, ui::palette};
+use crate::fonts::Status;
+use crate::ui::{ActionTipExt as _, palette};
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     let language = state.draft_language;
@@ -20,8 +21,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             ui.label(asset.label());
             let response = ui.colored_label(palette().muted, status.label(language));
             if let Status::Failed(error) = status {
-                response.on_hover_text(error);
-                if ui.small_button(language.text("重试", "Retry")).clicked() {
+                response.action_tip(error.as_str());
+                if super::choice_button(ui, language.text("重试", "Retry"), false).clicked() {
                     state.font_retry_requested = true;
                 }
             }

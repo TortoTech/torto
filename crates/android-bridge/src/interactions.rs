@@ -89,8 +89,15 @@ pub(crate) fn arrange_focus_units(units: Vec<FocusUnit>, height:f32) -> Vec<Focu
         let mut parts=vec![first];
         while units.peek().is_some_and(|unit|unit.group.as_ref()==Some(&group)) {parts.push(units.next().unwrap());}
         let bounds=parts.iter().flat_map(|unit|unit.bounds.iter().cloned()).collect::<Vec<_>>();
-        // Desktop group cards include the block's 6dp and card's 4dp padding.
-        let fits=parts.len()==group.parts && union_rects(&bounds).is_some_and(|rect|rect.height+20.0 <= (height-32.0).max(1.0)+1.0);
+        let line_count = rebook_layout::count_distinct_visual_lines(
+            parts
+                .iter()
+                .flat_map(|unit| unit.lines.iter().map(|r| (r.y, r.y + r.height))),
+        );
+        let fits = parts.len() == group.parts
+            && union_rects(&bounds).is_some_and(|rect| {
+                !rebook_layout::should_split_focus_list(rect.height, height, line_count, false)
+            });
         if fits {
             first=parts.remove(0);
             for part in parts {first.merge(part);}
@@ -268,14 +275,14 @@ pub(crate) fn formula_page(
         true,
     )
     .map_err(error)?;
+    raster_formula_page(math, limit)
+}
+
+fn raster_formula_page(math: rebook_layout::MathResult, limit: u32) -> Result<Arc<MobilePage>> {
     let width = math.width + 24.0;
     let height = math.ascent + math.descent + 24.0;
     if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><g transform="translate(12 {})">{}</g></svg>"#,
-            math.ascent + 12.0,
-            math.svg_fragment
-        );
+        let svg = math.svg(12.0);
         let tree =
             resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).map_err(error)?;
         let scale = (limit as f32 / width).min(limit as f32 / height).min(2.0);
@@ -297,8 +304,11 @@ pub(crate) fn image_page(
     s: &ReaderState,
     hit: rebook_reader::ReaderImage,
 ) -> Result<Arc<MobilePage>> {
-    if let Some(latex) = &hit.formula {
-        return formula_page(latex, 72.0, s.session.style().foreground, 2048);
+    if let Some(formula) = &hit.formula {
+        let color = s.session.style().foreground;
+        let ink = format!("#{:02x}{:02x}{:02x}", color.red, color.green, color.blue);
+        let math = s.session.render_formula(formula, 72.0, &ink).map_err(error)?;
+        return raster_formula_page(math, 2048);
     }
     let mut decoded = None;
     if hit.formula.is_none()
@@ -413,7 +423,7 @@ impl MobileReader {
                             "image"
                         }
                         .into(),
-                        text: formula.unwrap_or_default(),
+                        text: formula.as_ref().map_or_else(String::new, |math| math.copy_text().to_owned()),
                         markup: String::new(),
                         target,
                         media: Some(media),

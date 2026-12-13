@@ -128,6 +128,38 @@ mod windows {
         }
     }
 
+    /// Directly set the final outer window rectangle in physical screen coordinates,
+    /// avoiding winit's `request_inner_size` re-adding Win32 `WS_CAPTION` / `WS_THICKFRAME`
+    /// borders after `WM_NCCALCSIZE` has already made the client area fill the window.
+    pub fn set_outer_rect(hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetWindowPos(
+                hwnd: isize,
+                hwnd_insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                x,
+                y,
+                width.max(1) as i32,
+                height.max(1) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::colorref;
@@ -140,12 +172,16 @@ mod windows {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows::{WindowBackground, monitor_work_area};
+pub use windows::{WindowBackground, monitor_work_area, set_outer_rect};
 
 #[cfg(target_os = "windows")]
 mod frame;
 #[cfg(target_os = "windows")]
 pub use frame::{FrameLayout, WindowFrame, WindowPlacement};
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub mod instance;
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -160,3 +196,7 @@ pub use memory::{ProcessHeapStats, process_heap_stats};
 mod allocation;
 #[cfg(feature = "memory-profiling")]
 pub use allocation::{CountingAllocator, rust_allocation_bytes};
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub mod startup;

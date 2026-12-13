@@ -22,6 +22,16 @@ const SETTLE: Duration = rebook_app_core::reading_ai::SETTLE;
 const VIEWPORT_SETTLE: Duration = Duration::from_millis(120);
 type Key = (usize, usize, Option<usize>);
 type Demand = Vec<(usize, Vec<SourceRange>)>;
+
+/// Only retain the last viewport's source ranges. A weak layout identity lets
+/// reflow or segment eviction invalidate them without pinning any pages.
+struct VisibleScrollSources {
+    layout: std::sync::Weak<ScrollSectionLayout>,
+    top: f32,
+    height: f32,
+    ranges: Demand,
+}
+
 #[derive(Clone)]
 struct Job {
     id: String,
@@ -92,6 +102,7 @@ pub(super) struct SemanticLayoutState {
         Option<crate::plugins::AiProvider>,
     )>,
     demand: Demand,
+    visible_scroll_sources: Option<VisibleScrollSources>,
     settled: Option<Instant>,
     next_poll: Option<Instant>,
     worker: Option<tokio::task::JoinHandle<()>>,
@@ -103,7 +114,7 @@ pub(super) struct SemanticLayoutState {
     done: HashMap<(usize, usize), String>,
     groups: Vec<Group>,
     translations: HashMap<Key, BlockTranslation>,
-    failed: HashSet<Key>,
+    pub(super) failed: HashSet<Key>,
     pub(super) originals: HashMap<usize, std::sync::Arc<Section>>,
     pub(super) title_links: HashMap<(usize, usize), Vec<String>>,
     batch_plans: std::cell::RefCell<HashMap<usize, std::sync::Arc<batching::SectionPlan>>>,
@@ -201,11 +212,48 @@ impl DesktopReader {
         &mut self,
     ) -> Result<Demand, rebook_reader::ReaderError> {
         if self.translation.enabled {
-            self.current_translation_ranges()
-        } else {
-            self.current_visible_ai_ranges()
+            return self.current_translation_ranges();
         }
+        let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
+            .filter(|_| self.is_scroll_mode())
+        else {
+            return self.reader.current_visible_content_sources();
+        };
+        let height = viewport.size.y;
+        let top = viewport.offset_y - self.scroll_content_padding(height);
+        let identity = std::sync::Arc::downgrade(layout);
+        if let Some(cached) = &self.semantic_layout.visible_scroll_sources
+            && cached.layout.ptr_eq(&identity)
+            && cached.top == top
+            && cached.height == height
+        {
+            return Ok(cached.ranges.clone());
+        }
+
+        let ranges: Demand = layout
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                if layout.page_tops[i] + layout.page_heights[i] <= top
+                    || layout.page_tops[i] >= top + height
+                {
+                    return None;
+                }
+                let local_top = top - layout.page_tops[i] + layout.page_origins[i];
+                let ranges = entry.page.visible_content_sources(local_top, local_top + height);
+                (!ranges.is_empty()).then_some((entry.position.section_index, ranges))
+            })
+            .collect();
+        self.semantic_layout.visible_scroll_sources = Some(VisibleScrollSources {
+            layout: identity,
+            top,
+            height,
+            ranges: ranges.clone(),
+        });
+        Ok(ranges)
     }
+
     fn stage_semantic_group(&mut self, mut group: Group) {
         let mut results = Vec::new();
         if let Some(result) = group.result.take() {
@@ -415,7 +463,7 @@ impl DesktopReader {
         &mut self,
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
-    ) {
+    ) -> Option<Instant> {
         if let Some(source) = &self.media_preview.links {
             source.start(runtime, proxy);
             let ready = source.media_reference_revision();
@@ -446,10 +494,10 @@ impl DesktopReader {
             self.semantic_layout.enhancements = Default::default();
         }
         if !semantic && !self.translation.enabled {
-            return;
+            return None;
         }
         let Ok(demand) = self.current_content_request_ranges() else {
-            return;
+            return None;
         };
         let demand = canonical(demand);
         self.semantic_layout
@@ -515,10 +563,7 @@ impl DesktopReader {
         if let Some(deadline) = self.semantic_layout.settled
             && Instant::now() < deadline
         {
-            let _ = proxy.send_event(UserEvent::RepaintAfter(
-                deadline.saturating_duration_since(Instant::now()),
-            ));
-            return;
+            return Some(deadline);
         }
         if let Some(prepared) = self
             .semantic_layout
@@ -571,7 +616,7 @@ impl DesktopReader {
                     let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                 }));
             }
-            return;
+            return None;
         }
         if let Some(deadline) = self.semantic_layout.next_poll
             && Instant::now() < deadline
@@ -580,11 +625,9 @@ impl DesktopReader {
                 || self.translation.task.is_pending()
                 || !self.semantic_layout.groups.is_empty()
             {
-                let _ = proxy.send_event(UserEvent::RepaintAfter(
-                    deadline.saturating_duration_since(Instant::now()),
-                ));
+                return Some(deadline);
             }
-            return;
+            return None;
         }
         self.semantic_layout.next_poll = Some(Instant::now() + SETTLE);
         let demand = self.semantic_layout.expanded.clone();
@@ -819,7 +862,7 @@ impl DesktopReader {
                     if self.commit_ready_content(&demand, semantic) {
                         let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                     }
-                    return;
+                    return None;
                 }
                 let focused_blocks: Vec<usize> = self
                     .focus_units
@@ -862,7 +905,7 @@ impl DesktopReader {
                         if self.commit_ready_content(&demand, semantic) {
                             let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
                         }
-                        return;
+                        return None;
                     }
                     let mut settings = self.plugin_settings.clone();
                     settings.target_language = settings.resolved_target_language(
@@ -892,6 +935,7 @@ impl DesktopReader {
         if content_changed || snapshots_changed {
             let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
         }
+        None
     }
 
     pub(super) fn cancel_translation_request(&mut self, reason: &str) {

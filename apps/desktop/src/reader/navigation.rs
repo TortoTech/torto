@@ -257,6 +257,10 @@ impl DesktopReader {
     ) {
         self.focus_toc_override = None;
         if snapshot_reanchors_focus(effects) {
+            self.scroll_save_due = None;
+            if !self.is_focus_mode() && self.is_scroll_mode() {
+                self.cancel_deferred_scroll();
+            }
             self.close_thought_popup();
             self.clear_chat_selection();
             self.focus_reflow_anchor = None;

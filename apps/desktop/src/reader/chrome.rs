@@ -1,4 +1,5 @@
 //! Device-local reader presentation preferences, independent of book metadata.
+use crate::ui::ActionTipExt as _;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -67,15 +68,17 @@ pub(crate) fn pdf_text_switch(
         )
     })
     .inner
-    .on_disabled_hover_text(hint)
-    .on_hover_text(if state.mode == crate::plugins::PdfOcrViewMode::Reflow {
+    .disabled_action_tip(hint)
+    .action_tip(if state.mode == crate::plugins::PdfOcrViewMode::Reflow {
         language.text("切换到原始 PDF", "Show original PDF")
     } else {
         language.text("切换到文字版式", "Show text reflow")
     })
 }
 
-pub(crate) const TOC_ROW_HEIGHT: f32 = 36.0;
+pub(crate) fn toc_row_height() -> f32 {
+    (crate::ui::scaled_font_size(13.0) + 14.0).max(32.0)
+}
 
 pub(crate) struct TocRowAppearance<'a> {
     pub id: &'a str,
@@ -99,25 +102,19 @@ pub(crate) fn toc_row(
 ) -> Option<TocRowAction> {
     use crate::ui::palette;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), TOC_ROW_HEIGHT),
+        egui::vec2(ui.available_width(), toc_row_height()),
         egui::Sense::click(),
     );
     let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if row.selected {
-        palette().accent_soft
-    } else if row.keyboard_focused || response.hovered() {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else {
-        egui::Color32::TRANSPARENT
-    };
+    let fill = crate::ui::navigation_fill(&response, row.selected);
     if fill != egui::Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 6.0, fill);
+        ui.painter().rect_filled(rect, 8.0, fill);
     }
     if row.keyboard_focused {
         ui.painter().rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0, palette().accent.gamma_multiply(0.72)),
+            egui::Stroke::new(1.0, palette().muted.gamma_multiply(0.72)),
             egui::StrokeKind::Inside,
         );
     }
@@ -125,7 +122,7 @@ pub(crate) fn toc_row(
     let toggle_rect = egui::Rect::from_min_size(
         egui::pos2(
             rect.left() + 2.0 + f32::from(depth) * 12.0,
-            rect.top() + 5.0,
+            rect.center().y - 13.0,
         ),
         egui::Vec2::splat(26.0),
     );
@@ -135,7 +132,6 @@ pub(crate) fn toc_row(
             toggle_rect.center(),
             row.id,
             row.expanded,
-            row.selected || row.keyboard_focused,
             language.text("折叠", "Collapse"),
             language.text("展开", "Expand"),
         );
@@ -143,7 +139,6 @@ pub(crate) fn toc_row(
         ui,
         super::egui_view::toc_label_rect(rect, toggle_rect),
         row.label,
-        row.selected || row.keyboard_focused,
     ) {
         response = response.on_hover_text(row.label);
     }
@@ -184,7 +179,7 @@ pub(crate) fn sidebar_frame(floating: bool) -> egui::Frame {
         }
     };
     let frame = egui::Frame::new()
-        .fill(crate::ui::palette().surface)
+        .fill(crate::ui::palette().sidebar)
         .inner_margin(margin);
     if floating {
         frame.stroke(egui::Stroke::new(1.0, crate::ui::palette().border))
@@ -210,10 +205,11 @@ pub(crate) fn sidebar_toolbar(
     mode: ReadingMode,
     pinned: bool,
     tab: super::SidebarTab,
+    search: &crate::preferences::ShortcutBindings,
     reader_ready: bool,
     progress: f32,
 ) -> Option<SidebarAction> {
-    use crate::ui::{Icon, icon_button, selectable_icon_button};
+    use crate::ui::{Icon, icon_button, navigation_icon_button};
     let mut action = None;
     ui.horizontal(|ui| {
         ui.multiply_opacity(header_opacity(progress));
@@ -230,10 +226,10 @@ pub(crate) fn sidebar_toolbar(
             dim_loading_controls(ui);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = crate::ui::TOOLBAR_GAP;
             if mode != ReadingMode::Focus
                 && icon_button(ui, if pinned { Icon::Pin } else { Icon::PinOff })
-                    .on_hover_text(if pinned {
+                    .action_tip(if pinned {
                         language.text("取消固定", "Unpin sidebar")
                     } else {
                         language.text("固定侧栏", "Pin sidebar")
@@ -260,9 +256,13 @@ pub(crate) fn sidebar_toolbar(
                 ),
             ] {
                 ui.add_enabled_ui(reader_ready || target == super::SidebarTab::Toc, |ui| {
-                    if selectable_icon_button(ui, icon, tab == target)
-                        .on_hover_text(hint)
-                        .on_disabled_hover_text(
+                    if navigation_icon_button(ui, icon, tab == target)
+                        .action_tip(if target == super::SidebarTab::Search {
+                            crate::ui::ActionTip::shortcut(hint, search)
+                        } else {
+                            hint.into()
+                        })
+                        .disabled_action_tip(
                             language.text("正文加载后可使用", "Available after the text loads"),
                         )
                         .clicked()
@@ -306,7 +306,7 @@ pub(crate) fn sidebar_book_summary(
                 egui::Align2::CENTER_CENTER,
                 format,
                 egui::FontId::proportional(crate::ui::scaled_font_size(10.0)),
-                palette().accent,
+                palette().accent_text,
             );
         }
         ui.allocate_ui_with_layout(
@@ -328,11 +328,33 @@ pub(crate) fn sidebar_book_summary(
     ui.add_space(10.0);
 }
 
-/// Match the left action group's contiguous button slots. When the assistant
-/// occupies a separate column, keep its toggle inside the reading column.
-pub(crate) fn right_sidebar_button_left(content_right: f32, menu_left: f32) -> f32 {
-    let size = super::egui_view::TOOLBAR_CONTROL_SIZE;
-    (menu_left - size).min(content_right - size - 8.0)
+/// The opening shell and reader position their independently animated controls
+/// from the same right edge, including the two optional PDF actions.
+pub(crate) struct ToolbarSlots {
+    pub sidebar: f32,
+    pub font: f32,
+    pub selection: f32,
+    pub extras: egui::Rect,
+}
+
+pub(crate) fn toolbar_slots(
+    content_right: f32,
+    menu_left: f32,
+    y: f32,
+    focus: bool,
+    pdf_controls: f32,
+) -> ToolbarSlots {
+    use crate::ui::{ICON_BUTTON_SIZE, TOOLBAR_GAP, TOOLBAR_STEP};
+    let sidebar = (menu_left - TOOLBAR_STEP).min(content_right - ICON_BUTTON_SIZE - 8.0);
+    let font = sidebar - TOOLBAR_STEP;
+    let selection = font - TOOLBAR_STEP;
+    let right = if focus { font } else { selection };
+    let width = (1.0 + pdf_controls) * TOOLBAR_STEP;
+    let extras = egui::Rect::from_min_size(
+        egui::pos2(right - width, y),
+        egui::vec2(width - TOOLBAR_GAP, ICON_BUTTON_SIZE),
+    );
+    ToolbarSlots { sidebar, font, selection, extras }
 }
 
 /// Resolve a loading header without parsing or laying out chapter content.
@@ -493,6 +515,22 @@ impl SidebarPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_actions_keep_two_point_gaps_in_classic_focus_and_pdf() {
+        for focus in [false, true] {
+            for pdf in [0.0, 2.0] {
+                let slots = toolbar_slots(900.0, 850.0, 6.0, focus, pdf);
+                assert_eq!(850.0 - slots.sidebar, 34.0);
+                assert_eq!(slots.sidebar - slots.font, 34.0);
+                assert_eq!(slots.font - slots.selection, 34.0);
+                let next = if focus { slots.font } else { slots.selection };
+                assert_eq!(next - slots.extras.right(), 2.0);
+                assert_eq!(slots.extras.width(), 32.0 + 34.0 * pdf);
+                assert_eq!(slots.extras.center().y, 22.0);
+            }
+        }
+    }
 
     #[test]
     fn loading_title_uses_the_selected_anchor_or_its_chapter_and_never_another_document() {

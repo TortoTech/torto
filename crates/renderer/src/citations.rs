@@ -267,7 +267,7 @@ mod tests {
                 Inline::Text(run("Before ")),
                 Inline::Math(MathRun {
                     original: Some(vec![run("N ~ I0.301")]),
-                    latex: r"N \sim I^{0.301}".into(),
+                    source: rebook_publication::MathSource::from_latex(r"N \sim I^{0.301}".into()),
                     display: false,
                     size_scale: 1.0,
                 }),

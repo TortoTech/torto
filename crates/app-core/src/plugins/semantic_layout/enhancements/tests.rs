@@ -134,7 +134,7 @@ fn formula(id: &str, latex: &str, display: bool) -> Block {
         unreachable!()
     };
     t.content = vec![Inline::Math(rebook_publication::MathRun {
-        latex: latex.into(),
+        source: rebook_publication::MathSource::from_latex(latex.into()),
         original: None,
         display,
         size_scale: 1.0,
@@ -439,7 +439,7 @@ fn chart_toggle_keeps_table_cells_source_identity_and_immutable_resource() {
     assert!(
         dark_pixels > 300,
         "chart text and axes must materialize through the production resource path: {dark_pixels} dark pixels; {} reader fonts",
-        source.chart_fonts.len()
+        source.chart_fonts.load().fonts.len()
     );
     assert!(source.toggle_chart(origin));
     let anchor = source.chart_anchor(origin).unwrap();

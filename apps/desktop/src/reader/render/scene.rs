@@ -24,12 +24,11 @@ const ANNOTATION_MARK_COLOR: Color = Color::from_rgba8(
     rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[2],
     rebook_renderer::ANNOTATION_HIGHLIGHT_COLOR[3],
 );
-const TEXT_SELECTION_COLOR: Color = Color::from_rgba8(
-    rebook_renderer::TEXT_SELECTION_COLOR[0],
-    rebook_renderer::TEXT_SELECTION_COLOR[1],
-    rebook_renderer::TEXT_SELECTION_COLOR[2],
-    rebook_renderer::TEXT_SELECTION_COLOR[3],
-);
+
+fn text_selection_color() -> Color {
+    let [r, g, b, a] = text_selection_fill().to_srgba_unmultiplied();
+    Color::from_rgba8(r, g, b, a)
+}
 
 fn focus_list_group_color() -> Color {
     if crate::ui::palette().dark {
@@ -51,7 +50,7 @@ fn focus_block_activation_color() -> Color {
 
 fn focus_unit_activation_color(structured: bool) -> Color {
     if structured {
-        TEXT_SELECTION_COLOR
+        text_selection_color()
     } else {
         focus_block_activation_color()
     }
@@ -67,8 +66,7 @@ pub(in crate::reader) fn active_footnote_marker_color() -> egui::Color32 {
 }
 
 pub(in crate::reader) fn text_selection_fill() -> egui::Color32 {
-    let rgba = TEXT_SELECTION_COLOR.to_rgba8();
-    egui::Color32::from_rgba_unmultiplied(rgba.r, rgba.g, rgba.b, rgba.a)
+    crate::ui::palette().selection_fill
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -245,11 +243,17 @@ impl DesktopReader {
                 clip.x1,
                 f64::from(visible_bottom - top + origin),
             ));
-            images.extend(entry.page.paint_image_layer_with_patch(
+            let focus_ranges = self
+                .is_focus_mode()
+                .then(|| self.focus_units.get(self.focus_unit_index))
+                .flatten()
+                .map(|unit| unit.paint_ranges.as_slice());
+            images.extend(entry.page.paint_image_layer_with_focus(
                 &mut VelloScene::new(&mut page_scene),
                 0.0,
                 Some(visible_clip),
                 self.pdf_zoom.patch(entry.position.section_index).filter(|_|self.pdf_zoom_enabled()),
+                focus_ranges,
             ));
             page_scene.pop_layer();
             let transform = Affine::translate((
@@ -367,7 +371,7 @@ impl DesktopReader {
             paint(&mark.ranges, mark.color(), false, false, true);
         }
         if let Some(selection) = &self.selection {
-            paint(&selection.ranges, TEXT_SELECTION_COLOR, false, false, false);
+            paint(&selection.ranges, text_selection_color(), false, false, false);
         }
         if self.focus_background_highlight()
             && focus_unit_activation_visible(
@@ -379,7 +383,7 @@ impl DesktopReader {
         {
             paint(
                 &unit.paint_ranges,
-                TEXT_SELECTION_COLOR,
+                text_selection_color(),
                 unit.is_table,
                 unit.is_image,
                 false,
@@ -718,7 +722,7 @@ impl DesktopReader {
             page.paint_source_ranges(scene, &page.source_mark_text_ranges(&mark.ranges), mark.color(), offset_x);
         }
         if let Some(selection) = &self.selection {
-            page.paint_source_ranges(scene, &selection.ranges, TEXT_SELECTION_COLOR, offset_x);
+            page.paint_source_ranges(scene, &selection.ranges, text_selection_color(), offset_x);
         }
         if let Some(unit) = focus_unit
             && activation_visible
@@ -728,7 +732,7 @@ impl DesktopReader {
                 page.paint_source_table_annotations(
                     scene,
                     &unit.paint_ranges,
-                    TEXT_SELECTION_COLOR,
+                    text_selection_color(),
                     offset_x,
                 );
             } else if unit.is_image {
@@ -743,9 +747,9 @@ impl DesktopReader {
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                page.paint_source_ranges(scene, &text_ranges, TEXT_SELECTION_COLOR, offset_x);
+                page.paint_source_ranges(scene, &text_ranges, text_selection_color(), offset_x);
             } else {
-                page.paint_source_ranges(scene, &unit.paint_ranges, TEXT_SELECTION_COLOR, offset_x);
+                page.paint_source_ranges(scene, &unit.paint_ranges, text_selection_color(), offset_x);
             }
         }
     }
@@ -778,10 +782,16 @@ impl DesktopReader {
                 .map_or(&unit.paint_ranges, |group| &group.paint_ranges);
             // Both indicators are foreground paint with one color, so green
             // activation and annotation fills cannot tint either of them.
-            page.paint_focus_footnote_icons(
+            let body_color = {
+                let text = crate::ui::palette().text;
+                Color::from_rgba8(text.r(), text.g(), text.b(), 255)
+            };
+            page.paint_focus_unfocused_links_at(scene, &unit.paint_ranges, body_color, offset_x);
+            page.paint_focus_footnote_icons_with_unfocused(
                 scene,
                 ranges,
                 focus_footnote_icon_color(),
+                Some(body_color),
                 active,
                 offset_x,
             );
@@ -845,8 +855,8 @@ mod tests {
 
     #[test]
     fn structured_focus_cards_reuse_the_text_highlight_fill() {
-        assert_eq!(focus_unit_activation_color(true), TEXT_SELECTION_COLOR);
-        assert_ne!(focus_unit_activation_color(false), TEXT_SELECTION_COLOR);
+        assert_eq!(focus_unit_activation_color(true), text_selection_color());
+        assert_ne!(focus_unit_activation_color(false), text_selection_color());
     }
 
     #[test]

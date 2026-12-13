@@ -22,11 +22,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.tortotech.torto.core.*
 import org.tortotech.torto.core.Annotation
-import kotlin.math.roundToInt
 
-internal val readingFontSizeRange=16f..40f
-internal const val readingFontSizeSteps=11
-internal fun readingFontSize(value:Float)=((if(value.isFinite())value else 20f).coerceIn(readingFontSizeRange)/2f).roundToInt()*2f
+internal val readingSizeStops by lazy { readingFontSizes() }
+internal fun readingFontSize(value:Float) = readingSizeStops[readingFontSizeIndex(value)]
 
 data class ReaderInteraction(val kind:String,val text:String,val target:String,val frame:ReaderFrame?=null,val markup:String="",val marker:String="",val indicator:Rect?=null,val revision:ULong=0u)
 data class ReaderFrame(val bitmap: Bitmap, val info: PageInfo, val rasterId: ULong = 0uL)

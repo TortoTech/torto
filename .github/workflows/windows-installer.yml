@@ -118,7 +118,7 @@ jobs:
         shell: pwsh
         run: python scripts/package-windows-portable.py
 
-      - name: Verify portable startup and update rollback
+      - name: Verify portable first frame, DX12 startup and update rollback
         shell: pwsh
         run: .\scripts\test-windows-portable.ps1
 

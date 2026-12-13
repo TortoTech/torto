@@ -838,7 +838,9 @@ struct ReaderScreen: View {
     }
 
     private func update(_ size: CGSize) {
-        model.updateViewport(size: size, scale: scale, dark: dark, font: Float(fontSize),
+        let normalized = ReadingFontSize.stops[ReadingFontSize.index(for: fontSize)]
+        if fontSize != normalized { fontSize = normalized }
+        model.updateViewport(size: size, scale: scale, dark: dark, font: Float(normalized),
                              focus: preferFocus, unified: unified)
     }
 

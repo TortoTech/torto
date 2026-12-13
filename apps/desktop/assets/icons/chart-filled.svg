@@ -1,12 +1,3 @@
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="#ffffff"
-  stroke="none"
->
-  <rect x="3" y="12.5" width="4.4" height="8" rx="1.3" />
-  <rect x="9.8" y="4" width="4.4" height="16.5" rx="1.3" />
-  <rect x="16.6" y="8.5" width="4.4" height="12" rx="1.3" />
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#ffffff" stroke="none">
+  <path d="M10.95 4.05A.95.95 0 0 0 9.84 3.11A9.5 9.5 0 1 0 20.89 14.16A.95.95 0 0 0 19.95 13.05H12A1.05 1.05 0 0 1 10.95 12ZM13.05 3A.95.95 0 0 1 14.13 2.06A8.92 8.92 0 0 1 21.94 9.87A.95.95 0 0 1 21 10.95H14.7A1.65 1.65 0 0 1 13.05 9.3Z"/>
 </svg>

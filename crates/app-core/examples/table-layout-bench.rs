@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 style.typography.font_size = 20.;
                 let mut engine = LayoutEngine::with_fonts(
-                    rebook_app_core::fonts::reader_fonts().iter().cloned(),
+                    std::iter::empty(),
                 );
                 engine.set_deferred_images(true);
                 let mut ms = Vec::new();

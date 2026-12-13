@@ -275,7 +275,7 @@ struct AiRoleSettings: View {
                             .focused($editingLanguage).onSubmit { editingLanguage = false }
                         }
                         MobileToggle(title: mobileText("显示原文", "Show original text"), value: bool(\.showOriginal))
-                        MobileToggle(title: mobileText("提取术语表", "Extract glossary"), value: bool(\.expertTranslation))
+                        MobileToggle(title: mobileText("提取术语", "Extract terms"), value: bool(\.expertTranslation))
                     }
                 }
             }

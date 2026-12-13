@@ -265,7 +265,7 @@ fn page(
             document.source.clone(),
             logical,
             style,
-            rebook_app_core::fonts::reader_fonts(),
+            s.session.font_snapshot(),
             None,
         )
         .map_err(error)?;
@@ -577,7 +577,7 @@ impl MobileReader {
                     };
                     let mut action = interactions::TouchAction::new(
                         if formula.is_some() { "formula" } else { "image" },
-                        formula.unwrap_or_default(),
+                        formula.as_ref().map_or_else(String::new, |math| math.copy_text().to_owned()),
                         String::new(),
                     );
                     action.media = Some(interactions::image_page(s, hit)?);

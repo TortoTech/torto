@@ -1,6 +1,5 @@
 //! Immutable per-publication PDF fallback snapshots. Downloads can affect the
 //! next open without mixing font generations in existing page/cover caches.
-use arc_swap::ArcSwapOption;
 use fontdb::{Database, Family, Query};
 use hayro::hayro_interpret::{
     InterpreterSettings,
@@ -17,71 +16,86 @@ struct Face {
     data: ReaderFontBlob,
     index: u32,
 }
-fn downloaded() -> &'static ArcSwapOption<Face> {
-    static FONT: OnceLock<ArcSwapOption<Face>> = OnceLock::new();
-    FONT.get_or_init(ArcSwapOption::empty)
-}
-pub fn set_pdf_cjk_fallback_font(font: Option<(ReaderFontBlob, u32)>) {
-    downloaded().store(font.map(|(data, index)| Arc::new(Face { data, index })));
+type Provider = dyn Fn() -> Option<(ReaderFontBlob, u32)> + Send + Sync;
+static PROVIDER: OnceLock<Box<Provider>> = OnceLock::new();
+
+pub fn set_pdf_cjk_fallback_provider(
+    provider: impl Fn() -> Option<(ReaderFontBlob, u32)> + Send + Sync + 'static,
+) {
+    let _ = PROVIDER.set(Box::new(provider));
 }
 
 fn system_font() -> Option<Arc<Face>> {
-    static SYSTEM: OnceLock<Option<Arc<Face>>> = OnceLock::new();
-    SYSTEM
-        .get_or_init(|| {
-            let mut db = Database::new();
-            db.load_system_fonts();
-            for family in [
-                "PingFang SC",
-                "Microsoft YaHei",
-                "Noto Sans CJK SC",
-                "Noto Sans SC",
-                "Source Han Sans SC",
-                "Heiti SC",
-            ] {
-                let Some(id) = db.query(&Query {
-                    families: &[Family::Name(family)],
-                    ..Query::default()
-                }) else {
-                    continue;
-                };
-                let face = db
-                    .with_face_data(id, |bytes, index| {
-                        let font = skrifa::FontRef::from_index(bytes, index).ok()?;
-                        let charmap = font.charmap();
-                        if !"中文阅读".chars().all(|ch| charmap.map(ch).is_some())
-                            || font.table_data(skrifa::Tag::new(b"glyf")).is_none()
-                                && font.table_data(skrifa::Tag::new(b"CFF ")).is_none()
-                                && font.table_data(skrifa::Tag::new(b"CFF2")).is_none()
-                        {
-                            return None;
-                        }
-                        Some(Arc::new(Face {
-                            data: ReaderFontBlob::new(Arc::new(bytes.to_vec())),
-                            index,
-                        }))
-                    })
-                    .flatten();
-                if face.is_some() {
-                    return face;
+    let mut db = Database::new();
+    db.load_system_fonts();
+    for family in [
+        "PingFang SC",
+        "Microsoft YaHei",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Heiti SC",
+    ] {
+        let Some(id) = db.query(&Query {
+            families: &[Family::Name(family)],
+            ..Query::default()
+        }) else {
+            continue;
+        };
+        let face = db
+            .with_face_data(id, |bytes, index| {
+                let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+                let charmap = font.charmap();
+                if !"中文阅读".chars().all(|ch| charmap.map(ch).is_some())
+                    || font.table_data(skrifa::Tag::new(b"glyf")).is_none()
+                        && font.table_data(skrifa::Tag::new(b"CFF ")).is_none()
+                        && font.table_data(skrifa::Tag::new(b"CFF2")).is_none()
+                {
+                    return None;
                 }
-            }
-            None
-        })
-        .clone()
+                Some(Arc::new(Face {
+                    data: rebook_layout::managed_font_blob(
+                        Arc::new(bytes.to_vec()),
+                        None,
+                        rebook_layout::FontUsage::Pdf,
+                    ),
+                    index,
+                }))
+            })
+            .flatten();
+        if face.is_some() {
+            return face;
+        }
+    }
+    None
 }
 
 pub(super) fn snapshot() -> (InterpreterSettings, Arc<AtomicBool>) {
-    snapshot_with_face(downloaded().load_full().or_else(system_font))
+    snapshot_with_loader(|| {
+        PROVIDER
+            .get()
+            .and_then(|provider| provider())
+            .map(|(data, index)| Arc::new(Face { data, index }))
+            .or_else(system_font)
+    })
 }
 
+#[cfg(test)]
 fn snapshot_with_face(cjk: Option<Arc<Face>>) -> (InterpreterSettings, Arc<AtomicBool>) {
+    snapshot_with_loader(move || cjk.clone())
+}
+
+fn snapshot_with_loader(
+    load: impl Fn() -> Option<Arc<Face>> + Send + Sync + 'static,
+) -> (InterpreterSettings, Arc<AtomicBool>) {
+    let cjk = OnceLock::new();
     let mut settings = InterpreterSettings::default();
     let standard = settings.font_resolver.clone();
     let missing = Arc::new(AtomicBool::new(false));
     let detected = missing.clone();
     settings.font_resolver = Arc::new(move |query| match query {
         FontQuery::Fallback(fallback) if fallback.character_collection.is_some() => {
+            let cjk = cjk.get_or_init(&load);
             if cjk.is_none() {
                 detected.store(true, Ordering::Release);
             }
@@ -167,5 +181,32 @@ mod tests {
         let _unavailable = snapshot_with_face(None);
         assert!(publication.resource(&cover).is_ok());
         assert!(!publication.missing_font_resources());
+    }
+    #[test]
+    fn pdf_fallback_loads_on_first_use_and_releases_with_publication() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        let weak = Arc::new(std::sync::Mutex::new(std::sync::Weak::new()));
+        let observed_weak = weak.clone();
+        let mut publication = pdf();
+        (publication.interpreter, publication.missing_fonts) = snapshot_with_loader(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            let bytes = Arc::new(
+                include_bytes!("../../../../assets/fonts/LXGWWenKaiGBScreen.ttf").to_vec(),
+            );
+            *observed_weak.lock().unwrap() = Arc::downgrade(&bytes);
+            Some(Arc::new(Face {
+                data: rebook_layout::managed_font_blob(bytes, None, rebook_layout::FontUsage::Pdf),
+                index: 0,
+            }))
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let cover = PublicationUrl::parse(crate::pdf::COVER_PATH).unwrap();
+        assert!(publication.resource(&cover).is_ok());
+        assert!(publication.parse_section(0).is_ok());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(weak.lock().unwrap().upgrade().is_some());
+        drop(publication);
+        assert!(weak.lock().unwrap().upgrade().is_none());
     }
 }

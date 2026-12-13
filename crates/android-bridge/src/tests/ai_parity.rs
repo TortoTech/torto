@@ -738,7 +738,7 @@ pub(super) async fn driver_delivery(core: &Arc<MobileCore>) {
                 .iter()
                 .find_map(plugins::semantic_layout::enhancements::display_formula)
                 .unwrap();
-            let notes = s.pipeline.semantic.formula_notes(&origin, &latex);
+            let notes = s.pipeline.semantic.formula_source_notes(&origin, &latex);
             assert!(notes.iter().any(|n| n.meaning == "位置"));
             assert!(notes.iter().all(|n| n.meaning != "Position"));
             Ok(())
