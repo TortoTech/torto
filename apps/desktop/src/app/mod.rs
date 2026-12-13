@@ -327,9 +327,18 @@ impl DesktopApp {
                     &offer,
                 );
                 let l=self.settings.applied().language;let mut resume=false;
-                let dismissed=crate::ui::show_toast_with_actions(ui.ctx(),"cloud-resume",
-                    l.text("发现其他设备进度","Reading progress found on another device"),crate::ui::ToastKind::Success,
-                    egui::vec2(-18.0,62.0),true,|ui| {resume=crate::ui::dialog_action_button(ui,l.text("跳转","Go to"),true).clicked();});
+                let dismissed = crate::ui::show_toast_with_actions(
+                    ui.ctx(),
+                    "cloud-resume",
+                    l.text("发现其他设备进度", "Reading progress found on another device"),
+                    crate::ui::ToastKind::Neutral,
+                    egui::vec2(-18.0, 62.0),
+                    true,
+                    |ui| {
+                        resume = crate::ui::dialog_action_button(ui, l.text("跳转", "Go to"), true)
+                            .clicked();
+                    },
+                );
                 if resume {self.cloud_resume_accept=Some((account,offer));}
                 if resume||dismissed {self.cloud_resume=None;}
             }

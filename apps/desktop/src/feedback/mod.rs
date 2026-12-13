@@ -428,8 +428,9 @@ impl FeedbackFeature {
                             ui.set_width((ui.available_width() - gutter).max(1.0));
                             ui.add_enabled_ui(!self.locked, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = crate::ui::CHOICE_GAP;
                                     for (kind, label) in [(Kind::Bug, language.text("缺陷", "Bug")), (Kind::Feature, language.text("功能", "Feature"))] {
-                                        if crate::settings::choice_button(ui, label, draft.payload.kind == kind).clicked() {
+                                        if crate::ui::choice_button(ui, label, draft.payload.kind == kind).clicked() {
                                             draft.payload.kind = kind;
                                             draft.payload.section_archive = if kind == Kind::Bug && self.include_section_archive {
                                                 self.available_section_archive.clone()

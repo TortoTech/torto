@@ -14,6 +14,8 @@ pub(crate) use interface_fonts::{
 };
 mod loading_spinner;
 mod svg_loader;
+#[cfg(test)]
+mod text_edit_tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
@@ -81,6 +83,7 @@ static INTERFACE_FONT_SIZE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_INTERFACE_FO
 
 #[derive(Clone, Copy)]
 pub(crate) enum ToastKind {
+    Neutral,
     Success,
     Error,
 }
@@ -444,8 +447,7 @@ pub(crate) fn apply_visuals(ctx: &egui::Context, palette: &Palette) {
     visuals.widgets.open.expansion = 0.0;
     visuals.text_cursor.stroke = Stroke::new(1.5, palette.accent);
     visuals.selection.bg_fill = palette.selection_fill;
-    // TextEdit focus rings reuse `selection.stroke`; using the text color here
-    // creates an unintended black outline next to otherwise themed controls.
+    // TextEdit uses this for its focus ring and preserves the original glyph colors.
     visuals.selection.stroke = Stroke::new(1.0, palette.accent);
     ctx.set_visuals(visuals);
 }
@@ -468,7 +470,7 @@ pub(crate) fn show_toast(
         ToastPresentation { anchor_offset, dismissible, show_icon: true }, None::<fn(&mut Ui)>)
 }
 
-/// Actionable notifications share the existing reader notification shell.
+/// Actions are laid out from the right edge. Add the primary action first.
 pub(crate) fn show_toast_with_actions(
     ctx: &egui::Context,
     id: &'static str,
@@ -499,6 +501,7 @@ fn show_toast_content(
     let ToastPresentation { anchor_offset, dismissible, show_icon } = presentation;
     let palette = palette();
     let (icon_kind, fill, border, foreground) = match kind {
+        ToastKind::Neutral => (Icon::Info, palette.surface, palette.border, palette.text),
         ToastKind::Success => (
             Icon::CheckCircle,
             palette.accent_soft,
@@ -569,7 +572,12 @@ fn show_toast_content(
                             );
                             if let Some(actions) = actions.take() {
                                 ui.add_space(7.0);
-                                actions(ui);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
+                                    egui::Layout::right_to_left(egui::Align::Center)
+                                        .with_main_wrap(true),
+                                    actions,
+                                );
                             }
                         });
                         if dismissible && small_icon_button(ui, Icon::X).clicked() {
@@ -840,17 +848,93 @@ pub(crate) fn navigation_text_button(ui: &mut Ui, label: &str, selected: bool) -
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(crate) const CHOICE_GAP: f32 = 4.0;
+
+pub(crate) fn theme_option(language: AppLanguage, theme: AppTheme) -> (Icon, &'static str) {
+    match theme {
+        AppTheme::System => (Icon::Monitor, language.text("系统", "System")),
+        AppTheme::Light => (Icon::Sun, language.text("浅色", "Light")),
+        AppTheme::Dark => (Icon::Moon, language.text("深色", "Dark")),
+    }
+}
+
 pub(crate) fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    let color = if selected { palette().accent_text } else { palette().text };
-    let text = ui.painter().layout_no_wrap(
-        label.into(), TextStyle::Button.resolve(ui.style()), color,
+    choice(ui, None, label, selected)
+}
+
+pub(crate) fn choice_icon_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
+    choice(ui, Some(icon), label, selected)
+}
+
+fn choice(ui: &mut Ui, icon: Option<Icon>, label: &str, selected: bool) -> Response {
+    const ICON_SIZE: f32 = 14.0;
+    const ICON_GAP: f32 = 6.0;
+    const PADDING: f32 = 10.0;
+    let p = palette();
+    let color = if selected { p.text } else { p.muted };
+    let text =
+        ui.painter()
+            .layout_no_wrap(label.into(), TextStyle::Button.resolve(ui.style()), color);
+    let advance = if icon.is_some() {
+        ICON_SIZE + ICON_GAP
+    } else {
+        0.0
+    };
+    let width = advance + text.mesh_bounds.width();
+    let size = Vec2::new(
+        width + 2.0 * PADDING,
+        32.0_f32.max(text.mesh_bounds.height() + 8.0),
     );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response
+        .widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), selected, label));
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, 8.0, navigation_fill(&response, selected));
+        let left = rect.center().x - width * 0.5;
+        if let Some(icon) = icon {
+            let center = egui::pos2(left + ICON_SIZE * 0.5, rect.center().y);
+            paint_icon(
+                ui,
+                Rect::from_center_size(center, Vec2::splat(ICON_SIZE)),
+                icon,
+                color,
+            );
+        }
+        let x = left + advance;
+        let origin = egui::pos2(
+            x - text.mesh_bounds.min.x,
+            visually_centered_text_y(rect.center().y, &text),
+        );
+        // A focused, already-selected choice otherwise looks identical to its idle state.
+        if response.has_focus() && !response.hovered() {
+            ui.painter().hline(
+                x..=x + text.mesh_bounds.width(),
+                rect.bottom() - 3.0,
+                Stroke::new(1.0, color),
+            );
+        }
+        ui.painter().galley(origin, text, color);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(crate) fn quiet_action_button(ui: &mut Ui, label: &str) -> Response {
+    let color = palette().text;
+    let text =
+        ui.painter()
+            .layout_no_wrap(label.into(), TextStyle::Button.resolve(ui.style()), color);
     let size = (text.size() + egui::vec2(16.0, 8.0)).max(Vec2::new(56.0, 32.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-    ui.painter().rect_filled(rect, 8.0, action_fill(&response, selected));
+    ui.painter()
+        .rect_filled(rect, 8.0, action_fill(&response, false));
     let y = visually_centered_text_y(rect.center().y, &text);
-    ui.painter().galley(egui::pos2(rect.center().x - text.size().x * 0.5, y), text, color);
+    ui.painter().galley(
+        egui::pos2(rect.center().x - text.size().x * 0.5, y),
+        text,
+        color,
+    );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

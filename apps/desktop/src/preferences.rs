@@ -142,6 +142,15 @@ pub(crate) enum ReaderTheme {
     Dark,
 }
 
+impl From<ReaderTheme> for AppTheme {
+    fn from(theme: ReaderTheme) -> Self {
+        match theme {
+            ReaderTheme::Light => Self::Light,
+            ReaderTheme::Dark => Self::Dark,
+        }
+    }
+}
+
 impl ReaderTheme {
     pub(crate) const fn from_dark(dark: bool) -> Self {
         if dark {

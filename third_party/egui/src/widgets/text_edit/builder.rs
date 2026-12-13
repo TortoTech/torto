@@ -15,9 +15,7 @@ use crate::{
     output::OutputEvent,
     response,
     text_edit::state::TextEditCursorPurpose,
-    text_selection::{
-        self, CCursorRange, text_cursor_state::cursor_rect, visuals::paint_text_selection,
-    },
+    text_selection::{self, CCursorRange, text_cursor_state::cursor_rect},
     vec2,
     widget_style::TextEditStyle,
 };
@@ -983,8 +981,14 @@ impl<'t> TextEdit<'t> {
                 && (state.cursor_purpose.is_selection() || should_paint_ime_visuals_the_legacy_way)
                 && let Some(cursor_range) = state.cursor.range(&galley)
             {
-                // Add text selection rectangles to the galley:
-                paint_text_selection(&mut galley, ui.visuals(), &cursor_range, None);
+                // The field's focus stroke is independent of the editable text colors.
+                text_selection::visuals::paint_text_selection_with_colors(
+                    &mut galley,
+                    &cursor_range,
+                    ui.visuals().selection.bg_fill,
+                    None,
+                    None,
+                );
             }
 
             painter.galley(

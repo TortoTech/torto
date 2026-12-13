@@ -22,7 +22,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             let response = ui.colored_label(palette().muted, status.label(language));
             if let Status::Failed(error) = status {
                 response.action_tip(error.as_str());
-                if super::choice_button(ui, language.text("重试", "Retry"), false).clicked() {
+                if super::egui_view::secondary_button(ui, language.text("重试", "Retry")).clicked() {
                     state.font_retry_requested = true;
                 }
             }

@@ -242,6 +242,7 @@ impl Page {
 
         let today = Local::now().date_naive();
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = crate::ui::CHOICE_GAP;
             for (period, zh, en) in [
                 (Period::Week, "周", "Week"),
                 (Period::Month, "月", "Month"),
@@ -301,7 +302,7 @@ impl Page {
                     self.period_offset += 1;
                 }
                 if self.period_offset < 0
-                    && choice(ui, language.text(current.0, current.1), false).clicked()
+                    && crate::ui::quiet_action_button(ui, language.text(current.0, current.1)).clicked()
                 {
                     self.period_offset = 0;
                 }

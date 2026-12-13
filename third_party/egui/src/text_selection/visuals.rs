@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 
 use emath::Pos2;
 use epaint::{
-    Stroke,
+    Color32, Stroke,
     text::{
         CharIndex,
         cursor::{CCursor, LayoutCursor},
@@ -26,6 +26,23 @@ pub fn paint_text_selection(
     galley: &mut Arc<Galley>,
     visuals: &Visuals,
     cursor_range: &CCursorRange,
+    new_vertex_indices: Option<&mut Vec<RowVertexIndices>>,
+) {
+    paint_text_selection_with_colors(
+        galley,
+        cursor_range,
+        visuals.selection.bg_fill,
+        Some(visuals.selection.stroke.color),
+        new_vertex_indices,
+    );
+}
+
+/// A missing foreground override keeps the original colors of all selected glyphs.
+pub(crate) fn paint_text_selection_with_colors(
+    galley: &mut Arc<Galley>,
+    cursor_range: &CCursorRange,
+    background_color: Color32,
+    text_color: Option<Color32>,
     mut new_vertex_indices: Option<&mut Vec<RowVertexIndices>>,
 ) {
     if cursor_range.is_empty() {
@@ -35,9 +52,6 @@ pub fn paint_text_selection(
     // We need to modify the galley (add text selection painting to it),
     // and so we need to clone it if it is shared:
     let galley: &mut Galley = Arc::make_mut(galley);
-
-    let background_color = visuals.selection.bg_fill;
-    let text_color = visuals.selection.stroke.color;
 
     let [min, max] = cursor_range.sorted_cursors();
     let min = galley.layout_from_cursor(min);
@@ -66,7 +80,9 @@ pub fn paint_text_selection(
         let rect = Rect::from_min_max(pos2(left, 0.0), pos2(right, row.size.y));
         let mesh = &mut row.visuals.mesh;
 
-        if !row.glyphs.is_empty() {
+        if let Some(text_color) = text_color
+            && !row.glyphs.is_empty()
+        {
             // Change color of the selected text:
             let first_glyph_index = if ri == min.row { min.column.0 } else { 0 };
             let last_glyph_index = if ri == max.row {

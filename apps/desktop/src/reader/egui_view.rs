@@ -25,7 +25,7 @@ use super::{
     focus_unit_screen_center_y, focus_unit_target_offset_for_rect,
 };
 use crate::plugins::{ChatCommand, ChatRole, PdfOcrViewMode, chat_command_suggestions};
-use crate::preferences::{AppLanguage, AppTheme};
+use crate::preferences::{AppLanguage, ReaderTheme};
 use crate::settings::ReaderSettingsChange;
 use crate::ui::{
     Icon, ToastKind, dialog_action_button, icon, icon_button, navigation_button,
@@ -5920,6 +5920,13 @@ impl DesktopReader {
                         {
                             self.request_settings();
                         }
+                        let reader_theme = ReaderTheme::from_dark(palette().dark);
+                        let (icon, label) = crate::ui::theme_option(self.language, reader_theme.into());
+                        if navigation_button(ui, icon, label, false).clicked() {
+                            self.request_settings_change(ReaderSettingsChange::Theme(
+                                reader_theme.toggle(),
+                            ));
+                        }
                         let focus_allowed = self.focus_mode_allowed() || self.is_focus_mode();
                         let mode_button = ui.add_enabled_ui(focus_allowed, |ui| {
                             navigation_button(
@@ -5977,31 +5984,6 @@ impl DesktopReader {
                                 SpreadMode::Scroll
                             };
                             self.request_settings_change(ReaderSettingsChange::Spread(spread));
-                        }
-                        let reader_theme = crate::preferences::ReaderTheme::from_dark(
-                            crate::ui::palette().dark,
-                        );
-                        if navigation_button(
-                            ui,
-                            match reader_theme {
-                                crate::preferences::ReaderTheme::Light => Icon::Sun,
-                                crate::preferences::ReaderTheme::Dark => Icon::Moon,
-                            },
-                            match reader_theme {
-                                crate::preferences::ReaderTheme::Light => {
-                                    self.language.text("浅色主题", "Light theme")
-                                }
-                                crate::preferences::ReaderTheme::Dark => {
-                                    self.language.text("深色主题", "Dark theme")
-                                }
-                            },
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.request_settings_change(ReaderSettingsChange::Theme(
-                                reader_theme.toggle(),
-                            ));
                         }
                         if navigation_button(
                             ui,
@@ -11380,6 +11362,47 @@ mod reference_suggestion_label_tests {
             output.textures_delta.clear();
         }
         assert!(!reader.ui.sidebar_open);
+    }
+
+    #[test]
+    fn reader_menu_places_the_current_theme_immediately_after_settings() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        reader.language = AppLanguage::English;
+        reader.set_overlay(ReaderOverlay::Menu);
+        reader.ui.menu_motion.value = 1.0;
+        let ctx = egui::Context::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        crate::ui::configure(
+            &ctx,
+            &Default::default(),
+            rebook_layout::default_monospace_font(),
+            reader.language,
+            runtime.handle(),
+        );
+        let mut render = || {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    ..Default::default()
+                },
+                |_| reader.menu(&ctx),
+            )
+        };
+        // The popup needs one sizing pass before it is painted.
+        render().textures_delta.clear();
+        let mut output = render();
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        let theme = if palette().dark { "Dark" } else { "Light" };
+        assert!(labels.starts_with(&["Settings", theme]), "{labels:?}");
+        assert!(matches!(labels[2], "Classic mode" | "Focus mode"));
     }
 
     #[test]

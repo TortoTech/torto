@@ -15,7 +15,7 @@ mod egui_view;
 mod font_downloads;
 mod provider_models;
 
-pub(crate) use egui_view::{choice_button, settings_overlay, smooth_numeric_slider};
+pub(crate) use egui_view::{settings_overlay, smooth_numeric_slider};
 pub(crate) use provider_models::ProviderModelsMessage;
 use provider_models::{ProviderModelsRequest, fetch_provider_models};
 

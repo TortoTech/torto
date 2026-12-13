@@ -17,7 +17,8 @@ use crate::preferences::{
 use crate::shelf::SyncButtonState;
 use crate::sync::CloudProviderKind;
 use crate::ui::{
-    Icon, hint_icon, icon_button, navigation_button, paint_icon, palette, small_icon_button,
+    Icon, choice_button, choice_icon_button, hint_icon, icon_button, navigation_button, paint_icon,
+    palette, small_icon_button, theme_option,
 };
 
 const SETTINGS_SELECT_WIDTH: f32 = 156.0;
@@ -366,7 +367,7 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     focus_shortcut_group(ui, state, language);
     ui.add_space(12.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if choice_button(ui, language.text("恢复默认", "Restore defaults"), false).clicked() {
+        if secondary_button(ui, language.text("恢复默认", "Restore defaults")).clicked() {
             state.draft_shortcuts = crate::preferences::ShortcutPreferences::default();
             state.capturing_shortcut = None;
             state.error = None;
@@ -877,20 +878,10 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             .spacing([24.0, 16.0])
             .show(ui, |ui| {
                 settings_row_label(ui, state.draft_language.text("界面主题", "Interface theme"));
-                settings_row_control_sized(ui, 330.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for (theme, glyph) in [
-                        (AppTheme::System, Icon::Monitor),
-                        (AppTheme::Light, Icon::Sun),
-                        (AppTheme::Dark, Icon::Moon),
-                    ] {
-                        if choice_icon_button(
-                            ui,
-                            glyph,
-                            theme_label(state.draft_language, theme),
-                            state.draft_theme == theme,
-                        )
-                        .clicked()
+                settings_choice_row(ui, |ui| {
+                    for theme in [AppTheme::System, AppTheme::Light, AppTheme::Dark] {
+                        let (glyph, label) = theme_option(state.draft_language, theme);
+                        if choice_icon_button(ui, glyph, label, state.draft_theme == theme).clicked()
                         {
                             state.draft_theme = theme;
                             crate::ui::set_theme(ui.ctx(), theme);
@@ -989,7 +980,7 @@ fn reader_layout_settings(
             .spacing([24.0, 16.0])
             .show(ui, |ui| {
                 settings_row_label(ui, language.text("界面布局", "Interface layout"));
-                settings_row_control_sized(ui, 250.0, |ui| {
+                settings_choice_row(ui, |ui| {
                     let focus = *reading_mode == ReadingMode::Focus;
                     if choice_button(ui, language.text("专注模式", "Focus mode"), focus).clicked()
                     {
@@ -1006,7 +997,7 @@ fn reader_layout_settings(
 
                 if classic_content_settings_visible(*reading_mode) {
                     settings_row_label(ui, language.text("正文布局", "Content layout"));
-                    settings_row_control_sized(ui, 300.0, |ui| {
+                    settings_choice_row(ui, |ui| {
                         let single = *spread == SpreadMode::Single;
                         if choice_button(ui, language.text("单栏", "Single column"), single)
                             .clicked()
@@ -1028,7 +1019,7 @@ fn reader_layout_settings(
 
                 if classic_content_settings_visible(*reading_mode) {
                     settings_row_label(ui, language.text("正文样式", "Content style"));
-                    settings_row_control_sized(ui, SETTINGS_FONT_SELECT_WIDTH, |ui| {
+                    settings_choice_row(ui, |ui| {
                         let unified = typesetting.mode == TypesettingMode::Unified;
                         if choice_button(ui, language.text("统一覆盖", "Unified override"), unified)
                             .clicked()
@@ -1047,7 +1038,7 @@ fn reader_layout_settings(
 
                 if *reading_mode == ReadingMode::Focus {
                     settings_row_label(ui, language.text("聚焦样式", "Focus style"));
-                    settings_row_control_sized(ui, 300.0, |ui| {
+                    settings_choice_row(ui, |ui| {
                         for (style, label) in [
                             (
                                 FocusStyle::SurroundingDim,
@@ -1341,7 +1332,7 @@ fn ai_provider_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         }
         state.draft_plugin_settings.remove_provider(index);
     }
-    if choice_button(ui, language.text("添加提供商", "Add provider"), false).clicked() {
+    if secondary_button(ui, language.text("添加提供商", "Add provider")).clicked() {
         state.draft_plugin_settings.add_provider();
     }
 }
@@ -1991,35 +1982,34 @@ fn font_family_label(family: &str, language: Option<AppLanguage>) -> String {
     }
 }
 
-pub(crate) fn choice_button(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
-    settings_button(ui, text, selected, None)
+pub(super) fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
+    paint_secondary_button(ui, text, None)
 }
 
 fn secondary_button_sized(ui: &mut egui::Ui, text: &str, width: f32) -> Response {
-    settings_button(ui, text, false, Some(width))
+    paint_secondary_button(ui, text, Some(width))
 }
 
-fn settings_button(
-    ui: &mut egui::Ui,
-    text: &str,
-    selected: bool,
-    fixed_width: Option<f32>,
-) -> Response {
+fn paint_secondary_button(ui: &mut egui::Ui, text: &str, fixed_width: Option<f32>) -> Response {
+    let p = palette();
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.into(), font, palette().text);
-    let text_width = galley.mesh_bounds.width();
-    let width = fixed_width.unwrap_or_else(|| choice_button_width(text_width, false));
+    let galley = ui.painter().layout_no_wrap(text.into(), font, p.text);
+    let width = fixed_width.unwrap_or_else(|| (galley.mesh_bounds.width() + 28.0).max(56.0));
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (fill, stroke, color) = choice_button_visuals(&response, selected);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect(rect, 6.0, fill, stroke, egui::StrokeKind::Inside);
-        paint_centered_button_content(ui, rect, None, galley, color);
+        let fill = p.surface.blend(crate::ui::action_fill(&response, false));
+        ui.painter().rect(
+            rect,
+            6.0,
+            fill,
+            egui::Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        let origin = rect.center() - galley.mesh_bounds.center().to_vec2();
+        ui.painter().galley(origin, galley, p.text);
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
@@ -2057,83 +2047,6 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
         );
     }
     response
-}
-
-fn choice_icon_button(ui: &mut egui::Ui, glyph: Icon, text: &str, selected: bool) -> Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.into(), font, palette().text);
-    let text_width = galley.mesh_bounds.width();
-    let width = choice_button_width(text_width, true);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (fill, stroke, color) = choice_button_visuals(&response, selected);
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect(rect, 6.0, fill, stroke, egui::StrokeKind::Inside);
-        paint_centered_button_content(ui, rect, Some(glyph), galley, color);
-    }
-    response.action_tip(text)
-}
-
-fn choice_button_visuals(response: &Response, selected: bool) -> (Color32, egui::Stroke, Color32) {
-    let fill = palette().surface.blend(crate::ui::action_fill(response, selected));
-    let stroke = if selected {
-        egui::Stroke::new(1.0, palette().accent.gamma_multiply(0.38))
-    } else {
-        egui::Stroke::new(1.0, palette().border)
-    };
-    let color = if selected {
-        palette().accent_text
-    } else {
-        palette().text
-    };
-    (fill, stroke, color)
-}
-
-fn choice_button_width(text_width: f32, with_icon: bool) -> f32 {
-    const HORIZONTAL_PADDING: f32 = 14.0;
-    const ICON_SIZE: f32 = 14.0;
-    const ICON_GAP: f32 = 6.0;
-    let content_width = text_width + if with_icon { ICON_SIZE + ICON_GAP } else { 0.0 };
-    (content_width + HORIZONTAL_PADDING * 2.0).max(if with_icon { 72.0 } else { 56.0 })
-}
-
-fn paint_centered_button_content(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    glyph: Option<Icon>,
-    galley: std::sync::Arc<egui::Galley>,
-    color: Color32,
-) {
-    const ICON_SIZE: f32 = 14.0;
-    const ICON_GAP: f32 = 6.0;
-    let icon_advance = if glyph.is_some() {
-        ICON_SIZE + ICON_GAP
-    } else {
-        0.0
-    };
-    let content_width = icon_advance + galley.mesh_bounds.width();
-    let content_left = rect.center().x - content_width / 2.0;
-    if let Some(glyph) = glyph {
-        paint_icon(
-            ui,
-            egui::Rect::from_center_size(
-                egui::pos2(content_left + ICON_SIZE / 2.0, rect.center().y),
-                Vec2::splat(ICON_SIZE),
-            ),
-            glyph,
-            color,
-        );
-    }
-    let text_visual_left = content_left + icon_advance;
-    let origin = egui::pos2(
-        text_visual_left - galley.mesh_bounds.min.x,
-        crate::ui::visually_centered_text_y(rect.center().y, &galley),
-    );
-    ui.painter()
-        .galley_with_override_text_color(origin, galley, color);
 }
 
 fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &SyncButtonState) {
@@ -2265,14 +2178,6 @@ fn target_language_label(value: &str, language: AppLanguage) -> String {
     }
 }
 
-fn theme_label(language: AppLanguage, theme: AppTheme) -> &'static str {
-    match theme {
-        AppTheme::System => language.text("跟随系统", "Follow system"),
-        AppTheme::Light => language.text("浅色主题", "Light theme"),
-        AppTheme::Dark => language.text("深色主题", "Dark theme"),
-    }
-}
-
 fn ai_provider_kind_label(language: AppLanguage, kind: AiProviderKind) -> &'static str {
     if language.resolved() == AppLanguage::SimplifiedChinese && kind == AiProviderKind::Custom {
         "自定义"
@@ -2357,6 +2262,13 @@ fn settings_row_label_sized(ui: &mut egui::Ui, text: &str, width: f32, height: f
 
 fn settings_help_icon(ui: &mut egui::Ui, text: &str) {
     hint_icon(ui, Icon::CircleHelp, palette().muted, text);
+}
+
+fn settings_choice_row(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    settings_row_control(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = crate::ui::CHOICE_GAP;
+        content(ui);
+    });
 }
 
 fn settings_row_control(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
@@ -2668,9 +2580,102 @@ mod tests {
     }
 
     #[test]
+    fn choice_selection_uses_neutral_fill_and_stronger_text_without_an_outline() {
+        let ctx = egui::Context::default();
+        let mut buttons = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for selected in [false, true] {
+                let theme = choice_icon_button(ui, Icon::Sun, "Light", selected);
+                let mode = choice_button(ui, "Classic", selected);
+                let period = crate::ui::choice_button(ui, "Week", selected);
+                buttons.push((theme.rect, "Light", selected));
+                buttons.push((mode.rect, "Classic", selected));
+                buttons.push((period.rect, "Week", selected));
+            }
+        });
+        output.textures_delta.clear();
+        for (bounds, label, selected) in buttons {
+            let frame = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(frame) if frame.rect == bounds => Some(frame),
+                    _ => None,
+                })
+                .expect("choice frame");
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == label
+                            && bounds.contains(text.pos + text.galley.size() * 0.5) =>
+                    {
+                        Some(
+                            text.override_text_color
+                                .unwrap_or(text.galley.job.sections[0].format.color),
+                        )
+                    }
+                    _ => None,
+                })
+                .expect("choice label");
+            let p = palette();
+            assert_eq!(text, if selected { p.text } else { p.muted });
+            let highlight = if p.dark {
+                Color32::from_white_alpha(20)
+            } else {
+                Color32::from_black_alpha(13)
+            };
+            assert_eq!(
+                frame.fill,
+                if selected {
+                    highlight
+                } else {
+                    Color32::TRANSPARENT
+                }
+            );
+            assert_eq!(frame.stroke, egui::Stroke::NONE);
+            assert_eq!(frame.corner_radius, egui::CornerRadius::same(8));
+        }
+    }
+
+    #[test]
+    fn hovering_an_inactive_choice_keeps_its_label_muted() {
+        let ctx = egui::Context::default();
+        let mut bounds = egui::Rect::NOTHING;
+        for hover in [false, true] {
+            let mut input = egui::RawInput::default();
+            if hover {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(bounds.center()));
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = choice_button(ui, "Light", false);
+                assert_eq!(response.hovered(), hover);
+                bounds = response.rect;
+            });
+            output.textures_delta.clear();
+            if hover {
+                assert!(output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(frame) if frame.rect == bounds
+                        && frame.fill != Color32::TRANSPARENT
+                        && frame.stroke == egui::Stroke::NONE
+                )));
+                assert!(output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == "Light"
+                        && text.galley.job.sections[0].format.color == palette().muted
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn secondary_buttons_keep_dynamic_and_fixed_widths_separate() {
         egui::__run_test_ui(|ui| {
-            let dynamic = choice_button(ui, "Restore defaults", false);
+            let dynamic = secondary_button(ui, "Restore defaults");
             let fixed = secondary_button_sized(ui, "Check", 72.0);
 
             assert!(dynamic.rect.width() > 0.0);
@@ -2759,11 +2764,34 @@ mod tests {
 
     #[test]
     fn choice_buttons_use_content_width_with_uniform_horizontal_padding() {
-        let short_text = 28.0;
-        let long_text = 56.0;
-        assert!((choice_button_width(long_text, false) - long_text - 28.0).abs() < 0.01);
-        assert!(choice_button_width(long_text, false) > choice_button_width(short_text, false));
-        assert!(choice_button_width(long_text, true) > choice_button_width(long_text, false));
+        egui::__run_test_ui(|ui| {
+            for size in [12.0, 18.0] {
+                let font = egui::FontId::proportional(size);
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Button, font.clone());
+                for (theme, icon, zh, en) in [
+                    (AppTheme::System, Icon::Monitor, "系统", "System"),
+                    (AppTheme::Light, Icon::Sun, "浅色", "Light"),
+                    (AppTheme::Dark, Icon::Moon, "深色", "Dark"),
+                ] {
+                    for (language, label) in [
+                        (AppLanguage::SimplifiedChinese, zh),
+                        (AppLanguage::English, en),
+                    ] {
+                        assert_eq!(theme_option(language, theme), (icon, label));
+                        let text =
+                            ui.painter()
+                                .layout_no_wrap(label.into(), font.clone(), palette().text);
+                        let width = text.mesh_bounds.width();
+                        let plain = choice_button(ui, label, false);
+                        let with_icon = choice_icon_button(ui, icon, label, true);
+                        assert!((plain.rect.width() - width - 20.0).abs() < 0.01);
+                        assert!((with_icon.rect.width() - width - 40.0).abs() < 0.01);
+                    }
+                }
+            }
+        });
     }
 
     #[test]
