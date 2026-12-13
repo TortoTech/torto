@@ -4,8 +4,6 @@ use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
 use std::{cmp::Ordering, path::PathBuf};
 use std::time::Duration;
-pub const GITEE_RELEASE_URL: &str =
-    "https://gitee.com/api/v5/repos/TortoTech/torto/releases/latest";
 const GITEE_RELEASES_URL: &str = "https://gitee.com/api/v5/repos/TortoTech/torto/releases";
 pub const RELEASE_DOWNLOAD_PREFIX: &str = "/TortoTech/torto/releases/download/";
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
@@ -173,14 +171,14 @@ async fn read_metadata<T:serde::de::DeserializeOwned>(mut response:reqwest::Resp
     let mut bytes=Vec::new();while let Some(chunk)=response.chunk().await.map_err(|e|e.to_string())?{if bytes.len()+chunk.len()>2*1024*1024{return Err("Release metadata exceeds 2 MiB".into());}bytes.extend_from_slice(&chunk);}
     serde_json::from_slice(&bytes).map_err(|e|e.to_string())
 }
-async fn read_release_list<T: serde::de::DeserializeOwned>(
+async fn read_release_candidates<T: serde::de::DeserializeOwned>(
     request: impl Fn() -> reqwest::RequestBuilder,
+    current: &AppVersion,
+    include_prerelease: bool,
+    version: impl Fn(&T) -> Option<AppVersion>,
 ) -> Result<Vec<T>, String> {
-    const PAGE_SIZE: usize = 50;
-    // Gitee can return releases in publication order rather than newest first.
-    // Collect the bounded list before ranking by SemVer.
+    const PAGE_SIZE: usize = 5;
     tokio::time::timeout(Duration::from_secs(20), async {
-        let mut releases = Vec::new();
         for page in 1..=10 {
             let response = request()
                 .query(&[("per_page", PAGE_SIZE), ("page", page)])
@@ -189,10 +187,17 @@ async fn read_release_list<T: serde::de::DeserializeOwned>(
                 .and_then(reqwest::Response::error_for_status)
                 .map_err(|error| error.to_string())?;
             let batch: Vec<T> = read_metadata(response).await?;
+            // Gitee Beta checks rank only the first page, including stable releases.
+            if include_prerelease {
+                return Ok(newer_releases(batch, current, version));
+            }
             let complete = batch.len() < PAGE_SIZE;
-            releases.extend(batch);
+            // Both lists are newest first. Stop even when already up to date.
+            if let Some((release, latest)) = batch.into_iter().find_map(|r| version(&r).map(|v| (r, v))) {
+                return Ok(if latest > *current { vec![release] } else { Vec::new() });
+            }
             if complete {
-                return Ok(releases);
+                return Ok(Vec::new());
             }
         }
         Err("Release list exceeds the page limit".into())
@@ -230,34 +235,46 @@ pub async fn check_github_platform(
     check_github_channel(client, &AppVersion::parse(current)?, platform, false).await
 }
 
+fn github_beta_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
+    github::json_request(client, &github::TORTO.releases_url()).query(&[("per_page", 1)])
+}
+
 async fn check_github_channel(
     client: &reqwest::Client,
     current: &AppVersion,
     platform: Platform,
     include_prerelease: bool,
 ) -> Result<Option<UpdateRelease>, String> {
-    let version = |r: &GitHubRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, include_prerelease);
-    if !include_prerelease {
-        let response = github::json_request(client, &github::TORTO.latest_release_url())
-            .send().await.map_err(|error| error.to_string())?;
-        if response.status() != reqwest::StatusCode::NOT_FOUND {
-            let release: GitHubRelease = read_metadata(response.error_for_status().map_err(|error| error.to_string())?).await?;
-            if version(&release).is_some() {
-                return github_candidate(client, release, current, platform, false).await;
-            }
+    if include_prerelease {
+        let response = github_beta_request(client)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+        let releases: Vec<GitHubRelease> = read_metadata(response).await?;
+        return match releases.into_iter().next() {
+            Some(release) => github_candidate(client, release, current, platform, true).await,
+            None => Ok(None),
+        };
+    }
+
+    let version = |r: &GitHubRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, false);
+    let response = github::json_request(client, &github::TORTO.latest_release_url())
+        .send().await.map_err(|error| error.to_string())?;
+    if response.status() != reqwest::StatusCode::NOT_FOUND {
+        let release: GitHubRelease = read_metadata(response.error_for_status().map_err(|error| error.to_string())?).await?;
+        if version(&release).is_some() {
+            return github_candidate(client, release, current, platform, false).await;
         }
     }
     let url = github::TORTO.releases_url();
-    let releases = read_release_list(|| github::json_request(client, &url)).await?;
-    let mut failure = None;
-    for release in newer_releases(releases, current, version) {
-        match github_candidate(client, release, current, platform, include_prerelease).await {
-            Ok(Some(update)) => return Ok(Some(update)),
-            Ok(None) => {}
-            Err(error) => { failure.get_or_insert(error); }
-        }
+    let releases = read_release_candidates(
+        || github::json_request(client, &url), current, false, version,
+    ).await?;
+    match releases.into_iter().next() {
+        Some(release) => github_candidate(client, release, current, platform, false).await,
+        None => Ok(None),
     }
-    failure.map_or(Ok(None), Err)
 }
 
 async fn github_candidate(
@@ -296,6 +313,13 @@ pub async fn check_gitee_platform(
     check_gitee_channel(client, &AppVersion::parse(current)?, platform, false).await
 }
 
+fn gitee_releases_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
+    // Gitee's /latest includes prereleases, and its list defaults to oldest first.
+    client.get(GITEE_RELEASES_URL)
+        .header(USER_AGENT, concat!("Torto/", env!("CARGO_PKG_VERSION")))
+        .query(&[("direction", "desc")])
+}
+
 async fn check_gitee_channel(
     client: &reqwest::Client,
     current: &AppVersion,
@@ -303,20 +327,11 @@ async fn check_gitee_channel(
     include_prerelease: bool,
 ) -> Result<Option<UpdateRelease>, String> {
     let version = |r: &GiteeRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, include_prerelease);
-    let request = |url: &str| client.get(url)
-        .header(USER_AGENT, concat!("Torto/", env!("CARGO_PKG_VERSION")));
-    if !include_prerelease {
-        let response = request(GITEE_RELEASE_URL).send().await.map_err(|error| error.to_string())?;
-        if response.status() != reqwest::StatusCode::NOT_FOUND {
-            let release: GiteeRelease = read_metadata(response.error_for_status().map_err(|error| error.to_string())?).await?;
-            if version(&release).is_some() {
-                return gitee_candidate(client, release, current, platform, false).await;
-            }
-        }
-    }
-    let releases = read_release_list(|| request(GITEE_RELEASES_URL)).await?;
+    let releases = read_release_candidates(
+        || gitee_releases_request(client), current, include_prerelease, version,
+    ).await?;
     let mut failure = None;
-    for release in newer_releases(releases, current, version) {
+    for release in releases {
         match gitee_candidate(client, release, current, platform, include_prerelease).await {
             Ok(Some(update)) => return Ok(Some(update)),
             Ok(None) => {}
@@ -855,20 +870,16 @@ pub async fn check_gitee(
 mod mobile_tests {
     use super::*;
 
-    #[test]
-    fn release_list_checks_subsequent_pages_before_ranking() {
+    fn candidates_for_pages(include_beta: bool, pages: Vec<Vec<&'static str>>) -> Vec<String> {
         use std::io::{BufRead, BufReader, Write};
         let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/releases", server.local_addr().unwrap());
         let worker = std::thread::spawn(move || {
-            for (page, releases) in [
-                (1, vec!["v0.10.0"; 50]),
-                (2, vec!["v0.11.0-beta.2"]),
-            ] {
+            for (index, releases) in pages.into_iter().enumerate() {
                 let (mut stream, _) = server.accept().unwrap();
                 let mut lines = BufReader::new(&mut stream).lines();
                 let request = lines.next().unwrap().unwrap();
-                assert!(request.contains(&format!("per_page=50&page={page}")));
+                assert_eq!(request, format!("GET /releases?per_page=5&page={} HTTP/1.1", index + 1));
                 for line in lines {
                     if line.unwrap().is_empty() {
                         break;
@@ -879,14 +890,51 @@ mod mobile_tests {
             }
         });
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let releases = runtime.block_on(async {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            read_release_list(|| client.get(&url)).await.unwrap()
+        let candidates = runtime.block_on(async {
+            let client = crate::http::builder().no_proxy().build().unwrap();
+            read_release_candidates(
+                || client.get(&url),
+                &AppVersion::parse("0.10.0").unwrap(),
+                include_beta,
+                |tag: &String| eligible_version(tag, false, tag.contains('-'), include_beta),
+            ).await.unwrap()
         });
-        let current = AppVersion::parse("0.10.0").unwrap();
-        let candidates = newer_releases(releases, &current, |tag: &String| eligible_version(tag, false, false, true));
-        assert_eq!(candidates, ["v0.11.0-beta.2"]);
         worker.join().unwrap();
+        candidates
+    }
+
+    #[test]
+    fn github_beta_requests_only_the_first_release() {
+        let request = github_beta_request(&crate::http::client()).build().unwrap();
+        assert_eq!(request.url().as_str(), format!("{}?per_page=1", github::TORTO.releases_url()));
+    }
+
+    #[test]
+    fn gitee_beta_checks_rank_only_the_first_five_releases() {
+        let mut page = vec!["v0.10.0"; 5];
+        page[..3].copy_from_slice(&["v0.11.0-beta.9", "v0.11.0-beta.10", "v0.11.0"]);
+        assert_eq!(
+            candidates_for_pages(true, vec![page]),
+            ["v0.11.0", "v0.11.0-beta.10", "v0.11.0-beta.9"],
+        );
+        assert!(candidates_for_pages(true, vec![vec!["v0.10.0"; 5]]).is_empty());
+    }
+
+    #[test]
+    fn stable_checks_page_only_until_the_first_stable_release() {
+        let betas = vec!["v0.12.0-beta.1"; 5];
+        let mut mixed = betas.clone();
+        mixed[1] = "v0.11.0";
+        mixed[2] = "v0.10.1";
+        assert_eq!(candidates_for_pages(false, vec![betas, mixed]), ["v0.11.0"]);
+        assert!(candidates_for_pages(false, vec![vec!["v0.10.0"; 5]]).is_empty());
+        assert!(candidates_for_pages(false, vec![vec!["v0.11.0-beta.1"]]).is_empty());
+    }
+
+    #[test]
+    fn gitee_lists_newest_first_for_both_channels() {
+        let request = gitee_releases_request(&crate::http::client()).build().unwrap();
+        assert_eq!(request.url().as_str(), format!("{GITEE_RELEASES_URL}?direction=desc"));
     }
 
     #[test]

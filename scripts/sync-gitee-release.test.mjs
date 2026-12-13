@@ -9,6 +9,7 @@ import { createArtifactSource, createAssetDownloader, artifactName } from './syn
 import { requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
 import { gitPushDiagnostics } from './sync-gitee-release.mjs';
 import { macosUpdateManifest, androidUpdateManifest } from './sync-gitee-release.mjs';
+import { cleanupAttachments, listPages, retentionWindow } from './sync-gitee-release.mjs';
 
 test('git push errors distinguish transport, permission and timeout failures without printing secrets', () => {
   const details = gitPushDiagnostics({status:128, stderr:Buffer.from('error: RPC failed; HTTP 502 curl 92 HTTP/2 stream 3 was not closed cleanly\nfatal: the remote end hung up unexpectedly\nsecret-token https://user:secret-token@example.test/private')});
@@ -440,4 +441,148 @@ test('macOS completion markers follow remote verification and resume without dup
     const marker = JSON.parse(payloads.get(`torto-macos-${arch}-update.json`));
     assert.equal(marker.macos_signature.name, `Torto-0.7.0-macos-${arch}.zip`);
   }
+});
+
+function history() {
+  const source = ['v0.7.0', 'v0.8.0', 'v0.9.0-beta.1', 'v0.9.0-rc.1', 'v0.9.0'].map((tag_name, i) => ({
+    id: i + 1, tag_name, published_at: `2026-10-0${i + 1}T01:00:00Z`, draft: false,
+    prerelease: tag_name.includes('-'), assets: release().assets,
+  }));
+  const mirrors = source.slice(0, 4).map(r => ({
+    id: r.id + 10, tag_name: r.tag_name,
+    assets: [{ browser_download_url: `https://gitee.com/TortoTech/torto/releases/download/${r.tag_name}/torto-update.json` }],
+  }));
+  return { source, mirrors };
+}
+
+test('the newest three mirrored releases include Beta, RC and the incoming version in publication order', () => {
+  const { source, mirrors } = history();
+  const incoming = source.at(-1).tag_name;
+  const plan = retentionWindow(source.reverse(), mirrors.reverse(), incoming, 3);
+  assert.deepEqual(plan.retained, ['v0.9.0', 'v0.9.0-rc.1', 'v0.9.0-beta.1']);
+  assert.deepEqual(plan.expired.map(r => r.target.id), [11, 12]);
+  const old = retentionWindow(source, mirrors, 'v0.7.0', 3);
+  assert.deepEqual(old.retained, ['v0.9.0-rc.1', 'v0.9.0-beta.1', 'v0.8.0']);
+  assert.throws(() => retentionWindow(source, mirrors, incoming, 0), /retention count/);
+  assert.throws(() => retentionWindow(source, mirrors, 'v0.1.0', 3), /Inconsistent/);
+  assert.throws(() => retentionWindow(source, [...mirrors, mirrors[0]], incoming, 3), /Duplicate/);
+});
+
+test('drafts, unknown tags and generated source archives never become deletion targets', () => {
+  const { source, mirrors } = history();
+  source[0].draft = true;
+  mirrors[1].assets = [{ browser_download_url: 'https://gitee.com/TortoTech/torto/archive/refs/tags/v0.8.0.zip' }];
+  mirrors.push({ ...mirrors[0], id: 900, tag_name: 'v0.1.0' });
+  assert.deepEqual(retentionWindow(source, mirrors, 'v0.9.0', 2).expired.map(r => r.target.id), [13]);
+});
+
+test('release and attachment pagination rejects repeated pages and unsafe IDs', async () => {
+  const rows = Array.from({length: 100}, (_, i) => ({id: i + 1}));
+  const result = await listPages(async page => page === 1 ? rows : [{ id: 101 }]);
+  assert.equal(result.length, 101);
+  await assert.rejects(listPages(async () => rows), /repeated/);
+  await assert.rejects(listPages(async () => [{id: '../tags'}]), /Invalid/);
+});
+
+test('preview and retries preserve unrelated files, delete markers first and resume after lost responses', async () => {
+  const { source, mirrors } = history();
+  const expired = retentionWindow(source, mirrors, 'v0.8.0', 3).expired;
+  const msi = source[0].assets[0];
+  let files = [
+    { ...msi, id: 1 }, { name: 'torto-update.json', size: 170, id: 2 },
+    { name: 'README.txt', size: 10, id: 3 },
+    { ...source[0].assets[1], size: 1234, id: 4 },
+    { name: 'Torto-0.7.0-android-x86_64.apk', size: 1234, id: 5 },
+    { name: 'Torto-0.8.0-x86_64.msi', size: 100, id: 6 },
+  ];
+  const removed = [];
+  const api = async (method, path) => {
+    if (method === 'LIST') {
+      assert.equal(path, '/releases/11/attach_files');
+      return files;
+    }
+    assert.equal(method, 'DELETE');
+    assert.match(path, /^\/releases\/11\/attach_files\/[12]$/);
+    const id = Number(path.split('/').pop());
+    removed.push(id);
+    files = files.filter(file => file.id !== id);
+    if (id === 2) throw new Error('Response lost');
+  };
+  const logs = [];
+  const clean = preview => cleanupAttachments(expired, api, preview, line => logs.push(line));
+  await clean(true);
+  assert.deepEqual(removed, []);
+  assert.ok(logs.some(l => l.includes('Would remove v0.7.0/torto-update.json')));
+  await assert.rejects(clean(false), /Response lost/);
+  await clean(false);
+  await clean(false);
+  assert.deepEqual(removed, [2, 1]);
+  assert.deepEqual(files.map(f => f.id), [3, 4, 5, 6]);
+});
+
+test('a 204 deletion succeeds without parsing an empty JSON body and a 403 fails closed', async t => {
+  let status = 204;
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    assert.equal(options.method, 'DELETE');
+    assert.equal(options.headers.Authorization, 'Bearer test-token');
+    return new Response(null, {status});
+  });
+  const remove = () => request('https://gitee.com/api/v5/repos/TortoTech/torto/releases/11/attach_files/1',
+    {method: 'DELETE', token: 'test-token'});
+  assert.equal(await remove(), null);
+  status = 403;
+  await assert.rejects(remove(), /HTTP 403/);
+});
+
+test('the incoming release and old mirror survive conflicting IDs or invalid new installers', async () => {
+  const { source, mirrors } = history();
+  const incoming = release();
+  const expired = [{source: source[1], target: mirrors[1]}];
+  const api = async (method, path) => {
+    if (method === 'GET') return { id: 11 };
+    if (method === 'LIST' && path === '/releases/11/attach_files') return [];
+    throw new Error('Unexpected cleanup or upload');
+  };
+  await assert.rejects(syncRelease(incoming, api, async () => Buffer.alloc(0), expired), /verification failed/);
+  expired[0].target.id = 11;
+  await assert.rejects(syncRelease(incoming, api, async () => bytes, expired), /Refusing to clean/);
+});
+
+test('sync stages all new inputs before cleanup and verifies removals before uploading', async () => {
+  const incoming = release();
+  const expired = [{
+    source: { tag_name: 'v0.6.0', assets: [] },
+    target: { id: 6, tag_name: 'v0.6.0' },
+  }];
+  const staged = new Set();
+  const uploads = [];
+  let old = [{id: 21, name: 'torto-update.json', size: 170}];
+  let checked = false;
+  const api = async (method, path, data) => {
+    if (method === 'GET') return { id: 7 };
+    if (method === 'LIST' && path === '/releases/6/attach_files') {
+      if (!old.length) checked = true;
+      return old;
+    }
+    if (method === 'DELETE') {
+      assert.equal(path, '/releases/6/attach_files/21');
+      assert.equal(staged.size, incoming.assets.length);
+      old = [];
+      return null;
+    }
+    if (method === 'LIST') return [...uploads];
+    if (method === 'UPLOAD') {
+      assert.ok(checked);
+      assert.equal(path, '/releases/7/attach_files');
+      uploads.push(data.asset);
+      return {};
+    }
+    assert.equal(method, 'PATCH');
+  };
+  await syncRelease(incoming, api, async asset => {
+    if (!uploads.length) staged.add(asset.name);
+    return asset.name === 'torto-update.json' ? updateManifest(incoming).bytes : bytes;
+  }, expired);
+  assert.equal(uploads.length, incoming.assets.length + 1);
+  assert.equal(uploads.at(-1).name, 'torto-update.json');
 });

@@ -1,6 +1,20 @@
 name: Sync releases to Gitee
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      artifact_pattern:
+        required: true
+        type: string
+      skip_incomplete:
+        type: boolean
+        default: false
+    secrets:
+      GITEE_TOKEN:
+        required: true
   workflow_run:
     workflows: [Build Windows installer, Build macOS installers, Android]
     types: [completed]
@@ -9,18 +23,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Stable or prerelease tag to mirror (or latest stable)
+        description: Recent stable or prerelease tag to mirror (or latest stable)
         default: latest
         required: true
         type: string
+      dry_run:
+        description: Preview attachment retention without writing to Gitee
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   actions: read
-
-concurrency:
-  group: gitee-release-mirror
-  cancel-in-progress: false
 
 jobs:
   sync:
@@ -30,6 +44,9 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository))
+    concurrency:
+      group: gitee-release-mirror
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -41,6 +58,13 @@ jobs:
           persist-credentials: false
       - name: Test mirror protocol
         run: node --test scripts/sync-gitee-release.test.mjs
+      - name: Reuse manually rebuilt installers
+        if: inputs.artifact_pattern != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.artifact_pattern }}
+          path: dist/mirror
+          merge-multiple: true
       - name: Sync release notes and attachments
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,13 +73,21 @@ jobs:
           BUILD_COMMIT: ${{ github.event.workflow_run.head_sha }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          SKIP_INCOMPLETE: ${{ inputs.skip_incomplete }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ARTIFACT_PATTERN: ${{ inputs.artifact_pattern }}
         shell: bash
         run: |
           set -euo pipefail
+          args=(--keep-releases 3)
           if [[ "$EVENT_NAME" == "workflow_run" ]]; then
-            node scripts/sync-gitee-release.mjs --commit "$BUILD_COMMIT" --skip-incomplete
+            args+=(--commit "$BUILD_COMMIT" --skip-incomplete)
           elif [[ "$EVENT_NAME" == "release" ]]; then
-            node scripts/sync-gitee-release.mjs --tag "$RELEASE_TAG" --skip-incomplete
+            args+=(--tag "$RELEASE_TAG" --skip-incomplete)
           else
-            node scripts/sync-gitee-release.mjs --tag "$INPUT_TAG"
+            args+=(--tag "$INPUT_TAG")
+            if [[ "$SKIP_INCOMPLETE" == true ]]; then args+=(--skip-incomplete); fi
+            if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+            if [[ -n "$ARTIFACT_PATTERN" ]]; then args+=(--artifact-dir dist/mirror); fi
           fi
+          node scripts/sync-gitee-release.mjs "${args[@]}"

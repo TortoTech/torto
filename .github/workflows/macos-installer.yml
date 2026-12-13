@@ -58,7 +58,11 @@ jobs:
         if: inputs.release_tag != ''
         run: |
           git fetch --depth=1 origin "${{ github.sha }}"
-          git checkout "${{ github.sha }}" -- scripts/macos-signing.sh scripts/smoke/macos-portable.py scripts/smoke/macos-update.py
+          git checkout "${{ github.sha }}" -- scripts/smoke/macos-portable.py
+          # Older tags have the original single-binary signing and test protocol.
+          if [[ -f crates/macos-updater/Cargo.toml ]]; then
+            git checkout "${{ github.sha }}" -- scripts/macos-signing.sh scripts/smoke/macos-update.py
+          fi
 
       - name: Restore Cargo registry cache
         uses: actions/cache@v5
@@ -124,6 +128,7 @@ jobs:
 
       - name: Build and verify application bundle
         env:
+          LEGACY_REBUILD: ${{ inputs.release_tag != '' && '1' || '0' }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           CARGO_PROFILE_RELEASE_DEBUG: "1"
@@ -133,7 +138,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          cargo build --locked --release --package rebook-desktop --target "$TARGET"
+          packages=(--package rebook-desktop)
+          if [[ -f crates/macos-updater/Cargo.toml ]]; then
+            packages+=(--package rebook-macos-updater)
+          elif [[ "$LEGACY_REBUILD" != 1 ]]; then
+            echo "Missing macOS updater crate" >&2
+            exit 1
+          fi
+          cargo build --locked --release "${packages[@]}" --target "$TARGET"
           CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle \
             --release \
             --package rebook-desktop \
@@ -160,7 +172,11 @@ jobs:
           python3 scripts/release_version.py macos --plist "$app_bundle/Contents/Info.plist"
           plutil -lint "$app_bundle/Contents/Info.plist"
           bash scripts/prepare-macos-symbols.sh "$executable" "dist/symbols/macos-$ARCH" "target/$TARGET/release/torto.dSYM"
-          bash scripts/macos-signing.sh sign "$app_bundle"
+          bash scripts/macos-signing.sh sign "$app_bundle" "target/$TARGET/release/TortoUpdater"
+          if [[ -f crates/macos-updater/Cargo.toml ]]; then
+            file "$app_bundle/Contents/MacOS/TortoUpdater" | grep -F "$ARCH"
+            python3 scripts/smoke/macos-update.py "$app_bundle" --check-helper
+          fi
           minimum_os=$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app_bundle/Contents/Info.plist")
           test "$minimum_os" = "15.0"
           otool -L "$executable"
@@ -214,8 +230,11 @@ jobs:
           python3 scripts/package-macos-update.py "$app_bundle" dist "$TORTO_VERSION" "$ARCH"
           cargo run --locked --release --package rebook-app-core --example sign-macos-update \
             --target "$TARGET" -- "dist/Torto-$TORTO_VERSION-macos-$ARCH.zip" "$TORTO_VERSION"
-          python3 scripts/smoke/macos-update.py \
-            "target/$TARGET/release/torto" "target/$TARGET/release/examples/sign-macos-update"
+          smoke_input="$app_bundle"
+          if [[ ! -f crates/macos-updater/Cargo.toml ]]; then
+            smoke_input="target/$TARGET/release/torto"
+          fi
+          python3 scripts/smoke/macos-update.py "$smoke_input" "target/$TARGET/release/examples/sign-macos-update"
 
           echo "Disk usage before cleaning release artifacts:"
           df -h .
@@ -332,10 +351,16 @@ jobs:
           fail_on_unmatched_files: true
           # Release notes are created once by the publishing flow. Asset jobs
           # must not append a second generated changelog to an existing release.
-      - name: Mirror rebuilt release to Gitee
-        if: inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/sync-gitee-release.mjs --tag "$RELEASE_TAG" --artifact-dir dist
+
+  mirror:
+    if: inputs.release_tag != ''
+    needs: publish-macos-installers
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/sync-gitee-release.yml
+    with:
+      tag: ${{ inputs.release_tag }}
+      artifact_pattern: Torto-*-macos-*
+    secrets:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

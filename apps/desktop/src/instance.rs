@@ -15,8 +15,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::platform::UserEvent;
 
-pub(crate) const INSTANCE_LOCK: &str = ".instance.lock";
-pub(crate) const UPDATE_LOCK: &str = ".update.lock";
+pub(crate) use rebook_app_core::environment::{INSTANCE_LOCK, UPDATE_LOCK};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

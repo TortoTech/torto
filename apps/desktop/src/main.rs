@@ -49,15 +49,6 @@ fn main() -> ExitCode {
     if startup_watch::dispatch() {
         return ExitCode::SUCCESS;
     }
-    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--torto-update-helper")) {
-        return match env::args_os().nth(2).map(PathBuf::from)
-            .ok_or_else(|| "Missing update job".to_string())
-            .and_then(|path| updater::macos::helper(&path)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
-        };
-    }
     diagnostics::begin_startup();
     let result = run();
     #[cfg(windows)]

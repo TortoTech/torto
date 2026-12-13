@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --package rebook-desktop --target "$TARGET"
+          cargo build --locked --release --package rebook-desktop --package rebook-macos-updater --target "$TARGET"
           CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release --package rebook-desktop --format osx --target "$TARGET"
           app="target/$TARGET/release/bundle/osx/Torto.app"
           test -x "$app/Contents/MacOS/torto"
@@ -74,8 +74,7 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$app/Contents/Info.plist")" = "15.0"
           bash scripts/prepare-macos-symbols.sh "$app/Contents/MacOS/torto" "dist/symbols/macos-arm64" "target/$TARGET/release/torto.dSYM"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
+          bash scripts/macos-signing.sh sign "$app" "target/$TARGET/release/TortoUpdater"
           mkdir -p dist
           # Preserve executable modes and bundle symlinks between runners.
           tar -czf dist/Torto-arm64.tar.gz -C "$(dirname "$app")" Torto.app

@@ -18,7 +18,7 @@ use std::{
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const MARKER: &str = "torto-portable.json";
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MACOS_DATA: &str = "torto-portable-data";
+pub(crate) use rebook_app_core::environment::MACOS_DATA;
 static PORTABLE: AtomicBool = AtomicBool::new(false);
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "windows", test))]
@@ -396,22 +396,7 @@ pub(crate) fn macos_bundle(executable: &Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn is_translocated(app: &Path) -> bool {
-    if !app.starts_with("/private/var/folders") && !app.starts_with("/var/folders") {
-        return false;
-    }
-    let components: Vec<_> = app
-        .components()
-        .map(|component| component.as_os_str())
-        .collect();
-    components.windows(3).any(|parts| {
-        parts[0] == "AppTranslocation"
-            && parts[2] == "d"
-            && parts[1]
-                .to_str()
-                .is_some_and(|token| uuid::Uuid::parse_str(token).is_ok())
-    })
-}
+pub(crate) use rebook_app_core::environment::is_translocated;
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
@@ -519,21 +504,7 @@ fn open_portable_data(root: &Path, data: std::path::PathBuf) -> io::Result<(AppP
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
-pub(crate) fn lock_portable_data(data: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(data.join(".instance.lock"))?;
-    lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => {
-            io::Error::other("该便携书库已在另一个 Torto 窗口中打开")
-        }
-        std::fs::TryLockError::Error(error) => io::Error::new(error.kind(), "无法锁定便携数据目录"),
-    })?;
-    Ok(lock)
-}
+pub(crate) use rebook_app_core::environment::lock_portable_data;
 
 #[cfg(test)]
 mod tests {

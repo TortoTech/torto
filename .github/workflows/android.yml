@@ -164,12 +164,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: python3 scripts/publish-android-release.py "$RELEASE_TAG" --directory dist/android
-      # GITHUB_TOKEN uploads do not trigger a release event. Tag builds are
-      # mirrored by workflow_run; manually rebuilt tags need an explicit sync.
-      - name: Mirror manually built release to Gitee
-        if: inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/sync-gitee-release.mjs --tag "$RELEASE_TAG" --artifact-dir dist/android --skip-incomplete
+
+  # Manual builds need an explicit sync. Use the same lock and trusted scripts as tag builds.
+  mirror:
+    if: inputs.release_tag != ''
+    needs: [build, publish]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/sync-gitee-release.yml
+    with:
+      tag: ${{ inputs.release_tag }}
+      artifact_pattern: Torto-${{ needs.build.outputs.version }}-android-*
+      skip_incomplete: true
+    secrets:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

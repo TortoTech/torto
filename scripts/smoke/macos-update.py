@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production macOS helper against isolated, ad-hoc signed fixtures.
 
-Requires the production desktop binary, sign-macos-update example, and the
+Full tests require the signed Torto.app, sign-macos-update example, and the
 TORTO_MACOS_UPDATE_SIGNING_KEY environment variable. Never accesses the library
 or /Applications. Test apps are tiny executables that implement the handshake.
 """
@@ -34,7 +34,7 @@ def run(*args):
     subprocess.run([str(a) for a in args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-def app(directory, version, healthy, *, bundle_id=BUNDLE_ID, sandboxed=False):
+def app(directory, version, healthy, *, bundle_id=BUNDLE_ID, sandboxed=False, helper=None):
     target = directory / "Torto.app"
     binary = target / "Contents/MacOS/torto"
     binary.parent.mkdir(parents=True)
@@ -56,6 +56,9 @@ int main(int argc, char **argv) {
     FILE *f = fopen(file, "w"); if (!f) return 2;
     fputs(strrchr(argv[2], '/') + 1, f); fclose(f); sleep(2); return 0;''' if healthy else "return 23;"))
     run("/usr/bin/clang", source, "-o", binary)
+    if helper is not None:
+        tool = Path(shutil.copy2(helper, binary.parent / "TortoUpdater"))
+        tool.chmod(0o755)
     entitlements = ("--entitlements", ROOT / "assets/macos/app-store.entitlements") if sandboxed else ()
     run("/usr/bin/codesign", "--force", "--sign", "-", *entitlements, target)
     return target
@@ -99,7 +102,7 @@ def scenario(
 ):
     directory = root / name
     directory.mkdir()
-    target = app(directory / "installed", "0.0.1", True)
+    target = app(directory / "installed", "0.0.1", True, helper=helper)
     portable = target.parent / "torto-portable-data"
     (portable / "config").mkdir(parents=True)
     # Normal portable startup opens both lock files before an update can run.
@@ -111,7 +114,7 @@ def scenario(
     old = (target / "Contents/MacOS/torto").read_bytes()
     version = "0.0.1" if downgrade else "0.0.2"
     source = app(directory / "source", "0.0.3" if wrong_version else version, healthy,
-                 bundle_id=bundle_id, sandboxed=sandboxed)
+                 bundle_id=bundle_id, sandboxed=sandboxed, helper=helper)
     archive = pack.package(source, directory / "dist", version, ARCH)
     if unsafe:
         with zipfile.ZipFile(archive, "a") as zip:
@@ -138,7 +141,10 @@ def scenario(
     if readonly:
         target.parent.chmod(0o555)
     extra = subprocess.Popen([str(target / "Contents/MacOS/torto"), "--hold"]) if multiple else None
-    process = subprocess.Popen([str(helper), "--torto-update-helper", str(job)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    bundled_helper = target / "Contents/MacOS/TortoUpdater"
+    local_helper = Path(shutil.copy2(bundled_helper, job / "TortoUpdater"))
+    local_helper.chmod(0o500)
+    process = subprocess.Popen([str(local_helper), "--torto-update-helper", str(job)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         prepared = wait_for(job, process, {"waiting", "failed"})
         if any((tamper, unsafe, symlink, bad_signature, wrong_version, downgrade,
@@ -163,7 +169,9 @@ def scenario(
             if not healthy:
                 assert (target / "Contents/MacOS/torto").read_bytes() == old
         process.wait(timeout=10)
+        assert not local_helper.exists() and not archive.exists(), "Session payloads were not cleaned up"
         assert not list(target.parent.glob(".torto-update-*"))
+        assert bundled_helper.read_bytes() == helper.read_bytes() and os.access(bundled_helper, os.X_OK)
         assert {str(path.relative_to(portable)): path.read_bytes() for path in portable.rglob("*") if path.is_file()} == portable_before
         print(f"PASS {name}", flush=True)
     finally:
@@ -180,7 +188,7 @@ def scenario(
             extra.wait(timeout=5)
 
 
-def gui_health(root, helper, signer):
+def gui_health(root, reader, signer):
     directory = root / "real-gui-health"
     directory.mkdir()
     version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
@@ -193,7 +201,7 @@ def gui_health(root, helper, signer):
     archive = Path(shutil.copy2(archive, job / archive.name))
     write_request(job, target, archive, signature, os.getpid())
     output = directory / "smoke"
-    result = subprocess.run([str(helper), "--torto-update-health", str(job), "--smoke-test", str(output)],
+    result = subprocess.run([str(reader), "--torto-update-health", str(job), "--smoke-test", str(output)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
     assert result.returncode == 0, result.stderr.decode(errors="replace")[-4096:]
     report = json.loads((output / "result.json").read_text())
@@ -203,17 +211,42 @@ def gui_health(root, helper, signer):
     print("PASS real-gui-first-frame-health (isolated profile)", flush=True)
 
 
+def check_helper(bundle, root):
+    # Exercise the exact signed tool outside its parent bundle, even on PRs
+    # without access to the release signing key. A malformed request must
+    # reach Rust validation before any installation can begin.
+    run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
+    source = bundle / "Contents/MacOS/TortoUpdater"
+    assert source.is_file() and not source.is_symlink() and source.stat().st_mode & 0o555 == 0o555
+    helper = Path(shutil.copy2(source, root / "TortoUpdater"))
+    helper.chmod(0o500)
+    run("/usr/bin/codesign", "--verify", "--strict", "-R",
+        '=identifier "org.tortotech.torto.updater"', helper)
+    job = root / str(uuid.uuid4())
+    job.mkdir(mode=0o700)
+    (job / "request.json").mkdir()
+    result = subprocess.run([helper, "--torto-update-helper", job], capture_output=True, timeout=15)
+    assert result.returncode == 1 and b"Invalid update request file" in result.stderr, result
+    print("PASS standalone signed updater launch", flush=True)
+    return helper
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("helper", type=Path)
-    parser.add_argument("signer", type=Path)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("signer", type=Path, nargs="?")
+    parser.add_argument("--check-helper", action="store_true")
     args = parser.parse_args()
     if platform.system() != "Darwin" or os.getuid() == 0:
         raise RuntimeError("Run as an ordinary macOS user")
     with tempfile.TemporaryDirectory(prefix="torto-update-smoke-") as temp:
         root = Path(temp).resolve()
-        helper = root / "TortoUpdater"
-        shutil.copy2(args.helper.resolve(), helper)
+        bundle = args.bundle.resolve()
+        helper = check_helper(bundle, root)
+        if args.check_helper:
+            return
+        if args.signer is None:
+            parser.error("Full tests require the sign-macos-update binary")
         for name, options in [
             ("replace-and-confirm", {}), ("startup-failure-rollback", {"healthy": False}),
             ("tampered-archive", {"tamper": True}), ("unsafe-archive-path", {"unsafe": True}),
@@ -225,7 +258,7 @@ def main():
             ("another-instance-running", {"multiple": True}),
         ]:
             scenario(root, helper, args.signer.resolve(), name, **options)
-        gui_health(root, helper, args.signer.resolve())
+        gui_health(root, bundle / "Contents/MacOS/torto", args.signer.resolve())
 
 
 if __name__ == "__main__":

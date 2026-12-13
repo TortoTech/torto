@@ -282,6 +282,7 @@ export async function request(url, { token, method = 'GET', json, form, optional
     });
     if (optional && response.status === 404) return null;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (response.status === 204) return null;
     phase = 'reading-response-body';
     return binary ? Buffer.from(await response.arrayBuffer()) : await response.json();
   } catch (error) {
@@ -294,12 +295,79 @@ export async function request(url, { token, method = 'GET', json, form, optional
   }
 }
 
-async function attachments(id, token) {
-  const files = [];
+export async function listPages(load) {
+  const rows = [];
+  const seen = new Set();
   for (let page = 1; ; page++) {
-    const batch = await request(`${gitee}/releases/${id}/attach_files?per_page=100&page=${page}`, { token });
-    files.push(...batch);
-    if (batch.length < 100) return files;
+    const batch = await load(page);
+    if (!Array.isArray(batch)) throw new Error('Invalid release or attachment list');
+    for (const row of batch) {
+      if (!Number.isSafeInteger(row.id) || row.id <= 0 || seen.has(row.id)) {
+        throw new Error('Invalid or repeated release or attachment ID');
+      }
+      seen.add(row.id);
+      rows.push(row);
+    }
+    if (batch.length < 100) return rows;
+  }
+}
+
+// Rank only releases present on the mirror plus the incoming tag. Use the original
+// publication date so backfills, edits and retries cannot displace newer builds.
+export function retentionWindow(source, mirrors, incoming, keep) {
+  if (!Number.isSafeInteger(keep) || keep < 1) throw new Error('Invalid release retention count');
+  const targets = new Map();
+  for (const row of mirrors) {
+    if (!releaseTag.test(row.tag_name)) continue;
+    if (targets.has(row.tag_name)) throw new Error('Duplicate Gitee release tag');
+    targets.set(row.tag_name, row);
+  }
+  const ranked = source.filter(r => !r.draft && releaseTag.test(r.tag_name) &&
+    (r.tag_name === incoming || targets.has(r.tag_name)));
+  const tags = new Set(ranked.map(r => r.tag_name));
+  if (!tags.has(incoming) || tags.size !== ranked.length ||
+      ranked.some(r => !Number.isFinite(Date.parse(r.published_at)))) {
+    throw new Error('Inconsistent GitHub release history');
+  }
+  ranked.sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at) || b.id - a.id);
+  const retained = ranked.slice(0, keep).map(r => r.tag_name);
+  const expired = ranked.slice(keep).reverse().filter(r => targets.has(r.tag_name))
+    .map(r => ({ source: r, target: targets.get(r.tag_name) }))
+    // Release lists also include generated archives. Only fetch attachment IDs
+    // when the release still contains some actual uploads.
+    .filter(({ target }) => target.assets.some(a => a.browser_download_url?.includes('/releases/download/')));
+  return { retained, expired };
+}
+
+const completionMarker = /^torto(?:-windows-portable|-android(?:-x86_64)?|-macos-(?:arm64|x86_64))?-update\.json$/;
+
+export function removableFiles(source, files) {
+  const byName = new Map(source.assets.map(a => [a.name, a]));
+  const prefix = `Torto-${source.tag_name.replace(/^v/, '')}-`;
+  return files.filter(file => {
+    if (completionMarker.test(file.name)) return true;
+    // Leave custom attachments and files without a recoverable GitHub copy alone.
+    const original = byName.get(file.name);
+    return file.name.startsWith(prefix) && artifactName(file) && original && original.size === file.size &&
+      file.size > 0 && /^sha256:[a-f0-9]{64}$/.test(original.digest ?? '');
+  }).sort((a, b) => Number(completionMarker.test(b.name)) - Number(completionMarker.test(a.name)));
+}
+
+export async function cleanupAttachments(expired, api, dryRun, log = console.log) {
+  for (const { source, target } of expired) {
+    const path = `/releases/${target.id}/attach_files`;
+    const files = await api('LIST', path);
+    const remove = removableFiles(source, files);
+    const bytes = remove.reduce((sum, file) => sum + file.size, 0);
+    log(`${source.tag_name}: ${dryRun ? 'would remove' : 'removing'} ${remove.length} Gitee attachments (${bytes} bytes), preserving ${files.length - remove.length} others`);
+    if (!remove.length) continue;
+    for (const file of remove) {
+      log(`${dryRun ? 'Would remove' : 'Removing'} ${source.tag_name}/${file.name}`);
+      if (!dryRun) await api('DELETE', `${path}/${file.id}`);
+    }
+    if (dryRun) continue;
+    const remaining = await api('LIST', path);
+    if (removableFiles(source, remaining).length) throw new Error(`Gitee cleanup incomplete for ${source.tag_name}`);
   }
 }
 
@@ -409,7 +477,7 @@ async function mirrorTag(tag, token, directory) {
   }
 }
 
-export async function syncRelease(release, api, download) {
+export async function syncRelease(release, api, download, expired = []) {
   const incomplete = validateRelease(release);
   if (incomplete.length) throw new Error(`Release is not complete: ${incomplete.join(', ')}`);
   const manifests = [updateManifest(release)];
@@ -441,6 +509,16 @@ export async function syncRelease(release, api, download) {
   const files = await api('LIST', `/releases/${target.id}/attach_files`);
   // Test the same authenticated upload path with small real checksum files first.
   const missing = planAssets(release.assets, files).sort((a, b) => a.size - b.size);
+  if (expired.length) {
+    if (expired.some(row => row.target.id === target.id || row.source.tag_name === release.tag_name)) {
+      throw new Error('Refusing to clean the incoming Gitee release');
+    }
+    // Stage verified inputs before reclaiming space. The downloader reuses these
+    // bytes for uploads, including after a lost response or a partial cleanup.
+    planAssets(manifests.map(m => m.asset), files);
+    for (const asset of missing) verifyAsset(asset, await download(asset));
+    await cleanupAttachments(expired, api, false);
+  }
   for (const asset of missing) {
     const bytes = await download(asset);
     verifyAsset(asset, bytes);
@@ -493,11 +571,33 @@ async function main() {
     if (args.includes('--skip-incomplete')) { console.log(`${message}; skipping until the other build finishes`); return; }
     throw new Error(message);
   }
-  if (args.includes('--dry-run')) {
+  const dryRun = args.includes('--dry-run');
+  if (!dryRun && !token) throw new Error('GITEE_TOKEN is required');
+  const api = async (method, suffix, data, optional = false) => {
+    if (dryRun && !['GET', 'LIST'].includes(method)) throw new Error('Dry run cannot write to Gitee');
+    if (method === 'LIST') {
+      return listPages(page => request(`${gitee}${suffix}?per_page=100&page=${page}`, { token }));
+    }
+    if (method === 'UPLOAD') return uploadAttachment(`${gitee}${suffix}`, token, data);
+    return request(`${gitee}${suffix}`, { token, method, json: data, optional });
+  };
+  let expired = [];
+  if (args.includes('--keep-releases')) {
+    const keep = Number(value('--keep-releases'));
+    const source = await listPages(page => request(`${github}/releases?per_page=100&page=${page}`, { token: githubToken }));
+    const plan = retentionWindow(source, await api('LIST', '/releases'), release.tag_name, keep);
+    console.log(`Retaining Gitee attachments for: ${plan.retained.join(', ')}`);
+    if (!plan.retained.includes(release.tag_name)) {
+      console.log(`${release.tag_name} is outside the retention window; skipping historical mirror`);
+      return;
+    }
+    expired = plan.expired;
+    if (dryRun) await cleanupAttachments(expired, api, true);
+  }
+  if (dryRun) {
     console.log(`Ready to mirror ${release.tag_name}: ${release.assets.length} verified-metadata attachments`);
     return;
   }
-  if (!token) throw new Error('GITEE_TOKEN is required');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'torto-gitee-'));
   const download = createAssetDownloader(path.join(directory, 'source-cache'), {
     artifactDirectory: value('--artifact-dir'),
@@ -505,16 +605,9 @@ async function main() {
   });
   try {
     await mirrorTag(release.tag_name, token, directory);
-    const api = async (method, suffix, data, optional = false) => {
-      if (method === 'LIST') return attachments(Number(suffix.split('/')[2]), token);
-      if (method === 'UPLOAD') {
-        return uploadAttachment(`${gitee}${suffix}`, token, data);
-      }
-      return request(`${gitee}${suffix}`, { token, method, json: data, optional });
-    };
     for (let attempt = 1; ; attempt++) {
       try {
-        await syncRelease(release, api, download);
+        await syncRelease(release, api, download, expired);
         console.log(`Gitee mirror verified: ${release.tag_name}`);
         break;
       } catch (error) {

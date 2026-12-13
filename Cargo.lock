@@ -4503,6 +4503,7 @@ dependencies = [
  "rebook-html",
  "rebook-layout",
  "rebook-macos-open-file",
+ "rebook-macos-updater",
  "rebook-math",
  "rebook-publication",
  "rebook-reader",
@@ -4615,6 +4616,17 @@ dependencies = [
  "objc2 0.5.2",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "rebook-macos-updater"
+version = "0.11.1-beta.1"
+dependencies = [
+ "rebook-app-core",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

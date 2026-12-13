@@ -58,6 +58,8 @@ case "$mode" in
     ;;
   sign)
     app="${2:?Pass the application bundle path}"
+    helper="$app/Contents/MacOS/TortoUpdater"
+    helper_id="org.tortotech.torto.updater"
     bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")"
     [[ "$bundle_id" == "org.tortotech.torto" ]] || {
       echo "Unexpected application bundle identifier: $bundle_id" >&2
@@ -68,12 +70,19 @@ case "$mode" in
         echo "Import the configured Developer ID certificate before signing." >&2
         exit 1
       }
-      codesign --force --deep --options runtime --timestamp --keychain "$keychain" \
-        --sign "$identity" "$app"
+      signing=(--options runtime --timestamp --keychain "$keychain" --sign "$identity")
     else
       echo "Ad-hoc signing: rebuilt apps may require Keychain authorization again."
-      codesign --force --deep --sign - "$app"
+      signing=(--sign -)
     fi
+    # The shipped helper must be executable by other users of /Applications.
+    umask 022
+    install -m 755 "${3:?Pass the standalone TortoUpdater binary}" "$helper"
+    xcrun strip "$helper"
+    # Sign inside out. The extracted tool must retain its own identity.
+    codesign --force "${signing[@]}" --identifier "$helper_id" "$helper"
+    codesign --force "${signing[@]}" "$app"
+    codesign --verify --strict -R '=identifier "org.tortotech.torto.updater"' "$helper"
     codesign --verify --deep --strict --verbose=2 "$app"
     codesign --display -r- "$app"
     ;;
@@ -156,7 +165,7 @@ case "$mode" in
     fi
     ;;
   *)
-    echo "Usage: $0 import | sign APP | sign-dmg DMG | notarize PATH | cleanup" >&2
+    echo "Usage: $0 import | sign APP HELPER | sign-dmg DMG | notarize PATH | cleanup" >&2
     exit 2
     ;;
 esac

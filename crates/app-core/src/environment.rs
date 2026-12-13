@@ -63,3 +63,42 @@ pub fn paths() -> Option<AppPaths> {
         })
     }
 }
+
+// The reader and the standalone installer must agree on the portable profile.
+pub const MACOS_DATA: &str = "torto-portable-data";
+pub const INSTANCE_LOCK: &str = ".instance.lock";
+pub const UPDATE_LOCK: &str = ".update.lock";
+
+pub fn is_translocated(app: &Path) -> bool {
+    if !app.starts_with("/private/var/folders") && !app.starts_with("/var/folders") {
+        return false;
+    }
+    let components: Vec<_> = app
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    components.windows(3).any(|parts| {
+        parts[0] == "AppTranslocation"
+            && parts[2] == "d"
+            && parts[1]
+                .to_str()
+                .is_some_and(|token| uuid::Uuid::parse_str(token).is_ok())
+    })
+}
+
+pub fn lock_portable_data(data: &Path) -> std::io::Result<std::fs::File> {
+    use std::{fs::OpenOptions, io};
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data.join(INSTANCE_LOCK))?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            io::Error::other("该便携书库已在另一个 Torto 窗口中打开")
+        }
+        std::fs::TryLockError::Error(error) => io::Error::new(error.kind(), "无法锁定便携数据目录"),
+    })?;
+    Ok(lock)
+}

@@ -8,6 +8,7 @@ members = [
     "crates/html",
     "crates/layout",
     "crates/macos-open-file",
+    "crates/macos-updater",
     "crates/math",
     "crates/publication",
     "crates/reader",
