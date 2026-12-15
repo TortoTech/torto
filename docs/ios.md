@@ -13,9 +13,9 @@
 - AI 提供商、翻译及 AI 排版设置共用移动端配置。翻译、AI 排版和阅读助手设置在离开子页时只保存改过的字段。正文、脚注、引用的翻译和 AI 排版由同一 Rust 调度器处理。全屏问书支持流式 Markdown 和公式、停止、数字引用跳转、还原临时改写和删除；向上查看时暂停自动跟随，可一键回到底部。对话只保留在本次阅读中。
 - 支持从“我”和阅读工具栏打开全屏反馈。打开后聚焦输入框，字数校验在本地即时完成。已添加的截图可全屏缩放预览。只有点提交才上传反馈。
 - WebDAV 复用共享同步调度。退到后台优先提交阅读进度和批注；后台库检查通过 iOS 系统安排，系统可以延后执行。设置页显示同步进度、上次同步时间和重试状态，可手动同步或停止。收到其他设备的新进度时，阅读页可选择跳转。
-- 「关于」复用 Android 的更新流程：启动后检查 GitHub 稳定发布，显示更新说明、下载进度和停止／重试。只识别 `Torto-<version>-ios-arm64.ipa`，优先使用 GitHub Asset API，必要时回退到同一个 GitHub 发布附件地址。下载通过大小和 SHA-256 校验后可导出，不在应用内安装。没有对应附件时显示暂无 iOS 更新。
+- 非商店版的「关于」复用 Android 的更新流程：启动后检查 GitHub 稳定发布，显示更新说明、下载进度和停止／重试。只识别 `Torto-<version>-ios-arm64.ipa`，优先使用 GitHub Asset API，必要时回退到同一个 GitHub 发布附件地址。下载通过大小和 SHA-256 校验后可导出，不在应用内安装。没有对应附件时显示暂无 iOS 更新。
 - 阅读统计支持周、月、年和总计，带时长分布、书籍排行和单书阅读历史。可以从详情卡片打开本地已下载的书。
-- PDF 重排／OCR 和 App Store 发布尚未接入。VoiceOver 正文按当前视口文本区域提供标签，仍需真机验证导航和交互。
+- PDF 重排／OCR 尚未接入。VoiceOver 正文按当前视口文本区域提供标签，仍需真机验证导航和交互。
 
 共享桥接暂保留 `torto-android-bridge` 包名，以免改变 Android 现有 UniFFI 与 JNI ABI。iOS 通过静态 XCFramework 链接同一实现，Core Graphics 数据提供器持有 Rust 的不可变像素缓冲，释放图像时归还引用。页面、选区和焦点遮罩分别处理，静止时不持续重绘。
 
@@ -34,6 +34,10 @@ xcodebuild -project apps/ios/Torto.xcodeproj -scheme Torto \
 ```
 
 脚本从同一份 Rust 源码构建真机与 Apple Silicon 模拟器库，校对两者的 Swift 接口，从 Android 矢量资源生成 iOS 图标，再生成 Xcode 工程。用 Xcode 打开工程即可选择模拟器；真机需要配置签名团队。发布构建使用 `scripts/build-ios.sh release`。首次发布前仍需完成真机性能、无障碍和隐私清单核对。
+
+## App Store 归档
+
+运行 `scripts/build-ios.sh release` 后，用生成的 Torto scheme 执行 Archive（AppStore 配置）。该配置关闭 GitHub 更新检查及 IPA 下载，由 App Store 管理更新。选择与 `org.tortotech.torto` 匹配的团队、iOS 分发描述文件和 Apple Distribution 证书，在上传前指定尚未使用的构建号。Debug 和 Release 配置保留直接下载渠道的更新流程。
 
 ## 验证
 

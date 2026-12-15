@@ -19,6 +19,7 @@ struct FeedbackScreen: View {
     @State private var error: String?
     @State private var saveTask: Task<Void, Never>?
     @State private var waiting = false
+    @State private var confirmPublication = false
     @State private var previewIndex: UInt32?
     @State private var preview: CGImage?
 
@@ -59,7 +60,7 @@ struct FeedbackScreen: View {
                     if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                     if waiting { Text(mobileText("请稍后重试", "Please retry later")).font(.footnote) }
                     Button {
-                        if report?.status == "submitted" { dismiss() } else { submit() }
+                        if report?.status == "submitted" { dismiss() } else { confirmPublication = true }
                     } label: {
                         Text(report?.status == "submitted" ? mobileText("完成", "Done") :
                              busy ? mobileText("处理中…", "Working…") : report?.locked == true ? mobileText("重试", "Retry") : mobileText("提交", "Submit"))
@@ -78,7 +79,10 @@ struct FeedbackScreen: View {
                         osVersion: "iOS " + device.systemVersion, device: device.model, arch: "arm64",
                         width: UInt32(max(1, geometry.size.width * scale)),
                         height: UInt32(max(1, geometry.size.height * scale)), scale: Float(scale)))
-                    let state = try await session.snapshot()
+                    var state = try await session.snapshot()
+                    if state.includeSectionArchive && !state.locked {
+                        state = try await session.setIncludeSectionArchive(include: false)
+                    }
                     guard !Task.isCancelled else { return }
                     kind = state.kind; draft = state.description; report = state; self.session = session
                     focused = !state.locked && state.status != "submitted"
@@ -90,6 +94,18 @@ struct FeedbackScreen: View {
         }
         .animation(.easeInOut(duration: 0.16), value: preview != nil)
         .statusBarHidden(preview != nil)
+        .alert(mobileText("公开发布到 GitHub？", "Post publicly on GitHub?"), isPresented: $confirmPublication) {
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("公开提交", "Post publicly")) { submit() }
+        } message: {
+            Text(mobileText(
+                "Torto 会公开发布反馈、所选截图、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
+                "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
+            ))
+            if report?.includeSectionArchive == true && kind == "bug" {
+                Text(mobileText("此次重试还包含原反馈的小节内容。", "This retry also includes the book section from your original report."))
+            }
+        }
         .task(id: previewIndex) {
             guard let index = previewIndex, let session else { return }
             do {

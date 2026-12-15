@@ -5,6 +5,7 @@ options:
 configs:
   Debug: debug
   Release: release
+  AppStore: release
 targets:
   Torto:
     type: application
@@ -13,6 +14,7 @@ targets:
     configFiles:
       Debug: Generated/Version.xcconfig
       Release: Generated/Version.xcconfig
+      AppStore: Generated/Version.xcconfig
     info:
       path: Generated/Info.plist
       properties:
@@ -20,6 +22,8 @@ targets:
         UIBackgroundModes: [processing]
     sources:
       - Sources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
       - Generated/torto_android.swift
       - Generated/Assets.xcassets
       - path: Generated/Notices
@@ -33,6 +37,9 @@ targets:
       - sdk: SystemConfiguration.framework
       - sdk: libiconv.tbd
     settings:
+      configs:
+        AppStore:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_STORE"
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.tortotech.torto
         PRODUCT_NAME: Torto
@@ -55,3 +62,5 @@ schemes:
         Torto: all
     run:
       config: Debug
+    archive:
+      config: AppStore

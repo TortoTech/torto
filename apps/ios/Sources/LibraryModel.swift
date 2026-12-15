@@ -153,6 +153,10 @@ final class LibraryModel: ObservableObject {
                     let metadata = try readable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                     guard metadata.isRegularFile == true, let bytes = metadata.fileSize,
                           bytes > 0, bytes <= 256 * 1024 * 1024 else { throw ImportError.size }
+                    let capacity = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    if let freeBytes = capacity?.volumeAvailableCapacityForImportantUsage, freeBytes < Int64(bytes) {
+                        throw ImportError.insufficientSpace
+                    }
                     try files.copyItem(at: readable, to: staged)
                 }
             }
@@ -167,11 +171,12 @@ final class LibraryModel: ObservableObject {
     }
 
     enum ImportError: LocalizedError {
-        case unsupported, size, unavailable
+        case unsupported, size, unavailable, insufficientSpace
         var errorDescription: String? {
             switch self {
             case .unsupported: String(localized: "This book format is not supported.")
             case .size: String(localized: "Select a book file no larger than 256 MB.")
+            case .insufficientSpace: mobileText("设备空间不足，无法导入此书。", "There isn’t enough space to import this book.")
             case .unavailable: String(localized: "The selected file could not be read.")
             }
         }

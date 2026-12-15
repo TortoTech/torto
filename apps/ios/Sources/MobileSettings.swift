@@ -13,6 +13,8 @@ struct MobileSettings: View {
     @State private var showCloud = false
     @State private var provider: Provider?
     @State private var aiSaveError: String?
+    @AppStorage("ai.providerDisclosure.v1") private var acceptedProviderDisclosure = false
+    @State private var showProviderDisclosure = false
     private var palette: MobilePalette { MobilePalette(scheme) }
 
     enum Route { case theme, language, providers, provider, translation, assistant, layout, about }
@@ -37,7 +39,10 @@ struct MobileSettings: View {
                         MobileRow(title: title(.layout), icon: "type") { routes.append(.layout) }
                     }
                     MobileGroup {
-                        MobileRow(title: title(.providers), icon: "ai") { routes.append(.providers) }
+                        MobileRow(title: title(.providers), icon: "ai") {
+                            if acceptedProviderDisclosure { routes.append(.providers) }
+                            else { showProviderDisclosure = true }
+                        }
                         MobileRow(title: title(.translation), icon: "translate") { routes.append(.translation) }
                         MobileRow(title: title(.assistant), icon: "chat") { routes.append(.assistant) }
                     }
@@ -74,6 +79,18 @@ struct MobileSettings: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(palette.ink)
         .background((route == .about ? palette.surface : palette.background).ignoresSafeArea())
+        .alert(mobileText("允许向所选 AI 服务发送内容？", "Allow sharing with your chosen AI providers?"), isPresented: $showProviderDisclosure) {
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("允许并配置", "Allow and configure")) {
+                acceptedProviderDisclosure = true
+                routes.append(.providers)
+            }
+        } message: {
+            Text(mobileText(
+                "问书会发送问题及相关原文或图片。启用翻译或 AI 排版后，阅读时会自动发送相关内容。数据直达你配置的服务商，受其隐私政策约束。可随时关闭功能或清除配置。",
+                "Book chat sends your questions and relevant text or images. Translation and AI layout automatically send relevant content while enabled. Your configured providers receive it directly under their privacy policies. You can turn these features off or remove your settings."
+            ))
+        }
         .fullScreenCover(isPresented: $showCloud) { CloudSheet(core: core, cloud: library.cloud) }
         .alert(mobileText("无法保存 AI 设置", "Unable to save AI settings"), isPresented: Binding(get: { aiSaveError != nil }, set: { if !$0 { aiSaveError = nil } })) {
             Button("OK", role: .cancel) { aiSaveError = nil }
@@ -544,13 +561,17 @@ private struct AboutScreen: View {
             }
             Text("Torto").font(.system(size: 28, weight: .semibold))
             Text(updates.version).font(.system(size: 14)).foregroundStyle(MobilePalette(scheme).secondary)
+            #if !APP_STORE
             AboutUpdates(updates: updates, core: core)
+            #endif
         }.frame(maxWidth: .infinity)
     }
 
     private var footer: some View {
         VStack(spacing: 0) {
             Text("© \(Calendar.current.component(.year, from: Date()).formatted(.number.grouping(.never))) TortoTech")
+            Link(mobileText("隐私政策", "Privacy Policy"), destination: URL(string: "https://github.com/TortoTech/torto/blob/main/PRIVACY.md")!)
+                .frame(minHeight: 44)
             Link(mobileText("官方网站", "Website"), destination: URL(string: "https://tortotech.github.io/")!)
                 .frame(minHeight: 44)
         }.font(.system(size: 12)).foregroundStyle(MobilePalette(scheme).secondary)

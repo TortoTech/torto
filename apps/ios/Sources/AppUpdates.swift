@@ -2,6 +2,11 @@ import SwiftUI
 
 @MainActor
 final class AppUpdates: ObservableObject {
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+
+    #if APP_STORE
+    func checkIfNeeded(_ core: MobileCore) {}
+    #else
     enum Phase {
         case idle, checking, current, checkFailed
         case available(AppUpdate, failed: Bool)
@@ -10,7 +15,6 @@ final class AppUpdates: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     private let platform = "ios-arm64"
     private var downloadRequest: ChatRequest?
     private var downloadID: UUID?
@@ -73,8 +77,10 @@ final class AppUpdates: ObservableObject {
         phase = .downloading(update, progress: progress, stopping: true)
         downloadRequest?.cancel()
     }
+    #endif
 }
 
+#if !APP_STORE
 private final class UpdateProgressSink: AiProgressListener {
     let receive: @Sendable (UInt32) -> Void
     init(_ receive: @escaping @Sendable (UInt32) -> Void) { self.receive = receive }
@@ -151,3 +157,4 @@ private struct ReleaseNotesText: View {
             }
     }
 }
+#endif
