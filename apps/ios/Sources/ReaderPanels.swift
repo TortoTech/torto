@@ -55,13 +55,15 @@ struct NoteComposer: View {
     let quote: String
     let submit: (String) -> Void
     let saving: Bool
+    let busy: Bool
     @State private var draft: String
     @FocusState private var editing: Bool
     @Environment(\.colorScheme) private var scheme
 
-    init(quote: String, initial: String = "", saving: Bool = false, submit: @escaping (String) -> Void) {
+    init(quote: String, initial: String = "", saving: Bool, busy: Bool, submit: @escaping (String) -> Void) {
         self.quote = quote
         self.saving = saving
+        self.busy = busy
         self.submit = submit
         _draft = State(initialValue: initial)
     }
@@ -79,7 +81,7 @@ struct NoteComposer: View {
                 Button { submit(value) } label: {
                     MobileIcon("up", size: 24, tint: .white).frame(width: 42, height: 42)
                         .background(palette.active, in: .circle)
-                }.buttonStyle(MobileInkButtonStyle()).disabled(value.isEmpty || saving)
+                }.buttonStyle(MobileInkButtonStyle()).disabled(value.isEmpty || busy)
                     .accessibilityLabel(mobileText("保存笔记", "Save note"))
             }
             if !quote.isEmpty {
@@ -636,4 +638,115 @@ private struct ImageZoomView: UIViewRepresentable {
             }
         }
     }
+}
+
+struct ThoughtList: View {
+    @ObservedObject var model: ReaderModel
+    @Binding var progress: CGFloat
+    @State private var expanded = false
+    @State private var deleting: Annotation?
+    @State private var quoteHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    private let card = MobilePalette.hex(0x2c2c2e)
+
+    var body: some View {
+        GeometryReader { geometry in
+            let height = max(1, geometry.size.height)
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.52 * (1 - progress)).ignoresSafeArea()
+                    .onTapGesture(perform: close).accessibilityHidden(true)
+                VStack(spacing: 10) {
+                    Capsule().fill(.white.opacity(0.35)).frame(width: 36, height: 4)
+                        .frame(maxWidth: .infinity, minHeight: 34).contentShape(Rectangle())
+                        .accessibilityLabel(mobileText("下拉关闭想法列表", "Drag down to close thoughts"))
+                        .gesture(dismissGesture(height))
+                    if let first = model.thoughts.first {
+                        quote(first.quote, height: height)
+                            .simultaneousGesture(dismissGesture(height), including: expanded ? .subviews : .all)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(model.thoughts, id: \.id) { item in
+                                HStack(alignment: .top, spacing: 0) {
+                                    Text(item.note ?? "").font(.body).textSelection(.enabled)
+                                        .padding(.vertical, 14).padding(.leading, 16)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    icon("edit", mobileText("编辑想法", "Edit thought")) {
+                                        close()
+                                        model.editThought(item)
+                                    }
+                                    icon("close", mobileText("删除想法", "Delete thought")) { deleting = item }
+                                }
+                                .padding(.trailing, 4)
+                                .background(card, in: .rect(cornerRadius: 16))
+                                .disabled(model.working)
+                            }
+                        }
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
+                .padding(.horizontal, 20).padding(.bottom, 72)
+                .offset(y: progress * height)
+                VStack {
+                    Spacer()
+                    Button(action: close) {
+                        MobileIcon("close", size: 18, tint: .white)
+                            .frame(width: 44, height: 44).background(MobilePalette.hex(0x1c1c1e), in: Circle())
+                    }.accessibilityLabel(mobileText("关闭", "Close")).opacity(1 - progress)
+                }.padding(.bottom, 20)
+            }.foregroundStyle(.white)
+        }
+        .accessibilityAction(.escape, close)
+        .onDisappear { progress = 0 }
+        .alert(mobileText("删除这条想法？", "Delete this thought?"), isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { item in
+            Button(mobileText("删除", "Delete"), role: .destructive) { model.deleteThoughts([item.id]) }
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        }
+    }
+
+    private func icon(_ name: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            MobileIcon(name, size: 24, tint: .white.opacity(0.8)).frame(width: 48, height: 48)
+        }.accessibilityLabel(title)
+    }
+
+    private func quote(_ value: String, height: CGFloat) -> some View {
+        let text = Text(value).font(.system(size: 15)).lineSpacing(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        let limit = min(height * 0.4, quoteHeight)
+        return VStack(alignment: .leading, spacing: 6) {
+            MobileIcon("quote", size: 22, tint: .white.opacity(0.45))
+            HStack(alignment: .bottom, spacing: 0) {
+                Group {
+                    if expanded {
+                        ScrollView { text }.frame(height: limit)
+                    } else {
+                        text.lineLimit(3)
+                    }
+                }
+                .background {
+                    text.fixedSize(horizontal: false, vertical: true).hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { quoteHeight = $0 }
+                }
+                if quoteHeight > 66 {
+                    Button { expanded.toggle() } label: {
+                        MobileIcon("expand", size: 22, tint: .white.opacity(0.8))
+                            .rotationEffect(.degrees(expanded ? 180 : 0)).frame(width: 44, height: 44)
+                    }.accessibilityLabel(expanded ? mobileText("收起引文", "Collapse quotation") : mobileText("展开引文", "Expand quotation"))
+                }
+            }
+        }.padding(16).background(card, in: .rect(cornerRadius: 16))
+    }
+
+    private func dismissGesture(_ height: CGFloat) -> some Gesture {
+        DragGesture(coordinateSpace: .global).onChanged { drag in
+            progress = min(1, max(0, drag.translation.height / height))
+        }.onEnded { drag in
+            if progress > 0.4 || drag.predictedEndTranslation.height > height * 0.6 { close() }
+            else { withAnimation(reduced ? nil : .spring(duration: 0.25)) { progress = 0 } }
+        }
+    }
+
+    private func close() { model.thoughts = [] }
 }

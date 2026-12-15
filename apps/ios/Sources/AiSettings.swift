@@ -29,19 +29,22 @@ struct ProviderList: View {
             if let error { Text(error).font(.footnote).foregroundStyle(.red) }
         }
         .task { await load() }
-        .alert(mobileText("删除提供商？", "Delete provider?"), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+        .alert(mobileText("删除提供商？", "Delete provider?"), isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { provider in
             Button(mobileText("删除", "Delete"), role: .destructive) {
-                guard let deleting else { return }
-                self.deleting = nil
                 busy = true
                 Task {
                     defer { busy = false }
-                    do { try await core.deleteProvider(id: deleting.id); await load() }
+                    do { try await core.deleteProvider(id: provider.id); await load() }
                     catch { self.error = message(error) }
                 }
             }
-            Button(mobileText("取消", "Cancel"), role: .cancel) { deleting = nil }
-        } message: { Text(deleting?.name ?? "") }
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        } message: { provider in
+            Text(mobileText("将删除「\(provider.name)」及其保存的 API Key。",
+                            "This will delete “\(provider.name)” and its saved API key."))
+        }
     }
 
     @Environment(\.colorScheme) private var scheme
@@ -55,6 +58,7 @@ struct ProviderList: View {
 
 struct ProviderEditor: View {
     let core: MobileCore
+    let title: String
     let initial: Provider
     let done: () -> Void
     @State private var draft: Provider
@@ -65,18 +69,21 @@ struct ProviderEditor: View {
     @State private var choice: ChoiceRequest?
     @State private var error: String?
     @State private var busy = false
-    @Environment(\.colorScheme) private var scheme
+    @State private var saveError: String?
+    @State private var saving = false
 
-    init(core: MobileCore, initial: Provider, done: @escaping () -> Void) {
+    init(core: MobileCore, title: String, initial: Provider, done: @escaping () -> Void) {
         self.core = core
+        self.title = title
         self.initial = initial
         self.done = done
         _draft = State(initialValue: initial)
     }
 
     var body: some View {
-        let palette = MobilePalette(scheme)
         VStack(spacing: 0) {
+            MobileHeader(title: title, back: saveIfChanged)
+                .disabled(saving)
             SettingsScroll {
                 MobileGroup {
                     MobileRow(title: mobileText("提供商类型", "Provider type"),
@@ -121,7 +128,7 @@ struct ProviderEditor: View {
                     }
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-            }.disabled(busy)
+            }.disabled(busy || saving)
         }
         .task {
             kinds = (try? await core.providerKinds()) ?? []
@@ -130,7 +137,13 @@ struct ProviderEditor: View {
             }
         }
         .onChange(of: draft.baseUrl) { _, _ in discovered = [] }
-        .onDisappear { saveIfChanged() }
+        .accessibilityAction(.escape, saveIfChanged)
+        .alert(mobileText("无法保存提供商", "Unable to save provider"), isPresented: Binding(
+            get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+        )) {
+            Button(mobileText("继续编辑", "Keep editing"), role: .cancel) {}
+            Button(mobileText("放弃更改", "Discard changes"), role: .destructive, action: done)
+        } message: { Text(saveError ?? "") }
         .fullScreenCover(item: $choice) { request in request.page { choice = nil } }
     }
 
@@ -146,13 +159,25 @@ struct ProviderEditor: View {
     }
 
     private func saveIfChanged() {
+        guard !saving, choice == nil else { return }
         var value = draft
         value.baseUrl = value.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (value != initial || !key.isEmpty), !value.name.isEmpty, !value.baseUrl.isEmpty else { return }
+        guard value != initial || !key.isEmpty else { done(); return }
+        guard !value.name.isEmpty, !value.baseUrl.isEmpty else {
+            saveError = mobileText("请填写名称和接口地址。", "Enter a name and base URL.")
+            return
+        }
         let apiKey = key.isEmpty ? nil : key
+        saving = true
         Task {
-            try? await core.saveProvider(provider: value, key: apiKey, clearKey: false)
+            do {
+                try await core.saveProvider(provider: value, key: apiKey, clearKey: false)
+                done()
+            } catch {
+                saving = false
+                saveError = message(error)
+            }
         }
     }
 }
@@ -213,6 +238,7 @@ struct AiRoleSettings: View {
         return ProbeSelection(provider: provider.id, address: provider.baseUrl, model: draft.layoutModel)
     }
 
+    @State private var searchDrafts: [String: (endpoint: String, key: String)] = [:]
     @FocusState private var editingLanguage: Bool
 
     var body: some View {
@@ -247,6 +273,13 @@ struct AiRoleSettings: View {
                         change {
                             $0[keyPath: role.provider] = String(parts[0])
                             $0[keyPath: role.model] = String(parts[1])
+                            if role == .assistant && $0.webSearchMode == "native" {
+                                let kind = providers.first { $0.id == parts[0] }?.kind ?? "custom"
+                                if !aiWebSearchSupportsOfficial(providerKind: kind, model: String(parts[1])) {
+                                    $0.webSearchEnabled = false
+                                    $0.webSearchMode = "external"
+                                }
+                            }
                         }
                     }
                     if role != .layout || !decision {
@@ -257,6 +290,9 @@ struct AiRoleSettings: View {
                 }
                 if role == .layout {
                     imageModelSettings(draft)
+                }
+                if role == .assistant {
+                    searchSettings(draft, official: aiWebSearchSupportsOfficial(providerKind: provider?.kind ?? "custom", model: model))
                 }
                 if role == .translation {
                     MobileGroup {
@@ -311,6 +347,56 @@ struct AiRoleSettings: View {
         }
         .onDisappear { if choice == nil { commit() } }
         .fullScreenCover(item: $choice) { request in request.page { choice = nil } }
+    }
+
+    private func searchSettings(_ options: AiOptions, official: Bool) -> some View {
+        let native = options.webSearchMode == "native" && official
+        let services = [MobileChoice("tavily", "Tavily"), MobileChoice("brave", "Brave Search"),
+                        MobileChoice("exa", "Exa"), MobileChoice("searxng", "SearXNG")]
+        let choices = (official ? [MobileChoice("native", mobileText("官方服务", "Official service"))] : []) + services
+        return MobileGroup {
+            MobileToggle(title: mobileText("联网搜索", "Web search"), value: Binding(
+                get: { options.webSearchEnabled },
+                set: { enabled in
+                    change { $0.webSearchEnabled = enabled }
+                    if enabled { chooseSearch(native ? "native" : options.webSearchKind) }
+                }))
+            if options.webSearchEnabled {
+                choiceRow(mobileText("搜索提供商", "Search provider"), native ? "native" : options.webSearchKind,
+                          choices, choose: chooseSearch)
+                if !native {
+                    VStack(spacing: 12) {
+                        MobileFormField(title: mobileText("接口地址", "Endpoint"), text: Binding(
+                            get: { options.webSearchEndpoint },
+                            set: { value in change { $0.webSearchEndpoint = String(value.prefix(2048)).trimmingCharacters(in: .whitespacesAndNewlines) } }
+                        )).keyboardType(.URL)
+                        MobileFormField(title: "API Key", text: Binding(
+                            get: { options.webSearchApiKey },
+                            set: { value in change { $0.webSearchApiKey = value } }
+                        ), secure: true)
+                    }.textInputAutocapitalization(.never).autocorrectionDisabled().padding(16)
+                }
+            }
+            Text(mobileText("启用后，所选搜索服务会收到问书生成的搜索词，其中可能含书籍内容。", "When enabled, the selected service receives search queries that may include book content."))
+                .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.bottom, 14)
+        }
+    }
+
+    private func chooseSearch(_ value: String) {
+        guard let draft else { return }
+        if value == "native" { change { $0.webSearchMode = "native" }; return }
+        let endpoints = ["tavily": "https://api.tavily.com/search", "brave": "https://api.search.brave.com/res/v1/web/search",
+                         "exa": "https://api.exa.ai/search", "searxng": ""]
+        let kind = endpoints[value] == nil ? "tavily" : value
+        searchDrafts[draft.webSearchKind] = (draft.webSearchEndpoint, draft.webSearchApiKey)
+        let saved = searchDrafts[kind]
+        let endpoint = saved?.endpoint ?? ""
+        change {
+            $0.webSearchMode = "external"
+            $0.webSearchKind = kind
+            $0.webSearchEndpoint = endpoint.isEmpty ? endpoints[kind] ?? "" : endpoint
+            $0.webSearchApiKey = saved?.key ?? ""
+        }
     }
 
     private func imageModelSettings(_ options: AiOptions) -> some View {
@@ -382,6 +468,18 @@ struct AiRoleSettings: View {
                 }
                 if role == .translation {
                     apply(\.targetLanguage); apply(\.showOriginal); apply(\.translateToc); apply(\.expertTranslation)
+                }
+                if role == .assistant {
+                    apply(\.webSearchEnabled)
+                    apply(\.webSearchMode)
+                    if edited.webSearchKind != original.webSearchKind {
+                        latest.webSearchKind = edited.webSearchKind
+                        latest.webSearchEndpoint = edited.webSearchEndpoint
+                        latest.webSearchApiKey = edited.webSearchApiKey
+                    } else {
+                        apply(\.webSearchEndpoint)
+                        apply(\.webSearchApiKey)
+                    }
                 }
                 guard latest != current else { return }
                 _ = try await core.saveAiOptions(options: latest)

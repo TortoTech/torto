@@ -25,9 +25,14 @@ struct ReaderScreen: View {
     @State private var showSelectionHint = false
     @State private var query = ""
     @State private var notesQuery = ""
+    @State private var chatLayout = ParagraphLayout()
+    @State private var thoughtDrag: CGFloat = 0
     @State private var collapsed: Set<String> = []
     @State private var initializedToc = false
+    @AppStorage("reader.gesturesShown.v1") private var gesturesShown = false
+    @State private var onboarding = false
     @State private var assistant = false
+    @State private var assistantHistory = AssistantViewState()
     @State private var feedback = false
     @State private var leaving = false
     @State private var moving = false
@@ -69,26 +74,45 @@ struct ReaderScreen: View {
         return MobilePalette.hex(dark ? 0x1e2229 : 0xf8f6f1)
     }
 
-    var body: some View {
+    private var readingSurface: some View {
         GeometryReader { safe in
             ZStack {
                 paper.ignoresSafeArea()
                 GeometryReader { geometry in
                     ZStack {
                         if let frame = model.frame {
+                            let showBadges = frame.info.isScroll && !moving && !model.finished && panel == nil &&
+                                model.preview == nil && model.selection == nil && model.previewedNote == nil
+                            let gaps = showBadges || model.focusKey != nil
+                                ? ParagraphGap.layout(frame: frame, model: model, size: geometry.size, topInset: safe.safeAreaInsets.top,
+                                                      available: safe.size.height, chat: chatLayout) : []
+                            let gap = gaps.first { $0.id == model.focusKey }
                             ReadingCanvas(frame: frame, selection: model.selection,
-                                          enabled: !model.working && !model.finished && panel == nil && model.preview?.document == nil && !leaving,
+                                          enabled: gap == nil && !model.working && !model.finished && panel == nil && model.preview?.document == nil && !leaving,
                                           turn: model.turn, activate: model.activate, select: model.select,
                                           splitSentences: model.setSentenceSplit,
+                                          chatOpen: gap != nil,
                                           focusHighlight: model.focusHighlightGesture,
                                           focusNote: { add in model.focusNoteGesture(add) { panel = .compose } },
-                                          focusChat: { assistant = true },
+                                          focusChat: {
+                                              if model.focusKey != nil { model.closeFocusChat() }
+                                              else if let key = frame.info.focusChatKey { model.openFocusChat(key) }
+                                          },
+                                          chatGaps: gaps,
                                           moving: { moving = $0 },
                                           turnMotion: model.turnMotion, turnPending: model.turnPending, neighbours: model.neighbours,
                                           beginHandle: model.beginHandle, moveHandle: model.moveHandle)
                             .opacity(firstFrameVisible ? 1 : 0)
                             .onAppear {
                                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { firstFrameVisible = true }
+                            }
+                            if let gap, let key = model.focusKey {
+                                ParagraphChat(model: model, key: key, layout: $chatLayout)
+                                    .id(key).frame(width: min(640, max(1, geometry.size.width - 32)), height: max(1, gap.height - 16))
+                                    .position(x: geometry.size.width / 2, y: gap.top + gap.height / 2)
+                            }
+                            if !gaps.isEmpty {
+                                ParagraphBadges(model: model, gaps: gaps).disabled(model.working || gap != nil)
                             }
                         } else if model.openFailed {
                             Button(mobileText("重试", "Try again")) { model.retry() }.buttonStyle(.bordered)
@@ -114,7 +138,7 @@ struct ReaderScreen: View {
                     if model.finished {
                         completionPage.transition(.opacity)
                     } else {
-                        readerOverlays(height: safe.size.height)
+                        if model.focusKey == nil { readerOverlays(height: safe.size.height) }
                         if let selection = model.selection, panel == nil, !moving, !model.working {
                             GeometryReader { surface in
                                 anchoredSelection(selection, size: surface.size, safe: safe.safeAreaInsets)
@@ -148,8 +172,29 @@ struct ReaderScreen: View {
                 .keyboardShortcut(.escape, modifiers: [])
                 .opacity(0).accessibilityHidden(true)
         }
+    }
+
+    private var readingSheets: some View {
+        readingSurface
+        .onChange(of: model.focusKey) { _, key in if key == nil { chatLayout = ParagraphLayout() } }
+        .onChange(of: model.frame?.info.isScroll) { _, focus in
+            if focus == true && !gesturesShown && panel == nil { onboarding = true }
+        }
+        .onChange(of: panel) { _, current in
+            if current == nil && model.frame?.info.isScroll == true && !gesturesShown { onboarding = true }
+        }
+        .allowsHitTesting(!onboarding)
+        .accessibilityHidden(onboarding)
+        .overlay {
+            if onboarding {
+                GestureOnboarding {
+                    gesturesShown = true
+                    onboarding = false
+                }.environment(\.colorScheme, dark ? .dark : .light)
+            }
+        }
         .fullScreenCover(isPresented: $assistant, onDismiss: model.stopChat) {
-            ReadingAssistantScreen(book: book, model: model) { assistant = false }
+            ReadingAssistantScreen(book: book, model: model, history: assistantHistory) { assistant = false }
                 .preferredColorScheme(dark ? .dark : .light)
         }
         .fullScreenCover(isPresented: $feedback) {
@@ -168,6 +213,29 @@ struct ReaderScreen: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: model.preview?.isImage == true)
+    }
+
+    var body: some View {
+        readingSheets
+        .blur(radius: model.thoughts.isEmpty ? 0 : 9 * (1 - thoughtDrag))
+        .allowsHitTesting(model.thoughts.isEmpty)
+        .accessibilityHidden(!model.thoughts.isEmpty)
+        .overlay {
+            if !model.thoughts.isEmpty {
+                ThoughtList(model: model, progress: $thoughtDrag)
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.thoughts.isEmpty)
+        .alert(mobileText("删除想法？", "Delete thoughts?"), isPresented: Binding(
+            get: { !model.pendingThoughtDeletion.isEmpty },
+            set: { if !$0 { model.pendingThoughtDeletion = [] } }
+        ), presenting: model.pendingThoughtDeletion) { ids in
+            Button(mobileText("删除", "Delete"), role: .destructive) { model.deleteThoughts(ids) }
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        } message: { ids in
+            Text(mobileText("确定删除当前段落的 \(ids.count) 条想法吗？", "Delete all thoughts on this paragraph (\(ids.count))?"))
+        }
         .alert("Torto", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK", role: .cancel) { model.error = nil }
         } message: { Text(model.error ?? "") }
@@ -177,7 +245,7 @@ struct ReaderScreen: View {
         .onChange(of: library.downloadedFonts) { _, count in
             if count > 0 && library.fontsReady && model.frame != nil { showFontNotice = true }
         }
-        .onChange(of: panel) { _, _ in panelDrag = 0 }
+        .onChange(of: panel) { _, _ in panelDrag = 0; dragStartedAtTop = nil }
         .onChange(of: model.editingNote) { _, note in if note != nil { panel = .compose } }
         .onChange(of: model.frame?.info.activeTocPath) { _, path in
             if let path { collapsed.subtract(path) }
@@ -239,7 +307,7 @@ struct ReaderScreen: View {
     }
     private var aiActivity: AiActivity {
         AiActivity(active: scenePhase == .active && !leaving,
-                   obscured: assistant || feedback || panel != nil || moving || model.finished || model.preview?.isImage == true)
+                   obscured: onboarding || model.focusKey != nil || !model.thoughts.isEmpty || assistant || feedback || panel != nil || moving || model.finished || model.preview?.isImage == true)
     }
     private var activityEligible: Bool {
         aiActivity.active && !aiActivity.obscured && model.frame != nil && model.preview == nil && model.previewedNote == nil
@@ -255,7 +323,14 @@ struct ReaderScreen: View {
         VStack(spacing: 0) {
             if model.previewedNote != nil && panel == nil { noteHeader.padding(.horizontal, 16).padding(.top, 12) }
             else if model.showingChrome && panel == nil { header }
-            else if panel?.isLarge == true { Color.clear.frame(height: 12) }
+            else if panel?.isLarge == true {
+                Capsule().fill(palette.secondary.opacity(0.4)).frame(width: 32, height: 3)
+                    .frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
+                    .gesture(dragPanel())
+                    .offset(y: panelDrag)
+                    .accessibilityLabel(mobileText("关闭阅读面板", "Close reading panel"))
+                    .accessibilityAction { closePanel() }
+            }
             VStack(spacing: 6) {
                 if model.resumeToken != nil && panel == nil {
                     HStack(spacing: 8) {
@@ -534,7 +609,7 @@ struct ReaderScreen: View {
             }.padding(20)
         case .compose:
             NoteComposer(quote: model.editingNote?.quote ?? model.selection?.text ?? "",
-                         initial: model.editingNote?.note ?? "", saving: model.working) { text in
+                         initial: model.editingNote?.note ?? "", saving: model.savingNote, busy: model.working) { text in
                 model.writeNote(text) { self.panel = nil }
             }
         }
@@ -647,30 +722,44 @@ struct ReaderScreen: View {
         }.frame(maxHeight: .infinity)
     }
 
+    // Invalidate before submit. A deferred onChange can cancel the new search
+    // if the last edit and the return key arrive in the same update.
+    private var bookQuery: Binding<String> {
+        Binding(get: { query }, set: { value in
+            guard value != query else { return }
+            query = value
+            model.clearSearch()
+        })
+    }
+
     private var searchPanel: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                MobileSearchField(title: mobileText("搜本书", "Search this book"), query: $query, autofocus: true, dismissOnSubmit: true) {
+                MobileSearchField(title: mobileText("搜本书", "Search this book"), query: bookQuery, autofocus: true, dismissOnSubmit: true) {
                     model.search(query)
                 }
                 Button(mobileText("取消", "Cancel")) { panel = .contents }.font(.system(size: 14))
             }.padding(.horizontal, 16).padding(.vertical, 4)
+                .simultaneousGesture(dragPanel())
             switch model.searchState {
-            case .idle: Spacer()
+            case .idle: searchPlaceholder
             case .searching:
                 searchStatus(mobileText("正在搜索…", "Searching…"))
-                Spacer()
+                searchPlaceholder
             case .failed:
                 searchStatus(mobileText("暂时无法搜索本书", "Unable to search this book"))
                 Button(mobileText("重试", "Retry")) { model.search(query) }.padding(.horizontal, 20)
-                Spacer()
+                searchPlaceholder
             case .results(let hits):
                 searchStatus(mobileText("找到 \(hits.count) 处结果", hits.count == 1 ? "1 result" : "\(hits.count) results"))
                 searchResults(hits)
             }
         }.frame(maxHeight: .infinity)
-            .onChange(of: query) { _, _ in model.clearSearch() }
             .onDisappear { model.clearSearch() }
+    }
+
+    private var searchPlaceholder: some View {
+        Color.clear.contentShape(Rectangle()).simultaneousGesture(dragPanel())
     }
 
     private func searchStatus(_ message: String) -> some View {
@@ -694,6 +783,8 @@ struct ReaderScreen: View {
                 }
             }.padding(.horizontal, 20)
         }.scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top <= 1 } action: { _, top in searchAtTop = top }
+            .simultaneousGesture(dragPanel(allowed: { searchAtTop }))
     }
 
     private func notesPanel(searching: Bool) -> some View {
@@ -712,6 +803,7 @@ struct ReaderScreen: View {
                     MobileSearchField(title: mobileText("搜索笔记", "Search notes"), query: $notesQuery, autofocus: true, dismissOnSubmit: true)
                     Button(mobileText("取消", "Cancel")) { panel = .notes }.font(.system(size: 14)).padding(.trailing, 12)
                 }.background(palette.raised, in: .capsule).padding(.horizontal, 16).padding(.vertical, 4)
+                    .simultaneousGesture(dragPanel())
                 if !term.isEmpty {
                     searchStatus(mobileText("找到 \(matches.count) 条笔记", matches.count == 1 ? "1 note found" : "\(matches.count) notes found"))
                 }
@@ -750,15 +842,16 @@ struct ReaderScreen: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top <= 1 } action: { _, atTop in notesAtTop = atTop }
-            .simultaneousGesture(dragPanel(allowed: { notesAtTop && !searching }))
+            .simultaneousGesture(dragPanel(allowed: { notesAtTop }))
         }.frame(maxHeight: .infinity)
     }
 
+    @State private var searchAtTop = true
     @State private var notesAtTop = true
     @State private var tocAtTop = true
     @State private var dragStartedAtTop: Bool?
     private func dragPanel(allowed: @escaping () -> Bool = { true }) -> some Gesture {
-        DragGesture(minimumDistance: 14).onChanged { value in
+        DragGesture(minimumDistance: 14, coordinateSpace: .global).onChanged { value in
             if dragStartedAtTop == nil { dragStartedAtTop = allowed() }
             guard dragStartedAtTop == true,
                   value.translation.height > abs(value.translation.width) * 1.4 else { return }
@@ -777,48 +870,96 @@ struct ReaderScreen: View {
         var notes: [Annotation]
     }
 
+    private func fallbackTitle(_ index: UInt32) -> String {
+        index == .max ? mobileText("未归类笔记", "Other notes") : mobileText("第 \(index + 1) 节", "Section \(index + 1)")
+    }
+
     private func noteGroups(_ matches: [Annotation]) -> [NoteGroup] {
         var indexes: [String: Int] = [:], groups: [NoteGroup] = []
         for note in matches {
             if let index = indexes[note.chapterId] { groups[index].notes.append(note) }
             else {
                 indexes[note.chapterId] = groups.count
-                groups.append(NoteGroup(id: note.chapterId, title: note.chapterTitle.isEmpty ? book.title : note.chapterTitle, notes: [note]))
+                groups.append(NoteGroup(id: note.chapterId, title: note.chapterTitle.isEmpty ? fallbackTitle(note.sectionIndex) : note.chapterTitle, notes: [note]))
             }
         }
         return groups
     }
 
+    @State private var completionDrag: CGFloat = 0
+
     private var completionPage: some View {
         let done = model.markedFinished || completion?.status == "finished"
-        return VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 18) {
-                    Text(done ? mobileText("已读完", "Finished") : mobileText("全书完", "End of book"))
-                        .font(.system(size: 29, weight: .bold, design: .serif))
-                    ZStack {
-                        Circle().fill(palette.selection).frame(width: 122, height: 122)
-                        if done {
-                            VStack(spacing: 4) {
-                                Text(mobileText("读完的第", "Books finished")).font(.system(size: 13))
-                                Text(finishedCount?.formatted() ?? "—").font(.system(size: 45, weight: .bold, design: .serif))
-                            }.foregroundStyle(palette.accent)
-                        } else { MobileIcon("book", size: 58, tint: palette.accent) }
-                    }
-                    if !done {
-                        Button(mobileText("标记读完", "Mark as finished"), action: model.markFinished)
-                            .font(.system(size: 16, weight: .semibold)).disabled(model.working || completion == nil)
-                    }
-                    ReadingCompletionSummary(statistics: completion, failed: completionError) { completionRetry += 1 }
-                }.frame(maxWidth: 600).padding(18).padding(.top, 12).frame(maxWidth: .infinity)
+        return GeometryReader { geometry in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Text(done ? mobileText("已读完", "Finished") : mobileText("全书完", "The End"))
+                            .font(.system(size: 32, weight: .semibold)).padding(.bottom, 24)
+                        completionSeal(done: done)
+                        if !done {
+                            Button(mobileText("标记读完", "Mark as finished"), action: model.markFinished)
+                                .font(.system(size: 16, weight: .semibold)).frame(minHeight: 44)
+                                .padding(.top, 12).disabled(model.working || completion == nil)
+                        }
+                        ReadingCompletionSummary(statistics: completion, failed: completionError) { completionRetry += 1 }
+                            .padding(.top, done ? 32 : 20)
+                    }.frame(maxWidth: 600).padding(.horizontal, 16).padding(.vertical, 28).frame(maxWidth: .infinity)
+                }
+                Divider()
+                Button(action: leave) {
+                    Text(mobileText("退出阅读", "Exit reading")).font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .foregroundStyle(palette.dark ? .black : .white)
+                        .background(palette.accent, in: .rect(cornerRadius: 14))
+                }
+                .disabled(leaving).padding(16).background(palette.surface.ignoresSafeArea(edges: .bottom))
             }
-            HStack {
-                Button(mobileText("返回正文", "Back to reading")) { model.finished = false }.frame(maxWidth: .infinity)
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                Button(mobileText("退出阅读", "Exit reading"), action: leave).frame(maxWidth: .infinity)
-            }.buttonStyle(.bordered).padding(16).background(palette.surface.ignoresSafeArea(edges: .bottom))
-        }.background(palette.background.ignoresSafeArea())
-            .simultaneousGesture(DragGesture(minimumDistance: 36).onEnded { if $0.translation.width > 36 && abs($0.translation.height) < $0.translation.width { model.finished = false } })
+            .background(palette.background.ignoresSafeArea())
+            .offset(x: reduceMotion ? 0 : completionDrag)
+            .accessibilityAction(named: Text(mobileText("返回正文", "Back to reading"))) { model.finished = false }
+            .background {
+                Button(action: { model.finished = false }) { EmptyView() }
+                    .keyboardShortcut(.leftArrow, modifiers: []).accessibilityHidden(true)
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                .onChanged { value in
+                    let delta = value.translation
+                    if delta.width > abs(delta.height) { completionDrag = min(geometry.size.width, delta.width) }
+                }
+                .onEnded { value in
+                    let delta = value.translation
+                    let back = delta.width > abs(delta.height) && pageTurnCommit(distance: Float(delta.width),
+                        width: Float(geometry.size.width), velocity: Float(value.velocity.width))
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        completionDrag = back ? geometry.size.width : 0
+                    } completion: {
+                        if back { model.finished = false; completionDrag = 0 }
+                    }
+                })
+        }
+    }
+
+    private func completionSeal(done: Bool) -> some View {
+        let ink: Color = palette.dark ? .black : .white
+        return ZStack {
+            if done {
+                Circle().fill(LinearGradient(colors: [palette.accent, palette.accent.opacity(0.8)],
+                                             startPoint: .top, endPoint: .bottom))
+                VStack(spacing: 4) {
+                    Text(mobileText("累计读完", "Books finished")).font(.system(size: 14))
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(finishedCount?.formatted() ?? "—").font(.system(size: 56, weight: .bold))
+                        Text(mobileText("本", "")).font(.system(size: 22))
+                    }.lineLimit(1).minimumScaleFactor(0.5)
+                }.foregroundStyle(ink).padding(.horizontal, 12)
+            } else {
+                Circle().fill(palette.surface)
+                Text(mobileText("完", "END")).font(.system(size: 104, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.4).padding(16)
+                    .foregroundStyle(palette.accent)
+            }
+        }.frame(width: 172, height: 172)
     }
 
     private func open(_ target: Panel) {
@@ -859,7 +1000,10 @@ struct ReaderScreen: View {
     }
 
     private func handleBack() {
-        if model.preview != nil { model.closePreview() }
+        if model.finished { model.finished = false }
+        else if !model.thoughts.isEmpty { model.thoughts = [] }
+        else if model.focusKey != nil { model.closeFocusChat() }
+        else if model.preview != nil { model.closePreview() }
         else if panel == .search { panel = .contents }
         else if panel == .notesSearch { panel = .notes }
         else if panel == .fonts || panel == .layout || panel == .mode { panel = .typography }

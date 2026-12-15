@@ -17,16 +17,18 @@ struct MobileSettings: View {
     @State private var showProviderDisclosure = false
     private var palette: MobilePalette { MobilePalette(scheme) }
 
-    enum Route { case theme, language, providers, provider, translation, assistant, layout, about }
+    enum Route { case theme, language, gestures, providers, provider, translation, assistant, layout, about }
 
     var body: some View {
         let route = routes.last
         VStack(spacing: 0) {
-            MobileHeader(title: title(route), background: route == .about ? palette.surface : nil, back: back) {
-                if route == .providers {
-                    MobileIconButton(icon: "add", label: mobileText("添加提供商", "Add provider")) {
-                        provider = Provider(id: "", kind: "custom", name: "", baseUrl: "", models: [], keySaved: false)
-                        routes.append(.provider)
+            if route != .provider {
+                MobileHeader(title: title(route), background: route == .about ? palette.surface : nil, back: back) {
+                    if route == .providers {
+                        MobileIconButton(icon: "add", label: mobileText("添加提供商", "Add provider")) {
+                            provider = Provider(id: "", kind: "custom", name: "", baseUrl: "", models: [], keySaved: false)
+                            routes.append(.provider)
+                        }
                     }
                 }
             }
@@ -36,6 +38,7 @@ struct MobileSettings: View {
                     MobileGroup {
                         MobileRow(title: title(.theme), value: themeLabel, icon: "moon") { routes.append(.theme) }
                         MobileRow(title: title(.language), value: languageLabel(language), icon: "translate") { routes.append(.language) }
+                        MobileRow(title: title(.gestures), icon: "gesture") { routes.append(.gestures) }
                         MobileRow(title: title(.layout), icon: "type") { routes.append(.layout) }
                     }
                     MobileGroup {
@@ -59,13 +62,15 @@ struct MobileSettings: View {
                 InterfaceOptions(value: $language, fallback: (Locale.preferredLanguages.first ?? "en").hasPrefix("zh") ? "zh-CN" : "en",
                                  description: mobileText("开启后，将跟随系统设置界面语言", "When enabled, the interface language follows your system settings"),
                                  choices: [MobileChoice("zh-CN", "中文"), MobileChoice("en", "English")])
+            case .gestures:
+                GestureGuide()
             case .providers:
                 ProviderList(core: core) { value in
                     provider = value
                     routes.append(.provider)
                 }
             case .provider:
-                if let provider { ProviderEditor(core: core, initial: provider, done: back).id(provider.id) }
+                if let provider { ProviderEditor(core: core, title: title(route), initial: provider, done: back).id(provider.id) }
             case .translation:
                 aiSettings(.translation)
             case .assistant:
@@ -124,6 +129,7 @@ struct MobileSettings: View {
     private func title(_ route: Route?) -> String {
         switch route {
         case nil: mobileText("设置", "Settings")
+        case .gestures: mobileText("快捷手势", "Gesture shortcuts")
         case .theme: mobileText("深色模式", "Dark mode")
         case .language: mobileText("界面语言", "Interface language")
         case .providers: mobileText("AI 提供商", "AI providers")
@@ -435,8 +441,7 @@ struct ReaderFontStylePanel: View {
                         if showImport {
                             Button { importing = true } label: {
                                 HStack(spacing: 2) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 13, weight: .semibold))
+                                    MobileIcon("add", size: 16, tint: palette.ink)
                                     Text(mobileText("导入字体", "Import font"))
                                         .font(.system(size: 14))
                                         .lineLimit(1)
@@ -562,6 +567,9 @@ private struct AboutScreen: View {
             Text("Torto").font(.system(size: 28, weight: .semibold))
             Text(updates.version).font(.system(size: 14)).foregroundStyle(MobilePalette(scheme).secondary)
             #if !APP_STORE
+            MobileToggle(title: mobileText("接受 Beta 版更新", "Receive Beta updates"), value: Binding(
+                get: { updates.beta }, set: { updates.setBeta($0, core: core) }
+            ))
             AboutUpdates(updates: updates, core: core)
             #endif
         }.frame(maxWidth: .infinity)

@@ -15,6 +15,24 @@ final class AppUpdates: ObservableObject {
     }
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var beta = UserDefaults.standard.bool(forKey: "updates.beta")
+    private var checkID = UUID()
+    var availableVersion: String? {
+        if case .available(let update, _) = phase { return update.version }
+        return nil
+    }
+
+    func setBeta(_ enabled: Bool, core: MobileCore) {
+        guard beta != enabled else { return }
+        beta = enabled
+        UserDefaults.standard.set(enabled, forKey: "updates.beta")
+        downloadRequest?.cancel()
+        downloadRequest = nil
+        downloadID = nil
+        phase = .idle
+        check(core)
+    }
+
     private let platform = "ios-arm64"
     private var downloadRequest: ChatRequest?
     private var downloadID: UUID?
@@ -31,15 +49,19 @@ final class AppUpdates: ObservableObject {
         default: return
         }
         phase = .checking
-        Task {
+        let id = UUID()
+        checkID = id
+        Task { [beta] in
             do {
-                if let update = try await core.checkUpdate(current: version, abi: platform, source: "github") {
+                let found = try await core.checkUpdateWithChannel(current: version, abi: platform, source: "github", includePrerelease: beta)
+                guard checkID == id else { return }
+                if let update = found {
                     phase = .available(update, failed: false)
                 } else {
                     phase = .current
                 }
             } catch {
-                phase = .checkFailed
+                if checkID == id { phase = .checkFailed }
             }
         }
     }
@@ -60,11 +82,13 @@ final class AppUpdates: ObservableObject {
             }
         })
         Task {
-            defer { downloadRequest = nil; downloadID = nil }
+            defer { if downloadID == id { downloadRequest = nil; downloadID = nil } }
             do {
                 let path = try await core.downloadUpdate(token: update.token, abi: platform, request: request)
+                guard downloadID == id else { return }
                 phase = .downloaded(update, URL(fileURLWithPath: path))
             } catch {
+                guard downloadID == id else { return }
                 let stopping: Bool
                 if case .downloading(_, _, let stopped) = phase { stopping = stopped } else { stopping = false }
                 phase = .available(update, failed: !stopping)

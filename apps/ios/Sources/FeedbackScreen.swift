@@ -53,6 +53,13 @@ struct FeedbackScreen: View {
                                 .font(.system(size: 12)).foregroundStyle(validation.count > 5000 ? .red : palette.secondary)
                                 .padding(.horizontal, 16)
                         }
+                        if kind == "bug", report.hasSectionArchive || report.includeSectionArchive {
+                            MobileToggle(title: mobileText("附上当前小节内容", "Include current section"),
+                                         description: mobileText("小节正文会随反馈提交，请确认可以分享。", "The section text will be sent with your report. Only include content you can share."),
+                                         value: Binding(get: { report.includeSectionArchive }, set: { include in
+                                perform { try await $0.setIncludeSectionArchive(include: include) }
+                            })).disabled(report.locked || busy)
+                        }
                         screenshots(report)
                     }
                 }
@@ -98,13 +105,7 @@ struct FeedbackScreen: View {
             Button(mobileText("取消", "Cancel"), role: .cancel) {}
             Button(mobileText("公开提交", "Post publicly")) { submit() }
         } message: {
-            Text(mobileText(
-                "Torto 会公开发布反馈、所选截图、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
-                "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
-            ))
-            if report?.includeSectionArchive == true && kind == "bug" {
-                Text(mobileText("此次重试还包含原反馈的小节内容。", "This retry also includes the book section from your original report."))
-            }
+            Text(publicationNotice)
         }
         .task(id: previewIndex) {
             guard let index = previewIndex, let session else { return }
@@ -213,9 +214,33 @@ struct FeedbackScreen: View {
                 if report?.locked == false { report = try await session.edit(kind: kind, description: draft) }
                 report = try await work(session)
                 if report?.status == "submitted" { focused = false }
-                if let code = report?.error { self.error = mobileText("反馈暂未提交", "Feedback not submitted") + " · " + code }
+                if let code = report?.error { self.error = feedbackError(code) }
                 if close { dismiss() }
             } catch { self.error = message(error) }
+        }
+    }
+
+    private var publicationNotice: String {
+        let details = mobileText(
+            "Torto 会公开发布反馈、所选截图、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
+            "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
+        )
+        guard report?.includeSectionArchive == true, kind == "bug" else { return details }
+        return details + "\n\n" + mobileText("此次提交还包含书籍小节正文。", "This report also includes the text of a book section.")
+    }
+
+    private func feedbackError(_ code: String) -> String {
+        switch code {
+        case "network": mobileText("无法连接反馈服务，内容已保留，请检查网络后重试", "Cannot connect. Your report was saved. Check your connection and try again.")
+        case "rate_limited": mobileText("提交过于频繁，请稍后重试", "Too many submissions. Please try again later.")
+        case "invalid": mobileText("请修改反馈内容后重新提交", "Please check your report and submit it again.")
+        case "image": mobileText("请选择不超过 20 MiB 的有效图片", "Choose a valid image up to 20 MiB.")
+        case "limit": mobileText("最多添加三张截图", "Attach up to three screenshots.")
+        case "storage": mobileText("无法保存或读取反馈草稿", "Could not save or restore the draft.")
+        case "configuration": mobileText("反馈服务地址配置无效", "The feedback service address is invalid.")
+        case "conflict": mobileText("反馈编号冲突，请联系维护者", "Submission ID conflict. Contact the maintainer.")
+        case "protocol": mobileText("暂时无法确认提交结果，内容已保留", "The result could not be verified. Your report was saved.")
+        default: mobileText("反馈服务暂时不可用，请稍后重试", "Feedback is unavailable. Try again later.")
         }
     }
 
