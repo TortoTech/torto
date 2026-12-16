@@ -262,3 +262,9 @@ pub use macos::{OpenFileHandler, install};
 
 #[cfg(target_os = "macos")]
 pub use macos::{layout_titlebar_buttons, set_titlebar_buttons_visibility};
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod memory_pressure;
+#[cfg(target_os = "macos")]
+pub use memory_pressure::MemoryPressureMonitor;

@@ -430,6 +430,19 @@ struct RenderResult {
 
 #[cfg(feature = "wgpu")]
 impl Renderer {
+    /// Release idle scratch buffers without invalidating pipelines or image caches.
+    /// Keeps at most one buffer per size, usage and label returned by the last
+    /// submission. Returns the number of bytes removed from the pool.
+    pub fn trim_buffer_pool(&mut self) -> u64 {
+        self.engine.trim_buffer_pool(true)
+    }
+
+    /// Release all idle scratch buffers and return the number of bytes removed
+    /// from the pool. The driver may defer reclamation until submitted work ends.
+    pub fn clear_buffer_pool(&mut self) -> u64 {
+        self.engine.trim_buffer_pool(false)
+    }
+
     /// Creates a new renderer for the specified device.
     pub fn new(device: &Device, options: RendererOptions) -> Result<Self> {
         let mut engine = WgpuEngine::new(options.use_cpu, options.pipeline_cache.clone());

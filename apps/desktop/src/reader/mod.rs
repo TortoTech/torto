@@ -24,6 +24,7 @@ use crate::async_task::{TaskResult, TaskSlot};
 use crate::generated_toc::GeneratedTocDraft;
 use crate::highlights::{HighlightStore, StoredHighlight};
 use crate::library::LibraryBook;
+use crate::shelf::covers::CoverSource;
 use crate::plugins::{
     BlockTranslation, BookSearchResult, ChatReadingContext, ChatRequestKind, ChatResponse,
     ChatTurn, ParagraphStructureSource, PdfOcrSourceController, PdfOcrViewMode, PluginSettings,
@@ -134,7 +135,7 @@ pub(super) fn open_reader(
     path: &Path,
     reader_fonts: Arc<[Blob<u8>]>,
     shelf_metadata: Option<BookDisplayMetadata>,
-    shelf_cover: Option<Vec<u8>>,
+    shelf_cover: Option<PathBuf>,
     local_store: SyncStore,
 ) -> Result<DesktopReader, Box<dyn std::error::Error + Send + Sync>> {
     open_reader_in_viewport(
@@ -197,7 +198,7 @@ pub(crate) fn open_reader_in_viewport(
     path: &Path,
     reader_fonts: Arc<[Blob<u8>]>,
     shelf_metadata: Option<BookDisplayMetadata>,
-    shelf_cover: Option<Vec<u8>>,
+    shelf_cover: Option<PathBuf>,
     local_store: SyncStore,
     viewport: LayoutViewport,
 ) -> Result<DesktopReader, Box<dyn std::error::Error + Send + Sync>> {
@@ -219,7 +220,7 @@ pub(crate) fn open_reader_staged(
     path: &Path,
     reader_fonts: Arc<[Blob<u8>]>,
     shelf_metadata: Option<BookDisplayMetadata>,
-    shelf_cover: Option<Vec<u8>>,
+    shelf_cover: Option<PathBuf>,
     local_store: SyncStore,
     viewport: LayoutViewport,
     initial_href: Option<&rebook_publication::PublicationUrl>,
@@ -250,12 +251,15 @@ pub(crate) fn open_reader_staged(
         None
     };
     let mut original_cache = cached_original.clone();
+    let shelf_cover = shelf_cover.map(CoverSource::File);
     let (format, canonical_source, cover) = if let Some(source) = cached_original {
         let source: Arc<dyn BookSource> = source;
         (BookFormat::Pdf, source, shelf_cover)
     } else {
         let publication = open_cached_publication_for_reading(path, known_publication_id)?;
-        let cover = shelf_cover.or_else(|| publication.cover_bytes().map(<[u8]>::to_vec));
+        let cover = shelf_cover.or_else(|| {
+            publication.cover_bytes().map(|bytes| CoverSource::Embedded(Arc::from(bytes)))
+        });
         (publication.format(), publication.source(), cover)
     };
     let canonical_source = if format == BookFormat::Pdf && original_cache.is_none() {
@@ -668,7 +672,7 @@ pub(crate) fn probe_memory(path: &Path) -> Result<(), Box<dyn std::error::Error 
             path,
             fonts.clone(),
             book.map(BookDisplayMetadata::from),
-            book.and_then(|book| book.cover_bytes.clone()),
+            book.and_then(|book| book.cover_path.clone()),
             store.clone(),
         )?;
         memory_checkpoint("desktop_reader_created");
@@ -900,7 +904,7 @@ pub(super) struct DesktopReader {
     semantic_source: Arc<SemanticLayoutSource>,
     pdf_ocr_controller: Option<Arc<PdfOcrSourceController>>,
     snapshot: ReaderSnapshot,
-    cover: Option<Vec<u8>>,
+    cover: Option<CoverSource>,
     cover_texture: Option<egui::TextureHandle>,
     format: BookFormat,
     book_id: String,
@@ -2139,6 +2143,10 @@ impl DesktopReader {
 
     pub(crate) fn cancel_open_and_return(&mut self) {
         self.request_exit();
+    }
+
+    pub(crate) fn reader_animating(&self) -> bool {
+        self.ui.is_animating()
     }
 
     pub(crate) fn classic_sidebar_state(&self) -> chrome::SidebarState {
@@ -3654,7 +3662,7 @@ struct DesktopReaderResources {
     pdf_ocr_controller: Option<Arc<PdfOcrSourceController>>,
     pdf_ocr_available: bool,
     pdf_ocr_mode: PdfOcrViewMode,
-    cover: Option<Vec<u8>>,
+    cover: Option<CoverSource>,
     format: BookFormat,
     book_id: String,
     display_metadata: BookDisplayMetadata,

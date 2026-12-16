@@ -560,10 +560,10 @@ fn execute(
                 authors: b.authors.clone(),
                 file_name: b.file_name.clone(),
                 path: b.path.clone(),
-                cover_bytes: if mode == SyncMode::Derived {
+                cover_path: if mode == SyncMode::Derived {
                     None
                 } else {
-                    b.cover_bytes.clone()
+                    b.cover_path.clone()
                 },
                 added_at: b.added_at,
             })

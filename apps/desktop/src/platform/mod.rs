@@ -7,6 +7,7 @@ mod native_text_input_tests;
 mod egui_surface;
 mod gpu;
 pub(crate) mod gpu_startup;
+mod reader_cleanup;
 mod reader_layers;
 #[cfg(test)]
 pub(crate) use reader_layers::tests::LayerAudit;
@@ -18,6 +19,8 @@ pub(crate) use clipboard::{
 };
 
 pub(crate) enum UserEvent {
+    #[cfg(target_os = "macos")]
+    MemoryPressure,
     ExitReady,
     CloudResumeAccepted {account:String,offer:Option<rebook_app_core::sync::ResumeOffer>},
     CloudResume {account:String,offer:Option<rebook_app_core::sync::ResumeOffer>},

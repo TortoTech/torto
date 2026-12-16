@@ -33,7 +33,7 @@ pub struct LocalSyncBook {
     pub authors: Vec<String>,
     pub file_name: String,
     pub path: PathBuf,
-    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_path: Option<PathBuf>,
     pub added_at: u64,
 }
 
@@ -1208,10 +1208,10 @@ async fn upload_new_book(
     let uploaded = webdav
         .put_immutable_with_progress(&content_path, content, "application/octet-stream", progress)
         .await?;
-    let cover_path = if let Some(cover) = &book.cover_bytes {
+    let cover_path = if let Some(local_cover) = &book.cover_path {
         let path = format!("{directory}cover.bin");
         webdav
-            .put_immutable(&path, cover.clone(), "application/octet-stream")
+            .put_immutable(&path, fs::read(local_cover)?, "application/octet-stream")
             .await?;
         Some(path)
     } else {
@@ -1665,7 +1665,7 @@ pub mod tests {
                         authors: book.authors.clone(),
                         file_name: book.file_name.clone(),
                         path,
-                        cover_bytes: None,
+                        cover_path: None,
                         added_at: book.added_at,
                     });
                     visible.push(book.id.clone());
@@ -2257,7 +2257,7 @@ pub mod tests {
             authors: Vec::new(),
             file_name: "fixture.pdf".into(),
             path: source.clone(),
-            cover_bytes: None,
+            cover_path: None,
             added_at: 0,
         };
         let store = SyncStore::open_at(first_database.clone(), settings.device_id.clone()).unwrap();
@@ -2454,15 +2454,18 @@ pub mod tests {
         let first_settings = test_settings(server.base_url(), "First desktop");
         let first_database = test_database("first");
         let download_cache = test_download_cache("exchange");
+        let cover = source_path.with_extension("cover");
         let local_book = LocalSyncBook {
             id: book_id.clone(),
             title: "Fixture".into(),
             authors: vec!["Rebook".into()],
             file_name: "fixture.epub".into(),
             path: source_path.clone(),
-            cover_bytes: None,
+            cover_path: Some(cover.clone()),
             added_at: 42,
         };
+        // A sync snapshot carries the path, and the upload reads the file on demand.
+        fs::write(&cover, b"original cover").unwrap();
         let first_store =
             SyncStore::open_at(first_database.clone(), first_settings.device_id.clone()).unwrap();
         let mut checks = Vec::new();
@@ -2500,6 +2503,9 @@ pub mod tests {
             ))
             .unwrap();
         assert_eq!(first_report.uploaded_books, 1);
+        let cover_key = format!("/dav/Rebook/v1/books/{book_id}/cover.bin");
+        assert_eq!(server.objects.lock().unwrap()[&cover_key].0, b"original cover");
+        fs::remove_file(cover).unwrap();
         assert_eq!(checks, [(0, 1), (1, 1)]);
         assert_eq!(book_uploads, [(0, 1), (1, 1)]);
         let content_etag = server.etag_for_suffix("/content.epub").unwrap();
@@ -2633,7 +2639,7 @@ pub mod tests {
                     authors: vec![],
                     file_name: "fixture.epub".into(),
                     path,
-                    cover_bytes: None,
+                    cover_path: None,
                     added_at: 0,
                 }
             })
