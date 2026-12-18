@@ -1510,6 +1510,19 @@ mod tests {
     }
 
     #[test]
+    fn undecided_layout_model_does_not_populate_the_generation_model() {
+        let mut settings = PluginSettings::default().with_test_model();
+        settings.semantic_layout.provider = settings.providers[0].id.clone();
+        settings.semantic_layout.model = "unprobed-alias".into();
+        settings.semantic_layout.image_model.clear();
+        settings.fill_layout_image_model();
+        assert!(settings.semantic_layout.image_model.is_empty());
+        settings.semantic_layout.model = "aliyun/decision".into();
+        settings.fill_layout_image_model();
+        assert!(settings.semantic_layout.image_model.is_empty());
+    }
+
+    #[test]
     fn chat_layout_model_fills_only_an_unconfigured_image_model() {
         let (address, server) = decision_server_status("400 Bad Request", |request| {
             assert_eq!(request["model"], "layout-llm");
