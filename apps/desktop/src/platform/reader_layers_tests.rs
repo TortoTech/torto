@@ -306,6 +306,25 @@ fn retained_layers_preserve_masks_alpha_order_and_strip_seams() {
         assert!(!stats.pending);
         assert!(stats.hits >= 4);
         assert!(audit.retained.cache_bytes() <= CACHE_BUDGET);
+
+        // A hidden reader can relinquish all scratch and old strips without
+        // disturbing the submitted page or invalidating its visible tiles.
+        let before = audit.retained.cache_bytes();
+        let released = audit.retained.release_offscreen();
+        assert_eq!(before - released, audit.retained.cache_bytes());
+        assert_eq!(audit.retained.release_offscreen(), 0);
+        if label == "fractional" {
+            assert!(released > 0);
+        }
+        audit.renderer.trim_buffer_pool();
+        assert_eq!(audit.renderer.trim_buffer_pool(), 0);
+        assert!(audit.renderer.clear_buffer_pool() > 0);
+        assert_eq!(audit.renderer.clear_buffer_pool(), 0);
+        audit.parity(&baseline, &format!("{label}-retained"));
+        let (restored, _) = audit.layered(&layers, plan, scale);
+        assert_eq!(restored.hits, stats.hits);
+        assert_eq!(restored.tiles, 0);
+        audit.parity(&baseline, &format!("{label}-restored"));
     }
     audit.retained.clear();
     assert_eq!(audit.retained.cache_bytes(), 0);

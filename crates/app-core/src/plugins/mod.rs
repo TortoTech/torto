@@ -650,8 +650,10 @@ impl PluginSettings {
         else {
             return;
         };
+        // A pending or failed probe must not persist a decision-only alias as
+        // the image generation model. Leave explicit selections untouched.
         if semantic_layout::layout_model_protocol(provider, &layout.model)
-            != semantic_layout::LayoutModelProtocol::Decision
+            == semantic_layout::LayoutModelProtocol::Chat
         {
             layout.image_provider.clone_from(&layout.provider);
             layout.image_model.clone_from(&layout.model);

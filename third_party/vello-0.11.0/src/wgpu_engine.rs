@@ -120,7 +120,14 @@ struct BufferProperties {
 
 #[derive(Default)]
 struct ResourcePool {
-    bufs: HashMap<BufferProperties, Vec<Buffer>>,
+    bufs: HashMap<BufferProperties, BufferBucket>,
+    submission: u64,
+}
+
+#[derive(Default)]
+struct BufferBucket {
+    buffers: Vec<Buffer>,
+    last_return: u64,
 }
 
 /// The transient bind map contains short-lifetime resources.
@@ -141,6 +148,21 @@ enum TransientBuf<'a> {
 }
 
 impl WgpuEngine {
+    pub(crate) fn trim_buffer_pool(&mut self, keep_recent: bool) -> u64 {
+        // Only buffers already returned after submit are eligible. Never
+        // destroy resources that may still be referenced by the queue.
+        let mut released = 0;
+        let latest = self.pool.submission;
+        self.pool.bufs.retain(|props, bucket| {
+            let keep = keep_recent && bucket.last_return == latest && !bucket.buffers.is_empty();
+            let retained = usize::from(keep);
+            released += props.size * (bucket.buffers.len() - retained) as u64;
+            bucket.buffers.truncate(retained);
+            keep
+        });
+        released
+    }
+
     pub fn new(use_cpu: bool, pipeline_cache: Option<PipelineCache>) -> Self {
         Self {
             use_cpu,
@@ -757,6 +779,7 @@ impl WgpuEngine {
         #[cfg(feature = "wgpu-profiler")]
         profiler.resolve_queries(&mut encoder);
         queue.submit(Some(encoder.finish()));
+        self.pool.submission = self.pool.submission.wrapping_add(1);
         for id in free_bufs {
             if let Some(buf) = self.bind_map.buf_map.remove(&id)
                 && let MaterializedBuffer::Gpu(gpu_buf) = buf.buffer
@@ -766,7 +789,9 @@ impl WgpuEngine {
                     usages: gpu_buf.usage(),
                     name: buf.label,
                 };
-                self.pool.bufs.entry(props).or_default().push(gpu_buf);
+                let bucket = self.pool.bufs.entry(props).or_default();
+                bucket.last_return = self.pool.submission;
+                bucket.buffers.push(gpu_buf);
             }
         }
         for id in free_images {
@@ -990,8 +1015,8 @@ impl ResourcePool {
             usages: usage,
             name,
         };
-        if let Some(buf_vec) = self.bufs.get_mut(&props)
-            && let Some(buf) = buf_vec.pop()
+        if let Some(bucket) = self.bufs.get_mut(&props)
+            && let Some(buf) = bucket.buffers.pop()
         {
             return buf;
         }

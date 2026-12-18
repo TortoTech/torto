@@ -383,11 +383,11 @@ impl OpeningShell {
                     {
                         self.sidebar.pinned = !self.sidebar.pinned;
                     }
-                    let texture = self.book.cover_bytes.as_deref().and_then(|bytes| {
+                    let texture = self.book.cover_path.as_deref().and_then(|path| {
                         covers.texture_sized(
                             ui.ctx(),
                             &self.book.id,
-                            bytes,
+                            path,
                             crate::reader::chrome::SIDEBAR_COVER_SIZE,
                         )
                     });
@@ -498,7 +498,7 @@ mod tests {
                 authors: vec![],
                 file_name: "book.epub".into(),
                 path: PathBuf::from("book.epub"),
-                cover_bytes: Some(vec![1, 2, 3]),
+                cover_path: Some(PathBuf::from("book.cover")),
                 added_at: 0,
                 cached_toc: Some(
                     vec![TocEntry {

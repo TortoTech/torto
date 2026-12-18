@@ -14,6 +14,7 @@ use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
 use super::gpu_startup::{Backend, Stage, Startup};
+use super::reader_cleanup::{Cleanup, ReaderCleanup};
 use super::reader_layers::LayerRenderer;
 use crate::app::DesktopApp;
 use crate::reader::{ReaderFramePlan, ReaderPageTexture, ReaderScene};
@@ -37,6 +38,7 @@ struct ReaderGpuResidency {
     current_scene_bytes: usize,
     rendered_at: Option<Instant>,
     trimmed_at: Option<Instant>,
+    cleanup: ReaderCleanup,
 }
 
 impl ReaderGpuResidency {
@@ -518,10 +520,26 @@ impl GpuState {
             );
             let recreated = !hold && self.ensure_page_target(plan, pixels_per_point);
             page_target_recreated = recreated;
-            let trim = self
-                .reader_residency
-                .trim_delay(Instant::now())
-                .is_some_and(|delay| delay.is_zero());
+            let (pressed, scrolled) = egui_ctx.input(|i| {
+                (
+                    i.pointer.any_down(),
+                    i.smooth_scroll_delta != egui::Vec2::ZERO,
+                )
+            });
+            let busy = pressed
+                || app.reader_animating()
+                || plan.reflow_pending
+                || self.prewarm_id.is_some();
+            let trim = !busy
+                && !scrolled
+                && !self
+                    .layer_renderer
+                    .as_ref()
+                    .is_some_and(LayerRenderer::pending)
+                && self
+                    .reader_residency
+                    .trim_delay(Instant::now())
+                    .is_some_and(|delay| delay.is_zero());
             if trim {
                 // wgpu retains submitted resources until the GPU is done with
                 // them. The page target remains intact while Vello recreates its
@@ -556,14 +574,15 @@ impl GpuState {
                     .page_target
                     .as_ref()
                     .is_some_and(|target| reader_scene_needs_render(target.rendered_scene, plan));
+            let mut rendered = false;
             if needs_render && !hold && self.prewarm_id.is_none() {
                 let capture_timings = self
                     .page_target
                     .as_ref()
                     .is_some_and(|target| target.rendered_scene.is_none());
                 let encoding_started = Instant::now();
-                let layered = self.render_reader_layers(app, plan, pixels_per_point)?;
-                if !layered && let Some(scene) = app.reader_scene() {
+                rendered = self.render_reader_layers(app, plan, pixels_per_point)?;
+                if !rendered && let Some(scene) = app.reader_scene() {
                     let encoding_ms = encoding_started.elapsed().as_secs_f32() * 1000.0;
                     if cfg!(debug_assertions) && capture_timings {
                         crate::diagnostics::log(
@@ -576,17 +595,26 @@ impl GpuState {
                     }
                     self.render_reader_scene(&scene, plan, pixels_per_point)?;
                     self.reader_residency.observe(&scene, Instant::now());
+                    rendered = true;
                 }
             }
-            if window.has_focus()
-                && self
-                    .layer_renderer
-                    .as_ref()
-                    .is_some_and(LayerRenderer::pending)
-            {
+            let pending = self
+                .layer_renderer
+                .as_ref()
+                .is_some_and(LayerRenderer::pending);
+            self.reader_residency.cleanup.frame(
+                Instant::now(),
+                rendered,
+                busy || pending,
+                scrolled,
+            );
+            if window.has_focus() && pending {
                 egui_ctx.request_repaint_after(Duration::from_millis(16));
             }
-            if let Some(delay) = self.reader_residency.trim_delay(Instant::now()) {
+            if !busy
+                && !pending
+                && let Some(delay) = self.reader_residency.trim_delay(Instant::now())
+            {
                 egui_ctx.request_repaint_after(delay.max(Duration::from_millis(1)));
             }
         } else {
@@ -880,6 +908,72 @@ impl GpuState {
                 self.egui_renderer
                     .update_texture(&self.device, &self.queue, id, &image_delta);
             }
+        }
+    }
+
+    pub(super) fn reader_visibility(&mut self, hidden: bool) {
+        if self.page_target.is_some() {
+            self.reader_residency
+                .cleanup
+                .set_hidden(Instant::now(), hidden);
+        }
+    }
+
+    pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
+        self.reader_residency.cleanup.deadline()
+    }
+
+    pub(super) fn cleanup_if_due(&mut self) {
+        if let Some(action) = self.reader_residency.cleanup.take_due(Instant::now()) {
+            self.cleanup_reader(action);
+        }
+    }
+
+    pub(super) fn reader_memory_warning(&mut self) {
+        let action = self.reader_residency.cleanup.pressure(Instant::now());
+        self.cleanup_reader(action);
+    }
+
+    fn cleanup_reader(&mut self, action: Cleanup) {
+        let buffers = self
+            .vello_renderer
+            .as_mut()
+            .map_or(0, |renderer| match action {
+                Cleanup::Trim => renderer.trim_buffer_pool(),
+                Cleanup::Clear | Cleanup::ClearAndEvictOffscreen => renderer.clear_buffer_pool(),
+            });
+        let tiles = if action == Cleanup::ClearAndEvictOffscreen {
+            self.layer_renderer
+                .as_mut()
+                .map_or(0, LayerRenderer::release_offscreen)
+        } else {
+            0
+        };
+        if buffers != 0 || tiles != 0 {
+            // No redraw or blocking wait. The current page stays compositable.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            crate::diagnostics::log(
+                "memory.reader_cleanup",
+                &[
+                    crate::diagnostics::Field::U64("buffer_bytes", buffers),
+                    crate::diagnostics::Field::Usize("tile_bytes", tiles),
+                ],
+            );
+        }
+    }
+
+    pub(super) fn release_offscreen_covers(&mut self, app: &mut DesktopApp, ctx: &egui::Context) {
+        // A minimized window won't drain egui's pending frees. free_texture
+        // removes by ID and tolerates the same free on the next painted frame.
+        let ids = app.release_offscreen_covers(ctx);
+        for id in &ids {
+            self.egui_renderer.free_texture(id);
+        }
+        if !ids.is_empty() {
+            crate::diagnostics::log(
+                "covers.released",
+                &[crate::diagnostics::Field::Usize("textures", ids.len())],
+            );
         }
     }
 

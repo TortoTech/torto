@@ -13,18 +13,22 @@ struct MobileSettings: View {
     @State private var showCloud = false
     @State private var provider: Provider?
     @State private var aiSaveError: String?
+    @AppStorage("ai.providerDisclosure.v1") private var acceptedProviderDisclosure = false
+    @State private var showProviderDisclosure = false
     private var palette: MobilePalette { MobilePalette(scheme) }
 
-    enum Route { case theme, language, providers, provider, translation, assistant, layout, about }
+    enum Route { case theme, language, gestures, providers, provider, translation, assistant, layout, about }
 
     var body: some View {
         let route = routes.last
         VStack(spacing: 0) {
-            MobileHeader(title: title(route), background: route == .about ? palette.surface : nil, back: back) {
-                if route == .providers {
-                    MobileIconButton(icon: "add", label: mobileText("添加提供商", "Add provider")) {
-                        provider = Provider(id: "", kind: "custom", name: "", baseUrl: "", models: [], keySaved: false)
-                        routes.append(.provider)
+            if route != .provider {
+                MobileHeader(title: title(route), background: route == .about ? palette.surface : nil, back: back) {
+                    if route == .providers {
+                        MobileIconButton(icon: "add", label: mobileText("添加提供商", "Add provider")) {
+                            provider = Provider(id: "", kind: "custom", name: "", baseUrl: "", models: [], keySaved: false)
+                            routes.append(.provider)
+                        }
                     }
                 }
             }
@@ -34,10 +38,14 @@ struct MobileSettings: View {
                     MobileGroup {
                         MobileRow(title: title(.theme), value: themeLabel, icon: "moon") { routes.append(.theme) }
                         MobileRow(title: title(.language), value: languageLabel(language), icon: "translate") { routes.append(.language) }
+                        MobileRow(title: title(.gestures), icon: "gesture") { routes.append(.gestures) }
                         MobileRow(title: title(.layout), icon: "type") { routes.append(.layout) }
                     }
                     MobileGroup {
-                        MobileRow(title: title(.providers), icon: "ai") { routes.append(.providers) }
+                        MobileRow(title: title(.providers), icon: "ai") {
+                            if acceptedProviderDisclosure { routes.append(.providers) }
+                            else { showProviderDisclosure = true }
+                        }
                         MobileRow(title: title(.translation), icon: "translate") { routes.append(.translation) }
                         MobileRow(title: title(.assistant), icon: "chat") { routes.append(.assistant) }
                     }
@@ -54,13 +62,15 @@ struct MobileSettings: View {
                 InterfaceOptions(value: $language, fallback: (Locale.preferredLanguages.first ?? "en").hasPrefix("zh") ? "zh-CN" : "en",
                                  description: mobileText("开启后，将跟随系统设置界面语言", "When enabled, the interface language follows your system settings"),
                                  choices: [MobileChoice("zh-CN", "中文"), MobileChoice("en", "English")])
+            case .gestures:
+                GestureGuide()
             case .providers:
                 ProviderList(core: core) { value in
                     provider = value
                     routes.append(.provider)
                 }
             case .provider:
-                if let provider { ProviderEditor(core: core, initial: provider, done: back).id(provider.id) }
+                if let provider { ProviderEditor(core: core, title: title(route), initial: provider, done: back).id(provider.id) }
             case .translation:
                 aiSettings(.translation)
             case .assistant:
@@ -74,6 +84,18 @@ struct MobileSettings: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(palette.ink)
         .background((route == .about ? palette.surface : palette.background).ignoresSafeArea())
+        .alert(mobileText("允许向所选 AI 服务发送内容？", "Allow sharing with your chosen AI providers?"), isPresented: $showProviderDisclosure) {
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("允许并配置", "Allow and configure")) {
+                acceptedProviderDisclosure = true
+                routes.append(.providers)
+            }
+        } message: {
+            Text(mobileText(
+                "问书会发送问题及相关原文或图片。启用翻译或 AI 排版后，阅读时会自动发送相关内容。数据直达你配置的服务商，受其隐私政策约束。可随时关闭功能或清除配置。",
+                "Book chat sends your questions and relevant text or images. Translation and AI layout automatically send relevant content while enabled. Your configured providers receive it directly under their privacy policies. You can turn these features off or remove your settings."
+            ))
+        }
         .fullScreenCover(isPresented: $showCloud) { CloudSheet(core: core, cloud: library.cloud) }
         .alert(mobileText("无法保存 AI 设置", "Unable to save AI settings"), isPresented: Binding(get: { aiSaveError != nil }, set: { if !$0 { aiSaveError = nil } })) {
             Button("OK", role: .cancel) { aiSaveError = nil }
@@ -107,6 +129,7 @@ struct MobileSettings: View {
     private func title(_ route: Route?) -> String {
         switch route {
         case nil: mobileText("设置", "Settings")
+        case .gestures: mobileText("快捷手势", "Gesture shortcuts")
         case .theme: mobileText("深色模式", "Dark mode")
         case .language: mobileText("界面语言", "Interface language")
         case .providers: mobileText("AI 提供商", "AI providers")
@@ -418,8 +441,7 @@ struct ReaderFontStylePanel: View {
                         if showImport {
                             Button { importing = true } label: {
                                 HStack(spacing: 2) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 13, weight: .semibold))
+                                    MobileIcon("add", size: 16, tint: palette.ink)
                                     Text(mobileText("导入字体", "Import font"))
                                         .font(.system(size: 14))
                                         .lineLimit(1)
@@ -544,13 +566,20 @@ private struct AboutScreen: View {
             }
             Text("Torto").font(.system(size: 28, weight: .semibold))
             Text(updates.version).font(.system(size: 14)).foregroundStyle(MobilePalette(scheme).secondary)
+            #if !APP_STORE
+            MobileToggle(title: mobileText("接受 Beta 版更新", "Receive Beta updates"), value: Binding(
+                get: { updates.beta }, set: { updates.setBeta($0, core: core) }
+            ))
             AboutUpdates(updates: updates, core: core)
+            #endif
         }.frame(maxWidth: .infinity)
     }
 
     private var footer: some View {
         VStack(spacing: 0) {
             Text("© \(Calendar.current.component(.year, from: Date()).formatted(.number.grouping(.never))) TortoTech")
+            Link(mobileText("隐私政策", "Privacy Policy"), destination: URL(string: "https://github.com/TortoTech/torto/blob/main/PRIVACY.md")!)
+                .frame(minHeight: 44)
             Link(mobileText("官方网站", "Website"), destination: URL(string: "https://tortotech.github.io/")!)
                 .frame(minHeight: 44)
         }.font(.system(size: 12)).foregroundStyle(MobilePalette(scheme).secondary)

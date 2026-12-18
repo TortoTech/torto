@@ -12,7 +12,7 @@ async fn check_legacy_cover_backfill(source: &std::path::Path) {
     let mut library = LocalLibrary::load_from(library_root.clone()).unwrap();
     library.import_files(&[source.to_owned()]).unwrap();
     let book = library.books()[0].clone();
-    let expected = book.cover_bytes.as_ref().expect("fixture must contain a cover");
+    let expected = std::fs::read(book.cover_path.as_ref().expect("fixture must contain a cover")).unwrap();
     // Reproduce an old import made before the format's cover extraction was fixed.
     let manifest = library_root.join("library.json");
     let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -29,7 +29,7 @@ async fn check_legacy_cover_backfill(source: &std::path::Path) {
     let thumbnail = core.clone().cover(book.id.clone()).await.unwrap().expect("visible legacy book must recover its cover");
     let image = image::load_from_memory(&thumbnail).unwrap();
     assert!(image.width() <= 240 && image.height() <= 360);
-    assert_eq!(LocalLibrary::load_cover_from(&library_root, &book.id).unwrap().as_ref(), Some(expected));
+    assert_eq!(LocalLibrary::load_cover_from(&library_root, &book.id).unwrap(), Some(expected));
     // Later requests use the persistent thumbnail, even without parsing the book.
     std::fs::remove_file(&book.path).unwrap();
     assert_eq!(core.clone().cover(book.id).await.unwrap(), Some(thumbnail));

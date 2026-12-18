@@ -65,6 +65,7 @@ struct ReadingStatisticsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var query = Query()
+    @State private var selectedDay: String?
     @State private var results: [Query: StatisticsPeriod] = [:]
     @State private var error: String?
     @State private var details: DetailsRoute?
@@ -86,6 +87,8 @@ struct ReadingStatisticsSheet: View {
                 if let stats = results[query] { summary(stats) }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             }
+            .onScrollPhaseChange { _, phase in if phase != .idle { selectedDay = nil } }
+            .onChange(of: query) { _, _ in selectedDay = nil }
         }
         .foregroundStyle(palette.ink).background(palette.background.ignoresSafeArea())
         .task(id: LoadKey(query: query, revision: library.syncRevision)) {
@@ -163,7 +166,7 @@ struct ReadingStatisticsSheet: View {
         }.padding(.bottom, 12)
         StatisticsCard {
             StatisticsHeading(mobileText("阅读时长分布", "Reading time distribution"))
-            PeriodDistribution(days: stats.distribution, period: query.period)
+            PeriodDistribution(days: stats.distribution, period: query.period, selection: $selectedDay)
                 .padding(.top, 14).id(query)
         }.padding(.bottom, 12)
         Section {
@@ -400,7 +403,8 @@ private struct StatisticsNumber: View {
 private struct PeriodDistribution: View {
     let days: [DayReading]
     let period: ReadingPeriod
-    @State private var selection: String?
+    @Binding var selection: String?
+    @State private var anchorX: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
     private var maximum: UInt64 { days.map(\.milliseconds).max() ?? 0 }
     private var slotWidth: CGFloat { period == .all ? 60 : period == .year ? 27 : 10 }
@@ -421,12 +425,28 @@ private struct PeriodDistribution: View {
                 ScrollView(.horizontal) {
                     chart(width: width).padding(.top, 7).frame(width: width)
                 }.scrollBounceBehavior(.basedOnSize)
+                    .coordinateSpace(name: "distribution")
+                    .onScrollPhaseChange { _, phase in if phase != .idle { selection = nil } }
+                    .overlay(alignment: .topLeading) {
+                        if let day = days.first(where: { $0.day == selection }) {
+                            let tipWidth = min(148, geometry.size.width)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(period.tooltipDate(day.day)).font(.caption).foregroundStyle(.secondary)
+                                Text(mobileDuration(day.milliseconds)).font(.system(size: 21, weight: .semibold))
+                                    .lineLimit(1).minimumScaleFactor(0.65)
+                            }
+                            .monospacedDigit().padding(10).frame(width: tipWidth, alignment: .leading)
+                            .background {
+                                RoundedRectangle(cornerRadius: 8).fill(MobilePalette(scheme).surface)
+                                    .shadow(color: .black.opacity(0.17), radius: 6, y: 2)
+                            }
+                            .offset(x: min(max(0, anchorX - tipWidth / 2), geometry.size.width - tipWidth), y: 6)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("statistics-chart-value")
+                            .onTapGesture { selection = nil }
+                        }
+                    }
             }.frame(height: 220)
-            if let day = days.first(where: { $0.day == selection }) {
-                Text(period.tooltipDate(day.day) + " · " + mobileDuration(day.milliseconds))
-                    .font(.footnote).monospacedDigit().foregroundStyle(MobilePalette(scheme).secondary)
-                    .accessibilityIdentifier("statistics-chart-value")
-            }
         }
     }
 
@@ -462,10 +482,17 @@ private struct PeriodDistribution: View {
                 }
             }
         }
-        .chartGesture { proxy in
-            SpatialTapGesture().onEnded { event in
-                let point: String? = proxy.value(atX: event.location.x)
-                selection = selection == point ? nil : point
+        .chartOverlay { proxy in
+            GeometryReader { geometry in
+                Color.clear.contentShape(Rectangle()).onTapGesture { point in
+                    guard let plot = proxy.plotFrame else { return }
+                    let frame = geometry[plot]
+                    guard frame.contains(point),
+                          let day: String = proxy.value(atX: point.x - frame.minX),
+                          let column = proxy.position(forX: day) else { selection = nil; return }
+                    anchorX = geometry.frame(in: .named("distribution")).minX + frame.minX + column
+                    selection = selection == day ? nil : day
+                }
             }
         }
     }

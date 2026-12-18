@@ -25,7 +25,9 @@ pub struct LibraryBook {
     pub authors: Vec<String>,
     pub file_name: String,
     pub path: PathBuf,
-    pub cover_bytes: Option<Vec<u8>>,
+    /// Only the file reference travels with book lists and metadata snapshots.
+    /// Read the encoded cover on the worker that consumes it.
+    pub cover_path: Option<PathBuf>,
     pub cached_toc: Option<Arc<[TocEntry]>>,
     pub added_at: u64,
 }
@@ -111,10 +113,12 @@ impl LocalLibrary {
             .books
             .into_iter()
             .map(|book| {
-                let cover_bytes = book
+                let cover_path = book
                     .cover_name
-                    .as_ref()
-                    .and_then(|name| fs::read(root.join(COVERS_DIRECTORY).join(name)).ok());
+                    .as_deref()
+                    .filter(|name| Path::new(name).file_name().and_then(|n| n.to_str()) == Some(*name))
+                    .map(|name| root.join(COVERS_DIRECTORY).join(name))
+                    .filter(|path| path.is_file());
                 let cached_toc =
                     load_toc_metadata(&root, &book.id).or_else(|| book.cached_toc.map(Arc::from));
                 LibraryBook {
@@ -124,7 +128,7 @@ impl LocalLibrary {
                     authors: book.authors,
                     file_name: book.file_name,
                     path: root.join(BOOKS_DIRECTORY).join(book.storage_name),
-                    cover_bytes,
+                    cover_path,
                     added_at: book.added_at,
                 }
             })
@@ -228,8 +232,10 @@ impl LocalLibrary {
         };
         let format = publication.format();
         let storage_name = format!("{id}.{}", format.storage_extension());
-        let cover_bytes = publication.cover_bytes().map(<[u8]>::to_vec);
-        let cover_name = cover_bytes.as_ref().map(|_| format!("{id}.cover"));
+        let cover = publication.cover_bytes();
+        let cover_path = cover.map(|_| {
+            self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover"))
+        });
         let book = LibraryBook {
             cached_toc: Some(publication.book().table_of_contents.clone().into()),
             id,
@@ -237,10 +243,10 @@ impl LocalLibrary {
             authors: metadata.authors.clone(),
             file_name,
             path: self.root.join(BOOKS_DIRECTORY).join(storage_name),
-            cover_bytes,
+            cover_path,
             added_at: unix_timestamp_millis(),
         };
-        self.commit_import(&book, &bytes, cover_name.as_deref())?;
+        self.commit_import(&book, &bytes, cover)?;
         Ok((book, true))
     }
 
@@ -267,10 +273,10 @@ impl LocalLibrary {
             remote.authors.clone()
         };
         let storage_name = format!("{}.{}", remote.id, publication.format().storage_extension());
-        let cover_bytes = remote
-            .cover
-            .or_else(|| publication.cover_bytes().map(<[u8]>::to_vec));
-        let cover_name = cover_bytes.as_ref().map(|_| format!("{}.cover", remote.id));
+        let cover = remote.cover.as_deref().or_else(|| publication.cover_bytes());
+        let cover_path = cover.map(|_| {
+            self.root.join(COVERS_DIRECTORY).join(format!("{}.cover", remote.id))
+        });
         let book = LibraryBook {
             cached_toc: Some(publication.book().table_of_contents.clone().into()),
             id: remote.id,
@@ -278,10 +284,10 @@ impl LocalLibrary {
             authors,
             file_name: remote.file_name,
             path: self.root.join(BOOKS_DIRECTORY).join(storage_name),
-            cover_bytes,
+            cover_path,
             added_at: remote.added_at,
         };
-        self.commit_import(&book, &remote.content, cover_name.as_deref())?;
+        self.commit_import(&book, &remote.content, cover)?;
         Ok(true)
     }
 
@@ -371,15 +377,13 @@ impl LocalLibrary {
         for (id, bytes) in covers {
             let Some(book) = books
                 .iter_mut()
-                .find(|book| &book.id == id && book.cover_bytes.is_none())
+                .find(|book| &book.id == id && book.cover_path.is_none())
             else {
                 continue;
             };
-            fs::write(
-                self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover")),
-                bytes,
-            )?;
-            book.cover_bytes = Some(bytes.clone());
+            let path = self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover"));
+            write_bytes_atomic(&path, bytes)?;
+            book.cover_path = Some(path);
             changed = true;
         }
         if changed {
@@ -407,9 +411,11 @@ impl LocalLibrary {
                         .unwrap_or_default()
                         .to_owned(),
                     cover_name: book
-                        .cover_bytes
-                        .as_ref()
-                        .map(|_| format!("{}.cover", book.id)),
+                        .cover_path
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned),
                     added_at: book.added_at,
                 })
                 .collect(),
@@ -422,11 +428,10 @@ impl LocalLibrary {
         &mut self,
         book: &LibraryBook,
         content: &[u8],
-        cover_name: Option<&str>,
+        cover: Option<&[u8]>,
     ) -> LibraryResult<()> {
         write_bytes_atomic(&book.path, content)?;
-        let cover_path = cover_name.map(|name| self.root.join(COVERS_DIRECTORY).join(name));
-        if let (Some(path), Some(cover)) = (&cover_path, &book.cover_bytes)
+        if let (Some(path), Some(cover)) = (&book.cover_path, cover)
             && let Err(error) = write_bytes_atomic(path, cover)
         {
             remove_if_exists_warn(&book.path);
@@ -438,7 +443,7 @@ impl LocalLibrary {
         books.sort_by_key(|entry| std::cmp::Reverse(entry.added_at));
         if let Err(error) = self.persist_books(&books) {
             remove_if_exists_warn(&book.path);
-            if let Some(path) = &cover_path {
+            if let Some(path) = &book.cover_path {
                 remove_if_exists_warn(path);
             }
             return Err(error);
@@ -510,7 +515,7 @@ mod tests {
             authors: Vec::new(),
             file_name: "source.epub".into(),
             path: root.join(BOOKS_DIRECTORY).join("missing.epub"),
-            cover_bytes: None,
+            cover_path: None,
             added_at: 1,
         });
         library.persist().unwrap();
@@ -538,7 +543,7 @@ mod tests {
     fn missing_cover_backfill_persists_without_overwriting_existing_covers() {
         let root = test_directory("cover-backfill");
         let mut library = LocalLibrary::load_from(root.clone()).unwrap();
-        for (id, cover) in [("missing", None), ("existing", Some(b"original".to_vec()))] {
+        for (id, has_cover) in [("missing", false), ("existing", true)] {
             library.books.push(LibraryBook {
                 cached_toc: None,
                 id: id.into(),
@@ -546,7 +551,7 @@ mod tests {
                 authors: Vec::new(),
                 file_name: format!("{id}.epub"),
                 path: root.join(BOOKS_DIRECTORY).join(format!("{id}.epub")),
-                cover_bytes: cover,
+                cover_path: has_cover.then(|| root.join(COVERS_DIRECTORY).join(format!("{id}.cover"))),
                 added_at: 1,
             });
         }
@@ -564,26 +569,11 @@ mod tests {
             ])
             .unwrap();
         let loaded = LocalLibrary::load_from(root.clone()).unwrap();
-        assert_eq!(
-            loaded
-                .books
-                .iter()
-                .find(|b| b.id == "missing")
-                .unwrap()
-                .cover_bytes
-                .as_deref(),
-            Some(b"generated".as_slice())
-        );
-        assert_eq!(
-            loaded
-                .books
-                .iter()
-                .find(|b| b.id == "existing")
-                .unwrap()
-                .cover_bytes
-                .as_deref(),
-            Some(b"original".as_slice())
-        );
+        for (id, expected) in [("missing", "generated"), ("existing", "original")] {
+            let book = loaded.books.iter().find(|b| b.id == id).unwrap();
+            let path = book.cover_path.as_ref().unwrap();
+            assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+        }
         assert!(!root.join(COVERS_DIRECTORY).join("removed.cover").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -600,7 +590,7 @@ mod tests {
                 authors: Vec::new(),
                 file_name: format!("{id}.pdf"),
                 path: root.join(BOOKS_DIRECTORY).join(format!("{id}.pdf")),
-                cover_bytes: None,
+                cover_path: None,
                 added_at: 1,
             });
         }
@@ -658,7 +648,7 @@ mod tests {
             authors: vec!["作者".into()],
             file_name: "source.epub".into(),
             path: managed_path,
-            cover_bytes: None,
+            cover_path: None,
             added_at: 42,
         });
         library.persist().unwrap();
@@ -685,7 +675,7 @@ mod tests {
             authors: Vec::new(),
             file_name: "original.epub".into(),
             path: managed_path.clone(),
-            cover_bytes: None,
+            cover_path: None,
             added_at: 1,
         });
         library.persist().unwrap();
@@ -735,7 +725,7 @@ mod tests {
             authors: Vec::new(),
             file_name: "book.pdf".into(),
             path: managed_path,
-            cover_bytes: None,
+            cover_path: None,
             added_at: 1,
         });
         library.persist().unwrap();
@@ -823,7 +813,7 @@ mod tests {
             authors: Vec::new(),
             file_name: "original.epub".into(),
             path: managed_path.clone(),
-            cover_bytes: None,
+            cover_path: None,
             added_at: 1,
         });
         library.persist().unwrap();

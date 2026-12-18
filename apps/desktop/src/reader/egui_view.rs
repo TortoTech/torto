@@ -684,8 +684,8 @@ impl DesktopReader {
     ) {
         covers.begin_frame(ctx);
         self.cover_texture = if self.ui.sidebar_motion.value > 0.001 {
-            self.cover.as_deref().and_then(|bytes| {
-                covers.texture_sized(ctx, &self.book_id, bytes, chrome::SIDEBAR_COVER_SIZE)
+            self.cover.as_ref().and_then(|source| {
+                covers.texture_sized(ctx, &self.book_id, source, chrome::SIDEBAR_COVER_SIZE)
             })
         } else {
             None
@@ -10132,7 +10132,7 @@ mod reference_suggestion_label_tests {
                     authors: vec!["Karen Cheng".into()],
                     file_name: "book.epub".into(),
                     path: "book.epub".into(),
-                    cover_bytes: None,
+                    cover_path: None,
                     added_at: 0,
                     cached_toc: Some(toc.into()),
                 };
@@ -10398,7 +10398,7 @@ mod reference_suggestion_label_tests {
                 authors: vec![],
                 file_name: format!("book.{}", format.storage_extension()),
                 path: "book".into(),
-                cover_bytes: None,
+                cover_path: None,
                 added_at: 0,
                 cached_toc: None,
             };
@@ -10535,7 +10535,7 @@ mod reference_suggestion_label_tests {
                     authors: vec![],
                     file_name: format!("book.{}", format.storage_extension()),
                     path: "book".into(),
-                    cover_bytes: None,
+                    cover_path: None,
                     added_at: 0,
                     cached_toc: None,
                 };

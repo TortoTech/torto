@@ -20,7 +20,7 @@ use sync_schedule::SyncSchedule;
 
 pub(crate) use sync_button::SyncButtonState;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -106,6 +106,7 @@ pub(crate) struct ShelfFeature {
     feedback_requested: bool,
     cover_textures: covers::CoverCache,
     read_activity: ReadingActivity,
+    view_cache: ShelfViewCache,
     refresh_generation: u64,
     refresh_requested: bool,
     refresh_job: BackgroundJob<(u64, Result<ShelfSnapshot, String>)>,
@@ -122,6 +123,59 @@ enum ShelfFilter {
     Finished,
     ToRead,
     Group(String),
+}
+
+// One result per shelf, never a history of previous searches. An active frame
+// can finish rendering its snapshot even when a card action changes the library.
+#[derive(Default)]
+struct ShelfViewCache {
+    list: Option<Arc<ShelfList>>,
+    counts: Option<Arc<ShelfCounts>>,
+}
+
+#[derive(Default)]
+struct ShelfCounts {
+    finished: usize,
+    to_read: usize,
+    groups: HashMap<String, usize>,
+}
+
+struct ShelfList {
+    query: String,
+    filter: ShelfFilter,
+    books: Vec<LibraryBook>,
+    positions: HashMap<String, usize>,
+}
+
+impl ShelfViewCache {
+    fn list(
+        &mut self,
+        query: &str,
+        filter: &ShelfFilter,
+        build: impl FnOnce(&str) -> Vec<LibraryBook>,
+    ) -> Arc<ShelfList> {
+        let query = query.trim();
+        if let Some(list) = &self.list
+            && list.query == query
+            && &list.filter == filter
+        {
+            return Arc::clone(list);
+        }
+        let books = build(&query.to_lowercase());
+        let positions = books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id.clone(), i))
+            .collect();
+        let list = Arc::new(ShelfList {
+            query: query.to_owned(),
+            filter: filter.clone(),
+            books,
+            positions,
+        });
+        self.list = Some(Arc::clone(&list));
+        list
+    }
 }
 
 impl ShelfFilter {
@@ -571,6 +625,7 @@ impl ShelfFeature {
             feedback_requested: false,
             cover_textures: covers::CoverCache::default(),
             read_activity: ReadingActivity::default(),
+            view_cache: ShelfViewCache::default(),
             refresh_generation: 0,
             refresh_requested: false,
             refresh_job: BackgroundJob::default(),
@@ -631,6 +686,8 @@ impl ShelfFeature {
 
     fn import_books(&mut self, paths: &[PathBuf]) {
         self.shelf.error = None;
+        // A batch may import some files before a later file fails.
+        self.view_cache = ShelfViewCache::default();
         match self.shelf.library.import_files(paths) {
             Ok(summary) => {
                 if summary.imported > 0 {
@@ -781,6 +838,7 @@ impl ShelfFeature {
     }
 
     fn refresh_read_activity(&mut self) {
+        self.view_cache = ShelfViewCache::default();
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_requested = true;
     }
@@ -826,16 +884,18 @@ impl ShelfFeature {
         if self.read_activity.poll() {
             self.refresh_read_activity();
         }
-        if let Some(covers) = self.cover_job.poll()
-            && let Err(error) = self.shelf.library.update_missing_covers(&covers)
-        {
-            tracing::warn!(%error, "failed to persist generated covers");
+        if let Some(covers) = self.cover_job.poll() && !covers.is_empty() {
+            self.view_cache.list = None;
+            if let Err(error) = self.shelf.library.update_missing_covers(&covers) {
+                tracing::warn!(%error, "failed to persist generated covers");
+            }
         }
         if let Some((generation, result)) = self.refresh_job.poll()
             && generation == self.refresh_generation
         {
             match result {
                 Ok(snapshot) => {
+                    self.view_cache = ShelfViewCache::default();
                     self.statistics.apply_shelf_snapshot(snapshot.statistics);
                     self.read_activity.apply_snapshot(snapshot.activity);
                     if let Some(to_read) = snapshot.to_read {
@@ -965,10 +1025,10 @@ impl ShelfFeature {
                         authors: book.authors.clone(),
                         file_name: book.file_name.clone(),
                         path: book.path.clone(),
-                        cover_bytes: if mode == SyncMode::Derived {
+                        cover_path: if mode == SyncMode::Derived {
                             None
                         } else {
-                            book.cover_bytes.clone()
+                            book.cover_path.clone()
                         },
                         added_at: book.added_at,
                     })
@@ -1016,7 +1076,7 @@ impl ShelfFeature {
                 .books()
                 .iter()
                 .filter(|book| {
-                    book.cover_bytes.is_none() && !self.cover_attempts.contains(&book.id)
+                    book.cover_path.is_none() && !self.cover_attempts.contains(&book.id)
                 })
                 .take(8)
                 .map(|book| (book.id.clone(), book.path.clone()))
@@ -1061,7 +1121,7 @@ impl ShelfFeature {
                     authors: book.authors.clone(),
                     file_name: book.file_name.clone(),
                     path: book.path.clone(),
-                    cover_bytes: None,
+                    cover_path: None,
                     added_at: book.added_at,
                 })
                 .collect();
@@ -1284,6 +1344,7 @@ impl ShelfFeature {
                 match self.shelf.library.import_remote(*book) {
                     Ok(imported) => {
                         if imported {
+                            self.view_cache = ShelfViewCache::default();
                             self.cover_textures.clear();
                         }
                         fs::remove_file(&cache_path).ok();
@@ -1299,6 +1360,7 @@ impl ShelfFeature {
                 }
             }
             SyncProgress::CoverDownloaded { book_id, bytes } => {
+                self.view_cache.list = None;
                 let result = self.shelf.library.update_missing_covers(&[(book_id.clone(), bytes)])
                     .and_then(|()| crate::sync::acknowledge_downloaded_cover(&self.sync.settings, &book_id));
                 match result {
@@ -1425,7 +1487,7 @@ impl ShelfFeature {
                     self.cover_textures.texture_sized(
                         ui.ctx(),
                         id,
-                        book.cover_bytes.as_deref()?,
+                        book.cover_path.as_deref()?,
                         size,
                     )
                 },
@@ -1524,47 +1586,11 @@ impl ShelfFeature {
                 }
                 ui.add_space(10.0);
 
-                let query = self.shelf.query.trim().to_lowercase();
-                let active_filter = self.shelf.active_filter.clone();
-                let mut books: Vec<LibraryBook> = self
-                    .shelf
-                    .library
-                    .books()
-                    .iter()
-                    .filter(|book| shelf::matches_query(&book.title, &book.authors, &query))
-                    .filter(|book| {
-                        let (status, group) = match &active_filter {
-                            ShelfFilter::All => (Filter::All, None),
-                            ShelfFilter::Finished => (Filter::Finished, None),
-                            ShelfFilter::ToRead => (Filter::ToRead, None),
-                            ShelfFilter::Group(id) => (Filter::All, Some(id.as_str())),
-                        };
-                        status.matches(
-                            self.shelf.to_read_book_ids.contains(&book.id),
-                            self.statistics.status(&book.id) == crate::statistics::Status::Finished,
-                        ) && shelf::matches_group(
-                            self.shelf.book_groups.get(&book.id).map(String::as_str),
-                            group,
-                        )
-                    })
-                    // Covers remain in the library; copying their encoded
-                    // bytes on every animation frame dominates shelf CPU work.
-                    .map(|book| LibraryBook {
-                        cached_toc: None,
-                        id: book.id.clone(),
-                        title: book.title.clone(),
-                        authors: book.authors.clone(),
-                        file_name: book.file_name.clone(),
-                        path: book.path.clone(),
-                        cover_bytes: None,
-                        added_at: book.added_at,
-                    })
-                    .collect();
-                sort_shelf_books(&mut books, self.read_activity.times());
-                if !self.shelf.selected_book_ids.is_empty() {
-                    let visible: HashSet<_> = books.iter().map(|book| book.id.as_str()).collect();
-                    self.shelf.selected_book_ids.retain(|id| visible.contains(id.as_str()));
-                }
+                let list = self.shelf_list();
+                let books = &list.books;
+                self.shelf
+                    .selected_book_ids
+                    .retain(|id| list.positions.contains_key(id));
                 if search_response.changed() {
                     self.shelf.selected_book_id = books.first().map(|book| book.id.clone());
                     // Keep the editor active while the user continues typing. The first result
@@ -1572,15 +1598,19 @@ impl ShelfFeature {
                     self.shelf.focus_selected_book = false;
                 } else if update_shelf_selection(
                     &mut self.shelf.selected_book_id,
-                    &books,
+                    &list,
                     self.read_activity.is_ready(),
                 ) {
                     self.shelf.focus_selected_book = !search_response.has_focus();
                 }
                 if books.is_empty() {
-                    self.empty_shelf(ui, query.is_empty() && active_filter == ShelfFilter::All);
+                    self.empty_shelf(ui, list.query.is_empty() && list.filter == ShelfFilter::All);
                 } else {
-                    let bottom_reserve = if self.shelf.multi_select_mode { 56.0 } else { 0.0 };
+                    let bottom_reserve = if self.shelf.multi_select_mode {
+                        56.0
+                    } else {
+                        0.0
+                    };
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - bottom_reserve).max(120.0))
                         .show(ui, |ui| {
@@ -1589,7 +1619,7 @@ impl ShelfFeature {
                             );
                             self.book_grid(
                                 ui,
-                                &books,
+                                &list,
                                 search_response.has_focus(),
                                 interaction_blocked,
                             );
@@ -1597,7 +1627,7 @@ impl ShelfFeature {
                         });
                 }
                 if self.shelf.multi_select_mode {
-                    self.shelf_batch_bar(ui, &books, interaction_blocked);
+                    self.shelf_batch_bar(ui, books, interaction_blocked);
                 }
             });
         if let Some(drawer) = drawer {
@@ -1797,23 +1827,58 @@ impl ShelfFeature {
         );
     }
 
+    fn shelf_list(&mut self) -> Arc<ShelfList> {
+        let shelf = &self.shelf;
+        self.view_cache
+            .list(&shelf.query, &shelf.active_filter, |query| {
+                let (status, group) = match &shelf.active_filter {
+                    ShelfFilter::All => (Filter::All, None),
+                    ShelfFilter::Finished => (Filter::Finished, None),
+                    ShelfFilter::ToRead => (Filter::ToRead, None),
+                    ShelfFilter::Group(id) => (Filter::All, Some(id.as_str())),
+                };
+                let mut books: Vec<_> = shelf
+                    .library
+                    .books()
+                    .iter()
+                    .filter(|book| shelf::matches_query(&book.title, &book.authors, query))
+                    .filter(|book| {
+                        status.matches(
+                            shelf.to_read_book_ids.contains(&book.id),
+                            self.statistics.status(&book.id) == crate::statistics::Status::Finished,
+                        ) && shelf::matches_group(
+                            shelf.book_groups.get(&book.id).map(String::as_str),
+                            group,
+                        )
+                    })
+                    .map(|book| LibraryBook {
+                        cached_toc: None,
+                        ..book.clone()
+                    })
+                    .collect();
+                sort_shelf_books(&mut books, self.read_activity.times());
+                books
+            })
+    }
+
     fn book_grid(
         &mut self,
         ui: &mut egui::Ui,
-        books: &[LibraryBook],
+        list: &ShelfList,
         search_has_focus: bool,
         interaction_blocked: bool,
     ) {
+        let books = &list.books;
         if ui.input(|input| input.pointer.primary_pressed() || !input.focused) {
             self.shelf.ignore_book_release = None;
         }
         let metrics = shelf_card_metrics(ui.available_width());
         let columns = metrics.columns;
-        let selected_index = self
+        let mut selected_index = self
             .shelf
             .selected_book_id
             .as_ref()
-            .and_then(|selected| books.iter().position(|book| &book.id == selected))
+            .and_then(|selected| list.positions.get(selected).copied())
             .unwrap_or(0);
         let keyboard_action = if !interaction_blocked && self.shelf.remove_confirmation.is_none() {
             shelf_keyboard_action(ui, search_has_focus)
@@ -1823,9 +1888,9 @@ impl ShelfFeature {
         let mut open_path = None;
         match keyboard_action {
             Some(ShelfKeyboardAction::Move(direction)) => {
-                let next_index =
+                selected_index =
                     move_shelf_selection(selected_index, books.len(), columns, direction);
-                self.shelf.selected_book_id = Some(books[next_index].id.clone());
+                self.shelf.selected_book_id = Some(books[selected_index].id.clone());
                 self.shelf.focus_selected_book = true;
             }
             Some(ShelfKeyboardAction::FocusSelection) => {
@@ -1837,10 +1902,6 @@ impl ShelfFeature {
             None => {}
         }
         let selected_id = self.shelf.selected_book_id.clone();
-        let selected_index = selected_id
-            .as_ref()
-            .and_then(|id| books.iter().position(|book| &book.id == id))
-            .unwrap_or(0);
         let request_selected_focus = std::mem::take(&mut self.shelf.focus_selected_book);
         let target_visible = show_virtual_shelf_grid(
             ui,
@@ -2159,14 +2220,8 @@ impl ShelfFeature {
     }
 
     fn cover_texture(&mut self, ctx: &egui::Context, book: &LibraryBook) -> Option<TextureHandle> {
-        let original = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .find(|original| original.id == book.id)?;
         self.cover_textures
-            .texture(ctx, &book.id, original.cover_bytes.as_deref()?)
+            .texture(ctx, &book.id, book.cover_path.as_deref()?)
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2502,20 +2557,23 @@ impl ShelfFeature {
 
     fn shelf_library_drawer(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
         let total_count = self.shelf.library.books().len();
-        let finished_count = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .filter(|b| self.statistics.status(&b.id) == crate::statistics::Status::Finished)
-            .count();
-        let to_read_count = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .filter(|b| self.shelf.to_read_book_ids.contains(&b.id))
-            .count();
+        let counts = Arc::clone(self.view_cache.counts.get_or_insert_with(|| {
+            let mut counts = ShelfCounts::default();
+            for book in self.shelf.library.books() {
+                if self.statistics.status(&book.id) == crate::statistics::Status::Finished {
+                    counts.finished += 1;
+                }
+                if self.shelf.to_read_book_ids.contains(&book.id) {
+                    counts.to_read += 1;
+                }
+            }
+            for group in self.shelf.book_groups.values() {
+                *counts.groups.entry(group.clone()).or_default() += 1;
+            }
+            Arc::new(counts)
+        }));
+        let finished_count = counts.finished;
+        let to_read_count = counts.to_read;
 
         let active_filter = self.shelf.active_filter.clone();
         let mut next_filter: Option<ShelfFilter> = None;
@@ -2720,12 +2778,7 @@ impl ShelfFeature {
                         continue;
                     }
 
-                    let count = self
-                        .shelf
-                        .book_groups
-                        .values()
-                        .filter(|gid| gid.as_str() == group.id.as_str())
-                        .count();
+                    let count = counts.groups.get(&group.id).copied().unwrap_or_default();
                     let selected = active_filter == ShelfFilter::Group(group.id.clone());
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 30.0),
@@ -3875,17 +3928,17 @@ fn selection_after_reader(last_opened: Option<&str>, books: &[LibraryBook]) -> O
 /// choice made during startup, including search or keyboard navigation, wins.
 fn update_shelf_selection(
     selected: &mut Option<String>,
-    books: &[LibraryBook],
+    list: &ShelfList,
     activity_ready: bool,
 ) -> bool {
     if !activity_ready
         || selected
             .as_ref()
-            .is_some_and(|id| books.iter().any(|book| &book.id == id))
+            .is_some_and(|id| list.positions.contains_key(id))
     {
         return false;
     }
-    let next = books.first().map(|book| book.id.clone());
+    let next = list.books.first().map(|book| book.id.clone());
     let changed = *selected != next;
     *selected = next;
     changed
@@ -4091,6 +4144,34 @@ mod tests {
         assert!(saw_target, "offscreen keyboard target must become visible");
     }
 
+    fn test_list(books: &[LibraryBook]) -> Arc<ShelfList> {
+        ShelfViewCache::default().list("", &ShelfFilter::All, |_| books.to_vec())
+    }
+
+    #[test]
+    fn shelf_list_reuses_only_the_current_query_filter_and_snapshot() {
+        let mut cache = ShelfViewCache::default();
+        let first = cache.list(" Author ", &ShelfFilter::All, |query| {
+            assert_eq!(query, "author");
+            vec![book("first", 1), book("second", 2)]
+        });
+        let again = cache.list("Author", &ShelfFilter::All, |_| {
+            panic!("rebuilt while scrolling")
+        });
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(again.positions["second"], 1);
+
+        let group = ShelfFilter::Group("group".into());
+        let filtered = cache.list("Author", &group, |_| vec![book("second", 2)]);
+        assert_eq!(filtered.positions["second"], 0);
+        let empty = cache.list("other", &group, |_| Vec::new());
+        assert!(empty.books.is_empty());
+        cache = ShelfViewCache::default();
+        let refreshed = cache.list("other", &group, |_| vec![book("added", 3)]);
+        assert_eq!(refreshed.positions["added"], 0);
+        assert_eq!(first.books.len(), 2);
+    }
+
     fn book(id: &str, added_at: u64) -> LibraryBook {
         LibraryBook {
             cached_toc: None,
@@ -4099,7 +4180,7 @@ mod tests {
             authors: Vec::new(),
             file_name: format!("{id}.epub"),
             path: PathBuf::from(format!("{id}.epub")),
-            cover_bytes: None,
+            cover_path: None,
             added_at,
         }
     }
@@ -4292,7 +4373,7 @@ mod tests {
         assert_eq!(books[0].id, "imported");
         assert!(!update_shelf_selection(
             &mut selected,
-            &books,
+            &test_list(&books),
             activity.is_ready()
         ));
         assert_eq!(selected, None, "loading must not select the newest import");
@@ -4303,7 +4384,7 @@ mod tests {
         assert_eq!(books[0].id, "read");
         assert!(update_shelf_selection(
             &mut selected,
-            &books,
+            &test_list(&books),
             activity.is_ready()
         ));
         assert_eq!(selected.as_deref(), Some("read"));
@@ -4317,9 +4398,9 @@ mod tests {
     fn startup_activity_does_not_replace_an_explicit_selection() {
         let mut books = vec![book("read", 100), book("imported", 300)];
         let mut selected = Some("imported".to_owned());
-        assert!(!update_shelf_selection(&mut selected, &books, false));
+        assert!(!update_shelf_selection(&mut selected, &test_list(&books), false));
         sort_shelf_books(&mut books, &HashMap::from([("read".into(), 400)]));
-        assert!(!update_shelf_selection(&mut selected, &books, true));
+        assert!(!update_shelf_selection(&mut selected, &test_list(&books), true));
         assert_eq!(selected.as_deref(), Some("imported"));
     }
 

@@ -15,6 +15,7 @@ Credentials such as API keys and WebDAV passwords are stored through the operati
 Torto only sends data to external services when you enable and configure a corresponding feature:
 
 - AI chat, translation, semantic search, and metadata extraction may send selected book text, page images, or prompts to the AI provider you configure.
+- When you enable web search in the iOS reading assistant, the selected search provider receives search queries that may include book content.
 - PDF OCR may send PDF pages or page images to the OCR provider you configure.
 - WebDAV synchronization sends books, reading data, and supported generated book data directly to the WebDAV service you configure.
 
@@ -22,11 +23,11 @@ Those providers process data under their own privacy policies. TortoTech does no
 
 ## Network access and updates
 
-The Microsoft Store and Mac App Store editions receive updates through their respective stores. Direct-download editions may check Torto's public GitHub releases for updates. Torto may also access remote resources that are explicitly referenced by a book or requested by you.
+The Microsoft Store, Mac App Store and iOS App Store editions receive updates through their respective stores. Direct-download editions may check Torto's public GitHub releases for updates. Torto may also access remote resources that are explicitly referenced by a book or requested by you.
 
 ## Feedback and feature requests
 
-When you submit feedback, Torto sends your description, selected report type, app version, operating system version, window size and display scale to TortoTech's feedback service, which creates a **public GitHub Issue**. Reports opened from the reader also include the book's original title, authors, languages, format and layout, the current chapter/book-relative location when available, and reader layout and translation settings. In focus mode, available source node identifiers and ranges for the active unit are included; the paragraph text is not automatically attached. Opening the feedback dialog alone does not send a report.
+When you submit feedback, Torto sends your description, selected report type, app version, operating system version, window size and display scale to TortoTech's feedback service, which creates a **public GitHub Issue**. Reports opened from the reader also include the book's original title, authors, languages, format and layout, the current chapter/book-relative location when available, and reader layout and translation settings. In focus mode, available source node identifiers and ranges for the active unit are included; the paragraph text is not automatically attached. On iOS, you can choose to include the text of the current book section with a bug report. This option is off by default for new reports. The confirmation identifies reports that include section text, including retries. Opening the feedback dialog alone does not send a report.
 
 Complete books, screenshots, logs, API keys, account details, highlights and chat history are not automatically attached. Any personal information you enter in the description will be public. A pending submission is saved locally so retries can reuse the same report. The service retains the request identifier, content hash, submission state and Issue link to prevent duplicates; it does not retain the description or book metadata in its database. The published report is held by GitHub under its own policies. Contact the repository maintainers to request removal of a published report.
 

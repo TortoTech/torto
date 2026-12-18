@@ -180,6 +180,18 @@ impl LayerRenderer {
         self.scene = None;
     }
 
+    pub(super) fn release_offscreen(&mut self) -> usize {
+        let before = self.bytes;
+        self.tiles.retain(|_, tile| {
+            if tile.used == self.epoch {
+                return true;
+            }
+            self.bytes -= texture_bytes(tile.pixels.size);
+            false
+        });
+        before - self.bytes
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.pending
     }

@@ -261,6 +261,7 @@ struct MobileSearchField: View {
     let title: String
     @Binding var query: String
     @FocusState private var focused: Bool
+    var clearIcon = "close"
     var autofocus = false
     var settings = false
     var dismissOnSubmit = false
@@ -277,7 +278,7 @@ struct MobileSearchField: View {
                     submit()
                 }
             if !query.isEmpty {
-                MobileIconButton(icon: "close", label: mobileText("清除", "Clear"), size: 18) { query = "" }
+                MobileIconButton(icon: clearIcon, label: mobileText("清除", "Clear"), size: 18) { query = "" }
                     .frame(width: settings ? 44 : 40, height: 44)
             }
         }

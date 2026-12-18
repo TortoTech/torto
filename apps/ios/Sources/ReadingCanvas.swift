@@ -8,10 +8,12 @@ struct ReadingCanvas: UIViewRepresentable {
     let turn: (Bool, Bool, Bool) -> Void
     let activate: (CGPoint) -> Void
     let select: (CGPoint, CGPoint) -> Void
-    let splitSentences: (Bool) -> Void
+    let splitSentences: (Bool, String) -> Void
+    let chatOpen: Bool
     let focusHighlight: (Bool) -> Void
     let focusNote: (Bool) -> Void
     let focusChat: () -> Void
+    let chatGaps: [ParagraphGap]
     let moving: (Bool) -> Void
     let turnMotion: ReaderModel.TurnMotion?
     let turnPending: Bool
@@ -27,6 +29,9 @@ struct ReadingCanvas: UIViewRepresentable {
     final class Canvas: UIView, UIGestureRecognizerDelegate {
         private var input: ReadingCanvas?
         private var panOffset = CGPoint.zero
+        private var threeFingerPeak = CGPoint.zero
+        private var gestureFocusKey: String?
+        private var sentenceSource: String?
         private var selectionStart = CGPoint.zero
         private var axis: Axis?
         private var dragActive = false
@@ -101,8 +106,9 @@ struct ReadingCanvas: UIViewRepresentable {
             } else if changed && !dragActive && handle == nil && pendingOffset == nil && animation == nil {
                 panOffset = .zero
             }
-            if changed { setNeedsLayout() }
-            if changed || previous?.selection != value.selection || pendingOffset != nil || dragActive {
+            let gapsChanged = previous?.chatGaps != value.chatGaps
+            if changed || gapsChanged { setNeedsLayout() }
+            if changed || gapsChanged || previous?.selection != value.selection || pendingOffset != nil || dragActive {
                 setNeedsDisplay()
             }
         }
@@ -163,8 +169,11 @@ struct ReadingCanvas: UIViewRepresentable {
             let sx = bounds.width / CGFloat(viewport.width)
             let sy = bounds.height / CGFloat(viewport.height)
             accessibilityRows = input.frame.info.regions.compactMap { region in
-                let rect = region.bounds.map(rectangle).reduce(CGRect.null) { $0.union($1) }
-                    .applying(CGAffineTransform(scaleX: sx, y: sy)).intersection(bounds)
+                var rect = region.bounds.map(rectangle).reduce(CGRect.null) { $0.union($1) }
+                    .applying(CGAffineTransform(scaleX: sx, y: sy))
+                let offset = input.chatGaps.first.map { $0.top - $0.anchor } ?? 0
+                let extra = input.chatGaps.filter { $0.anchor < rect.midY }.reduce(offset) { $0 + $1.height }
+                rect = rect.offsetBy(dx: 0, dy: extra).intersection(bounds)
                 guard !rect.isEmpty, !rect.isNull, !region.text.isEmpty else { return nil }
                 let element = UIAccessibilityElement(accessibilityContainer: self)
                 element.accessibilityLabel = region.text
@@ -197,6 +206,26 @@ struct ReadingCanvas: UIViewRepresentable {
             ctx.setFillColor(Self.color(frame.info.focusFadeColor | 0xff000000).cgColor)
             ctx.fill(viewport)
 
+            if let first = input.chatGaps.first, animation == nil, !dragActive {
+                // Reuse a single retained raster, clipping each run between inline cards.
+                let ratio = height / max(bounds.height, 1)
+                var start: CGFloat = 0
+                var shift = (first.top - first.anchor) * ratio
+                func drawRun(until end: CGFloat) {
+                    guard end > start, start < height else { return }
+                    ctx.saveGState()
+                    ctx.clip(to: CGRect(x: 0, y: start, width: width, height: end - start))
+                    paint(frame, offset: CGPoint(x: 0, y: shift), in: ctx)
+                    ctx.restoreGState()
+                }
+                for gap in input.chatGaps {
+                    drawRun(until: gap.top * ratio)
+                    start = max(0, (gap.top + gap.height) * ratio)
+                    shift += gap.height * ratio
+                }
+                drawRun(until: height)
+                return
+            }
             if let transition = animation {
                 let sign: CGFloat = transition.forward ? -1 : 1
                 if let old = transition.frame, transition.horizontal {
@@ -248,13 +277,13 @@ struct ReadingCanvas: UIViewRepresentable {
                     }
                 }
                 if !info.marks.isEmpty {
-                    ctx.setFillColor(Self.color(0x55d8b86a).cgColor)
+                    ctx.setFillColor(Self.color(annotationHighlightColor()).cgColor)
                     ctx.beginPath()
                     for mark in info.marks { ctx.addRect(rectangle(mark)) }
                     ctx.fillPath(using: .winding)
                 }
                 if let selection {
-                    ctx.setFillColor(Self.color(0x55448967).cgColor)
+                    ctx.setFillColor(Self.color(textSelectionColor()).cgColor)
                     ctx.beginPath()
                     for area in selection.bounds { ctx.addRect(rectangle(area)) }
                     ctx.fillPath(using: .winding)
@@ -265,11 +294,24 @@ struct ReadingCanvas: UIViewRepresentable {
                 UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
                                                                    width: width, height: CGFloat(info.rasterHeight)))
                 if !info.marks.isEmpty {
-                    ctx.setFillColor(Self.color(0x55d8b86a).cgColor)
+                    ctx.setFillColor(Self.color(annotationHighlightColor()).cgColor)
                     ctx.beginPath()
                     for mark in info.marks { ctx.addRect(rectangle(mark)) }
                     ctx.fillPath(using: .winding)
                 }
+            }
+            if !info.thoughtMarks.isEmpty {
+                ctx.saveGState()
+                ctx.setStrokeColor(Self.color(thoughtUnderlineColor()).cgColor)
+                ctx.setLineWidth(1)
+                ctx.setLineDash(phase: 0, lengths: [3, 2])
+                for mark in info.thoughtMarks {
+                    let box = rectangle(mark)
+                    ctx.move(to: CGPoint(x: box.minX, y: box.maxY))
+                    ctx.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
             }
             if !info.focusBounds.isEmpty {
                 ctx.saveGState()
@@ -284,12 +326,12 @@ struct ReadingCanvas: UIViewRepresentable {
             }
             if let selection {
                 if !info.transparentBackground {
-                    ctx.setFillColor(Self.color(0x55448967).cgColor)
+                    ctx.setFillColor(Self.color(textSelectionColor()).cgColor)
                     ctx.beginPath()
                     for area in selection.bounds { ctx.addRect(rectangle(area)) }
                     ctx.fillPath(using: .winding)
                 }
-                ctx.setFillColor(Self.color(0xff448967).cgColor)
+                ctx.setFillColor(Self.color(textSelectionHandleColor()).cgColor)
                 for point in handlePoints(selection) {
                     ctx.fillEllipse(in: CGRect(x: point.x - 6, y: point.y - 4, width: 12, height: 12))
                 }
@@ -322,15 +364,23 @@ struct ReadingCanvas: UIViewRepresentable {
 
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let input else { return false }
+            if input.chatOpen { return gestureRecognizer is UITapGestureRecognizer }
             return input.enabled || (input.turnPending && gestureRecognizer is UIPanGestureRecognizer)
         }
         private func location(_ gesture: UIGestureRecognizer) -> CGPoint {
             guard let viewport = input?.frame.viewport, bounds.width > 0, bounds.height > 0 else { return .zero }
-            let point = gesture.location(in: self)
+            var point = gesture.location(in: self)
+            // Gesture locations and accessibility frames use inverse transforms.
+            if let gaps = input?.chatGaps, let first = gaps.first {
+                let y = point.y
+                point.y -= first.top - first.anchor
+                for gap in gaps where y > gap.top { point.y -= min(y - gap.top, gap.height) }
+            }
             return CGPoint(x: point.x * CGFloat(viewport.width) / bounds.width,
                            y: point.y * CGFloat(viewport.height) / bounds.height)
         }
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+            if let input, input.chatOpen { input.focusChat(); return }
             if input?.enabled == true { input?.activate(location(gesture)) }
         }
         @objc private func pressed(_ gesture: UILongPressGestureRecognizer) {
@@ -352,25 +402,37 @@ struct ReadingCanvas: UIViewRepresentable {
             }
         }
         @objc private func twoFingerTapped(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, let input, input.enabled, input.frame.info.isScroll else { return }
-            input.focusChat()
+            guard gesture.state == .ended, let input else { return }
+            if input.chatOpen { input.focusChat(); return }
+            if input.enabled && input.frame.info.isScroll { input.focusChat() }
         }
         @objc private func twoFingerPanned(_ gesture: UIPanGestureRecognizer) {
-            guard gesture.state == .ended, let input, input.enabled, input.frame.info.isScroll else { return }
+            guard let input, input.enabled, input.frame.info.isScroll else { sentenceSource = nil; return }
+            if gesture.state == .began {
+                sentenceSource = input.frame.info.controls.first { $0.kind == "sentences" }?.source
+            }
+            guard gesture.state == .ended else { return }
+            defer { sentenceSource = nil }
             let delta = gesture.translation(in: self)
             let ax = abs(delta.x), ay = abs(delta.y)
             if ax >= 36, ax > ay * 1.2 {
                 input.focusHighlight(delta.x > 0)
-            } else if ay >= 36, ay > ax * 1.2 {
-                input.splitSentences(delta.y > 0)
+            } else if ay >= 36, ay > ax * 1.2, let sentenceSource {
+                input.splitSentences(delta.y > 0, sentenceSource)
             }
         }
         @objc private func threeFingerPanned(_ gesture: UIPanGestureRecognizer) {
-            guard gesture.state == .ended, let input, input.enabled, input.frame.info.isScroll else { return }
+            guard let input, input.enabled, input.frame.info.isScroll else { return }
+            if gesture.state == .began {
+                threeFingerPeak = .zero
+                gestureFocusKey = input.frame.info.focusChatKey
+            }
             let delta = gesture.translation(in: self)
-            let ax = abs(delta.x), ay = abs(delta.y)
-            if ax >= 36, ax > ay * 1.2 {
-                input.focusNote(delta.x > 0)
+            if abs(delta.x) > abs(threeFingerPeak.x) { threeFingerPeak = delta }
+            guard gesture.state == .ended, let key = gestureFocusKey, key == input.frame.info.focusChatKey else { return }
+            let ax = abs(threeFingerPeak.x)
+            if ax >= 24, ax > abs(threeFingerPeak.y) * 1.15 {
+                input.focusNote(threeFingerPeak.x > 0)
             }
         }
         @objc private func panned(_ gesture: UIPanGestureRecognizer) {

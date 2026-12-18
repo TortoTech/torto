@@ -21,7 +21,7 @@ fn local_current_unit_layout_probe() {
             id: id.into(), title: book["title"].as_str().unwrap().into(),
             authors: serde_json::from_value(book["authors"].clone()).unwrap(),
         };
-        let cover = std::fs::read(library.join("covers").join(book["cover_name"].as_str().unwrap())).ok();
+        let cover = Some(library.join("covers").join(book["cover_name"].as_str().unwrap()));
         let mut reader = open_reader_in_viewport(&library.join("books").join(book["storage_name"].as_str().unwrap()), fonts.clone(), Some(shelf), cover, store, viewport).unwrap();
         reader.progress_store = None;
         let content = reader.reader.current_reading_unit_content().unwrap();
@@ -69,7 +69,7 @@ fn local_book_open_breakdown() {
         title: metadata["title"].as_str().unwrap().into(),
         authors: serde_json::from_value(metadata["authors"].clone()).unwrap(),
     };
-    let cover = std::fs::read(root.join("covers").join(metadata["cover_name"].as_str().unwrap())).ok();
+    let cover = Some(root.join("covers").join(metadata["cover_name"].as_str().unwrap()));
     let store = SyncStore::open_at(PathBuf::from(std::env::var("TORTO_PERF_STORE").unwrap()), "open-performance").unwrap();
     let fonts = crate::fonts::embedded_reader_fonts();
     let viewport = LayoutViewport::new(1200, 800).unwrap();

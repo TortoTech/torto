@@ -7,6 +7,7 @@ import SwiftUI
 final class LibraryModel: ObservableObject {
     static let shared = LibraryModel()
     @Published private(set) var books: [BookSummary] = []
+    @Published private(set) var shelf = BookGroupsSnapshot(groups: [], assignments: [:], toReadIds: [], finishedIds: [])
     @Published private(set) var core: MobileCore?
     @Published private(set) var working = false
     @Published var error: String?
@@ -41,12 +42,17 @@ final class LibraryModel: ObservableObject {
             if reloadAfterSync, !working { Task { await refreshAfterSync() } }
         }
         reloadAfterSync = false
-        if let updated = try? await core.books() {
-            if working { reloadAfterSync = true } else { books = updated }
-        }
+        let generation = shelfGeneration
+        guard let updated = try? await core.books(), let groups = try? await core.bookGroups() else { return }
+        guard !working, generation == shelfGeneration else { reloadAfterSync = true; return }
+        books = updated
+        shelf = groups
     }
 
+    private var shelfGeneration = 0
+
     private func finishLibraryWork() {
+        shelfGeneration &+= 1
         working = false
         if reloadAfterSync { Task { await refreshAfterSync() } }
     }
@@ -69,6 +75,7 @@ final class LibraryModel: ObservableObject {
         do {
             let core = try makeCore()
             books = try await core.books()
+            shelf = try await core.bookGroups()
         } catch { self.error = message(error) }
     }
 
@@ -77,6 +84,7 @@ final class LibraryModel: ObservableObject {
         working = true
         defer { finishLibraryWork() }
         var failures: [String] = []
+        var added = 0, skipped = 0
         do {
             let core = try makeCore()
             for url in urls {
@@ -86,21 +94,63 @@ final class LibraryModel: ObservableObject {
                         try Self.stage(url)
                     }.value
                     defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
-                    books = try await core.importBook(path: staged.path)
+                    let result = try await core.importBookOutcome(path: staged.path)
+                    books = result.books
+                    if result.added { added += 1 } else { skipped += 1 }
                 } catch { failures.append("\(url.lastPathComponent): \(message(error))") }
             }
-        } catch { failures.append(message(error)) }
-        if !failures.isEmpty { error = failures.joined(separator: "\n") }
+            shelf = try await core.bookGroups()
+        } catch { self.error = message(error); return }
+        if !failures.isEmpty {
+            let summary = mobileText("新增 \(added) 本，已存在 \(skipped) 本，失败 \(failures.count) 本",
+                                     "Added \(added), already on shelf \(skipped), failed \(failures.count)")
+            error = ([summary] + failures).joined(separator: "\n")
+        }
     }
 
-    func removeBook(_ book: BookSummary) async {
-        guard !working, let core else { return }
+    func applyShelfChange(_ change: @escaping (MobileCore) async throws -> BookGroupsSnapshot) async -> Bool {
+        guard !working, let core else { return false }
         working = true
         defer { finishLibraryWork() }
         do {
-            try await core.removeBook(id: book.id)
+            shelf = try await change(core)
+            return true
+        } catch {
+            self.error = message(error)
+            reloadAfterSync = true
+            return false
+        }
+    }
+
+    /// Return only confirmed removals so the remaining selection can be retried.
+    func removeBooks(_ ids: [String]) async -> Set<String> {
+        guard !working, let core else { return [] }
+        working = true
+        defer { finishLibraryWork() }
+        var removed = Set<String>()
+        var firstFailure: String?
+        for id in ids {
+            do {
+                try await core.removeBook(id: id)
+                removed.insert(id)
+            } catch {
+                if firstFailure == nil { firstFailure = message(error) }
+            }
+        }
+        do {
             books = try await core.books()
-        } catch { self.error = message(error) }
+            shelf = try await core.bookGroups()
+        } catch {
+            books.removeAll { removed.contains($0.id) }
+            reloadAfterSync = true
+            if firstFailure == nil { firstFailure = message(error) }
+        }
+        if let firstFailure {
+            let summary = mobileText("已移除 \(removed.count) / \(ids.count) 本书",
+                                     "Removed \(removed.count) of \(ids.count) books")
+            error = summary + "\n" + firstFailure
+        }
+        return removed
     }
 
     func makeCore() throws -> MobileCore {
@@ -153,6 +203,10 @@ final class LibraryModel: ObservableObject {
                     let metadata = try readable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                     guard metadata.isRegularFile == true, let bytes = metadata.fileSize,
                           bytes > 0, bytes <= 256 * 1024 * 1024 else { throw ImportError.size }
+                    let capacity = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    if let freeBytes = capacity?.volumeAvailableCapacityForImportantUsage, freeBytes < Int64(bytes) {
+                        throw ImportError.insufficientSpace
+                    }
                     try files.copyItem(at: readable, to: staged)
                 }
             }
@@ -167,11 +221,12 @@ final class LibraryModel: ObservableObject {
     }
 
     enum ImportError: LocalizedError {
-        case unsupported, size, unavailable
+        case unsupported, size, unavailable, insufficientSpace
         var errorDescription: String? {
             switch self {
             case .unsupported: String(localized: "This book format is not supported.")
             case .size: String(localized: "Select a book file no larger than 256 MB.")
+            case .insufficientSpace: mobileText("设备空间不足，无法导入此书。", "There isn’t enough space to import this book.")
             case .unavailable: String(localized: "The selected file could not be read.")
             }
         }

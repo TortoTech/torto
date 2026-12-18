@@ -81,6 +81,13 @@ object NativePixels {
     init { System.loadLibrary("torto_android") }
     @JvmStatic external fun copyPage(id: Long, bitmap: Bitmap): Boolean
 }
+internal data class LayoutSelection(val provider: String, val baseUrl: String, val model: String) {
+    fun appliesTo(options: AiOptions) =
+        options.layoutEnabled && options.layoutProvider == provider && options.layoutModel == model
+}
+internal enum class LayoutProtocol { Checking, Decision, Chat, Unconfirmed }
+internal data class LayoutProbe(val selection: LayoutSelection, val protocol: LayoutProtocol)
+
 class ReaderModel(application: Application) : AndroidViewModel(application) {
     private val core = NativeRuntime.core(application)
     private val mutable = MutableStateFlow(ScreenState())
@@ -380,8 +387,49 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }}
     fun saveProvider(provider:Provider,key:String,clearKey:Boolean,done:()->Unit={}) {cancelAi();runOperation {core.saveProvider(provider,key.takeIf {it.isNotBlank()},clearKey);reloadSettings();reader?.let {publish(it.reloadAiOptions())};mutable.update {it.copy(settingsRevision=it.settingsRevision+1)};done()}}
     fun deleteProvider(id:String){cancelAi();runOperation {core.deleteProvider(id);reloadSettings();reader?.let {publish(it.reloadAiOptions())};mutable.update {it.copy(settingsRevision=it.settingsRevision+1)}}}
-    suspend fun probeLayoutModel(provider: String, model: String): String =
-        core.probeLayoutModel(provider, model)
+    private val probe = MutableStateFlow<LayoutProbe?>(null)
+    internal val layoutProbe = probe.asStateFlow()
+    private var probeJob: Job? = null
+
+    // Selection and the initial composition may request the same probe. Own it
+    // here so returning from the role sheet doesn't cancel an in-flight lookup.
+    internal fun probeLayoutModel(selection: LayoutSelection, retry: Boolean = false) {
+        if (!retry && probe.value?.selection == selection) return
+        probeJob?.cancel()
+        val pending = LayoutProbe(selection, LayoutProtocol.Checking)
+        probe.value = pending
+        val applied = state.value.aiOptions?.takeIf { retry && selection.appliesTo(it) }
+        val token = generation
+        val session = reader
+        probeJob = viewModelScope.launch {
+            val result = try {
+                core.probeLayoutModel(selection.provider, selection.model)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                "unconfirmed"
+            }
+            if (probe.value !== pending) return@launch
+            val protocol = when {
+                result == "decision" -> LayoutProtocol.Decision
+                result == "chat" -> LayoutProtocol.Chat
+                isLayoutDecisionModel(selection.baseUrl, selection.model) -> LayoutProtocol.Decision
+                else -> LayoutProtocol.Unconfirmed
+            }
+            probe.value = LayoutProbe(selection, protocol)
+            // Retrying a previously saved model may not change any draft field.
+            if (applied != null && session != null && protocol != LayoutProtocol.Unconfirmed) {
+                reloadAfterProbe(session, token, applied)
+            }
+        }
+    }
+
+    private fun reloadAfterProbe(session: MobileReader, token: Long, saved: AiOptions) {
+        fun current() = token == generation && reader === session && state.value.aiOptions === saved
+        if (current()) runOperation(quietUpdate = true) {
+            if (current()) publish(session.reloadAiOptions(), token)
+        }
+    }
 
     fun loadCachedModels(providerId:String,cacheKey:String){
         if(providerId.isBlank()||state.value.modelChoices.containsKey(cacheKey))return
@@ -411,7 +459,21 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     private suspend fun persistAiOptions(options:AiOptions,token:Long){
         val saved=core.saveAiOptions(options);mutable.update {it.copy(aiOptions=saved,autoLayout=saved.layoutEnabled,aiError=null)}
-        if(token==generation)reader?.let {publish(it.reloadAiOptions(),token)}
+        val session = reader ?: return
+        if (token != generation) return
+        val pending = probe.value
+        val job = probeJob
+        if (pending?.protocol == LayoutProtocol.Checking && pending.selection.appliesTo(saved) &&
+            job != null
+        ) {
+            // Never wait for the network inside the serialized reader operations.
+            viewModelScope.launch {
+                job.join()
+                reloadAfterProbe(session, token, saved)
+            }
+        } else {
+            publish(session.reloadAiOptions(), token)
+        }
     }
     fun saveAiOptions(options:AiOptions){cancelAi();val token=generation;runOperation {persistAiOptions(options,token)}}
     /** Merge edits when the serialized operation runs, so rapid changes never

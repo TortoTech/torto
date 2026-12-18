@@ -49,6 +49,13 @@ pub(crate) fn run(
             let _ = proxy.send_event(UserEvent::OpenBook(path));
         }
     })?;
+    #[cfg(target_os = "macos")]
+    let _memory_pressure = rebook_macos_open_file::MemoryPressureMonitor::new({
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(UserEvent::MemoryPressure);
+        }
+    });
     let runtime = tokio::runtime::Runtime::new()?;
     crate::diagnostics::startup_step("runtime_ms");
     let mut application = Application::new(app, proxy, runtime, instance_server);
@@ -363,6 +370,7 @@ fn is_paste_key(
 }
 
 struct WindowState {
+    occluded: bool,
     #[cfg(target_os = "windows")]
     native_input: Option<rebook_windows_text_input::TextInput>,
     window: Arc<Window>,
@@ -510,7 +518,17 @@ impl Application {
         {
             window.window.request_redraw();
         }
-        event_loop.set_control_flow(match self.repaint.next_deadline(current) {
+        let deadline = self
+            .repaint
+            .next_deadline(current)
+            .into_iter()
+            .chain(
+                self.window
+                    .as_ref()
+                    .and_then(|state| state.gpu.cleanup_deadline()),
+            )
+            .min();
+        event_loop.set_control_flow(match deadline {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         });
@@ -521,6 +539,9 @@ impl Application {
         app: &mut DesktopApp,
         egui_ctx: &egui::Context,
     ) {
+        if state.occluded {
+            return;
+        }
         #[cfg(target_os = "windows")]
         sync_window_chrome(state, egui_ctx);
         if let Err(error) = state
@@ -637,6 +658,7 @@ impl ApplicationHandler<UserEvent> for Application {
             Err(error) => { tracing::warn!(%error, "TSF unavailable; retaining legacy IME input"); None }
         };
         let state = WindowState {
+            occluded: false,
             #[cfg(target_os = "windows")]
             native_input,
             window,
@@ -682,6 +704,15 @@ impl ApplicationHandler<UserEvent> for Application {
         }
     }
 
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = &mut self.window {
+            state.gpu.reader_memory_warning();
+            state
+                .gpu
+                .release_offscreen_covers(&mut self.app, &self.egui_ctx);
+        }
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let sync_callback = match &event {
             UserEvent::ShelfSync(_) => Some("sync.complete"),
@@ -690,6 +721,11 @@ impl ApplicationHandler<UserEvent> for Application {
         };
         let callback_started = Instant::now();
         match event {
+            #[cfg(target_os = "macos")]
+            UserEvent::MemoryPressure => {
+                self.memory_warning(event_loop);
+                return;
+            }
             UserEvent::Fonts(message) => self.app.complete_fonts(message, &self.egui_ctx),
             UserEvent::CustomFontsImported(message) => {
                 self.app.complete_custom_fonts_imported(message, &self.egui_ctx)
@@ -895,6 +931,17 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
             }
             WindowEvent::Occluded(occluded) => {
+                state.occluded = occluded;
+                state
+                    .gpu
+                    .reader_visibility(occluded || !super::gpu::window_can_render(&state.window));
+                if occluded {
+                    state
+                        .gpu
+                        .release_offscreen_covers(&mut self.app, &self.egui_ctx);
+                } else {
+                    state.window.request_redraw();
+                }
                 crate::diagnostics::log(
                     "window.occluded",
                     &[crate::diagnostics::Field::Bool("occluded", occluded)],
@@ -904,7 +951,12 @@ impl ApplicationHandler<UserEvent> for Application {
             }
             WindowEvent::Resized(size) => {
                 let minimized = state.window.is_minimized() == Some(true);
-                if minimized || size.width == 0 || size.height == 0 {
+                let hidden = minimized || size.width == 0 || size.height == 0;
+                state.gpu.reader_visibility(state.occluded || hidden);
+                if hidden {
+                    state
+                        .gpu
+                        .release_offscreen_covers(&mut self.app, &self.egui_ctx);
                     crate::diagnostics::log(
                         "window.minimize",
                         &[
@@ -946,7 +998,7 @@ impl ApplicationHandler<UserEvent> for Application {
                     Instant::now(),
                     self.egui_ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT),
                 );
-                if !super::gpu::window_can_render(&state.window) {
+                if state.occluded || !super::gpu::window_can_render(&state.window) {
                     return;
                 }
                 #[cfg(target_os = "windows")]
@@ -1049,6 +1101,9 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
                 Ok(false) => {}
             }
+        }
+        if let Some(state) = &mut self.window {
+            state.gpu.cleanup_if_due();
         }
         self.update_repaint_schedule(event_loop);
     }

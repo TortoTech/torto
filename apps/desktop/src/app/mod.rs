@@ -43,6 +43,10 @@ pub(crate) struct DesktopApp {
 }
 
 impl DesktopApp {
+    pub(crate) fn release_offscreen_covers(&mut self, ctx: &egui::Context) -> Vec<egui::TextureId> {
+        self.shelf.reader_cover_cache().release_offscreen(ctx)
+    }
+
     pub(crate) fn feedback_accepts_paste(&self) -> bool {
         self.feedback.accepts_images()
     }
@@ -486,6 +490,12 @@ impl DesktopApp {
     }
     pub(crate) fn complete_shelf_open_header(&mut self, message: crate::shelf::OpenHeaderMessage) {
         self.shelf.complete_open_header(message);
+    }
+
+    pub(crate) fn reader_animating(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(DesktopReader::reader_animating)
     }
 
     pub(crate) fn reader_scene(&mut self) -> Option<ReaderScene> {
