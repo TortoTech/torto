@@ -613,10 +613,23 @@ impl<'a> ReadingIrParser<'a> {
     ) -> Result<(), HtmlError> {
         let image_start = self.blocks.len();
         self.parse_node(image)?;
-        let parsed_as_images = self.blocks.len() > image_start
-            && self.blocks[image_start..]
-                .iter()
-                .all(|block| matches!(block, Block::Image(_)));
+        // An authored <br> next to an image can emit its own paragraph.
+        // Keep it and its anchors, but don't let it mask an inferred caption.
+        let parsed = &self.blocks[image_start..];
+        let parsed_as_images = parsed.iter().any(|block| matches!(block, Block::Image(_)))
+            && parsed.iter().all(|block| match block {
+                Block::Image(_) => true,
+                Block::Text(text) if text.kind == TextBlockKind::Paragraph => {
+                    text.content.iter().all(|inline| match inline {
+                        Inline::Break => true,
+                        Inline::Text(run) => run.link.is_none()
+                            && run.style.inline_role == InlineRole::Normal
+                            && run.text.trim().is_empty(),
+                        _ => false,
+                    })
+                }
+                _ => false,
+            });
 
         for node in captions.iter().copied().filter(Node::is_element) {
             let caption_start = self.blocks.len();

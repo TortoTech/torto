@@ -490,3 +490,68 @@ fn inline_wrappers_do_not_establish_width_and_overflow_axes_compute_together() {
     assert_eq!(images[2].style.clip_width.unwrap().resolve(800.0),100.0);
     assert_eq!(images[2].style.clip_height.unwrap().resolve(700.0),50.0);
 }
+
+#[test]
+fn period_after_complete_figure_number_repairs_only_an_inner_caption() {
+    for label in ["Figure\u{a0}2-3.\u{a0}", "Figure 2.3. ", "Fig. 3. "] {
+        let section = parse(&format!(
+            "<figure><img src='a.png'/><blockquote id='cap'>{label}<i>A sketch</i></blockquote></figure>"
+        ));
+        let [Block::Figure(figure)] = &section.blocks[..] else {
+            panic!()
+        };
+        let [Block::Image(_), Block::Text(caption)] = &figure.body[..] else {
+            panic!("{label}: {:?}", figure.body)
+        };
+        assert_eq!(caption.kind, TextBlockKind::Caption);
+        let anchor = section
+            .anchors
+            .iter()
+            .find(|a| a.fragment == "cap")
+            .unwrap();
+        assert_eq!(caption.source.as_ref().unwrap().start, anchor.source);
+    }
+    for body in [
+        "<figure><img src='a.png'/><blockquote>Figure 2.3 shows an example.</blockquote></figure>",
+        "<img src='a.png'/><blockquote>Figure 2.3. A separate quote.</blockquote>",
+    ] {
+        let section = parse(body);
+        assert!(
+            !section
+                .blocks
+                .iter()
+                .flat_map(Block::text_blocks)
+                .any(|t| t.kind == TextBlockKind::Caption)
+        );
+    }
+}
+
+#[test]
+fn trailing_image_breaks_allow_a_caption_without_consuming_following_prose() {
+    let section = parse(
+        "<p><img id='img' src='a.png'/><br/></p><p id='cap'>Figure 2.1 A diagram.</p><p id='after'>Following text.</p>",
+    );
+    let index = section
+        .blocks
+        .iter()
+        .position(|b| matches!(b, Block::Image(_)))
+        .unwrap();
+    let [Block::Text(caption), Block::Text(after)] = &section.blocks[index + 1..] else {
+        panic!("{:?}", section.blocks)
+    };
+    assert_eq!(caption.kind, TextBlockKind::Caption);
+    assert_eq!(after.kind, TextBlockKind::Paragraph);
+    for (id, block) in [("cap", caption), ("after", after)] {
+        let anchor = section.anchors.iter().find(|a| a.fragment == id).unwrap();
+        assert_eq!(block.source.as_ref().unwrap().start, anchor.source);
+    }
+    let prose =
+        parse("<p><img src='a.png'/><br/>Visible text.</p><p>Figure 1.1 Another paragraph.</p>");
+    assert!(
+        !prose
+            .blocks
+            .iter()
+            .flat_map(Block::text_blocks)
+            .any(|t| t.kind == TextBlockKind::Caption)
+    );
+}
