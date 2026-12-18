@@ -9445,6 +9445,82 @@ mod tests {
     }
 
     #[test]
+    fn unified_variable_bit_codes_align_without_reclassifying_ids_or_fixed_width_codes() {
+        let cell = |s: &str, header, authored_alignment| TableCell {
+            text: TextBlock {
+                kind: TextBlockKind::Paragraph,
+                content: vec![Inline::Text(TextRun {
+                    text: s.into(),
+                    style: Default::default(),
+                    link: None,
+                })],
+                style: Default::default(),
+                source: None,
+            },
+            header,
+            authored_alignment,
+            column_span: 1,
+            row_span: 1,
+        };
+        let source = EmptySource::new("bit-code-alignments");
+        let mut engine = LayoutEngine::new();
+        let bits = ["11", "00", "011", "101", "0100", "0101"];
+        for (context, label, values, unified, right) in [
+            ("Count", "Code", bits, true, true),
+            ("Count", "Code", bits, false, false),
+            ("Count", "ID", bits, true, false),
+            ("Item", "Code", bits, true, false),
+            (
+                "Count",
+                "Code",
+                ["11", "00", "10", "01", "00", "11"],
+                true,
+                false,
+            ),
+            (
+                "Count",
+                "Code",
+                ["11", "00", "011", "101", "0100", "AB"],
+                true,
+                false,
+            ),
+        ] {
+            let mut rows = vec![TableRow {
+                cells: vec![cell(context, true, None), cell(label, true, None)],
+            }];
+            for (i, code) in values.iter().enumerate() {
+                let align = (i == 1).then_some(TextAlignment::Center);
+                rows.push(TableRow {
+                    cells: vec![cell("7", false, None), cell(code, false, align)],
+                });
+            }
+            let table = TableBlock {
+                rows,
+                visualization: None,
+                before: vec![],
+                after: vec![],
+                source: None,
+            };
+            let mut style = ReaderStyle::default();
+            if unified {
+                style.typesetting = ReaderTypesetting::unified();
+            }
+            let layout = engine.shape_table(&source, &table, &style, 300.0).unwrap();
+            let fraction = |i: usize| {
+                let text = &layout.cells[i].text;
+                let line = text.layout.get(text.lines.start).unwrap().metrics();
+                line.offset / (text.available_width - line.advance + line.hanging_advance)
+            };
+            assert!(
+                (fraction(3) - if right { 1.0 } else { 0.5 }).abs() < 0.02,
+                "{context} {label} {values:?} unified={unified} offset={}",
+                fraction(3)
+            );
+            assert!((fraction(5) - 0.5).abs() < 0.02, "explicit center");
+        }
+    }
+
+    #[test]
     fn table_aligns_data_and_wrapped_text_columns_without_repositioning_headers() {
         use rebook_publication::BlockStyle;
         let cell = |value: &str, header, align| TableCell {

@@ -16,7 +16,7 @@ fn header(cell: &TableCell) -> bool {
     cell.header || cell.text.style.keep_table_alignment
 }
 
-fn identifier_header(cell: &TableCell) -> bool {
+fn header_label(cell: &TableCell) -> String {
     let value: String = cell
         .text
         .content
@@ -25,12 +25,15 @@ fn identifier_header(cell: &TableCell) -> bool {
         .flat_map(|run| run.text.chars())
         .take(65)
         .collect();
-    let label = value
+    value
         .trim()
         .trim_end_matches(['.', ':', '：'])
-        .to_lowercase();
+        .to_lowercase()
+}
+
+fn identifier_header(label: &str) -> bool {
     matches!(
-        label.as_str(),
+        label,
         "#" | "id"
             | "no"
             | "number"
@@ -80,6 +83,7 @@ enum Value {
     Empty,
     Missing,
     Number,
+    Bits { width: u8, leading_zero: bool },
     Text { short: bool },
     Other,
 }
@@ -123,6 +127,13 @@ fn value(cell: &TableCell) -> Value {
             && numeric(first)
             && lines.all(|line| numeric(line) || line.chars().count() <= 16)
         {
+            if s.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                // Samples reaching this branch are bounded to 96 bytes.
+                return Value::Bits {
+                    width: s.len() as u8,
+                    leading_zero: s.starts_with('0') && s.len() > 1,
+                };
+            }
             return Value::Number;
         }
     }
@@ -252,11 +263,26 @@ struct Column {
     labels: usize,
     wraps: bool,
     identifier: bool,
+    code_header: bool,
+    coding_context: bool,
+    binary_count: usize,
+    first_width: u8,
+    variable_width: bool,
+    leading_zero: bool,
 }
 
 impl Column {
     fn data(&self) -> bool {
         !self.identifier && self.number >= 2 && self.number * 5 >= self.observed * 4
+    }
+    // Variable-length bit strings are compared by their right edges, while
+    // fixed-width codes, IDs and mixed identifiers keep the book's alignment.
+    fn bit_codes(&self) -> bool {
+        self.code_header
+            && self.binary_count >= 4
+            && self.binary_count == self.observed
+            && self.variable_width
+            && self.leading_zero
     }
     fn prose(&self) -> bool {
         self.wraps && self.text > self.observed / 2
@@ -269,7 +295,6 @@ impl Column {
 pub(super) struct Columns {
     columns: Vec<Column>,
     pending: Vec<(usize, usize, Value)>,
-    #[allow(dead_code)]
     unified: bool,
 }
 
@@ -335,8 +360,25 @@ impl Columns {
         cell: &TableCell,
         text: &PreparedText,
     ) {
-        if header(cell) && cell.column_span == 1 && identifier_header(cell) {
-            self.columns[column].identifier = true;
+        if header(cell) && cell.column_span == 1 {
+            let label = header_label(cell);
+            let stats = &mut self.columns[column];
+            stats.identifier |= identifier_header(&label);
+            stats.code_header |= matches!(label.as_str(), "code" | "代码" | "代碼");
+            stats.coding_context |= matches!(
+                label.as_str(),
+                "symbol"
+                    | "count"
+                    | "frequency"
+                    | "符号"
+                    | "符號"
+                    | "次数"
+                    | "次數"
+                    | "频次"
+                    | "頻次"
+                    | "频率"
+                    | "頻率"
+            );
         }
         if structural_cell(cell) {
             return;
@@ -345,9 +387,21 @@ impl Columns {
         let stats = &mut self.columns[column];
         match value {
             Value::Empty | Value::Missing => {}
-            Value::Number => {
+            Value::Number | Value::Bits { .. } => {
                 stats.observed += 1;
                 stats.number += 1;
+                if let Value::Bits {
+                    width,
+                    leading_zero,
+                } = value
+                {
+                    if stats.binary_count == 0 {
+                        stats.first_width = width;
+                    }
+                    stats.binary_count += 1;
+                    stats.variable_width |= width != stats.first_width;
+                    stats.leading_zero |= leading_zero;
+                }
             }
             Value::Text { short } => {
                 stats.observed += 1;
@@ -359,7 +413,7 @@ impl Columns {
         }
         let allow = allows_default(
             cell,
-            self.unified && matches!(value, Value::Number | Value::Missing),
+            self.unified && matches!(value, Value::Number | Value::Bits { .. } | Value::Missing),
         );
         if allow && !matches!(value, Value::Empty | Value::Other) {
             self.pending.push((index, column, value));
@@ -371,9 +425,12 @@ impl Columns {
         // that fit on one line even when their companion descriptions don't.
         let label_column = self.columns.first().is_some_and(Column::labels)
             && self.columns.iter().skip(1).any(Column::prose);
+        let coding_table = self.unified && self.columns.iter().any(|c| c.coding_context);
         for (index, column, value) in self.pending {
             let stats = &self.columns[column];
-            let alignment = if stats.data() && matches!(value, Value::Number | Value::Missing) {
+            let alignment = if (stats.data() || coding_table && stats.bit_codes())
+                && matches!(value, Value::Number | Value::Bits { .. } | Value::Missing)
+            {
                 Alignment::Right
             } else if stats.prose() || column == 0 && label_column {
                 Alignment::Start
