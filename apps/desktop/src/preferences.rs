@@ -403,6 +403,32 @@ pub(crate) fn format_shortcut_label(shortcut: egui::KeyboardShortcut) -> String 
     }
 }
 
+/// Only space modifier separators. The primary key can itself be "+".
+pub(crate) fn shortcut_badge_label(shortcut: egui::KeyboardShortcut) -> String {
+    let modifiers = format_modifiers_label(shortcut.modifiers);
+    if cfg!(target_os = "macos") || modifiers.is_empty() {
+        return format_shortcut_label(shortcut);
+    }
+    spaced_shortcut(&modifiers, shortcut.logical_key)
+}
+
+fn spaced_shortcut(modifiers: &str, key: egui::Key) -> String {
+    format!(
+        "{} + {}",
+        modifiers.replace('+', " + "),
+        shortcut_key_display(key)
+    )
+}
+
+#[test]
+fn shortcut_badge_preserves_a_literal_plus_key() {
+    assert_eq!(spaced_shortcut("Ctrl", egui::Key::Plus), "Ctrl + +");
+    assert_eq!(
+        spaced_shortcut("Ctrl+Shift", egui::Key::P),
+        "Ctrl + Shift + P"
+    );
+}
+
 fn shortcut_key_display(key: egui::Key) -> &'static str {
     match key {
         egui::Key::Colon => ":",
