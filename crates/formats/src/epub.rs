@@ -15,7 +15,7 @@ use rebook_html::{
 };
 use rebook_publication::{
     Book, BookSource, Metadata, PublicationError, PublicationId, PublicationUrl, RenditionLayout,
-    Resource, Section, SpineItem, SpineItemId, TocEntry, promote_single_toc_root,
+    Resource, Section, SpineItem, SpineItemId, TocEntry,
 };
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
@@ -221,7 +221,7 @@ impl EpubPublication {
         }
         let (toc, toc_origin) = navigation::read(&archive, &package_model, &reading_order, &package_url);
         let navigation = navigation::auxiliary(&archive, &package_model, &package, &package_url);
-        let table_of_contents = promote_single_toc_root(toc);
+        let table_of_contents = crate::source::publication_toc(toc, &package_model.metadata.title);
         navigation::add_nonspine_targets(&table_of_contents, &package_model, &archive, &mut reading_order);
         let toc_heading_hints = collect_toc_heading_hints(&table_of_contents);
         let html_context =
@@ -413,7 +413,9 @@ impl EpubPublication {
             },canvas,
         )?;
         self.html_context.mark_note_references(&mut section);
-        if let Some(hints) = self.toc_heading_hints.get(descriptor.href.path()) {
+        if !descriptor.is_fixed_epub()
+            && let Some(hints) = self.toc_heading_hints.get(descriptor.href.path())
+        {
             promote_toc_headings(&mut section, hints);
         }
         Ok(section)

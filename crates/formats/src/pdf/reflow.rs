@@ -21,7 +21,51 @@ use rebook_publication::*;
 use serde::{Deserialize, Serialize};
 
 // The revision also isolates semantic/translation caches from older grouping.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
+// Text inference changes navigation depth, not the physical page breaks
+// supplied by the original flat outline. Retain those cuts for reflow.
+const OUTLINE_CUT: &str = "torto:pdf-outline-cut";
+
+pub fn resolve_outline(entries: Vec<TocEntry>, pages: &mut [SpineItem]) -> Vec<TocEntry> {
+    // A generated outline may supersede embedded bookmarks.
+    for page in &mut *pages {
+        page.properties.retain(|p| p != OUTLINE_CUT);
+    }
+    let flat = entries.iter().all(|row| row.children.is_empty());
+    let tree = resolve_toc(entries);
+    if flat && tree.iter().any(|row| !row.children.is_empty()) {
+        let paths: HashSet<_> = outline_rows(&tree, true)
+            .into_iter()
+            .filter_map(|row| row.href.as_ref().map(PublicationUrl::path))
+            .collect();
+        for page in pages {
+            if paths.contains(page.href.path()) {
+                page.properties.push(OUTLINE_CUT.into());
+            }
+        }
+    }
+    tree
+}
+
+fn outline_rows(entries: &[TocEntry], include_children: bool) -> Vec<&TocEntry> {
+    fn visit<'a>(entries: &'a [TocEntry], output: &mut Vec<&'a TocEntry>) {
+        for row in entries {
+            output.push(row);
+            visit(&row.children, output);
+        }
+    }
+    if !include_children {
+        return entries.iter().collect();
+    }
+    let mut rows = Vec::new();
+    visit(entries, &mut rows);
+    rows
+}
+
+fn original_cut(page: &SpineItem) -> bool {
+    page.properties.iter().any(|p| p == OUTLINE_CUT)
+}
+
 pub const PAGE_ANCHOR_PREFIX: &str = "pdf-page-";
 pub use quality::{Assessment, TextRoute, assess};
 const MAX_SECTION_BYTES: u64 = 32 * 1024 * 1024;
@@ -349,17 +393,13 @@ pub fn convert(
     let mut page_targets = Vec::new();
     let destinations = super::catalog::locations(&publication.pdf);
     let mut outline_targets = HashMap::<(usize, String), PublicationUrl>::new();
-    let chapter_pages: std::collections::HashSet<_> = original
-        .table_of_contents
+    let chapter_pages: HashSet<usize> = outline_labels
         .iter()
         .filter(|_| origin != TableOfContentsOrigin::Fallback)
-        .filter_map(|entry| entry.href.as_ref())
-        .filter_map(|href| {
-            original
-                .sections
-                .iter()
-                .position(|s| s.href.path() == href.path())
+        .filter(|(page, labels)| {
+            original_cut(&original.sections[**page]) || labels.iter().any(|(_, level)| *level == 1)
         })
+        .map(|(&page, _)| page)
         .collect();
     let mut pending: Option<StoredSection> = None;
     let mut previous_frame = None;
@@ -400,9 +440,13 @@ pub fn convert(
                     spine_id(book.sections.len() + 1)?,
                     section_href(book.sections.len() + 1)?,
                 );
-                let prefix_len = outline_labels
-                    .get(&index)
-                    .map_or(0, |labels| boundaries::chapter_prefix_len(&stored, labels));
+                let prefix_len = outline_labels.get(&index).map_or(0, |labels| {
+                    boundaries::chapter_prefix_len(
+                        &stored,
+                        labels,
+                        original_cut(&original.sections[index]),
+                    )
+                });
                 if prefix_len > 0 {
                     let mut prefix = boundaries::take_prefix(&mut stored, prefix_len);
                     // Move source ownership, not links to notes that remain on
@@ -691,11 +735,10 @@ fn mark_storage_continuations(manifest: &mut Manifest) {
     // budget. Only the latter continues the preceding semantic subsection.
     // Physical page anchors can belong to the previous chapter's continuation.
     // Prefer the mapped heading target; retain page-only fallback navigation.
-    let chapter_sections = manifest
-        .original
-        .table_of_contents
-        .iter()
-        .zip(&manifest.book.table_of_contents)
+    let inferred = manifest.original.sections.iter().any(original_cut);
+    let chapter_sections = outline_rows(&manifest.original.table_of_contents, inferred)
+        .into_iter()
+        .zip(outline_rows(&manifest.book.table_of_contents, inferred))
         .filter_map(|(original, mapped)| {
             mapped
                 .href
@@ -980,6 +1023,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
 /// The source keeps its manifest and one prepared section. Other sections and
 /// resources use the reader's bounded caches; opening it never opens the PDF.
 pub struct ReflowSource {
+    headings: crate::reflow::HeadingHints,
     directory: PathBuf,
     pub manifest: Manifest,
     prepared: arc_swap::ArcSwapOption<PreparedSection>,
@@ -1027,6 +1071,7 @@ impl ReflowSource {
         mark_storage_continuations(&mut manifest);
         Ok(Self {
             directory: directory.to_owned(),
+            headings: crate::reflow::HeadingHints::for_book(&manifest.book),
             manifest,
             prepared: arc_swap::ArcSwapOption::empty(),
         })
@@ -1087,7 +1132,9 @@ impl ReflowSource {
         let file: ReadingSection =
             read_json(&self.directory.join(format!("sections/{index}.json")))?;
         self.validate_section(index, &file.section, file.provenance_resource.as_deref())?;
-        Ok(file.section)
+        let mut section = file.section;
+        self.headings.normalize(&mut section, false);
+        Ok(section)
     }
 }
 

@@ -2174,6 +2174,13 @@ impl LayoutEngine {
             .map(|block| {
                 if unified_reflow {
                     numbered_semantic_footnotes(block)
+                } else if let Block::Text(text) = block
+                    && let Some(authored) = text.style.authored_kind
+                    && text.kind != authored
+                {
+                    let mut original = text.clone();
+                    original.kind = authored;
+                    Cow::Owned(Block::Text(original))
                 } else {
                     Cow::Borrowed(*block)
                 }
@@ -9144,6 +9151,47 @@ mod tests {
             (next_line_height - body_line_height).abs() < 0.01,
             "sentence break must preserve normal line height, got {next_line_height}"
         );
+    }
+
+    #[test]
+    fn inferred_headings_do_not_change_book_mode_after_switching_styles() {
+        let source = EmptySource {
+            book: Book {
+                id: PublicationId::new("authored-roles").unwrap(),
+                metadata: Metadata::default(),
+                cover: None,
+                sections: vec![],
+                table_of_contents: vec![],
+            },
+        };
+        let mut engine = LayoutEngine::new();
+        let mut render = |block: &TextBlock, typesetting| {
+            let style = ReaderStyle { typesetting, ..Default::default() };
+            let result = engine.layout_blocks(
+                &source, &[Block::Text(block.clone())],
+                LayoutViewport::new(600, 600).unwrap(), &style,
+            ).unwrap();
+            result.pages.iter().flat_map(|p| &p.items).find_map(|item| {
+                let PageItem::Text(t) = item else { return None };
+                Some((t.origin_x, t.origin_y, t.layout.width(), t.layout.height()))
+            }).unwrap()
+        };
+        for kind in [TextBlockKind::Paragraph, TextBlockKind::Heading(1)] {
+            let mut block = TextBlock {
+                kind,
+                content: vec![Inline::Text(TextRun {
+                    text: "Original title".into(), link: None,
+                    style: TextStyle { size_scale: 1.85, ..Default::default() },
+                })],
+                style: rebook_publication::BlockStyle { margin_before: 12.0, indent: 30.0, ..Default::default() },
+                source: None,
+            };
+            let original = render(&block, ReaderTypesetting::default());
+            block.set_unified_heading(TextBlockKind::Heading(2));
+            block.set_unified_heading(TextBlockKind::Heading(3));
+            assert_ne!(original, render(&block, ReaderTypesetting::unified()));
+            assert_eq!(original, render(&block, ReaderTypesetting::default()));
+        }
     }
 
     #[test]

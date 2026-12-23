@@ -194,7 +194,7 @@ fn recover_headings(section: &mut Section, bold_baseline: bool) {
             continue;
         }
         if centered && (size >= base * 1.1 || next_prose) || numbered(value) && next_prose {
-            t.kind = TextBlockKind::Heading(3);
+            t.set_unified_heading(TextBlockKind::Heading(3));
         }
     }
 }
@@ -228,64 +228,23 @@ fn is_section_heading_text(value: &str) -> bool {
         && prefix.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::TocEntry]) {
-    fn collect_toc_depths(
-        entries: &[rebook_publication::TocEntry],
-        section_url: &PublicationUrl,
-        depth: u8,
-        by_anchor: &mut HashMap<String, u8>,
-        by_label: &mut HashMap<String, u8>,
-    ) {
-        for entry in entries {
-            if let Some(href) = &entry.href
-                && &href.resource_url() == section_url
-            {
-                let level = depth.clamp(1, 6);
-                if let Some(fragment) = href.fragment() {
-                    by_anchor.entry(fragment.to_owned()).or_insert(level);
-                }
-                let norm = entry.label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-                if !norm.is_empty() {
-                    by_label.entry(norm).or_insert(level);
-                }
-            }
-            collect_toc_depths(
-                &entry.children,
-                section_url,
-                depth.saturating_add(1),
-                by_anchor,
-                by_label,
-            );
-        }
-    }
-
-    let section_url = section.href.resource_url();
+pub(crate) fn normalize_heading_levels(
+    section: &mut Section,
+    hints: &[crate::source::TocHeadingHint],
+    inherited: Option<u8>,
+    recover_paragraphs: bool,
+) {
     let mut by_anchor = HashMap::new();
     let mut by_label = HashMap::new();
-    collect_toc_depths(toc, &section_url, 1, &mut by_anchor, &mut by_label);
-    let section_toc_depth = toc
-        .iter()
-        .find_map(|entry| {
-            fn find_section(
-                entry: &rebook_publication::TocEntry,
-                url: &rebook_publication::PublicationUrl,
-                depth: u8,
-            ) -> Option<u8> {
-                if let Some(href) = &entry.href
-                    && href.resource_url() == *url
-                    && href.fragment().is_none()
-                {
-                    return Some(depth);
-                }
-                for child in &entry.children {
-                    if let Some(d) = find_section(child, url, depth.saturating_add(1).min(6)) {
-                        return Some(d);
-                    }
-                }
-                None
-            }
-            find_section(entry, &section_url, 1)
-        });
+    let mut section_toc_depth = None;
+    for hint in hints {
+        if let Some(fragment) = &hint.fragment {
+            by_anchor.entry(fragment.clone()).or_insert(hint.level);
+        } else {
+            section_toc_depth.get_or_insert(hint.level);
+        }
+        by_label.entry(hint.label.clone()).or_insert(hint.level);
+    }
     // Also index TOC labels with leading chapter/number ordinals stripped (e.g. "1 Past sounds" -> "past sounds").
     let extra_labels: Vec<(String, u8)> = by_label
         .iter()
@@ -307,7 +266,7 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
         .iter()
         .take(6)
         .any(|b| matches!(b, Block::Text(t) if matches!(t.kind, TextBlockKind::Heading(_))));
-    if !has_opening_heading {
+    if recover_paragraphs && !has_opening_heading {
         let norm_alnum = |s: &str| -> String {
             s.chars()
                 .filter(|c| c.is_alphanumeric())
@@ -362,23 +321,27 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
                             || is_chapter_heading_text(first_trim));
                     if first_is_ordinal {
                         if let Block::Text(t) = &mut section.blocks[start] {
-                            t.kind = TextBlockKind::HeadingOrdinal(depth);
+                            t.set_unified_heading(TextBlockKind::HeadingOrdinal(depth));
                         }
                         if let Block::Text(t) = &mut section.blocks[start + 1] {
-                            t.kind = TextBlockKind::Heading(depth);
+                            t.set_unified_heading(TextBlockKind::Heading(depth));
                         }
                         if len == 3
                             && let Block::Text(t) = &mut section.blocks[start + 2]
                         {
-                            t.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                            t.set_unified_heading(TextBlockKind::Heading(
+                                depth.saturating_add(1).min(6),
+                            ));
                         }
                     } else {
                         if let Block::Text(t) = &mut section.blocks[start] {
-                            t.kind = TextBlockKind::Heading(depth);
+                            t.set_unified_heading(TextBlockKind::Heading(depth));
                         }
                         for offset in 1..len {
                             if let Block::Text(t) = &mut section.blocks[start + offset] {
-                                t.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                                t.set_unified_heading(TextBlockKind::Heading(
+                                    depth.saturating_add(1).min(6),
+                                ));
                             }
                         }
                     }
@@ -397,7 +360,7 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
                 let raw = text(t);
                 let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
                 if let Some(&depth) = by_label.get(&norm) {
-                    t.kind = TextBlockKind::Heading(depth);
+                    t.set_unified_heading(TextBlockKind::Heading(depth));
                     promoted_idx = Some((i, depth));
                     break;
                 }
@@ -416,7 +379,7 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
                     && (prev_trim.chars().all(|c| c.is_ascii_digit() || "ivxlcdmIVXLCDM.".contains(c))
                         || is_chapter_heading_text(prev_trim))
                 {
-                    prev.kind = TextBlockKind::HeadingOrdinal(depth);
+                    prev.set_unified_heading(TextBlockKind::HeadingOrdinal(depth));
                 }
             }
             // If immediately followed by a short title-like subtitle paragraph (no trailing sentence period), mark Heading(depth + 1).
@@ -429,7 +392,9 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
                     && next_trim.chars().count() <= 80
                     && !next_trim.ends_with(['.', '。', '!', '！', '?', '？'])
                 {
-                    next.kind = TextBlockKind::Heading(depth.saturating_add(1).min(6));
+                    next.set_unified_heading(TextBlockKind::Heading(
+                        depth.saturating_add(1).min(6),
+                    ));
                 }
             }
         }
@@ -445,13 +410,18 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
     let mut seen_chapter_heading = false;
     let mut seen_any_heading = false;
     let mut seen_body_prose = false;
-    let mut toc_scopes: Vec<(u8, u8)> = Vec::new();
+    // Local headings never become TOC rows. Reset the local stack at each
+    // destination, even when two adjacent rows share the same HTML rank.
+    let mut parent = inherited;
+    let mut parent_rank = None;
+    let mut local: Vec<((bool, u8), u8)> = Vec::new();
+    let mut ordinal = None;
     for block in &mut section.blocks {
         let Block::Text(t) = block else { continue };
         let current_level = match t.kind {
             TextBlockKind::Heading(level) => level,
-            TextBlockKind::HeadingOrdinal(_) => {
-                // An ordinal precedes its chapter heading; do not mark seen_chapter_heading yet.
+            TextBlockKind::HeadingOrdinal(level) => {
+                ordinal = Some(level);
                 continue;
             }
             TextBlockKind::Paragraph if counts(t).0 >= 40 => {
@@ -461,11 +431,18 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
             _ => continue,
         };
         let raw = text(t);
-        let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let toc_level = t
-            .source
-            .as_ref()
-            .and_then(|src| anchor_by_node.get(&src.start.node.to_string()).copied())
+        let norm = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let toc_level = ordinal
+            .take()
+            .or_else(|| {
+                t.source
+                    .as_ref()
+                    .and_then(|src| anchor_by_node.get(&src.start.node.to_string()).copied())
+            })
             .or_else(|| by_label.get(&norm).copied())
             .or_else(|| {
                 (!seen_any_heading && !seen_body_prose && current_level <= 2)
@@ -474,43 +451,53 @@ fn normalize_heading_levels(section: &mut Section, toc: &[rebook_publication::To
             });
         seen_any_heading = true;
 
+        let rank = rebook_publication::numbered_heading_rank(&raw);
         let resolved = if let Some(level) = toc_level {
-            while toc_scopes
-                .last()
-                .is_some_and(|&(scope_raw, _)| scope_raw >= current_level)
-            {
-                toc_scopes.pop();
+            parent = Some(level);
+            parent_rank = rank;
+            local.clear();
+            level
+        } else if let Some(depth) = parent
+            && rank.is_some()
+            && rank == parent_rank
+        {
+            // Another chapter/section of the same explicit rank closes the
+            // preceding scope, even if the author omitted it from navigation.
+            local.clear();
+            depth
+        } else if let Some(depth) = parent {
+            let raw_level = t
+                .style
+                .authored_kind
+                .and_then(TextBlockKind::heading_level)
+                .unwrap_or(current_level);
+            // An explicitly numbered section can use the same tag as its
+            // subheadings. Equal ranks in a series must remain siblings.
+            let key = (rank.is_none(), rank.unwrap_or(raw_level));
+            while local.last().is_some_and(|&(last, _)| last >= key) {
+                local.pop();
             }
-            toc_scopes.push((current_level, level));
+            let level = local
+                .last()
+                .map_or(depth, |&(_, d)| d)
+                .saturating_add(1)
+                .min(6);
+            local.push((key, level));
             level
         } else if is_chapter_heading_text(&raw) {
-            toc_scopes.clear();
             1
+        } else if is_section_heading_text(&raw)
+            || (current_level == 1 && (seen_body_prose || seen_chapter_heading))
+        {
+            current_level.max(2)
         } else {
-            while toc_scopes
-                .last()
-                .is_some_and(|&(scope_raw, _)| scope_raw >= current_level)
-            {
-                toc_scopes.pop();
-            }
-            if let Some(&(scope_raw, scope_resolved)) = toc_scopes.last() {
-                scope_resolved
-                    .saturating_add(current_level - scope_raw)
-                    .min(6)
-            } else if is_section_heading_text(&raw) {
-                current_level.max(2)
-            } else if current_level == 1 && (seen_body_prose || seen_chapter_heading) {
-                // Non-TOC body h1 after the opening chapter heading is a section heading.
-                2
-            } else {
-                current_level
-            }
+            current_level
         };
 
         if resolved == 1 {
             seen_chapter_heading = true;
         }
-        t.kind = TextBlockKind::Heading(resolved);
+        t.set_unified_heading(TextBlockKind::Heading(resolved));
     }
 }
 
@@ -634,43 +621,44 @@ pub(super) fn wrap(inner: Arc<dyn BookSource>) -> Arc<dyn BookSource> {
         cache.insert(key, result);
         result
     });
-    Arc::new(TypographySource { inner, normalize })
+    let headings = crate::reflow::HeadingHints::for_book(inner.book());
+    Arc::new(TypographySource {
+        inner,
+        normalize,
+        headings,
+    })
 }
 struct TypographySource {
+    headings: crate::reflow::HeadingHints,
     inner: Arc<dyn BookSource>,
     normalize: bool,
 }
 impl TypographySource {
     fn prepare(&self, mut section: Section) -> Section {
-        fn frontmatter(entries: &[rebook_publication::TocEntry], href: &PublicationUrl) -> bool {
-            entries.iter().any(|entry| {
-                let label = entry.label.trim().to_lowercase();
-                entry
-                    .href
-                    .as_ref()
-                    .is_some_and(|url| url.resource_url() == href.resource_url())
-                    && [
-                        "cover",
-                        "title page",
-                        "copyright",
-                        "copyright page",
-                        "contents",
-                        "table of contents",
-                        "封面",
-                        "扉页",
-                        "版权",
-                        "版权信息",
-                        "目录",
-                    ]
-                    .contains(&label.as_str())
-                    || frontmatter(&entry.children, href)
+        let hints = self.headings.rows(&section);
+        if !hints.is_empty()
+            && hints.iter().all(|row| {
+                matches!(
+                    row.label.as_str(),
+                    "cover"
+                        | "title page"
+                        | "copyright"
+                        | "copyright page"
+                        | "contents"
+                        | "table of contents"
+                        | "封面"
+                        | "扉页"
+                        | "版权"
+                        | "版权信息"
+                        | "目录"
+                )
             })
+        {
+            return section;
         }
-        if !frontmatter(&self.inner.book().table_of_contents, &section.href) {
-            recover_headings(&mut section, self.normalize);
-            uppercase_headings::recover(&mut section, self.normalize);
-            normalize_heading_levels(&mut section, &self.inner.book().table_of_contents);
-        }
+        recover_headings(&mut section, self.normalize);
+        uppercase_headings::recover(&mut section, self.normalize);
+        self.headings.normalize(&mut section, true);
         for block in &mut section.blocks {
             let Block::Text(t) = block else { continue };
             if !self.normalize || !body(t) || counts(t).0 < 100 {

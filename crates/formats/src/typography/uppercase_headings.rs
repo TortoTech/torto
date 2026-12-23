@@ -133,7 +133,7 @@ pub(super) fn recover(section: &mut Section, _bold_baseline: bool) {
             continue;
         }
         if let Block::Text(t) = &mut section.blocks[i] {
-            t.kind = TextBlockKind::Heading(level);
+            t.set_unified_heading(TextBlockKind::Heading(level));
         }
     }
 }

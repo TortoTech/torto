@@ -56,10 +56,14 @@ pub(super) fn heading_source(stored: &StoredSection, label: &str) -> Option<Sour
 
 /// Require a recovered heading matching this page's top-level outline. A page
 /// number or a similarly styled paragraph alone cannot move any body content.
-pub(super) fn chapter_prefix_len(stored: &StoredSection, labels: &[(String, u8)]) -> usize {
+pub(super) fn chapter_prefix_len(
+    stored: &StoredSection,
+    labels: &[(String, u8)],
+    originally_flat: bool,
+) -> usize {
     let expected = labels
         .iter()
-        .filter(|(_, level)| *level == 1)
+        .filter(|(_, level)| originally_flat || *level == 1)
         .map(|(label, _)| key(label))
         .collect::<HashSet<_>>();
     heading_index(stored, &expected)
@@ -242,7 +246,7 @@ mod tests {
         {
             r.link = Some(note_href.clone());
         }
-        let count = chapter_prefix_len(&stored, &[("2 The next chapter".into(), 1)]);
+        let count = chapter_prefix_len(&stored, &[("2 The next chapter".into(), 1)], false);
         assert_eq!(count, 1);
         assert_eq!(
             heading_source(&stored, "2 The next chapter").unwrap().node,
@@ -292,12 +296,12 @@ mod tests {
             TextBlockKind::Heading(1),
         );
         assert_eq!(
-            chapter_prefix_len(&stored, &[("The next chapter".into(), 1)]),
+            chapter_prefix_len(&stored, &[("The next chapter".into(), 1)], false),
             0
         );
         assert!(heading_source(&stored, "The next chapter").is_none());
         assert_eq!(
-            chapter_prefix_len(&stored, &[("Unrelated title".into(), 2)]),
+            chapter_prefix_len(&stored, &[("Unrelated title".into(), 2)], false),
             0
         );
         add(
@@ -307,7 +311,7 @@ mod tests {
             TextBlockKind::Heading(1),
         );
         assert_eq!(
-            chapter_prefix_len(&stored, &[("The next chapter".into(), 1)]),
+            chapter_prefix_len(&stored, &[("The next chapter".into(), 1)], false),
             0
         );
         assert_eq!(

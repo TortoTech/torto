@@ -4,6 +4,8 @@ mod book_source;
 mod fixed;
 pub use fixed::*;
 mod headings;
+mod hierarchy;
+pub use hierarchy::{numbered_heading_rank, resolve_toc};
 pub mod links;
 pub mod media_notes;
 pub mod media_references;
@@ -803,6 +805,17 @@ pub struct TextBlock {
     pub source: Option<SourceRange>,
 }
 
+impl TextBlock {
+    /// Retain the initial authored role through multiple recovery passes.
+    pub fn set_unified_heading(&mut self, kind: TextBlockKind) {
+        debug_assert!(kind.is_heading());
+        if self.kind != kind {
+            self.style.authored_kind.get_or_insert(self.kind);
+            self.kind = kind;
+        }
+    }
+}
+
 /// A structured table kept independent from HTML and renderer details.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableBlock {
@@ -1565,6 +1578,9 @@ pub use decoration::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockStyle {
+    /// Original role before title recovery, used only for authored presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_kind: Option<TextBlockKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoration: Option<Arc<AuthoredBox>>,
     /// Scalars in an authored floating label, or in its joined display prefix.
@@ -1646,6 +1662,7 @@ pub struct BlockStyle {
 impl Default for BlockStyle {
     fn default() -> Self {
         Self {
+            authored_kind: None,
             decoration: None,
             floating_label: None,
             clear_floats: 0,
