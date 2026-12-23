@@ -4149,9 +4149,7 @@ impl DesktopReader {
                 } else {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        chat = focus_toolbar_circle_button(ui, Icon::SelectionAi, false)
-                            .action_tip(chat_hover)
-                            .clicked();
+                        // Keep the four numbered actions above Chat (Tab), even while charting.
                         ui.add_enabled_ui(can_annotate, |ui| {
                             highlight = focus_toolbar_circle_button(
                                 ui,
@@ -4218,6 +4216,9 @@ impl DesktopReader {
                                 .action_tip(visualize_hover)
                                 .clicked();
                         }
+                        chat = focus_toolbar_circle_button(ui, Icon::SelectionAi, false)
+                            .action_tip(chat_hover)
+                            .clicked();
                     });
                 }
             });
@@ -13013,6 +13014,60 @@ mod reference_suggestion_label_tests {
             focus_unit_index_for_scroll_offset(rects, 690.0, 600.0),
             Some(2)
         );
+    }
+
+    #[test]
+    fn focus_toolbar_opens_chat_from_the_bottom_button() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        let layout = reader.current_scroll_layout().unwrap();
+        reader.rebuild_focus_units(&layout);
+        reader.ui.focus_actions_visible = true;
+        reader.ui.assistant_panel = None;
+        let ctx = egui::Context::default();
+        let page = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let frame = |reader: &mut DesktopReader, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(page),
+                    events,
+                    ..Default::default()
+                },
+                |_| reader.focus_actions_overlay(&ctx, page),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        // Allow the floating area to measure itself before inspecting the buttons.
+        let _ = frame(&mut reader, vec![]);
+        let shapes = frame(&mut reader, vec![]);
+        let buttons: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) => Some(circle.center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 5);
+        let pos = *buttons.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        for pressed in [true, false] {
+            let _ = frame(
+                &mut reader,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(
+            reader.ui.assistant_panel,
+            Some(super::super::AssistantPanel::Chat)
+        ));
+        assert!(!reader.ui.focus_actions_visible);
     }
 
     #[test]
