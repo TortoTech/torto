@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rebook_formats::open_bytes;
+use rebook_formats::{BookFormat, open_bytes};
 use rebook_publication::TocEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -210,12 +210,6 @@ impl LocalLibrary {
             return Ok((book.clone(), false));
         }
 
-        let bytes = fs::read(source_path)?;
-        let id = format!("{:x}", Sha256::digest(&bytes));
-        if let Some(book) = self.books.iter().find(|book| book.id == id) {
-            return Ok((book.clone(), false));
-        }
-
         let file_name = source_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -223,7 +217,25 @@ impl LocalLibrary {
                 io::Error::new(io::ErrorKind::InvalidInput, "书籍文件名不是有效 Unicode")
             })?
             .to_owned();
-        let publication = open_bytes(bytes.clone(), &file_name)?;
+        // EPUBs opened from Finder go through import before reaching the reader.
+        // Reuse the file-backed parser and its content ID instead of retaining
+        // the input and a second copy while extracting the cover.
+        let (publication, id, content) =
+            if BookFormat::from_file_name(&file_name) == Some(BookFormat::Epub) {
+                let publication = rebook_formats::open_file(source_path)?;
+                let id = publication.book().id.to_string();
+                if let Some(book) = self.books.iter().find(|book| book.id == id) {
+                    return Ok((book.clone(), false));
+                }
+                (publication, id, None)
+            } else {
+                let bytes = fs::read(source_path)?;
+                let id = format!("{:x}", Sha256::digest(&bytes));
+                if let Some(book) = self.books.iter().find(|book| book.id == id) {
+                    return Ok((book.clone(), false));
+                }
+                (open_bytes(bytes.clone(), &file_name)?, id, Some(bytes))
+            };
         let metadata = &publication.book().metadata;
         let title = if metadata.title.trim().is_empty() {
             title_from_file_name(source_path)
@@ -233,9 +245,8 @@ impl LocalLibrary {
         let format = publication.format();
         let storage_name = format!("{id}.{}", format.storage_extension());
         let cover = publication.cover_bytes();
-        let cover_path = cover.map(|_| {
-            self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover"))
-        });
+        let cover_path =
+            cover.map(|_| self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover")));
         let book = LibraryBook {
             cached_toc: Some(publication.book().table_of_contents.clone().into()),
             id,
@@ -246,7 +257,10 @@ impl LocalLibrary {
             cover_path,
             added_at: unix_timestamp_millis(),
         };
-        self.commit_import(&book, &bytes, cover)?;
+        self.commit_import(&book, cover, |path| match content {
+            Some(bytes) => write_bytes_atomic(path, &bytes),
+            None => copy_epub_atomic(source_path, path, &book.id),
+        })?;
         Ok((book, true))
     }
 
@@ -273,9 +287,14 @@ impl LocalLibrary {
             remote.authors.clone()
         };
         let storage_name = format!("{}.{}", remote.id, publication.format().storage_extension());
-        let cover = remote.cover.as_deref().or_else(|| publication.cover_bytes());
+        let cover = remote
+            .cover
+            .as_deref()
+            .or_else(|| publication.cover_bytes());
         let cover_path = cover.map(|_| {
-            self.root.join(COVERS_DIRECTORY).join(format!("{}.cover", remote.id))
+            self.root
+                .join(COVERS_DIRECTORY)
+                .join(format!("{}.cover", remote.id))
         });
         let book = LibraryBook {
             cached_toc: Some(publication.book().table_of_contents.clone().into()),
@@ -287,7 +306,9 @@ impl LocalLibrary {
             cover_path,
             added_at: remote.added_at,
         };
-        self.commit_import(&book, &remote.content, cover)?;
+        self.commit_import(&book, cover, |path| {
+            write_bytes_atomic(path, &remote.content)
+        })?;
         Ok(true)
     }
 
@@ -427,10 +448,10 @@ impl LocalLibrary {
     fn commit_import(
         &mut self,
         book: &LibraryBook,
-        content: &[u8],
         cover: Option<&[u8]>,
+        write_book: impl FnOnce(&Path) -> io::Result<()>,
     ) -> LibraryResult<()> {
-        write_bytes_atomic(&book.path, content)?;
+        write_book(&book.path)?;
         if let (Some(path), Some(cover)) = (&book.cover_path, cover)
             && let Err(error) = write_bytes_atomic(path, cover)
         {
@@ -462,6 +483,33 @@ impl LocalLibrary {
                 .join(format!("{}.cover", book.id)),
         );
     }
+}
+
+/// Verify the exact bytes committed to the library. A replacement between
+/// metadata extraction and the copy must not be stored under the old ID.
+fn copy_epub_atomic(source: &Path, destination: &Path, id: &str) -> io::Result<()> {
+    use std::io::{Read, Write};
+
+    crate::persistence::write_file_atomic(destination, |output| {
+        let mut input = fs::File::open(source)?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 128 * 1024];
+        let mut remaining = input.metadata()?.len();
+        while remaining > 0 {
+            let len = remaining.min(buf.len() as u64) as usize;
+            input.read_exact(&mut buf[..len])?;
+            hash.update(&buf[..len]);
+            output.write_all(&buf[..len])?;
+            remaining -= len as u64;
+        }
+        if input.read(&mut buf[..1])? != 0 || format!("{:x}", hash.finalize()) != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EPUB changed during import",
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn title_from_file_name(path: &Path) -> String {
@@ -684,6 +732,22 @@ mod tests {
         assert!(!managed_path.exists());
         assert!(library.books.is_empty());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mismatched_epub_does_not_replace_the_managed_copy() {
+        let root = test_directory("epub-copy");
+        let source = root.join("source.epub");
+        let dest = root.join("managed.epub");
+        let data = vec![0x53; 256 * 1024 + 1];
+        fs::write(&source, &data).unwrap();
+        fs::write(&dest, b"original").unwrap();
+        assert!(super::copy_epub_atomic(&source, &dest, "wrong").is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        let id = format!("{:x}", Sha256::digest(&data));
+        super::copy_epub_atomic(&source, &dest, &id).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
         fs::remove_dir_all(root).unwrap();
     }
 

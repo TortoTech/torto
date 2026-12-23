@@ -3246,6 +3246,7 @@ mod tests {
     fn scanned_pdf_page_requests_visual_evidence_without_exposing_placeholder_alt_text() {
         let mut source = fixed_page_test_source();
         source.sections[0].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -3268,6 +3269,7 @@ mod tests {
     fn direct_pdf_summary_combines_text_pages_and_original_page_images() {
         let mut source = fixed_page_test_source();
         source.sections[1].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -3341,6 +3343,7 @@ mod tests {
         let source: Arc<dyn BookSource> = Arc::new({
             let mut source = fixed_page_test_source();
             source.sections[1].blocks = vec![Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -3383,6 +3386,7 @@ mod tests {
     fn pdf_context_keeps_visual_markers_after_the_text_budget_is_exhausted() {
         let mut source = fixed_page_test_source();
         source.sections[1].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,

@@ -653,7 +653,7 @@ mod tests {
         assert!(AppVersion::parse("1.0.0-beta").unwrap() < AppVersion::parse("1.0.0").unwrap());
     }
 
-    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
     #[test]
     fn history_failure_does_not_block_download_and_stale_history_is_rejected() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -956,7 +956,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
     #[test]
     fn update_action_starts_download_only_after_a_release_is_available() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -976,9 +976,9 @@ mod tests {
         assert!(matches!(updater.state, UpdateState::Downloading(_)));
     }
 
-    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "mac-app-store")))]
     #[test]
-    fn mac_app_store_build_leaves_updates_to_the_store() {
+    fn externally_updated_build_never_starts_an_in_app_download() {
         let mut updater = DesktopUpdater::new(false);
         assert!(!manual_updates_supported());
         assert!(!updater.check_task.is_pending());

@@ -15,7 +15,11 @@ use rebook_publication::{
 use roxmltree::{Document, Node};
 use thiserror::Error;
 
+mod css_imports;
+mod decoration;
 mod font_size;
+mod fixed;
+
 mod drop_caps;
 mod mathml;
 
@@ -31,7 +35,6 @@ mod font_faces;
 pub use font_faces::FontTraits;
 mod image_context;
 mod image_sources;
-mod css_imports;
 #[cfg(test)]
 mod media_context_tests;
 #[cfg(test)]
@@ -60,9 +63,12 @@ pub enum HtmlError {
     Publication(#[from] rebook_publication::PublicationError),
 }
 
+pub type EmbeddedResolver = std::sync::Arc<dyn Fn(&str) -> Option<PublicationUrl> + Send + Sync>;
+
 /// Publication-level semantic hints that cannot be derived reliably from one HTML resource.
 #[derive(Clone, Copy, Default)]
 pub struct SectionParseHints<'a> {
+    pub embedded: Option<&'a EmbeddedResolver>,
     /// Reader-owned page spacing replaces body margins, leaving child styles intact.
     pub ignore_body_margins: bool,
     /// The publication navigation identifies this entire resource as Notes/Endnotes.
@@ -363,11 +369,34 @@ pub fn parse_section_with_image_metadata(
 pub fn parse_section_with_resource_metadata(
     xml: &str,
     descriptor: &SpineItem,
+    load_stylesheet: impl FnMut(&PublicationUrl) -> Option<String>,
+    is_decorative_separator_image: impl FnMut(&PublicationUrl) -> bool,
+    image_dimensions: impl FnMut(&PublicationUrl) -> Option<[u32; 2]>,
+    font_metadata: impl FnMut(&PublicationUrl) -> Option<FontTraits>,
+    hints: SectionParseHints,
+) -> Result<Section, HtmlError> {
+    parse_section_with_canvas(
+        xml,
+        descriptor,
+        load_stylesheet,
+        is_decorative_separator_image,
+        image_dimensions,
+        font_metadata,
+        hints,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_section_with_canvas(
+    xml: &str,
+    descriptor: &SpineItem,
     mut load_stylesheet: impl FnMut(&PublicationUrl) -> Option<String>,
     mut is_decorative_separator_image: impl FnMut(&PublicationUrl) -> bool,
     mut image_dimensions: impl FnMut(&PublicationUrl) -> Option<[u32; 2]>,
     mut font_metadata: impl FnMut(&PublicationUrl) -> Option<FontTraits>,
     hints: SectionParseHints,
+    canvas: Option<&mut Option<rebook_publication::FixedDocument>>,
 ) -> Result<Section, HtmlError> {
     #[cfg(debug_assertions)]
     let profile_started = std::time::Instant::now();
@@ -378,6 +407,8 @@ pub fn parse_section_with_resource_metadata(
     #[cfg(debug_assertions)]
     let document_finished = profile_started.elapsed();
     let mut styles = StyleSheet::from_document_with_fonts(&document, &descriptor.href, &mut load_stylesheet, &mut font_metadata);
+    styles.embedded = hints.embedded.cloned();
+    styles.capture_fixed = canvas.is_some();
     if hints.ignore_body_margins {
         styles.ignore_body_margins = true;
         styles.cascaded_cache.get_mut().clear();
@@ -463,6 +494,14 @@ pub fn parse_section_with_resource_metadata(
             parser.blocks.len()
         );
     }
+    if let Some(output) = canvas {
+        *output = Some(fixed::fixed_document(
+            &document,
+            &descriptor.href,
+            &parser.styles,
+            parser.fixed_text,
+        )?);
+    }
     Ok(Section {
         id: descriptor.id.clone(),
         href: descriptor.href.clone(),
@@ -478,6 +517,7 @@ struct IndentedQuoteCandidate {
 }
 
 struct ReadingIrParser<'a> {
+    fixed_text: fixed::Mapping,
     inferred_lists: HashMap<roxmltree::NodeId, paragraph_lists::ListItem>,
     // Nodes and styles are immutable for the lifetime of one section parse.
     indented_quote_candidates: HashMap<roxmltree::NodeId, Option<IndentedQuoteCandidate>>,
@@ -521,6 +561,7 @@ impl<'a> ReadingIrParser<'a> {
         is_decorative_separator_image: &'a mut dyn FnMut(&PublicationUrl) -> bool,
     ) -> Self {
         Self {
+            fixed_text: Default::default(),
             inferred_lists: HashMap::new(),
             indented_quote_candidates: HashMap::new(),
             failed_indented_quotes: HashSet::new(),
@@ -806,12 +847,16 @@ impl<'a> ReadingIrParser<'a> {
             {
                 self.push_collected_text_block(
                     TextBlockKind::Paragraph,
-                    style,
+                    style.clone(),
                     std::mem::replace(&mut collector, InlineCollector::new(false)),
                 );
                 if !node_has_visible_text(child) && !has_descendant_image(child) {
-                    let clear = clear_float_value(&self.styles.cascaded_properties(child));
-                    if clear != 0 { clears.push((self.blocks.len(), clear)); }
+                    let clear = clear_float_value(&self.styles.cascaded_properties(child), || {
+                        self.styles.is_rtl(child)
+                    });
+                    if clear != 0 {
+                        clears.push((self.blocks.len(), clear));
+                    }
                 }
                 if let Some(consumed) = self.try_parse_text_figure(&children[index..])? {
                     index += consumed;
@@ -856,7 +901,7 @@ impl<'a> ReadingIrParser<'a> {
             {
                 self.push_collected_text_block(
                     TextBlockKind::Paragraph,
-                    style,
+                    style.clone(),
                     std::mem::replace(&mut collector, InlineCollector::new(false)),
                 );
                 self.queue_node_anchors(child);
@@ -867,11 +912,11 @@ impl<'a> ReadingIrParser<'a> {
             if child.is_element() && has_descendant_image(child) && !inline_caption {
                 self.push_collected_text_block(
                     TextBlockKind::Paragraph,
-                    style,
+                    style.clone(),
                     std::mem::replace(&mut collector, InlineCollector::new(false)),
                 );
                 self.queue_node_anchors(child);
-                self.push_text_block(child, TextBlockKind::Paragraph, style)?;
+                self.push_text_block(child, TextBlockKind::Paragraph, style.clone())?;
                 index += 1;
                 continue;
             }
@@ -1352,7 +1397,7 @@ impl<'a> ReadingIrParser<'a> {
                         TextBlockKind::ListItem {
                             ordered: false,
                             ordinal: 1,
-                            depth: self.paragraph_list_depth(style),
+                            depth: self.paragraph_list_depth(style.clone()),
                             marker_visible: has_marker,
                         }
                     } else {
@@ -1399,6 +1444,15 @@ impl<'a> ReadingIrParser<'a> {
             "dt" => self.parse_definition_entry(node, true, 0)?,
             "dd" => self.parse_definition_entry(node, false, 0)?,
             "img" | "image" => self.push_image(node, None, true)?,
+            "hr" if self
+                .styles
+                .cascaded_properties(node)
+                .contains_key("background-image") =>
+            {
+                self.blocks.push(Block::Separator(SeparatorBlock::spacing(
+                    self.styles.block_style(node, BlockStyle::default()),
+                )));
+            }
             "hr" => self.blocks.push(Block::Separator(if self.inside_quote {
                 SeparatorBlock::rule_in_quote()
             } else {
@@ -1533,7 +1587,7 @@ impl<'a> ReadingIrParser<'a> {
                 return Ok(false);
             }
         }
-        self.push_text_block(node, TextBlockKind::Paragraph, style)?;
+        self.push_text_block(node, TextBlockKind::Paragraph, style.clone())?;
         if let Some(Block::Text(text)) = self.blocks.last().cloned() {
             *self.blocks.last_mut().expect("symbol text exists") =
                 Block::Separator(SeparatorBlock {
@@ -1954,7 +2008,7 @@ impl<'a> ReadingIrParser<'a> {
             style.authored_list_marker = Some(paragraph_lists::prefix_length(&collector.content, count));
         }
         let has_text = !collector.content.is_empty();
-        self.push_collected_text_block(kind, style, collector);
+        self.push_collected_text_block(kind, style.clone(), collector);
 
         let images = node
             .descendants()
@@ -1971,6 +2025,11 @@ impl<'a> ReadingIrParser<'a> {
             })
             .collect::<Vec<_>>();
         let image_count = images.len();
+        let mut text_index = self.blocks.len().saturating_sub(1);
+        let leading_end = node
+            .descendants()
+            .find(|n| n.is_text() && n.text().is_some_and(|text| !text.trim().is_empty()))
+            .map(|n| n.range().start);
         for (index, image) in images.into_iter().enumerate() {
             let container_style = (!has_text).then_some((
                 if index == 0 { style.margin_before } else { 0.0 },
@@ -1980,7 +2039,18 @@ impl<'a> ReadingIrParser<'a> {
                     0.0
                 },
             ));
+            let before = self.blocks.len();
             self.push_image(image, container_style, false)?;
+            if has_text
+                && self.blocks.len() > before
+                && leading_end.is_some_and(|end| image.range().start < end)
+                && matches!(self.blocks.last(), Some(Block::Image(img)) if img.style.float_right.is_some())
+            {
+                // A leading float belongs beside its own paragraph. Preserve the
+                // stable anchors allocated by the normal text and image paths.
+                self.blocks[text_index..].rotate_right(1);
+                text_index += 1;
+            }
         }
         Ok(())
     }
@@ -2331,6 +2401,7 @@ impl<'a> ReadingIrParser<'a> {
             .sum();
         if !collector.content.is_empty() {
             let source = self.source_range(&node_id, text_len);
+            self.fixed_text.record(&collector, &source);
             self.bind_pending_anchors(&source.start);
             for (fragment, offset) in &collector.page_positions {
                 if let Some(anchor) = self.anchors.iter_mut().find(|anchor| &anchor.fragment == fragment) {
@@ -2340,7 +2411,7 @@ impl<'a> ReadingIrParser<'a> {
             self.blocks.push(Block::Text(TextBlock {
                 kind,
                 content: collector.content,
-                style,
+                style: style.clone(),
                 source: Some(source),
             }));
         }
@@ -2359,6 +2430,11 @@ impl<'a> ReadingIrParser<'a> {
             })
             .collect::<Vec<_>>();
         let image_count = images.len();
+        let mut text_index = self.blocks.len().saturating_sub(1);
+        let leading_end = node
+            .descendants()
+            .find(|n| n.is_text() && n.text().is_some_and(|text| !text.trim().is_empty()))
+            .map(|n| n.range().start);
         for (index, image) in images.into_iter().enumerate() {
             let container_style = (text_len == 0).then_some((
                 if index == 0 { style.margin_before } else { 0.0 },
@@ -2368,7 +2444,18 @@ impl<'a> ReadingIrParser<'a> {
                     0.0
                 },
             ));
+            let before = self.blocks.len();
             self.push_image(image, container_style, text_len == 0 && image_count == 1)?;
+            if text_len != 0
+                && self.blocks.len() > before
+                && leading_end.is_some_and(|end| image.range().start < end)
+                && matches!(self.blocks.last(), Some(Block::Image(img)) if img.style.float_right.is_some())
+            {
+                // A leading float belongs beside its own paragraph. Preserve the
+                // stable anchors allocated by the normal text and image paths.
+                self.blocks[text_index..].rotate_right(1);
+                text_index += 1;
+            }
         }
         Ok(())
     }
@@ -2396,6 +2483,7 @@ impl<'a> ReadingIrParser<'a> {
         }
         let node_id = self.allocate_node();
         let source = self.source_range(&node_id, text_len);
+        self.fixed_text.record(&collector, &source);
         self.bind_pending_anchors(&source.start);
         for (fragment, offset) in &collector.page_positions {
             if let Some(anchor) = self.anchors.iter_mut().find(|anchor| &anchor.fragment == fragment) {
@@ -2438,6 +2526,16 @@ impl<'a> ReadingIrParser<'a> {
             } else {
                 self.blocks.push(Block::Image(image));
             }
+        } else if let Some(alt) = attribute_local(node, "alt").filter(|s| !s.trim().is_empty())
+            && !self.styles.visually_hidden(node)
+        {
+            let mut collector = InlineCollector::new(false);
+            collector.push_text(alt, TextStyle::default(), None);
+            self.push_collected_text_block(
+                TextBlockKind::Paragraph,
+                BlockStyle::default(),
+                collector,
+            );
         }
         Ok(())
     }
@@ -2452,7 +2550,9 @@ impl<'a> ReadingIrParser<'a> {
         else {
             return Ok(None);
         };
-        let href = self.section_href.resolve(src)?.resource_url();
+        let Some(href) = self.styles.image_url(&self.section_href, src) else {
+            return Ok(None);
+        };
         let source = source.unwrap_or_else(|| {
             let node_id = self.allocate_node();
             self.source_range(&node_id, 0)
@@ -2472,6 +2572,10 @@ impl<'a> ReadingIrParser<'a> {
             style.margin_after = style.margin_after.max(margin_after);
         }
         Ok(Some(ImageBlock {
+            decoration: self
+                .styles
+                .block_style(node, BlockStyle::default())
+                .decoration,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -2944,6 +3048,7 @@ fn is_implicit_note_container(
 }
 
 struct InlineCollector {
+    fixed_nodes: Vec<roxmltree::NodeId>,
     page_positions: Vec<(String, u64)>,
     content: Vec<Inline>,
     preserve_whitespace: bool,
@@ -2953,6 +3058,7 @@ struct InlineCollector {
 impl InlineCollector {
     fn new(preserve_whitespace: bool) -> Self {
         Self {
+            fixed_nodes: Vec::new(),
             page_positions: Vec::new(),
             content: Vec::new(),
             preserve_whitespace,
@@ -3200,10 +3306,11 @@ fn inline_image(
     }
     Some(InlineImageRun {
         image: ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
-            href: context.base.resolve(src).ok()?.resource_url(),
+            href: context.styles.image_url(context.base, src)?,
             alt: attribute_local(node, "alt").unwrap_or_default().to_owned(),
             style: context.styles.image_style(node),
             source: None,
@@ -3315,6 +3422,9 @@ fn collect_inline_node_with_block_boundaries(
 ) {
     if node.is_text() {
         let text = node.text().unwrap_or_default();
+        if context.styles.capture_fixed && !text.trim().is_empty() {
+            collector.fixed_nodes.push(node.id());
+        }
         if context.enable_math_delimiters && !context.inside_code && !collector.preserve_whitespace {
             push_text_with_math_delimiters(text, inherited, link, collector);
         } else {
@@ -3381,6 +3491,11 @@ fn collect_inline_node_with_block_boundaries(
             );
         } else if let Some(image) = inline_image(node, inherited, context) {
             collector.push_image(image);
+        } else if image_should_be_inline(node, context)
+            && let Some(alt) = attribute_local(node, "alt")
+            && !alt.is_empty()
+        {
+            collector.push_text(alt, inherited, link.cloned());
         }
         return;
     }
@@ -3539,7 +3654,16 @@ fn collect_ruby(
     let mut base = InlineCollector::new(collector.preserve_whitespace);
     base.last_was_space = collector.last_was_space;
     let mut explicit_bases = std::collections::VecDeque::new();
-    for child in node.children() {
+    let rtc = if node.children().any(|n| n.has_tag_name("rt")) {
+        None
+    } else {
+        node.children()
+            .find(|n| n.has_tag_name("rtc") && n.children().any(|c| c.has_tag_name("rt")))
+    };
+    for child in node.children().chain(
+        rtc.into_iter()
+            .flat_map(|n| n.children().filter(|c| c.has_tag_name("rt"))),
+    ) {
         let name = if child.is_element() {
             child.tag_name().name()
         } else {
@@ -3693,7 +3817,7 @@ fn effective_start_offset(style: BlockStyle) -> f32 {
 }
 
 fn apply_default_blockquote_margin(style: &mut BlockStyle) {
-    if effective_start_offset(*style).abs() <= f32::EPSILON {
+    if effective_start_offset(style.clone()).abs() <= f32::EPSILON {
         style.margin_start = 24.0;
     }
 }
@@ -4109,6 +4233,9 @@ impl QuoteLayoutMetrics {
 
 #[derive(Default)]
 struct StyleSheet {
+    capture_fixed: bool,
+    document: Option<PublicationUrl>,
+    embedded: Option<EmbeddedResolver>,
     ignore_body_margins: bool,
     rules: Vec<StyleRule>,
     first_letter_rules: Vec<StyleRule>,
@@ -4118,6 +4245,9 @@ struct StyleSheet {
     // A sheet belongs to one parsed document. Never retain node IDs across
     // section parses, where roxmltree starts numbering nodes again.
     cascaded_cache: RefCell<NodeStyleCache>,
+    box_cache: RefCell<
+        HashMap<roxmltree::NodeId, Option<std::sync::Arc<rebook_publication::AuthoredBox>>>,
+    >,
     visibility_cache: RefCell<HashMap<roxmltree::NodeId, bool>>,
     next_order: usize,
     root_font_size: Option<f32>,
@@ -4141,6 +4271,16 @@ struct SimpleSelector {
 }
 
 impl StyleSheet {
+    fn image_url(&self, base: &PublicationUrl, src: &str) -> Option<PublicationUrl> {
+        if src
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
+            return (self.embedded.as_ref()?)(src);
+        }
+        base.resolve(src).ok().map(|x| x.resource_url())
+    }
+
     fn list_marker_format(&self, list: Node<'_, '_>) -> Option<rebook_publication::ListMarkerFormat> {
         let properties = self.cascaded_properties(list);
         let authored = properties.get("list-style-type").map(String::as_str)
@@ -4180,7 +4320,10 @@ impl StyleSheet {
         load_stylesheet: &mut impl FnMut(&PublicationUrl) -> Option<String>,
         font_metadata: &mut impl FnMut(&PublicationUrl) -> Option<FontTraits>,
     ) -> Self {
-        let mut sheet = Self::default();
+        let mut sheet = Self {
+            document: Some(base.clone()),
+            ..Self::default()
+        };
         let mut css_budget = css_imports::Budget::default();
         for node in document.descendants().filter(Node::is_element) {
             match node.tag_name().name().to_ascii_lowercase().as_str() {
@@ -4251,7 +4394,16 @@ impl StyleSheet {
             if prelude.eq_ignore_ascii_case("@font-face") {
                 self.font_faces.add(&css[open + 1..close], base);
             } else if !prelude.starts_with('@') {
-                let (declarations, important_declarations) = split_declarations(&css[open + 1..close]);
+                let (mut declarations, mut important_declarations) =
+                    split_declarations(&css[open + 1..close]);
+                for entries in [&mut declarations, &mut important_declarations] {
+                    if entries
+                        .iter()
+                        .any(|(name, _)| matches!(name.as_str(), "background" | "background-image"))
+                    {
+                        entries.push(("background-image-base".into(), base.to_string()));
+                    }
+                }
                 self.has_font_families |= declarations.iter().chain(&important_declarations)
                     .any(|(name,_)| name == "font-family" || name == "font");
                 for raw_selector in prelude.split(',') {
@@ -4312,8 +4464,25 @@ impl StyleSheet {
                 style.direction = direction;
             }
             apply_block_properties(&mut style, &properties, inherited_only);
+            if let Some(mut visual) = self.visual_box(ancestor, &properties) {
+                if let Some(parent) = style.decoration.take() {
+                    let inner = std::sync::Arc::make_mut(&mut visual);
+                    if matches!(node.tag_name().name(), "td" | "th") {
+                        inner.collapse |= parent.collapse;
+                        if inner.fill.is_none() {
+                            inner.fill = parent.fill;
+                        }
+                        if inner.borders.is_none() && parent.collapse {
+                            inner.borders = parent.borders;
+                        }
+                    } else {
+                        inner.parent = Some(parent);
+                    }
+                }
+                style.decoration = Some(visual);
+            }
             if !inherited_only {
-                style.clear_floats = clear_float_value(&properties);
+                style.clear_floats = clear_float_value(&properties, || self.is_rtl(ancestor));
             }
             if let Some(alignment) =
                 attribute_local(ancestor, "align").and_then(parse_text_alignment)
@@ -4591,6 +4760,10 @@ impl StyleSheet {
 
     fn image_establishes_block_layout(&self, node: Node<'_, '_>) -> bool {
         let properties = self.cascaded_properties(node);
+        // Floating blockifies even an explicitly inline replaced element.
+        if self.float_container(node).is_some() {
+            return true;
+        }
         let display = properties
             .get("display")
             .and_then(|value| value.split_ascii_whitespace().next());
@@ -4649,6 +4822,64 @@ impl StyleSheet {
         }
     }
 
+    fn is_rtl(&self, node: Node<'_, '_>) -> bool {
+        node.ancestors()
+            .filter(Node::is_element)
+            .find_map(|element| {
+                let props = self.cascaded_properties(element);
+                match props
+                    .get("direction")
+                    .map(String::as_str)
+                    .or_else(|| attribute_local(element, "dir"))
+                {
+                    Some("rtl") => Some(true),
+                    Some("ltr") => Some(false),
+                    _ => None,
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    fn float_container<'a, 'input>(
+        &self,
+        node: Node<'a, 'input>,
+    ) -> Option<(Node<'a, 'input>, bool)> {
+        for element in node.ancestors().filter(Node::is_element).take(5) {
+            if element != node
+                && !matches!(
+                    element.tag_name().name(),
+                    "figure" | "span" | "a" | "div" | "p"
+                )
+            {
+                break;
+            }
+            let props = self.cascaded_properties(element);
+            let right = match props.get("float").map(String::as_str) {
+                Some("left") => false,
+                Some("right") => true,
+                Some("inline-start") => self.is_rtl(element),
+                Some("inline-end") => !self.is_rtl(element),
+                _ => continue,
+            };
+            if element != node
+                && element.tag_name().name() != "figure"
+                && (node_has_visible_text(element)
+                    || element
+                        .descendants()
+                        .filter(|n| {
+                            n.is_element() && matches!(n.tag_name().name(), "img" | "image")
+                        })
+                        .take(2)
+                        .count()
+                        != 1)
+            {
+                return None;
+            }
+            return Some((element, right));
+        }
+        None
+    }
+
     fn image_style(&self, node: Node<'_, '_>) -> ImageStyle {
         let properties = self.cascaded_properties(node);
         let mut style = ImageStyle {
@@ -4656,22 +4887,24 @@ impl StyleSheet {
             height: image_context::dimension(self, node, &properties, "height"),
             ..ImageStyle::default()
         };
-        for element in node.ancestors().filter(Node::is_element).take(5) {
-            if element != node && !matches!(element.tag_name().name(), "figure" | "span" | "a" | "div") { break; }
+        if let Some((element, right)) = self.float_container(node) {
             let props = self.cascaded_properties(element);
-            let side = match props.get("float").map(String::as_str) {
-                Some("left") => Some(false),
-                Some("right") => Some(true),
-                _ => None,
+            style.float_right = Some(right);
+            let adjacent = if right { "left" } else { "right" };
+            let outside = if right { "right" } else { "left" };
+            let length = |name: &str| {
+                props
+                    .get(name)
+                    .and_then(|v| css_length(v))
+                    .unwrap_or(0.0)
+                    .max(0.0)
             };
-            if let Some(right) = side {
-                style.float_right = side;
-                let adjacent = if right { "left" } else { "right" };
-                style.float_gap = ["margin", "padding"].iter()
-                    .filter_map(|k| props.get(&format!("{k}-{adjacent}")).and_then(|v| css_length(v)))
-                    .sum::<f32>().max(0.0);
-                break;
-            }
+            style.float_gap =
+                length(&format!("margin-{adjacent}")) + length(&format!("padding-{adjacent}"));
+            style.float_outer =
+                length(&format!("margin-{outside}")) + length(&format!("padding-{outside}"));
+            style.margin_before = length("margin-top");
+            style.margin_after = length("margin-bottom");
         }
         style.min_width = properties.get("min-width").and_then(|v| image_length(v));
         style.min_height = properties.get("min-height").and_then(|v| image_length(v));
@@ -4711,6 +4944,27 @@ impl StyleSheet {
             self.root_font_size.unwrap_or(1.0)
         };
         apply_text_properties(style, &properties, inherited_size, root_size);
+        decoration::text(
+            style,
+            &properties,
+            root_size,
+            matches!(
+                node.tag_name().name(),
+                "span"
+                    | "a"
+                    | "em"
+                    | "strong"
+                    | "mark"
+                    | "b"
+                    | "i"
+                    | "code"
+                    | "small"
+                    | "rt"
+                    | "ruby"
+                    | "u"
+            ),
+        );
+
         if let Some(traits) = self.font_traits(node) {
             style.bold = traits.bold;
             style.italic = traits.italic;
@@ -4761,12 +5015,25 @@ impl StyleSheet {
             insert_declarations(&mut properties, rule.declarations.iter().cloned());
         }
         let (inline, inline_important) = attribute_local(node, "style")
-            .map(split_declarations).unwrap_or_default();
+            .map(split_declarations)
+            .unwrap_or_default();
+        if inline
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "background" | "background-image"))
+        {
+            properties.remove("background-image-base");
+        }
         insert_declarations(&mut properties, inline);
         // Importance precedes specificity and inline author styles. Retain the
         // indexed cascade's sorted order within each priority layer.
         for rule in &matching {
             insert_declarations(&mut properties, rule.important_declarations.iter().cloned());
+        }
+        if inline_important
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "background" | "background-image"))
+        {
+            properties.remove("background-image-base");
         }
         insert_declarations(&mut properties, inline_important);
         if self.ignore_body_margins && node.tag_name().name().eq_ignore_ascii_case("body") {
@@ -5030,6 +5297,9 @@ fn insert_declarations(
     declarations: impl IntoIterator<Item = (String, String)>,
 ) {
     for (name, value) in declarations {
+        if decoration::insert(properties, &name, &value) {
+            continue;
+        }
         if name == "font" {
             if let Some(expanded) = font_faces::expand_shorthand(&value) {
                 insert_declarations(properties, expanded);
@@ -5139,20 +5409,53 @@ fn axis_sides(value: &str) -> Option<(&str, &str)> {
 }
 
 fn declarations_with_priority(style: &str) -> impl Iterator<Item = (String, String, bool)> + '_ {
-    style.split(';').filter_map(|declaration| {
-        let (name, value) = declaration.split_once(':')?;
-        let (value, important) = value.rsplit_once('!')
-            .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("important"))
-            .map_or((value, false), |(value, _)| (value, true));
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
-        if matches!(name.as_str(), "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")
-            && image_length(&value).is_none()
-            && !matches!(value.as_str(), "auto" | "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "min-content" | "max-content" | "fit-content" | "stretch")
-            && !["calc(", "var(", "min(", "max(", "clamp(", "fit-content("].iter().any(|prefix| value.starts_with(prefix))
-        { return None; }
-        Some((name, value, important))
-    })
+    decoration::split(style, ';')
+        .into_iter()
+        .filter_map(|declaration| {
+            let (name, value) = declaration.split_once(':')?;
+            let (value, important) = value
+                .rsplit_once('!')
+                .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("important"))
+                .map_or((value, false), |(value, _)| (value, true));
+            let name = name.trim().to_ascii_lowercase();
+            let name = match name.as_str() {
+                "-webkit-transform" => "transform".to_owned(),
+                "-webkit-transform-origin" => "transform-origin".to_owned(),
+                _ => name,
+            };
+            let value = if matches!(name.as_str(), "background-image" | "background")
+                && value.contains('(')
+            {
+                value.trim().to_owned()
+            } else {
+                value.trim().to_ascii_lowercase()
+            };
+            if matches!(
+                name.as_str(),
+                "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+            ) && image_length(&value).is_none()
+                && !matches!(
+                    value.as_str(),
+                    "auto"
+                        | "none"
+                        | "inherit"
+                        | "initial"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                        | "min-content"
+                        | "max-content"
+                        | "fit-content"
+                        | "stretch"
+                )
+                && !["calc(", "var(", "min(", "max(", "clamp(", "fit-content("]
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+            {
+                return None;
+            }
+            Some((name, value, important))
+        })
 }
 
 type CssDeclarations = Vec<(String, String)>;
@@ -5166,11 +5469,25 @@ fn split_declarations(style: &str) -> (CssDeclarations, CssDeclarations) {
     (normal, important)
 }
 
-fn clear_float_value(properties: &HashMap<String, String>) -> u8 {
+fn clear_float_value(properties: &HashMap<String, String>, rtl: impl FnOnce() -> bool) -> u8 {
     match properties.get("clear").map(String::as_str) {
         Some("left") => 1,
         Some("right") => 2,
         Some("both") => 3,
+        Some("inline-start") => {
+            if rtl() {
+                2
+            } else {
+                1
+            }
+        }
+        Some("inline-end") => {
+            if rtl() {
+                1
+            } else {
+                2
+            }
+        }
         _ => 0,
     }
 }
@@ -5248,25 +5565,15 @@ fn css_line_height(value: &str) -> Option<f32> {
 }
 
 fn css_color(value: &str) -> Option<Rgba> {
-    let hex = value.trim().strip_prefix('#')?;
-    let (red, green, blue) = match hex.len() {
-        3 => (
-            u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?,
-            u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?,
-            u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?,
-        ),
-        6 => (
-            u8::from_str_radix(&hex[0..2], 16).ok()?,
-            u8::from_str_radix(&hex[2..4], 16).ok()?,
-            u8::from_str_radix(&hex[4..6], 16).ok()?,
-        ),
-        _ => return None,
-    };
+    let c = color::parse_color(value.trim())
+        .ok()?
+        .to_alpha_color::<color::Srgb>()
+        .to_rgba8();
     Some(Rgba {
-        red,
-        green,
-        blue,
-        alpha: 255,
+        red: c.r,
+        green: c.g,
+        blue: c.b,
+        alpha: c.a,
     })
 }
 
@@ -7440,7 +7747,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                Block::Text(block) => Some(block.style),
+                Block::Text(block) => Some(block.style.clone()),
                 Block::Quote(_)
                 | Block::Table(_)
                 | Block::Image(_)

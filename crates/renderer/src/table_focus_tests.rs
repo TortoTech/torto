@@ -282,6 +282,7 @@ fn table_page(
         .map(|text| text.source.clone().unwrap())
         .collect();
     let page = PageLayout {
+        decorations: Vec::new(),
         viewport: LayoutViewport::new(240, 160).unwrap(),
         background: Rgba::BLACK,
         leading_gap: 0.0,

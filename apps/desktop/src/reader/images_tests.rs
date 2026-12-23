@@ -71,6 +71,7 @@ fn fixture(id: &str, count: usize) -> (Arc<Source>, Vec<DeferredRaster>) {
     let mut requests = Vec::new();
     for index in 0..count {
         let block = Block::Image(ImageBlock {
+            decoration: None,
             href: PublicationUrl::parse(&format!("image-{index}.png")).unwrap(),
             alt: String::new(),
             style: ImageStyle::default(),
@@ -252,6 +253,7 @@ fn painting_uses_only_visible_ready_blobs_and_preserves_geometry_and_hits() {
         })
     };
     let layout = rebook_layout::PageLayout {
+        decorations: Vec::new(),
         viewport: LayoutViewport::new(400, 1200).unwrap(),
         background: rebook_publication::Rgba::BLACK,
         leading_gap: 0.0,
@@ -345,6 +347,7 @@ fn painting_uses_only_visible_ready_blobs_and_preserves_geometry_and_hits() {
 fn deferred_formulas_paint_after_loading_with_stable_blob_identity() {
     let (source, _) = fixture("viewport-generated-formulas", 0);
     let mut formula = ImageBlock {
+        decoration: None,
         href: PublicationUrl::parse("formula.png").unwrap(),
         alt: String::new(),
         style: ImageStyle::default(),
@@ -431,6 +434,17 @@ fn local_book_deferred_images_enter_the_paint_scene() {
         .unwrap();
     desktop.reader.go_to_href(&target).unwrap();
     let pages = desktop.reader.current_reading_unit_pages().unwrap();
+    if desktop.fixed_epub() {
+        // A TOC chapter can span several fixed spine items. Each item
+        // must still start and end on its own single physical page.
+        let mut sections = std::collections::HashSet::new();
+        for entry in &pages {
+            assert!(sections.insert(entry.position.section_index));
+            assert_eq!((entry.position.segment_index, entry.position.page_index), (0, 0));
+        }
+        assert!(!desktop.focus_mode_allowed());
+        assert_eq!(desktop.reader.style().typesetting.mode, rebook_layout::TypesettingMode::Book);
+    }
     let output = std::env::var_os("TORTO_IMAGE_OUTPUT").map(std::path::PathBuf::from);
     if let Some(output) = &output {
         std::fs::create_dir_all(output).unwrap();
@@ -450,12 +464,18 @@ fn local_book_deferred_images_enter_the_paint_scene() {
             None,
         );
         assert_eq!(images.len(), requests.len());
-        for image in images {
+        for (image, (request, _)) in images.into_iter().zip(requests) {
             assert_eq!(
                 image.data.len(),
                 image.width as usize * image.height as usize * 4
             );
-            assert!(image.data.as_ref().chunks_exact(4).any(|p| p[3] != 0));
+            if !image.data.as_ref().chunks_exact(4).any(|p| p[3] != 0) {
+                // Some fixed pages use transparent PNGs as background placeholders.
+                // Ensure resizing never discarded visible pixels from the original.
+                let origin = request.ready().unwrap().origin.expect("missing image source");
+                let original = rebook_layout::load_original_raster(desktop.source.as_ref(), &origin.href).unwrap();
+                assert!(original.pixels.chunks_exact(4).all(|p| p[3] == 0), "lost pixels for {:?}", origin.href);
+            }
             if let Some(output) = &output {
                 image::save_buffer(
                     output.join(format!("paint-image-{count}.png")),

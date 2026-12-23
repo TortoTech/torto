@@ -47,7 +47,7 @@ impl DesktopReader {
     pub(super) fn tick_passage_chart(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if self.semantic_layout.passage_chart_translated != self.translation.enabled {
             self.semantic_layout.passage_chart_translated = self.translation.enabled;

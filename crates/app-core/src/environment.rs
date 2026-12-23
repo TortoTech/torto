@@ -55,7 +55,17 @@ pub fn paths() -> Option<AppPaths> {
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        directories::ProjectDirs::from("com", "Rebook", "Rebook").map(|dirs| AppPaths {
+        let dirs = directories::ProjectDirs::from("com", "Rebook", "Rebook")?;
+        #[cfg(target_os = "linux")]
+        let dirs = {
+            let current = directories::ProjectDirs::from("org", "TortoTech", "torto")?;
+            // Keep an existing profile together. Never move credentials or books implicitly.
+            let exists = |d: &directories::ProjectDirs| {
+                d.data_local_dir().exists() || d.config_dir().exists()
+            };
+            if exists(&current) || !exists(&dirs) { current } else { dirs }
+        };
+        Some(AppPaths {
             data: dirs.data_local_dir().to_owned(),
             roaming: dirs.data_dir().to_owned(),
             config: dirs.config_dir().to_owned(),

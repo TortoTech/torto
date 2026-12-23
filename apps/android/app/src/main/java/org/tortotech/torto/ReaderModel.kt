@@ -638,7 +638,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                                     consumed.set(true)
                                     try {
                                         publish(page,token)
-                                        if(!state.value.focus&&(state.value.autoLayout||manualLayout)&&!state.value.unified){
+                                        if(state.value.focusAvailable&&!state.value.focus&&(state.value.autoLayout||manualLayout)&&!state.value.unified){
                                             withContext(Dispatchers.IO){getApplication<Application>().getSharedPreferences("reading",0).edit().putBoolean("unified",true).commit()}
                                             mutable.update {it.copy(unified=true)}
                                         }

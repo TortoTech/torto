@@ -351,7 +351,10 @@ pub(crate) fn open_reader_staged(
         tracing::warn!(%error, "failed to load reader preferences; using defaults");
         ReaderPreferences::default()
     });
-    let reading_mode = allowed_reading_mode(format, pdf_ocr_mode, reader_preferences.reading_mode);
+    let fixed_epub = canonical_source.book().is_fixed_epub();
+    let reading_mode = if fixed_epub { ReadingMode::Classic } else {
+        allowed_reading_mode(format, pdf_ocr_mode, reader_preferences.reading_mode)
+    };
     let progress_store = Some(local_store.clone());
     let progress_started = Instant::now();
     let mut stored_progress = progress_store
@@ -457,7 +460,10 @@ pub(crate) fn open_reader_staged(
         typesetting: effective_typesetting(reading_mode, &reader_preferences.typesetting),
         ..ReaderStyle::default()
     };
-    if fixed_page {
+    if fixed_epub {
+        style.typesetting.mode = rebook_layout::TypesettingMode::Book;
+    }
+    if fixed_epub || fixed_page {
         style.column_gap = 0.0;
     }
     apply_theme_colors(&mut style, crate::ui::theme());
@@ -527,7 +533,7 @@ pub(crate) fn open_reader_staged(
         Some(Arc::new(ScrollSectionLayout::initial(
             &mut reader,
             reading_mode != ReadingMode::Focus,
-            format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original,
+            fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
         )?))
     } else {
         None
@@ -2415,7 +2421,12 @@ impl DesktopReader {
         Some((top + padding - anchor.screen_y).max(0.0))
     }
 
+    pub(crate) fn fixed_epub(&self) -> bool {
+        self.reader.book().is_fixed_epub()
+    }
+
     fn focus_mode_allowed(&self) -> bool {
+        if self.fixed_epub() { return false; }
         self.format != BookFormat::Pdf
             || self
                 .pdf_ocr_controller
@@ -2442,7 +2453,7 @@ impl DesktopReader {
     fn current_scroll_layout(
         &mut self,
     ) -> Result<Arc<ScrollSectionLayout>, rebook_reader::ReaderError> {
-        let physical = self.format == BookFormat::Pdf && self.pdf_ocr.mode == PdfOcrViewMode::Original;
+        let physical = self.pdf_zoom_enabled();
         let classic = !self.is_focus_mode() && self.is_scroll_mode();
         if let Some(layout) = &self.scroll_section
             && layout.classic.is_some() == classic
@@ -5923,6 +5934,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(400, 500).unwrap(),
             background: Rgba {
                 red: 255,
@@ -5979,6 +5991,7 @@ mod tests {
     fn continuous_layout_restores_an_image_gap_lost_at_a_page_break() {
         let page = |page_index, leading_gap| {
             let layout = PageLayout {
+                decorations: Vec::new(),
                 viewport: LayoutViewport::new(400, 500).unwrap(),
                 background: Rgba::BLACK,
                 leading_gap,
@@ -6055,6 +6068,7 @@ mod tests {
         };
         let page = |page_index, leading_gap, continued_before, continued_after| {
             let layout = PageLayout {
+                decorations: Vec::new(),
                 viewport: LayoutViewport::new(400, 200).unwrap(),
                 background: Rgba::BLACK,
                 leading_gap,
@@ -6074,6 +6088,7 @@ mod tests {
                         sources: vec![source.clone()],
                     }),
                     PageItem::Separator(SeparatorPlacement {
+                        decoration: None, height: 1.,
                         x: 40.0,
                         y: 50.0,
                         width: 80.0,
@@ -6421,6 +6436,7 @@ mod tests {
         let block = Block::Figure(FigureBlock {
             body: Vec::new(),
             images: vec![ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,

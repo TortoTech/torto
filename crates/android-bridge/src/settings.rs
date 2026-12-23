@@ -678,8 +678,8 @@ impl MobileReader {
                     s.pipeline.semantic.set_chart_fonts(reader_fonts.clone());
                 }
                 let active_fonts = reader_fonts.len();
-                let session = ReaderSession::open_with_fonts_at_locator(
-                    s.source.clone(), s.session.viewport(), style, reader_fonts, &locator,
+                let session = ReaderSession::open_deferred_with_fonts(
+                    s.source.clone(), s.session.viewport(), style, reader_fonts, Some(&locator),
                 );
                 s.session = match session {
                     Ok(session) => session,
@@ -692,16 +692,20 @@ impl MobileReader {
                     }
                 };
                 s.options = options;
+                s.failed_images.get_mut().clear();
                 if replace_fonts {
                     s.document = None;
-                    rebook_layout::retire_publication_rasters(s.source.book().id.as_str(), false);
+                    rebook_layout::retire_publication_rasters(
+                        s.source.book().id.as_str(),
+                        s.source.book().metadata.layout == rebook_publication::RenditionLayout::PrePaginated,
+                    );
                 }
                 drop(old_fonts);
                 log_font_memory(active_fonts);
                 s.session
                     .set_cache_policy(rebook_reader::ReaderCachePolicy {
                         layout_bytes: 24 * 1024 * 1024,
-                        raster_bytes: 48 * 1024 * 1024,
+                        raster_bytes: MOBILE_RASTER_BUDGET,
                         prefetch_distance: 1,
                     });
                 s.scroll_offset = 0.0;

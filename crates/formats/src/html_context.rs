@@ -11,14 +11,29 @@ use rebook_publication::{
 };
 use roxmltree::{Document, Node};
 
-/// Only inspect the raster header; callers run while parsing a section.
+pub(crate) const HEADER_STEPS: [usize; 4] = [4096, 16384, 65536, 262144];
+
+/// Some decoders (notably JPEG) copy their entire input even for metadata.
+/// For formats with in-memory resources, give them borrowed prefixes first.
 pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+    for end in HEADER_STEPS {
+        if end >= bytes.len() {
+            break;
+        }
+        if let Some(size) = decode_dimensions(&bytes[..end]) {
+            return Some(size);
+        }
+    }
+    decode_dimensions(bytes)
+}
+
+pub(crate) fn decode_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
     let (width, height) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .into_dimensions()
         .ok()?;
-    Some([width, height])
+    (width > 0 && height > 0).then_some([width, height])
 }
 
 /// Container-independent navigation and note hints, computed once per book.
@@ -75,6 +90,7 @@ impl HtmlContext {
 
     pub fn hints<'a>(&'a self, descriptor: &SpineItem) -> SectionParseHints<'a> {
         SectionParseHints {
+            embedded: None,
             ignore_body_margins: false,
             note_section: descriptor.is_note_section()
                 || self.note_sections.contains(descriptor.href.path()),
@@ -153,6 +169,14 @@ impl HtmlContext {
         href: &PublicationUrl,
         load: impl FnOnce() -> Option<B>,
     ) -> bool {
+        self.is_separator_size(href, || image_dimensions(load()?.as_ref()))
+    }
+
+    pub(crate) fn is_separator_size(
+        &self,
+        href: &PublicationUrl,
+        load: impl FnOnce() -> Option<[u32; 2]>,
+    ) -> bool {
         let key = href.resource_url().to_string();
         if let Some(classified) = self
             .separator_images
@@ -162,19 +186,11 @@ impl HtmlContext {
         {
             return classified;
         }
-        let classified = load()
-            .and_then(|bytes| {
-                ImageReader::new(Cursor::new(bytes))
-                    .with_guessed_format()
-                    .ok()?
-                    .into_dimensions()
-                    .ok()
-            })
-            .is_some_and(|(width, height)| {
-                (1..=8).contains(&height)
-                    && (32..=512).contains(&width)
-                    && width >= height.saturating_mul(8)
-            });
+        let classified = load().is_some_and(|[width, height]| {
+            (1..=8).contains(&height)
+                && (32..=512).contains(&width)
+                && width >= height.saturating_mul(8)
+        });
         if let Ok(mut cache) = self.separator_images.lock() {
             cache.insert(key, classified);
         }

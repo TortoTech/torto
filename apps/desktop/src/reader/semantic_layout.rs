@@ -462,7 +462,7 @@ impl DesktopReader {
     pub(super) fn tick_semantic_layout(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) -> Option<Instant> {
         if let Some(source) = &self.media_preview.links {
             source.start(runtime, proxy);
@@ -1466,7 +1466,7 @@ impl DesktopReader {
     fn poll_semantic_reflow(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if self.content_interacting() || self.semantic_layout.viewport_reflow_at
             .is_some_and(|at| at > Instant::now())

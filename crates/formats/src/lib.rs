@@ -17,6 +17,8 @@ mod svg;
 mod typography;
 #[cfg(test)]
 mod font_size_tests;
+#[cfg(test)]
+mod authored_style_tests;
 mod html_context;
 mod kf8;
 mod lit;
@@ -192,6 +194,11 @@ fn open_file_with_options(
     let format = BookFormat::from_file_name(file_name)
         .ok_or_else(|| FormatError::UnsupportedFormat(file_name.to_owned()))?;
     let source: Arc<dyn BookSource> = match format {
+        BookFormat::Epub => Arc::new(
+            epub::Storage::open(path)
+                .and_then(EpubPublication::open_storage)
+                .map_err(|error| FormatError::Epub(error.to_string()))?,
+        ),
         BookFormat::Chm => Arc::new(chm::open_path(path, file_name)?),
         BookFormat::Pdf => {
             let bytes = fs::read(path)?;

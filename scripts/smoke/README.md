@@ -9,8 +9,13 @@ checks below keep their independent profiles and in-memory credentials.
 `node scripts/smoke/macos.mjs /absolute/path/Torto.app /absolute/output/directory`
 
 Runs the bundled executable against a fresh shelf, an original generated EPUB
-(Chinese/English text and PNG) and PDF (text and vector graphics), then launches
-the bundle through Launch Services (`open -n -W -a`). A fifth scenario sends an
+(Chinese/English text and PNG) and PDF (text and vector graphics), then opens
+both books in separate native windows. This exercises duplicate opens during
+loading and after presentation, shelf hide/restore, reactivation of a minimized
+reader, and closing and reopening one book without losing the other. Run just that scenario with
+`TORTO_SMOKE_SECOND_BOOK=/path/to/B torto --smoke-test OUTPUT /path/to/A`.
+The runner also launches the bundle through Launch Services (`open -n -W -a`).
+The final scenario sends an
 EPUB through `open -a APP BOOK` to verify Finder file-open event handling without
 passing a book on the application's command line. Each scenario uses a new
 profile; it must not reuse an earlier output directory. Node and macOS system

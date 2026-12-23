@@ -505,6 +505,7 @@ impl MobileCore {
             settings::apply_typography(&mut style, &options);
             apply_mobile_page_style(&mut style);
             style.writing_system = canonical.book().metadata.writing_system();
+            if canonical.book().is_fixed_epub() { style.typesetting.mode = TypesettingMode::Book; }
             let reader_fonts = settings::load_selected_reader_fonts(&self.root, &style);
             settings::log_font_memory(reader_fonts.len());
             let settings =
@@ -523,16 +524,17 @@ impl MobileCore {
             let media=Arc::new(rebook_app_core::media::MediaReferenceSource::new(pipeline.structure.clone(),original,
             ));
             let source: Arc<dyn BookSource> = media.clone();
-            let mut session = ReaderSession::open_with_fonts(
+            let mut session = ReaderSession::open_deferred_with_fonts(
                 source.clone(),
                 viewport,
                 style,
                 reader_fonts,
+                None,
             )
             .map_err(error)?;
             session.set_cache_policy(rebook_reader::ReaderCachePolicy {
                 layout_bytes: 24 * 1024 * 1024,
-                raster_bytes: 48 * 1024 * 1024,
+                raster_bytes: MOBILE_RASTER_BUDGET,
                 prefetch_distance: 1,
             });
             let store = services::store()?;
@@ -561,6 +563,7 @@ impl MobileCore {
                 ai_delivery: Default::default(),
                 state: Mutex::new(Some(ReaderState {
                     session,
+                    failed_images: Default::default(),
                     source,
                     store,
                     book_id: id,
@@ -605,7 +608,10 @@ impl MobileCore {
         .await
     }
 }
+const MOBILE_RASTER_BUDGET: usize = 48 * 1024 * 1024;
+
 struct ReaderState {
+    failed_images: std::cell::RefCell<std::collections::HashSet<u64>>,
     session: ReaderSession,
     source: Arc<dyn BookSource>,
     store: rebook_app_core::sync::SyncStore,
@@ -692,6 +698,12 @@ impl MobileReader {
             let state = self.state.lock().map_err(error)?.take();
             if let Some(s)=&state {let _=std::fs::remove_dir_all(s.chat_path.with_extension("images"));}
             if let Some(s)=&state {let wake=s.store.wake();if wake.snapshot().active.as_deref()==Some(&s.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
+            if let Some(s) = &state {
+                rebook_layout::retire_publication_rasters(
+                    s.source.book().id.as_str(),
+                    s.source.book().metadata.layout == rebook_publication::RenditionLayout::PrePaginated,
+                );
+            }
             drop(state);
             Ok(())
         })
@@ -761,7 +773,7 @@ impl MobileReader {
                 let mut style = s.session.style();
                 settings::apply_typography(&mut style, &s.options);
                 style.typography.font_size = font_size;
-                let mode = if unified {
+                let mode = if unified && !s.source.book().is_fixed_epub() {
                     TypesettingMode::Unified
                 } else {
                     TypesettingMode::Book
@@ -1132,6 +1144,27 @@ fn finish_page_info(
         underlay_fills: Vec::new(),
     })
 }
+// Native page rendering already runs on a blocking worker. Only resolve
+// images intersecting the requested bitmap, including the retained scroll pad.
+fn resolve_image(s: &ReaderState, request: &rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage> {
+    let key = request.key();
+    if s.failed_images.borrow().contains(&key) {
+        return None;
+    }
+    match request.load_for_paint(s.source.as_ref(), MOBILE_RASTER_BUDGET) {
+        Ok(image) => image,
+        Err(_) => {
+            // A corrupt image must not fail the entire page or retry every scroll.
+            let mut failures = s.failed_images.borrow_mut();
+            if failures.len() >= 512 {
+                failures.clear();
+            }
+            failures.insert(key);
+            None
+        }
+    }
+}
+
 fn render_page(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
     render_page_with_progress(s, true)
 }
@@ -1159,11 +1192,13 @@ fn render_page_with_progress(s: &mut ReaderState, persist: bool) -> Result<Arc<M
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
         |scene| {
-            if info.transparent_background {
-                display.paint_foreground_scaled_at(scene, viewport.raster_scale, 0.0, 0.0);
-            } else {
-                display.paint_scaled(scene, viewport.raster_scale);
-            }
+            display.paint_on_worker(
+                scene,
+                kurbo::Affine::scale(f64::from(viewport.raster_scale)),
+                kurbo::Rect::new(0.0, 0.0, f64::from(viewport.width), f64::from(viewport.height)),
+                info.transparent_background,
+                |request| resolve_image(s, request),
+            );
             display.paint_footnote_icons_scaled(
                 scene,
                 reference_ink(s),

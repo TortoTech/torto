@@ -240,6 +240,7 @@ impl SemanticLayoutSource {
                     &chart.light_svg
                 };
                 Some(Block::Image(rebook_publication::ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,

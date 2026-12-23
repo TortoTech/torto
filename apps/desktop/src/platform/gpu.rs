@@ -107,9 +107,18 @@ fn new_reader_renderer(device: &wgpu::Device) -> Result<VelloRenderer, String> {
     .map_err(|error| error.to_string())
 }
 
+#[derive(Clone)]
+pub(super) struct SharedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
 pub(super) struct GpuState {
+    shared: SharedGpu,
     startup: Option<Startup>,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
@@ -198,8 +207,33 @@ impl GpuState {
                     })?
             }
         };
+        Self::configure(surface, size, SharedGpu { instance, adapter, device, queue }, startup)
+    }
+
+    pub(super) fn shared(&self) -> SharedGpu {
+        self.shared.clone()
+    }
+
+    pub(super) fn for_reader(window: Arc<Window>, shared: SharedGpu) -> Result<Self, String> {
+        let size = window.inner_size();
+        let surface = shared.instance.create_surface(window).map_err(|e| e.to_string())?;
+        if !shared.adapter.is_surface_supported(&surface) {
+            return Err("Reader surface requires another adapter".into());
+        }
+        Self::configure(surface, size, shared, &mut Startup::new())
+    }
+
+    fn configure(
+        surface: wgpu::Surface<'static>,
+        size: winit::dpi::PhysicalSize<u32>,
+        shared: SharedGpu,
+        startup: &mut Startup,
+    ) -> Result<Self, String> {
+        let device = shared.device.clone();
+        let queue = shared.queue.clone();
+        let adapter = &shared.adapter;
         startup.record(Stage::Configure, String::new());
-        let capabilities = surface.get_capabilities(&adapter);
+        let capabilities = surface.get_capabilities(adapter);
         let info = adapter.get_info();
         crate::diagnostics::log(
             "memory.gpu_device",
@@ -224,7 +258,7 @@ impl GpuState {
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| "当前 GPU 不支持窗口 Surface 格式".to_owned())?;
         let mut surface_config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .get_default_config(adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| "当前 GPU 不支持窗口 Surface".to_owned())?;
         surface_config.format = format;
         surface_config.usage = TextureUsages::RENDER_ATTACHMENT;
@@ -243,7 +277,8 @@ impl GpuState {
         let layer_renderer = Some(LayerRenderer::new(&device));
         Ok(Self {
             startup: None,
-            surface,
+            shared,
+            surface: Some(surface),
             device,
             queue,
             surface_config,
@@ -273,7 +308,7 @@ impl GpuState {
         &mut self,
         app: &DesktopApp,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<super::UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if !app.opening_drawn() || self.vello_renderer.is_some() || self.prewarm_id.is_some() {
             return;
@@ -325,6 +360,31 @@ impl GpuState {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn detach_surface(&mut self) {
+        self.surface = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), String> {
+        let size = window.inner_size();
+        let surface = self.shared.instance.create_surface(window).map_err(|e| e.to_string())?;
+        if !surface.get_capabilities(&self.shared.adapter).formats.contains(&self.surface_config.format) {
+            return Err("Restored shelf surface is incompatible with the current adapter".into());
+        }
+        self.surface_config.width = size.width.max(1);
+        self.surface_config.height = size.height.max(1);
+        surface.configure(&self.device, &self.surface_config);
+        self.surface = Some(surface);
+        Ok(())
+    }
+
+    fn configure_surface(&self) {
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.surface_config);
+        }
+    }
+
     pub(super) fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0
             || size.height == 0
@@ -335,7 +395,7 @@ impl GpuState {
         }
         self.surface_config.width = size.width;
         self.surface_config.height = size.height;
-        self.surface.configure(&self.device, &self.surface_config);
+        self.configure_surface();
     }
 
     pub(super) fn set_clear_color(&mut self, color: wgpu::Color) {
@@ -357,6 +417,7 @@ impl GpuState {
         &mut self,
         window: &Window,
     ) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        let Some(surface) = &self.surface else { return Ok(None) };
         let mut recovery_attempted = false;
         loop {
             // Viewport commands can minimize the window in the middle of this
@@ -364,7 +425,7 @@ impl GpuState {
             if !window_can_render(window) {
                 return Ok(None);
             }
-            match self.surface.get_current_texture() {
+            match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame) => return Ok(Some(frame)),
                 wgpu::CurrentSurfaceTexture::Suboptimal(frame) if !recovery_attempted => {
                     crate::diagnostics::log(
@@ -380,7 +441,7 @@ impl GpuState {
                     // `resize` sees the desired dimensions in `surface_config`
                     // and skips an otherwise-identical configure call forever.
                     drop(frame);
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.configure_surface();
                     recovery_attempted = true;
                 }
                 wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -407,7 +468,7 @@ impl GpuState {
                     // A fullscreen/IME compositor transition can invalidate the
                     // swapchain between redraw events. Recover and acquire again
                     // now so the current redraw still presents a complete frame.
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.configure_surface();
                     recovery_attempted = true;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -690,7 +751,7 @@ impl GpuState {
             } else if extent.width != frame_state.size.width
                 || extent.height != frame_state.size.height
             {
-                self.surface.configure(&self.device, &self.surface_config);
+                self.configure_surface();
             }
             self.free_egui_textures(&mut output.textures_delta);
             window.request_redraw();
@@ -740,9 +801,20 @@ impl GpuState {
         self.queue
             .submit(callback_commands.into_iter().chain([encoder.finish()]));
         let submission_finished = frame_started.elapsed();
+        // X11 can change the native extent while the GPU submission is in flight,
+        // before winit delivers Resized. Never present the previous-sized image.
+        let present_size = window.inner_size();
+        #[cfg(target_os = "linux")]
+        if present_size != frame_state.size {
+            drop(view);
+            drop(frame);
+            self.free_egui_textures(&mut output.textures_delta);
+            window.request_redraw();
+            return Ok(());
+        }
         window.pre_present_notify();
         crate::smoke::validate_presentation(
-            [window.inner_size().width, window.inner_size().height],
+            [present_size.width, present_size.height],
             screen.size_in_pixels,
             [extent.width, extent.height],
         )?;
@@ -792,7 +864,9 @@ impl GpuState {
                     timeout: Some(std::time::Duration::from_secs(10)),
                 })
                 .map_err(|error| error.to_string())?;
-            crate::smoke::presented(reader_ready, app.startup_error())?;
+            if app.is_reader_window() == crate::smoke::expects_book() || app.startup_error().is_some() {
+                crate::smoke::presented(reader_ready, app.startup_error())?;
+            }
         }
         self.free_egui_textures(&mut output.textures_delta);
         // Process completed submissions and dropped resource handles without

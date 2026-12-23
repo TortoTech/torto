@@ -206,7 +206,7 @@ impl FeedbackFeature {
     pub(crate) fn spawn_pending_tasks(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if let Some(request) = self.preview_task.take_pending() {
             let proxy = proxy.clone();

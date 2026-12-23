@@ -87,13 +87,20 @@ where
 }
 
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_file_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "持久化路径没有父目录"))?;
     fs::create_dir_all(parent)?;
     AtomicFile::new(path, AllowOverwrite)
         .write(|file| {
-            file.write_all(bytes)?;
+            write(file)?;
             file.sync_all()
         })
         .map_err(io::Error::other)

@@ -1,6 +1,8 @@
 //! Format-neutral publication, resource, and locator contracts.
 
 mod book_source;
+mod fixed;
+pub use fixed::*;
 mod headings;
 pub mod links;
 pub mod media_notes;
@@ -1024,6 +1026,8 @@ pub struct TextRun {
 /// Image block referencing a publication resource.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration: Option<Arc<AuthoredBox>>,
     /// Derived faithful Unicode transcription; the authored image remains available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_text: Option<ImageText>,
@@ -1225,6 +1229,9 @@ pub struct ImageStyle {
     pub float_right: Option<bool>,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub float_gap: f32,
+    /// Inset between the outer image edge and the containing column.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub float_outer: f32,
     pub width: Option<ImageLength>,
     pub height: Option<ImageLength>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1318,6 +1325,13 @@ pub struct DropCap {
 /// Renderer-independent inline presentation and semantic subset.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<InlinePaint>,
+    /// CSS pixels, or a fraction of the reader's base size for font-relative units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<ImageLength>,
+    #[serde(default)]
+    pub ruby_align: RubyAlign,
     /// Derived syntax colors; never change authored text or durable offsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syntax_colors: Option<SyntaxColors>,
@@ -1395,6 +1409,9 @@ pub struct TextStyle {
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
+            tracking: None,
+            paint: None,
+            ruby_align: RubyAlign::default(),
             syntax_colors: None,
             suppress_media_references: false,
             media_reference: None,
@@ -1541,8 +1558,13 @@ pub enum CodeRole {
     Confirmed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+mod decoration;
+pub use decoration::*;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration: Option<Arc<AuthoredBox>>,
     /// Scalars in an authored floating label, or in its joined display prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating_label: Option<u32>,
@@ -1622,6 +1644,7 @@ pub struct BlockStyle {
 impl Default for BlockStyle {
     fn default() -> Self {
         Self {
+            decoration: None,
             floating_label: None,
             clear_floats: 0,
             right_equation_number: false,

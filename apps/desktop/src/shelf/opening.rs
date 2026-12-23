@@ -292,7 +292,7 @@ impl Opening {
         &mut self,
         fonts: Arc<[Blob<u8>]>,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<crate::platform::UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         let Some(request) = self.take_pending() else {
             return;
@@ -397,6 +397,7 @@ impl Opening {
 
 impl Drop for Opening {
     fn drop(&mut self) {
+        self.cancel_task();
         if let Some((_, worker)) = self.worker.take() {
             worker.abort();
         }
@@ -406,37 +407,37 @@ impl Drop for Opening {
 impl ShelfFeature {
     pub(crate) fn remember_reader_sidebar(&mut self, sidebar: crate::reader::chrome::SidebarState) {
         self.sidebar_preferences.remember(sidebar);
-        self.opening.classic_sidebar = self.sidebar_preferences.classic;
+        self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
     }
     pub(crate) fn opening_error(&self) -> Option<&str> {
-        self.opening
+        self.pane.opening
             .shell
             .as_ref()
             .and_then(|shell| shell.error.as_deref())
     }
 
     pub(crate) fn opening_visible(&self) -> bool {
-        self.opening.shell.is_some()
+        self.pane.opening.shell.is_some()
     }
     pub(crate) fn opening_drawn(&self) -> bool {
-        self.opening.shell.as_ref().is_some_and(|shell| shell.drawn)
+        self.pane.opening.shell.as_ref().is_some_and(|shell| shell.drawn)
     }
 
     pub(crate) fn complete_open_header(&mut self, message: OpenHeaderMessage) {
-        if let Some((book_id, toc)) = self.opening.accept_header(message) {
+        if let Some((book_id, toc)) = self.pane.opening.accept_header(message) {
             self.shelf.library.adopt_cached_toc(&book_id, toc);
         }
     }
 
     pub(crate) fn opening_ui(&mut self, ui: &mut egui::Ui, blocked: bool) {
-        self.cover_textures.begin_frame(ui.ctx());
-        let action = self.opening.shell.as_mut().and_then(|shell| {
+        self.pane.covers.begin_frame(ui.ctx());
+        let action = self.pane.opening.shell.as_mut().and_then(|shell| {
             shell.ui(
                 ui,
-                &mut self.cover_textures,
+                &mut self.pane.covers,
                 self.language,
                 &self
-                    .opening
+                    .pane.opening
                     .settings
                     .as_ref()
                     .map(|settings| settings.shortcuts.clone())
@@ -444,32 +445,32 @@ impl ShelfFeature {
                 blocked,
             )
         });
-        if let Some(shell) = &self.opening.shell
+        if let Some(shell) = &self.pane.opening.shell
             && shell.mode == crate::preferences::ReadingMode::Classic
         {
             self.sidebar_preferences.remember(shell.sidebar);
-            self.opening.classic_sidebar = self.sidebar_preferences.classic;
+            self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
         }
         // A pinned sidebar toggle changes the worker's initial content width.
         // Replace preparation before accepting any result for the old geometry.
-        self.opening.update_viewport(ui);
+        self.pane.opening.update_viewport(ui);
         match action {
             Some(super::opening_view::Action::Back) => {
-                self.opening.cancel();
+                self.pane.opening.cancel();
                 self.resume();
                 ui.ctx().request_repaint();
             }
             Some(super::opening_view::Action::Retry) => {
-                self.opening.retry();
+                self.pane.opening.retry();
                 ui.ctx().request_repaint();
             }
-            Some(super::opening_view::Action::Navigate(href)) => self.opening.navigate(href),
+            Some(super::opening_view::Action::Navigate(href)) => self.pane.opening.navigate(href),
             None => {}
         }
     }
 
     pub(crate) fn record_open_presentation(&mut self, ready: bool) {
-        if let Some(shell) = &mut self.opening.shell
+        if let Some(shell) = &mut self.pane.opening.shell
             && shell.chrome_drawn()
         {
             for (event, recorded, available) in [
@@ -499,7 +500,7 @@ impl ShelfFeature {
                 }
             }
         }
-        if ready && let Some((book_id, started)) = self.opening.first_presentation.take() {
+        if ready && let Some((book_id, started)) = self.pane.opening.first_presentation.take() {
             crate::diagnostics::log(
                 "reader.open_presented",
                 &[
@@ -514,10 +515,10 @@ impl ShelfFeature {
     }
 
     pub(crate) fn update_open_viewport(&mut self, ui: &egui::Ui) {
-        if let Some(shell) = &mut self.opening.shell {
+        if let Some(shell) = &mut self.pane.opening.shell {
             shell.drawn = false;
         }
-        self.opening.update_viewport(ui);
+        self.pane.opening.update_viewport(ui);
     }
 
     pub(crate) fn complete_open(
@@ -525,7 +526,7 @@ impl ShelfFeature {
         message: OpenTaskMessage,
         runtime: &tokio::runtime::Runtime,
     ) -> bool {
-        let Some(request) = self.opening.complete(message.id) else {
+        let Some(request) = self.pane.opening.complete(message.id) else {
             runtime.spawn_blocking(move || drop(message));
             return false;
         };
@@ -536,17 +537,17 @@ impl ShelfFeature {
             .iter()
             .any(|book| book.id == request.book.id)
         {
-            self.opening.cancel();
+            self.pane.opening.cancel();
             runtime.spawn_blocking(move || drop(message));
             return false;
         }
         match message.result {
             Ok(mut reader) => {
-                if let Some(shell) = self.opening.shell.take() {
+                if let Some(shell) = self.pane.opening.shell.take() {
                     reader.adopt_opening_chrome(
                         shell.mode,
                         shell.sidebar,
-                        self.opening.classic_sidebar,
+                        self.pane.opening.classic_sidebar,
                     );
                 }
                 crate::diagnostics::log(
@@ -559,7 +560,7 @@ impl ShelfFeature {
                         ),
                     ],
                 );
-                self.opening.first_presentation = Some((request.book.id.clone(), request.started));
+                self.pane.opening.first_presentation = Some((request.book.id.clone(), request.started));
                 let opened_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -573,16 +574,16 @@ impl ShelfFeature {
                     opened_ms,
                 );
                 self.refresh_read_activity();
-                self.cover_textures.suspend();
-                self.pending_reader = Some(reader);
+                self.pane.covers.suspend();
+                self.pane.pending_reader = Some(reader);
                 self.last_opened_book_id = Some(request.book.id);
                 self.shelf.error = None;
                 self.shelf.error_dismiss_at = None;
                 true
             }
             Err(error) => {
-                self.opening.failed_request = Some(request);
-                if let Some(shell) = &mut self.opening.shell {
+                self.pane.opening.failed_request = Some(request);
+                if let Some(shell) = &mut self.pane.opening.shell {
                     shell.error = Some(error);
                 }
 
@@ -676,6 +677,22 @@ mod tests {
             "open-test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn closing_one_reader_cancels_only_its_own_pending_open() {
+        let store = store();
+        let mut first = Opening::default();
+        let mut other = Opening::default();
+        request(&mut first, "first", &store);
+        request(&mut other, "other", &store);
+        let a = first.take_pending().unwrap();
+        let b = other.take_pending().unwrap();
+        drop(first);
+        assert!(a.payload.cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!b.payload.cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(other.complete(a.id).is_none());
+        assert_eq!(other.complete(b.id).unwrap().book.id, "other");
     }
 
     #[test]

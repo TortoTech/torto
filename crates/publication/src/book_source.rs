@@ -53,6 +53,11 @@ pub trait BookSource: Send + Sync {
     /// Lightweight descriptor available immediately after opening.
     fn book(&self) -> &Book;
 
+    /// Preserve the authored box hierarchy independently of semantic text.
+    fn fixed_document(&self, index: usize) -> Result<Option<crate::FixedDocument>, PublicationError> {
+        self.inner_source().map_or(Ok(None), |source| source.fixed_document(index))
+    }
+
     fn navigation_metadata(&self) -> Option<&crate::NavigationMetadata> {
         self.inner_source().and_then(BookSource::navigation_metadata)
     }

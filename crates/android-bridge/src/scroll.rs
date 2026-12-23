@@ -544,13 +544,20 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                         f64::from(p.top + p.height - top),
                     ),
                 );
-                if transparent {
-                    p.page
-                        .paint_foreground_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
-                } else {
-                    p.page
-                        .paint_scaled_at(scene, scale, 0.0, p.top - p.origin - top);
-                }
+                let dy = p.top - p.origin - top;
+                let clip = KRect::new(
+                    0.0,
+                    f64::from(p.origin + (top - p.top).max(0.0)),
+                    f64::from(s.session.viewport().width),
+                    f64::from(p.origin + (top + logical_height - p.top).min(p.height)),
+                );
+                p.page.paint_on_worker(
+                    scene,
+                    Affine::scale(f64::from(scale)) * Affine::translate((0.0, f64::from(dy))),
+                    clip,
+                    transparent,
+                    |request| resolve_image(s, request),
+                );
                 p.page.paint_footnote_icons_transformed(
                     scene,
                     reference_ink(s),

@@ -505,6 +505,7 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         cached_translation_roundtrip(&core,&books[0].id).await;
         reflow::tests::verify(&core, &root).await;
         touch_and_focus(&core, &root).await;
+        fixed_epub_modes(&core, &root).await;
         media_and_presentation(&core,&root).await;
         ai_parity::verify(&core, &root).await;
         ai_parity::driver_delivery(&core).await;
@@ -588,6 +589,27 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
         )
         .await
         .unwrap();
+    // Pagination should reserve geometry without allocating pixels, even
+    // before the host requests the first bitmap.
+    let request = reader
+        .with(|s| {
+            Ok(s.session
+                .current_page()
+                .deferred_rasters()
+                .next()
+                .expect("deferred image")
+                .0
+                .clone())
+        })
+        .unwrap();
+    assert!(request.ready().is_none());
+    let painted = reader.clone().page().await.unwrap();
+    assert!(
+        painted
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p == [30, 120, 70, 255])
+    );
     reflow::tests::stable_mobile_image_presentation(&reader).await;
     let page = reader.clone().page().await.unwrap();
     assert!(page.info().focus_bounds.is_empty());
@@ -1722,4 +1744,178 @@ async fn media_and_presentation(core:&Arc<MobileCore>,root:&std::path::Path) {
     reader.clone().close_document(action.target).await.unwrap();
     reflow::tests::media(&reader).await;
     reader.clone().shutdown().await.unwrap();
+}
+
+#[test]
+#[ignore = "set TORTO_TEST_BOOKS to a local book directory"]
+fn local_mobile_reflow_images() {
+    runtime().block_on(async {
+        let root = root();
+        let core = MobileCore::new(root.to_string_lossy().into_owned()).unwrap();
+        let mut counts = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for file in std::fs::read_dir(std::env::var_os("TORTO_TEST_BOOKS").unwrap()).unwrap() {
+            let path = file.unwrap().path();
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit"
+            ) {
+                continue;
+            }
+            let count = counts.entry(ext).or_insert((0, 0));
+            if count.0 >= 5 {
+                continue;
+            }
+            let book = core
+                .clone()
+                .import_book(path.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let id = book
+                .into_iter()
+                .find(|b| seen.insert(b.id.clone()))
+                .unwrap()
+                .id;
+            let reader = core
+                .clone()
+                .open_book(
+                    id,
+                    Viewport {
+                        width: 390,
+                        height: 800,
+                        scale: 2.0,
+                    },
+                )
+                .await
+                .unwrap();
+            count.0 += 1;
+            let image = reader
+                .with(|s| {
+                    for index in 0..s.session.book().sections.len().min(48) {
+                        s.session.go_to_section(index).map_err(error)?;
+                        let request = s
+                            .session
+                            .current_page()
+                            .deferred_rasters()
+                            .find(|(_, rect)| rect.y1 > 0.0 && rect.y0 < 800.0)
+                            .map(|(r, _)| r.clone());
+                        if let Some(request) = request {
+                            let page = render_page_with_progress(s, false)?;
+                            assert!(!page.pixels.is_empty());
+                            assert!(request.ready().is_some(), "{path:?}");
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap();
+            if image {
+                count.1 += 1;
+                reader.clone().focus_mode(true).await.unwrap();
+                reader.clone().scroll_by(240.0).await.unwrap();
+                reader.clone().focus_mode(false).await.unwrap();
+                reader.clone().turn(true).await.unwrap();
+            }
+            reader.shutdown().await.unwrap();
+        }
+        println!("format (opened, with deferred page rendered) = {counts:?}");
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    });
+}
+
+async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
+    use std::io::Write;
+    let path = root.join("fixed.epub");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, body) in [
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "book.opf",
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fixed labels</dc:title><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>"#,
+        ),
+        (
+            "one.xhtml",
+            r#"<html><head><meta name="viewport" content="width=360,height=640"/></head><body><div style="position:absolute;top:30px;left:30px;width:100px;height:100px;background-color:#ef2030;transform:scale(0.5);transform-origin:0 0"></div></body></html>"#,
+        ),
+        (
+            "two.xhtml",
+            r#"<html><head><meta name="viewport" content="width=360,height=640"/></head><body><p style="position:absolute;top:30px;left:20px;font-size:130px;transform:scale(0.05);transform-origin:0 0">A label</p></body></html>"#,
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let book = core
+        .clone()
+        .import_book(path.to_string_lossy().into_owned())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.title == "Fixed labels")
+        .unwrap();
+    let reader = core
+        .clone()
+        .open_book(
+            book.id,
+            Viewport {
+                width: 360,
+                height: 640,
+                scale: 1.,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!reader.clone().focus_mode_available().await.unwrap());
+    let page = reader.clone().configure(26., true, false).await.unwrap();
+    let at = |x: usize, y: usize| &page.pixels[(y * 360 + x) * 4..(y * 360 + x) * 4 + 4];
+    assert_eq!(at(40, 40), [239, 32, 48, 255]);
+    assert_eq!(at(100, 100), [255, 255, 255, 255]);
+    assert!(
+        !reader
+            .clone()
+            .focus_mode(true)
+            .await
+            .unwrap()
+            .info()
+            .is_scroll
+    );
+    reader
+        .with(|s| {
+            assert_eq!(s.session.style().typesetting.mode, TypesettingMode::Book);
+            Ok(())
+        })
+        .unwrap();
+    let second = reader.clone().turn(true).await.unwrap();
+    assert_ne!(second.info().section, page.info().section);
+    reader
+        .with(|s| {
+            let display = s.session.current_page();
+            assert_eq!(display.text_region_text(0), Some("A label"));
+            assert!(display.hit_test_text(21., 33., true).is_some());
+            assert_eq!(
+                display.selection_fragment(0, 0..7).unwrap().quote,
+                "A label"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        second
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p[0] < 200 && p[3] > 0)
+    );
+    reader.shutdown().await.unwrap();
 }

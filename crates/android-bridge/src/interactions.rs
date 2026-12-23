@@ -600,6 +600,7 @@ impl MobileReader {
 }
 
 fn focus_mode_allowed(s: &ReaderState) -> bool {
+    if s.source.book().is_fixed_epub() { return false; }
     s.format != rebook_formats::BookFormat::Pdf
         || s.source.book().metadata.layout != rebook_publication::RenditionLayout::PrePaginated
 }

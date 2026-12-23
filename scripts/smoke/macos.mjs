@@ -10,7 +10,7 @@ const fixtures = path.join(output, 'fixtures');
 createFixtures(fixtures);
 fs.writeFileSync(path.join(output, 'environment.txt'), `${os.type()} ${os.release()} ${os.arch()}\n${spawnSync('sw_vers', {encoding:'utf8'}).stdout}`);
 const summary = [];
-for (const [name, book, finder] of [['shelf', null, false], ['epub', 'startup.epub', false], ['pdf', 'startup.pdf', false], ['launch-services', null, true], ['finder-epub', 'startup.epub', true]]) {
+for (const [name, book, finder] of [['shelf', null, false], ['epub', 'startup.epub', false], ['pdf', 'startup.pdf', false], ['multi-window', 'startup.epub', false], ['launch-services', null, true], ['finder-epub', 'startup.epub', true]]) {
   const dir = path.join(output, name);
   fs.mkdirSync(dir); // A reused result/profile must never produce a false pass.
   const openEvent = name === 'finder-epub';
@@ -19,7 +19,10 @@ for (const [name, book, finder] of [['shelf', null, false], ['epub', 'startup.ep
   const started = Date.now();
   let timedOut = false, screenshot = false, eventSent = false;
   let appPid;
-  const child = spawn(finder ? '/usr/bin/open' : path.join(app, 'Contents/MacOS/torto'), finder ? ['-n', '-W', '-a', app, '--args', ...args] : args, {stdio:['ignore', stdout, stderr]});
+  const env = { ...process.env };
+  delete env.TORTO_SMOKE_SECOND_BOOK;
+  if (name === 'multi-window') env.TORTO_SMOKE_SECOND_BOOK = path.join(fixtures, 'startup.pdf');
+  const child = spawn(finder ? '/usr/bin/open' : path.join(app, 'Contents/MacOS/torto'), finder ? ['-n', '-W', '-a', app, '--args', ...args] : args, {env, stdio:['ignore', stdout, stderr]});
   const timer = setTimeout(() => {
     timedOut = true;
     // For Launch Services the app is not a child of `open`. The app records its
@@ -69,7 +72,9 @@ for (const [name, book, finder] of [['shelf', null, false], ['epub', 'startup.ep
       }
     }
   }
-  const success = !timedOut && !launchError && exit.code === 0 && report?.success === true && crashes.length === 0;
+  const windowsVerified = name !== 'multi-window' ||
+    fs.readFileSync(path.join(dir, 'stderr.log'), 'utf8').includes('TORTO_SMOKE multi-window-passed');
+  const success = windowsVerified && !timedOut && !launchError && exit.code === 0 && report?.success === true && crashes.length === 0;
   const result = {name, success, timedOut, launchError, ...exit, report, crashes};
   summary.push(result); fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(summary, null, 2));
   console.log(`${success ? 'PASS' : 'FAIL'} ${name}`);

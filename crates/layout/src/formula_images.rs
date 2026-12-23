@@ -123,6 +123,7 @@ mod tests {
                 for numbered in [false, true] {
                     for (index, latex) in formulas.iter().enumerate() {
                         let block = Block::Image(ImageBlock {
+                            decoration: None,
                             href: PublicationUrl::parse("formula.png").unwrap(),
                             alt: String::new(),
                             style: Default::default(),
@@ -429,6 +430,7 @@ mod tests {
         )))]);
         for formula in [false, true] {
             let image = Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: formula,
                 formula: formula.then(|| ImageFormula {
@@ -531,6 +533,7 @@ mod tests {
             end: anchor,
         };
         let image = ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: true,
             formula: Some(ImageFormula {

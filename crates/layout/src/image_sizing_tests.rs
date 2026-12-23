@@ -35,6 +35,7 @@ fn zero() -> ImageContainerWidth {
 #[test]
 fn mobile_standalone_images_fill_width_and_only_the_height_cap_reduces_width() {
     let mut image = ImageBlock {
+        decoration: None,
         href: PublicationUrl::parse("x.png").unwrap(),
         alt: String::new(),
         style: ImageStyle {

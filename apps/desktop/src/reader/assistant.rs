@@ -286,7 +286,7 @@ impl DesktopReader {
     pub(crate) fn spawn_pending_tasks(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) -> Option<std::time::Instant> {
         self.save_settled_scroll(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
@@ -793,7 +793,7 @@ impl DesktopReader {
     fn spawn_pending_pdf_ocr(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if let Some(request) = self.pdf_ocr.task.take_pending() {
             let proxy = proxy.clone();
@@ -830,7 +830,7 @@ impl DesktopReader {
     fn spawn_pending_pdf_toc(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if let Some(request) = self.pdf_toc.task.take_pending() {
             let proxy = proxy.clone();
@@ -1661,7 +1661,7 @@ impl DesktopReader {
     pub(crate) fn paste_chat_images(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if self.chat.paste_task.is_pending() {
             return;
@@ -2658,8 +2658,9 @@ impl DesktopReader {
             return;
         }
         self.translation_source.set_fixed_page_replacement_only(
-            self.format == rebook_formats::BookFormat::Pdf
-                && self.pdf_ocr.mode == PdfOcrViewMode::Original,
+            self.fixed_epub()
+                || (self.format == rebook_formats::BookFormat::Pdf
+                    && self.pdf_ocr.mode == PdfOcrViewMode::Original),
         );
         if let Err(error) = self
             .translation_source
@@ -2920,8 +2921,19 @@ impl DesktopReader {
     pub(super) fn current_translation_ranges(
         &mut self,
     ) -> Result<Vec<(usize, Vec<SourceRange>)>, rebook_reader::ReaderError> {
-        // Preserve translation's original page-level lookahead, including focus
-        // mode. Image sources let AI inspect formulas inside the same envelope.
+        // Translate in page-local coordinates, including a zoomed right page
+        // or the two parts of a spread visible across a scroll boundary.
+        let visible_sources = |page: &rebook_renderer::PageDisplayList, view: kurbo::Rect| {
+            page.content_sources()
+                .into_iter()
+                .filter(|range| {
+                    page.source_rects(std::slice::from_ref(range))
+                        .iter()
+                        .any(|r| !r.intersect(view).is_zero_area())
+                })
+                .collect::<Vec<_>>()
+        };
+        let view = self.pdf_zoom.visible_rect();
         if self.is_scroll_mode()
             && let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
         {
@@ -2933,8 +2945,35 @@ impl DesktopReader {
             return Ok(layout
                 .pages
                 .iter()
-                .filter(|entry| positions.contains(&entry.position))
-                .map(|entry| (entry.position.section_index, entry.page.content_sources()))
+                .enumerate()
+                .filter(|(_, entry)| positions.contains(&entry.position))
+                .map(|(i, entry)| {
+                    let ranges = if let Some(view) =
+                        view.filter(|_| entry.page.authored_paper().is_some())
+                    {
+                        let y = layout.page_tops[i] + padding
+                            - viewport.offset_y
+                            - layout.page_origins[i];
+                        visible_sources(&entry.page, view - kurbo::Vec2::new(0., f64::from(y)))
+                    } else {
+                        entry.page.content_sources()
+                    };
+                    (entry.position.section_index, ranges)
+                })
+                .filter(|(_, ranges)| !ranges.is_empty())
+                .collect());
+        }
+        if self.reader.current_page().authored_paper().is_some()
+            && let Some(view) = view
+        {
+            return Ok(self
+                .reader
+                .current_spread_pages()?
+                .into_iter()
+                .map(|(position, page, x)| {
+                    let local = view - kurbo::Vec2::new(f64::from(x), 0.);
+                    (position.section_index, visible_sources(&page, local))
+                })
                 .filter(|(_, ranges)| !ranges.is_empty())
                 .collect());
         }

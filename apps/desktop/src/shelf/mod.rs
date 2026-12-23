@@ -81,12 +81,22 @@ fn sync_progress_log(progress: &SyncProgress) -> Option<String> {
     }
 }
 
+/// These resources are tied to one opening task and one egui texture namespace.
+/// The library, sync engine and shelf navigation remain process-wide.
+#[derive(Default)]
+pub(crate) struct ReaderPane {
+    opening: opening::Opening,
+    pending_reader: Option<DesktopReader>,
+    covers: covers::CoverCache,
+}
+
 pub(crate) struct ShelfFeature {
+    launches: VecDeque<LibraryBook>,
+    open_books: BTreeSet<String>,
     statistics: crate::statistics::Page,
     shelf: ShelfState,
     import_task: TaskSlot<()>,
-    pending_reader: Option<DesktopReader>,
-    opening: opening::Opening,
+    pane: Box<ReaderPane>,
     sidebar_preferences: crate::reader::chrome::SidebarPreferences,
     /// Book most recently handed to the reader. Reading activity is refreshed
     /// asynchronously, so on return the shelf cannot yet re-derive the
@@ -104,7 +114,6 @@ pub(crate) struct ShelfFeature {
     open_feedback_shortcut: crate::preferences::ShortcutBindings,
     settings_requested: bool,
     feedback_requested: bool,
-    cover_textures: covers::CoverCache,
     read_activity: ReadingActivity,
     view_cache: ShelfViewCache,
     refresh_generation: u64,
@@ -488,14 +497,14 @@ impl ShelfFeature {
     }
 
     pub(crate) fn restore_open_locator(&mut self, locator: rebook_publication::LocatorV1) {
-        self.opening.restore_locator(locator);
+        self.pane.opening.restore_locator(locator);
     }
     pub(crate) fn reader_cover_cache(&mut self) -> &mut covers::CoverCache {
-        &mut self.cover_textures
+        &mut self.pane.covers
     }
 
     pub(crate) fn cover_cache_bytes(&self) -> usize {
-        self.cover_textures.bytes()
+        self.pane.covers.bytes()
     }
     pub(crate) fn startup_error(&self) -> Option<&str> {
         self.opening_error()
@@ -596,8 +605,9 @@ impl ShelfFeature {
                 nav_cursor,
             },
             import_task: TaskSlot::default(),
-            pending_reader: None,
-            opening,
+            launches: VecDeque::new(),
+            open_books: BTreeSet::new(),
+            pane: Box::new(ReaderPane { opening, ..Default::default() }),
             sidebar_preferences,
             last_opened_book_id: None,
             reader_fonts,
@@ -623,7 +633,6 @@ impl ShelfFeature {
                 .open_feedback,
             settings_requested: false,
             feedback_requested: false,
-            cover_textures: covers::CoverCache::default(),
             read_activity: ReadingActivity::default(),
             view_cache: ShelfViewCache::default(),
             refresh_generation: 0,
@@ -653,18 +662,10 @@ impl ShelfFeature {
     }
 
     pub(crate) fn open_book(&mut self, path: &Path) {
-        let started = std::time::Instant::now();
-        let Some(local_store) = self.local_store.clone() else {
-            self.show_error(
-                self.language
-                    .text(
-                        "本地阅读数据库不可用，无法打开书籍",
-                        "The local reading database is unavailable, so the book cannot be opened",
-                    )
-                    .into(),
-            );
+        if self.local_store.is_none() {
+            self.show_error(self.language.text("本地阅读数据库不可用，无法打开书籍", "The local reading database is unavailable, so the book cannot be opened").into());
             return;
-        };
+        }
         let (book, imported) = match self.shelf.library.import_for_open(path) {
             Ok(result) => result,
             Err(error) => {
@@ -678,10 +679,63 @@ impl ShelfFeature {
         if imported {
             self.register_local_membership();
             self.request_file_sync();
-            self.cover_textures.clear();
+            self.pane.covers.clear();
         }
         crate::statistics::register_book(&book);
-        self.opening.begin_at(book, local_store, started);
+        self.launches.push_back(book);
+    }
+
+    pub(crate) fn take_launch(&mut self) -> Option<LibraryBook> {
+        self.launches.pop_front()
+    }
+
+    pub(crate) fn swap_pane(&mut self, pane: &mut Box<ReaderPane>) {
+        std::mem::swap(&mut self.pane, pane);
+    }
+
+    pub(crate) fn start_reader(&mut self, book: LibraryBook, settings: &AppliedSettings) {
+        self.open_books.insert(book.id.clone());
+        self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
+        self.pane.opening.restart(settings, self.local_store.clone());
+        if let Some(store) = self.local_store.clone() {
+            self.pane.opening.begin_at(book, store, std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn reopen_reader(&mut self, path: &Path) {
+        if let Some(book) = self.shelf.library.books().iter().find(|book| book.path == path)
+            && let Some(store) = self.local_store.clone()
+        {
+            self.pane.opening.begin_at(book.clone(), store, std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn reader_closed(&mut self, id: &str) {
+        self.open_books.remove(id);
+        if let Some(store) = &self.local_store {
+            let wake = store.wake();
+            if wake.snapshot().active.as_deref() == Some(id) { wake.active(None); }
+        }
+        self.refresh_read_activity();
+        self.sync.schedule.request(SyncMode::Reading);
+    }
+
+    pub(crate) fn focus_book(&self, id: Option<String>) {
+        if let Some(store) = &self.local_store { store.wake().active(id); }
+    }
+
+    pub(crate) fn open_error(&mut self, message: String) {
+        self.show_error(message);
+    }
+
+    pub(crate) fn spawn_reader_tasks(
+        &mut self, runtime: &tokio::runtime::Runtime, proxy: &crate::platform::WindowProxy,
+    ) {
+        self.pane.opening.spawn(Arc::clone(&self.reader_fonts), runtime, proxy);
+        let wake = proxy.clone();
+        self.pane.covers.spawn(runtime, move || {
+            let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
+        });
     }
 
     fn import_books(&mut self, paths: &[PathBuf]) {
@@ -694,7 +748,7 @@ impl ShelfFeature {
                     self.register_local_membership();
                     self.request_file_sync();
                 }
-                self.cover_textures.clear();
+                self.pane.covers.clear();
                 let message = match (
                     self.language.resolved(),
                     summary.imported,
@@ -730,6 +784,10 @@ impl ShelfFeature {
     }
 
     fn remove_book(&mut self, id: &str) {
+        if self.open_books.contains(id) {
+            self.show_error(self.language.text("请先关闭这本书的阅读窗口，再移除书籍。", "Close this book’s reader window before removing it.").into());
+            return;
+        }
         match self.shelf.library.remove(id) {
             Ok(true) => {
                 self.request_file_sync();
@@ -738,7 +796,7 @@ impl ShelfFeature {
                 {
                     tracing::warn!(%error, "failed to persist local book removal tombstone");
                 }
-                self.cover_textures.remove(id);
+                self.pane.covers.remove(id);
                 self.read_activity.remove(id);
                 self.show_notice(
                     self.language
@@ -767,7 +825,7 @@ impl ShelfFeature {
     }
 
     pub(crate) fn take_opened_reader(&mut self) -> Option<DesktopReader> {
-        self.pending_reader.take()
+        self.pane.pending_reader.take()
     }
 
     pub(crate) fn take_settings_request(&mut self) -> bool {
@@ -807,7 +865,7 @@ impl ShelfFeature {
         }
         // Changes to layout, credentials or account must supersede an opening
         // snapshot, even when its blocking preparation has already started.
-        self.opening.restart(settings, self.local_store.clone());
+        self.pane.opening.restart(settings, self.local_store.clone());
     }
 
     pub(crate) fn shutdown_sync(&mut self)->Option<SyncTask> {
@@ -1059,14 +1117,12 @@ impl ShelfFeature {
                 },
             );
         }
-        self.opening
-            .spawn(Arc::clone(&self.reader_fonts), runtime, proxy);
         let wake = proxy.clone();
         self.read_activity.spawn(runtime, move || {
             let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
         });
         let wake = proxy.clone();
-        self.cover_textures.spawn(runtime, move || {
+        self.pane.covers.spawn(runtime, move || {
             let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
         });
         if !self.cover_job.is_running() {
@@ -1345,7 +1401,7 @@ impl ShelfFeature {
                     Ok(imported) => {
                         if imported {
                             self.view_cache = ShelfViewCache::default();
-                            self.cover_textures.clear();
+                            self.pane.covers.clear();
                         }
                         fs::remove_file(&cache_path).ok();
                         self.sync.button.book_ready(books_total);
@@ -1364,7 +1420,7 @@ impl ShelfFeature {
                 let result = self.shelf.library.update_missing_covers(&[(book_id.clone(), bytes)])
                     .and_then(|()| crate::sync::acknowledge_downloaded_cover(&self.sync.settings, &book_id));
                 match result {
-                    Ok(()) => self.cover_textures.remove(&book_id),
+                    Ok(()) => self.pane.covers.remove(&book_id),
                     Err(error) => self.sync.import_error = Some(error.to_string()),
                 }
             }
@@ -1372,7 +1428,7 @@ impl ShelfFeature {
     }
 
     pub(crate) fn ui(&mut self, root_ui: &mut egui::Ui, interaction_blocked: bool) {
-        self.cover_textures.begin_frame(root_ui.ctx());
+        self.pane.covers.begin_frame(root_ui.ctx());
         let ctx = root_ui.ctx().clone();
         self.dismiss_transient_messages_if_due(&ctx);
         self.handle_navigation_shortcuts(&ctx, interaction_blocked);
@@ -1484,7 +1540,7 @@ impl ShelfFeature {
                         .books()
                         .iter()
                         .find(|book| book.id == id)?;
-                    self.cover_textures.texture_sized(
+                    self.pane.covers.texture_sized(
                         ui.ctx(),
                         id,
                         book.cover_path.as_deref()?,
@@ -1492,7 +1548,7 @@ impl ShelfFeature {
                     )
                 },
             );
-            self.cover_textures.trim();
+            self.pane.covers.trim();
             return;
         }
 
@@ -1637,7 +1693,7 @@ impl ShelfFeature {
                 egui::Stroke::new(1.0, drawer_divider_color),
             );
         }
-        self.cover_textures.trim();
+        self.pane.covers.trim();
         if !interaction_blocked {
             self.dialogs(&ctx);
         }
@@ -2220,7 +2276,7 @@ impl ShelfFeature {
     }
 
     fn cover_texture(&mut self, ctx: &egui::Context, book: &LibraryBook) -> Option<TextureHandle> {
-        self.cover_textures
+        self.pane.covers
             .texture(ctx, &book.id, book.cover_path.as_deref()?)
     }
 

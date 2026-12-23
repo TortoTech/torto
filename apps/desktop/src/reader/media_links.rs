@@ -94,7 +94,7 @@ impl Source {
     pub(super) fn start(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<crate::platform::UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         let revision = self.original.content_revision();
         let generation = revision.map_or(1, |revision| revision.saturating_add(2));

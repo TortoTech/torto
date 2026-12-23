@@ -18,15 +18,17 @@ use crate::reader::{DesktopReader, ReaderFramePlan, ReaderPageTexture, ReaderSce
 use crate::settings::{SettingsFeature, settings_overlay};
 use crate::shelf::{ShelfFeature, ShelfImportTaskMessage, SyncProgressMessage, SyncTaskMessage};
 
-pub(crate) struct DesktopApp {
-    fonts: crate::fonts::FontService,
+/// Window-local presentation, kept separate from the process-wide library,
+/// preferences, sync service, font discovery and updater.
+#[derive(Default)]
+pub(crate) struct WindowView {
+    pub(crate) key: crate::platform::WindowKey,
+    pub(crate) focused: bool,
+    pub(crate) back_to_shelf: bool,
+    pub(crate) presented: bool,
     font_notice_dismissed: Option<u64>,
-    pending_font_apply: Option<(String, crate::settings::ReaderSettingsChange)>,
-    pending_custom_font_import: Option<crate::fonts::CustomImportTarget>,
     reopen_text_settings_open: bool,
-    shelf: ShelfFeature,
     reader: Option<DesktopReader>,
-    settings: SettingsFeature,
     feedback: crate::feedback::FeedbackFeature,
     applied_settings_revision: u64,
     pending_reader_notice: Option<String>,
@@ -34,59 +36,131 @@ pub(crate) struct DesktopApp {
     cloud_resume:Option<(String,rebook_app_core::sync::ResumeOffer,std::time::Instant)>,
     cloud_resume_check:bool,
     cloud_resume_accept:Option<(String,rebook_app_core::sync::ResumeOffer)>,
-    cloud_resume_history: rebook_app_core::sync::ResumeNoticeHistory,
     fullscreen_toggle_requested: bool,
     memory_sample: Option<(std::time::Instant, bool)>,
     memory_peak: usize,
+}
+
+pub(crate) struct DesktopApp {
+    view: Box<WindowView>,
+    settings_owner: crate::platform::WindowKey,
+    fonts: crate::fonts::FontService,
+    pending_font_apply: Option<(String, crate::settings::ReaderSettingsChange)>,
+    pending_custom_font_import: Option<crate::fonts::CustomImportTarget>,
+    shelf: ShelfFeature,
+    settings: SettingsFeature,
+    cloud_resume_history: rebook_app_core::sync::ResumeNoticeHistory,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     updater: crate::updater::DesktopUpdater,
 }
 
+impl WindowView {
+    pub(crate) fn new(key: crate::platform::WindowKey) -> Box<Self> {
+        let mut view = Box::<Self>::default();
+        view.key = key;
+        view
+    }
+}
+
 impl DesktopApp {
+    pub(crate) fn swap_view(&mut self, other: &mut Box<WindowView>, pane: &mut Box<crate::shelf::ReaderPane>) {
+        self.shelf.swap_pane(pane);
+        std::mem::swap(&mut self.view, other);
+    }
+
+    pub(crate) fn take_launch(&mut self) -> Option<crate::library::LibraryBook> {
+        self.shelf.take_launch()
+    }
+
+    pub(crate) fn start_reader(&mut self, book: crate::library::LibraryBook) {
+        self.view.applied_settings_revision = self.settings.revision();
+        self.shelf.start_reader(book, self.settings.applied());
+    }
+
+    pub(crate) fn has_reader(&self) -> bool { self.view.reader.is_some() }
+
+    pub(crate) fn is_reader_window(&self) -> bool { self.view.key != crate::platform::SHELF }
+
+    pub(crate) fn reader_closed(&mut self, id: &str, key: crate::platform::WindowKey) {
+        if self.settings_owner == key { self.settings_owner = crate::platform::SHELF; }
+        self.shelf.reader_closed(id);
+    }
+
+    pub(crate) fn report_open_error(&mut self, message: String) { self.shelf.open_error(message); }
+
+    fn settings_visible(&self) -> bool {
+        self.settings_owner == self.view.key && self.settings.is_open()
+    }
+
+    pub(crate) fn revision(&self) -> (u64, crate::platform::WindowKey) {
+        (self.settings.revision(), self.settings_owner)
+    }
+
+    pub(crate) fn refresh_synced_reader(&mut self, completed: bool) {
+        self.view.cloud_resume_check = self.view.focused;
+        if completed && let Some(reader) = self.view.reader.as_mut() {
+            reader.refresh_synced_pdf_ocr();
+        }
+    }
+
+    pub(crate) fn close_failed(&mut self, error: Option<String>) {
+        self.view.back_to_shelf = false;
+        if let Some(reader) = &mut self.view.reader {
+            reader.exit_requested = false;
+            if let Some(error) = error { reader.report_settings_error(error); }
+        }
+    }
+
     pub(crate) fn release_offscreen_covers(&mut self, ctx: &egui::Context) -> Vec<egui::TextureId> {
         self.shelf.reader_cover_cache().release_offscreen(ctx)
     }
 
     pub(crate) fn feedback_accepts_paste(&self) -> bool {
-        self.feedback.accepts_images()
+        self.view.feedback.accepts_images()
     }
 
     pub(crate) fn paste_feedback_images(&mut self) {
-        self.feedback.paste_images();
+        self.view.feedback.paste_images();
     }
 
     pub(crate) fn complete_feedback_images(&mut self, message: crate::feedback::screenshots::Message) {
-        self.feedback.complete_images(message);
+        self.view.feedback.complete_images(message);
     }
     pub(crate) fn complete_feedback_preview(&mut self, message: crate::feedback::screenshots::PreviewMessage) {
-        self.feedback.complete_preview(message);
+        self.view.feedback.complete_preview(message);
     }
     pub(crate) fn sync_lifecycle(&mut self,foreground:bool) {
-        self.shelf.sync_lifecycle(foreground);
-        if foreground && let Some(reader) = &mut self.reader {
-            reader.resume_after_focus();
+        self.view.focused = foreground;
+        if foreground {
+            if let Some(reader) = &mut self.view.reader {
+                reader.activate_sync_reader();
+                reader.resume_after_focus();
+            } else {
+                self.shelf.focus_book(None);
+            }
         }
+        self.shelf.sync_lifecycle(foreground);
     }
-    pub(crate) fn begin_exit(&mut self)->(Box<dyn FnOnce()->Result<(),String>+Send>,Option<crate::shelf::SyncTask>) {
-        (self.update_save_job(),self.shelf.shutdown_sync())
+    pub(crate) fn shutdown_sync(&mut self) -> Option<crate::shelf::SyncTask> {
+        self.shelf.shutdown_sync()
     }
     pub(crate) fn complete_cloud_resume(&mut self,account:String,offer:Option<rebook_app_core::sync::ResumeOffer>) {
         if !self.settings.applied().sync_settings.enabled||account!=crate::sync::account_key(&self.settings.applied().sync_settings){return;}
         if let Some(offer)=offer
             && !self.cloud_resume_history.contains(&account, &offer)
-            && self.reader.as_ref().is_some_and(|reader|reader.cloud_resume_matches(&offer)) {
-            self.cloud_resume=Some((account,offer,std::time::Instant::now()+std::time::Duration::from_secs(5)));
+            && self.view.reader.as_ref().is_some_and(|reader|reader.cloud_resume_matches(&offer)) {
+            self.view.cloud_resume=Some((account,offer,std::time::Instant::now()+std::time::Duration::from_secs(5)));
         }
     }
     pub(crate) fn accept_cloud_resume(&mut self,account:String,offer:Option<rebook_app_core::sync::ResumeOffer>) {
         if !self.settings.applied().sync_settings.enabled||account!=crate::sync::account_key(&self.settings.applied().sync_settings){return;}
-        if let Some(offer)=offer&&let Some(reader)=&mut self.reader {reader.resume_cloud_progress(&offer);}
+        if let Some(offer)=offer&&let Some(reader)=&mut self.view.reader {reader.resume_cloud_progress(&offer);}
     }
     pub(crate) fn startup_error(&self) -> Option<&str> {
-        self.pending_reader_error
+        self.view.pending_reader_error
             .as_deref()
             .or_else(|| self.shelf.startup_error())
-            .or_else(|| self.reader.as_ref().and_then(DesktopReader::startup_error))
+            .or_else(|| self.view.reader.as_ref().and_then(DesktopReader::startup_error))
     }
     pub(crate) fn new(library: LocalLibrary, reader_fonts: Arc<[Blob<u8>]>) -> Self {
         let settings = SettingsFeature::new();
@@ -97,37 +171,20 @@ impl DesktopApp {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let updater = crate::updater::DesktopUpdater::new(settings.accepts_beta_updates());
         Self {
+            view: Box::default(),
+            settings_owner: crate::platform::SHELF,
             fonts: crate::fonts::FontService::default(),
-            font_notice_dismissed: None,
             pending_font_apply: None,
             pending_custom_font_import: None,
-            reopen_text_settings_open: false,
             shelf,
-            reader: None,
             settings,
-            feedback: crate::feedback::FeedbackFeature::default(),
-            applied_settings_revision: 0,
-            pending_reader_notice: None,
-            pending_reader_error: None,
-            cloud_resume:None,cloud_resume_check:false,cloud_resume_accept:None,
             cloud_resume_history: Default::default(),
-            fullscreen_toggle_requested: false,
-            memory_sample: None,
-            memory_peak: 0,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             updater,
         }
     }
 
     pub(crate) fn open_book(&mut self, path: &Path) {
-        self.pending_font_apply = None;
-        self.pending_reader_notice = None;
-        self.pending_reader_error = None;
-        // A cancellable open must not invalidate the still-visible reader's
-        // cache generation. Both books share the bounded cache until adoption.
-        if self.reader.is_none() {
-            rebook_layout::clear_raster_cache();
-        }
         self.shelf.open_book(path);
     }
 
@@ -139,7 +196,7 @@ impl DesktopApp {
         self.remember_reader_sidebar();
         self.fonts.rescan();
         if self.shelf.complete_open(message, runtime)
-            && let Some(current) = self.reader.take()
+            && let Some(current) = self.view.reader.take()
         {
             current.prepare_for_shutdown();
             runtime.spawn_blocking(move || drop(current));
@@ -149,10 +206,10 @@ impl DesktopApp {
     /// Whether the reader's chat composer owns the keyboard, which decides
     /// where a pasted clipboard image goes.
     pub(crate) fn chat_composer_accepts_paste(&self, ctx: &egui::Context) -> bool {
-        if self.feedback.is_open() {
+        if self.view.feedback.is_open() {
             return false;
         }
-        self.reader
+        self.view.reader
             .as_ref()
             .is_some_and(|reader| reader.chat_composer_accepts_paste(ctx))
     }
@@ -160,15 +217,15 @@ impl DesktopApp {
     pub(crate) fn paste_chat_images(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<crate::platform::UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.paste_chat_images(runtime, proxy);
         }
     }
 
     pub(crate) fn complete_chat_paste(&mut self, message: crate::reader::ChatPasteMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_chat_paste(message);
         }
     }
@@ -183,18 +240,18 @@ impl DesktopApp {
         window_chrome::begin_frame(ui.ctx());
         self.reconcile_state(ui.ctx());
         self.shelf.update_open_viewport(ui);
-        self.shelf.poll_background_tasks();
+        if self.view.key == crate::platform::SHELF { self.shelf.poll_background_tasks(); }
         let open_settings_shortcut = self.settings.applied().shortcuts.open_settings.clone();
-        if !self.settings.is_open()
-            && !self.feedback.is_open()
+        if !self.settings_visible()
+            && !self.view.feedback.is_open()
             && ui
                 .ctx()
                 .input_mut(|input| open_settings_shortcut.consume(input))
         {
-            self.settings.open();
+            self.open_settings();
         }
-        let feedback_shortcut_requested = !self.settings.is_open()
-            && !self.feedback.is_open()
+        let feedback_shortcut_requested = !self.settings_visible()
+            && !self.view.feedback.is_open()
             && ui.ctx().input_mut(|input| {
                 self.settings
                     .applied()
@@ -202,23 +259,23 @@ impl DesktopApp {
                     .open_feedback
                     .consume(input)
             });
-        let interaction_blocked = self.settings.is_open() || self.feedback.is_open() || feedback_shortcut_requested;
+        let interaction_blocked = self.settings_visible() || self.view.feedback.is_open() || feedback_shortcut_requested;
         let plan = if self.shelf.opening_visible() {
             self.shelf.opening_ui(ui, interaction_blocked);
             if !self.shelf.opening_visible()
-                && let Some(reader) = &mut self.reader
+                && let Some(reader) = &mut self.view.reader
             {
                 reader.cancel_open_and_return();
             }
             None
-        } else if let Some(reader) = self.reader.as_mut() {
+        } else if let Some(reader) = self.view.reader.as_mut() {
             let reader_theme = match self.settings.applied().reader_theme {
                 Some(theme) => theme,
                 None => {
                     let initial = crate::preferences::ReaderTheme::from_dark(
                         crate::ui::theme() == egui::Theme::Dark,
                     );
-                    self.settings.apply_reader_change(
+                    let _ = self.settings.apply_reader_change(
                         crate::settings::ReaderSettingsChange::Theme(initial),
                     );
                     initial
@@ -240,35 +297,37 @@ impl DesktopApp {
             }
             plan
         } else {
-            self.shelf.ui(ui, interaction_blocked);
-            if self.shelf.opening_visible() {
-                ui.ctx().request_repaint();
+            if self.view.key == crate::platform::SHELF {
+                self.shelf.ui(ui, interaction_blocked);
+            } else {
+                // A cancelled opening never turns a reader into a second shelf.
+                self.view.back_to_shelf = true;
             }
             None
         };
 
-        let settings_requested = self.reader.as_mut().map_or_else(
+        let settings_requested = self.view.reader.as_mut().map_or_else(
             || self.shelf.take_settings_request(),
             DesktopReader::take_settings_request,
         );
         if settings_requested {
-            self.settings.open();
+            self.open_settings();
         }
-        let feedback_requested = self.reader.as_mut().map_or_else(
+        let feedback_requested = self.view.reader.as_mut().map_or_else(
             || self.shelf.take_feedback_request(),
             DesktopReader::take_feedback_request,
         );
         if feedback_requested || feedback_shortcut_requested {
-            let context = self.reader.as_ref().map_or_else(
+            let context = self.view.reader.as_ref().map_or_else(
                 || crate::feedback::OpenContext::shelf(ui.ctx()),
                 |reader| reader.feedback_context(ui.ctx()),
             );
-            if let Some(reader) = &mut self.reader {
+            if let Some(reader) = &mut self.view.reader {
                 reader.prepare_feedback_request();
             }
-            self.feedback.open(context);
+            self.view.feedback.open(context);
         }
-        if let Some(change) = self
+        if let Some(change) = self.view
             .reader
             .as_mut()
             .and_then(DesktopReader::take_settings_change_request)
@@ -277,7 +336,7 @@ impl DesktopApp {
                 self.pending_font_apply = None;
             }
             if let Err(error) = self.settings.apply_reader_change(change)
-                && let Some(reader) = self.reader.as_mut()
+                && let Some(reader) = self.view.reader.as_mut()
             {
                 reader.report_settings_error(error);
             }
@@ -288,10 +347,10 @@ impl DesktopApp {
                 window_chrome::fallback_header(ui);
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            if self.reader.is_none() {
+            if self.view.reader.is_none() {
                 window_chrome::set_controls_visibility(ui.ctx(), 1.0);
             }
-            if self.settings.is_open() || self.feedback.is_open() {
+            if self.settings_visible() || self.view.feedback.is_open() {
                 window_chrome::block_drag(ui.ctx());
             }
         }
@@ -301,7 +360,10 @@ impl DesktopApp {
             &self.fonts.custom_fonts,
             self.settings.applied().language,
         );
-        settings_overlay(ui.ctx(), &mut self.settings, self.shelf.sync_status());
+        if self.settings_owner == self.view.key {
+            self.settings.fixed_epub = self.view.reader.as_ref().is_some_and(DesktopReader::fixed_epub);
+            settings_overlay(ui.ctx(), &mut self.settings, self.shelf.sync_status());
+        }
         if std::mem::take(&mut self.settings.font_retry_requested) {
             self.fonts.retry();
         }
@@ -314,18 +376,18 @@ impl DesktopApp {
         if let Some(target) = crate::fonts::take_custom_import_request(ui.ctx()) {
             self.pending_custom_font_import = Some(target);
         }
-        self.feedback
+        self.view.feedback
             .overlay(ui.ctx(), self.settings.applied().language);
-        if let Some((account,offer,until))=&self.cloud_resume {
+        if let Some((account,offer,until))=&self.view.cloud_resume {
             if !self.settings.applied().sync_settings.enabled
                 || *account!=crate::sync::account_key(&self.settings.applied().sync_settings)
-                || *until<=std::time::Instant::now()||!self.reader.as_ref().is_some_and(|r|r.cloud_resume_matches(offer)) {
-                self.cloud_resume=None;
+                || *until<=std::time::Instant::now()||!self.view.reader.as_ref().is_some_and(|r|r.cloud_resume_matches(offer)) {
+                self.view.cloud_resume=None;
             }
         }
-        if let Some((account,offer,until))=self.cloud_resume.clone() {
+        if let Some((account,offer,until))=self.view.cloud_resume.clone() {
             ui.ctx().request_repaint_after(until.saturating_duration_since(std::time::Instant::now()));
-            if !self.settings.is_open()&&!self.feedback.is_open() {
+            if !self.settings_visible()&&!self.view.feedback.is_open() {
                 self.cloud_resume_history.mark_shown(
                     &account,
                     &offer,
@@ -343,8 +405,8 @@ impl DesktopApp {
                             .clicked();
                     },
                 );
-                if resume {self.cloud_resume_accept=Some((account,offer));}
-                if resume||dismissed {self.cloud_resume=None;}
+                if resume {self.view.cloud_resume_accept=Some((account,offer));}
+                if resume||dismissed {self.view.cloud_resume=None;}
             }
         }else{self.font_notice(ui.ctx());}
         if ui.ctx().input_mut(|input| {
@@ -354,7 +416,7 @@ impl DesktopApp {
                 .fullscreen
                 .consume(input)
         }) {
-            self.fullscreen_toggle_requested = true;
+            self.view.fullscreen_toggle_requested = true;
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -364,8 +426,9 @@ impl DesktopApp {
             if self.settings.take_update_request() {
                 self.updater.request_update();
             }
-            self.updater
-                .overlay(ui.ctx(), self.settings.applied().language);
+            if self.settings_owner == self.view.key {
+                self.updater.overlay(ui.ctx(), self.settings.applied().language);
+            }
         }
         self.apply_settings_if_changed(ui.ctx());
         if !ui.ctx().input(|input| input.pointer.any_down()) {
@@ -379,7 +442,7 @@ impl DesktopApp {
                         "elapsed_ms",
                         ui_started.elapsed().as_millis() as u64,
                     ),
-                    crate::diagnostics::Field::Bool("reader_open", self.reader.is_some()),
+                    crate::diagnostics::Field::Bool("reader_open", self.view.reader.is_some()),
                 ],
             );
         }
@@ -391,20 +454,20 @@ impl DesktopApp {
 
     fn sample_memory(&mut self, ctx: &egui::Context) {
         use crate::diagnostics::{Field, log};
-        let reader_open = self.reader.is_some();
-        let changed = self
+        let reader_open = self.view.reader.is_some();
+        let changed = self.view
             .memory_sample
             .is_none_or(|(_, previous)| previous != reader_open);
         if !changed
-            && self
+            && self.view
                 .memory_sample
                 .is_some_and(|(at, _)| at.elapsed().as_secs() < 10)
         {
             return;
         }
-        self.memory_sample = Some((std::time::Instant::now(), reader_open));
+        self.view.memory_sample = Some((std::time::Instant::now(), reader_open));
         ctx.request_repaint_after(std::time::Duration::from_secs(10));
-        let (reader, scenes) = self
+        let (reader, scenes) = self.view
             .reader
             .as_ref()
             .map(DesktopReader::memory_stats)
@@ -423,7 +486,7 @@ impl DesktopApp {
                 ],
             );
         }
-        self.memory_peak = self.memory_peak.max(working_set);
+        self.view.memory_peak = self.view.memory_peak.max(working_set);
         let font_memory = rebook_layout::font_backing_stats();
         log(
             "memory.caches",
@@ -431,7 +494,7 @@ impl DesktopApp {
                 Field::Bool("reader", reader_open),
                 Field::Usize("cached_catalog_fonts", self.fonts.catalog_count()),
                 Field::Usize("imported_fonts", self.fonts.custom_fonts.len()),
-                Field::Usize("active_reader_fonts", self.reader.as_ref().map_or(0, DesktopReader::active_font_count)),
+                Field::Usize("active_reader_fonts", self.view.reader.as_ref().map_or(0, DesktopReader::active_font_count)),
                 Field::Usize("live_reader_fonts", font_memory.reader_count),
                 Field::Usize("reader_font_bytes", font_memory.reader_bytes),
                 Field::Usize("ui_font_bytes", font_memory.ui_bytes),
@@ -449,13 +512,13 @@ impl DesktopApp {
                 Field::Usize("working_set_bytes", working_set),
                 Field::Usize("private_bytes", private_bytes),
                 Field::Bool("process_counters_available", working_set > 0),
-                Field::Usize("sampled_peak_working_set", self.memory_peak),
+                Field::Usize("sampled_peak_working_set", self.view.memory_peak),
             ],
         );
     }
 
     pub(crate) fn take_fullscreen_toggle_request(&mut self) -> bool {
-        std::mem::take(&mut self.fullscreen_toggle_requested)
+        std::mem::take(&mut self.view.fullscreen_toggle_requested)
     }
 
     pub(crate) fn open_settings_shortcut(&self) -> egui::KeyboardShortcut {
@@ -473,13 +536,13 @@ impl DesktopApp {
     }
 
     pub(crate) fn open_settings(&mut self) {
-        if !self.settings.is_open() && !self.feedback.is_open() {
-            self.settings.open();
-        }
+        if self.view.feedback.is_open() { return; }
+        self.settings_owner = self.view.key;
+        if !self.settings.is_open() { self.settings.open(); }
     }
 
     pub(crate) fn reader_expected(&self) -> bool {
-        self.shelf.opening_visible() || self.reader.is_some()
+        self.shelf.opening_visible() || self.view.reader.is_some()
     }
 
     pub(crate) fn opening_visible(&self) -> bool {
@@ -493,22 +556,23 @@ impl DesktopApp {
     }
 
     pub(crate) fn reader_animating(&self) -> bool {
-        self.reader
+        self.view.reader
             .as_ref()
             .is_some_and(DesktopReader::reader_animating)
     }
 
     pub(crate) fn reader_scene(&mut self) -> Option<ReaderScene> {
-        self.reader.as_mut().map(DesktopReader::page_scene)
+        self.view.reader.as_mut().map(DesktopReader::page_scene)
     }
 
     pub(crate) fn reader_layers(&mut self) -> Option<crate::reader::LayeredReaderScene> {
-        self.reader.as_mut().and_then(DesktopReader::layered_scene)
+        self.view.reader.as_mut().and_then(DesktopReader::layered_scene)
     }
 
     pub(crate) fn record_open_presentation(&mut self, ready: bool, ctx: &egui::Context) {
+        self.view.presented |= ready;
         self.shelf.record_open_presentation(ready);
-        if ready && let Some(reader) = self.reader.as_mut() {
+        if ready && let Some(reader) = self.view.reader.as_mut() {
             reader.mark_open_presented(ctx);
         }
     }
@@ -516,39 +580,46 @@ impl DesktopApp {
     pub(crate) fn spawn_pending_tasks(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) -> Option<std::time::Instant> {
         let started = std::time::Instant::now();
-        self.fonts.spawn(runtime, proxy);
+        let global = &proxy.global;
+        if self.view.key == crate::platform::SHELF { self.fonts.spawn(runtime, global); }
         if let Some(target) = self.pending_custom_font_import.take() {
-            self.fonts.spawn_custom_import(target, runtime, proxy);
+            self.fonts.spawn_custom_import(target, runtime, global);
         }
-        if let Some((account,offer))=self.cloud_resume_accept.take()
+        if let Some((account,offer))=self.view.cloud_resume_accept.take()
             && self.settings.applied().sync_settings.enabled
             && account==crate::sync::account_key(&self.settings.applied().sync_settings)
-            && let Some((store,_,baseline))=self.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
+            && let Some((store,_,baseline))=self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
             let wake=proxy.clone();
             runtime.spawn_blocking(move||{
                 let offer=store.resume_offer_current(&offer,&baseline).ok().filter(|ok|*ok).map(|_|offer);
                 let _=wake.send_event(UserEvent::CloudResumeAccepted {account,offer});
             });
         }
-        if std::mem::take(&mut self.cloud_resume_check) {
-            if let Some((store,book,baseline))=self.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
+        if std::mem::take(&mut self.view.cloud_resume_check) {
+            if let Some((store,book,baseline))=self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
                 let account=crate::sync::account_key(&self.settings.applied().sync_settings);let wake=proxy.clone();
                 runtime.spawn_blocking(move||{let offer=store.resume_offer(&book,&baseline).ok().flatten();let _=wake.send_event(UserEvent::CloudResume {account,offer});});
             }
         }
         // A pending open waits only for local discovery, never for a download.
         // Cached fonts therefore apply on the first open after a restart.
-        if self.fonts.initialized { self.shelf.spawn_pending_tasks(runtime, proxy); }
+        if self.fonts.initialized {
+            if self.view.key == crate::platform::SHELF {
+                self.shelf.spawn_pending_tasks(runtime, global);
+            } else {
+                self.shelf.spawn_reader_tasks(runtime, proxy);
+            }
+        }
         let shelf_finished = started.elapsed();
-        self.settings.spawn_pending_tasks(runtime, proxy);
-        self.feedback.spawn_pending_tasks(runtime, proxy);
+        if self.view.key == crate::platform::SHELF { self.settings.spawn_pending_tasks(runtime, global); }
+        self.view.feedback.spawn_pending_tasks(runtime, proxy);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        self.updater.spawn_pending_tasks(runtime, proxy);
+        if self.view.key == crate::platform::SHELF { self.updater.spawn_pending_tasks(runtime, global); }
         let settings_finished = started.elapsed();
-        let deadline = self.reader.as_mut().and_then(|reader| reader.spawn_pending_tasks(runtime, proxy));
+        let deadline = self.view.reader.as_mut().and_then(|reader| reader.spawn_pending_tasks(runtime, proxy));
         let finished = started.elapsed();
         if finished.as_millis() >= 100 {
             use crate::diagnostics::{Field, log};
@@ -567,7 +638,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn complete_feedback(&mut self, message: crate::feedback::Message) {
-        self.feedback.complete(message);
+        self.view.feedback.complete(message);
     }
 
     pub(crate) fn complete_fonts(&mut self, message: crate::fonts::Message, _ctx: &egui::Context) {
@@ -579,7 +650,7 @@ impl DesktopApp {
             }
             if self.settings.migrate_legacy_custom_fonts(&self.fonts.custom_fonts) {
                 self.shelf.apply_global_settings(self.settings.applied());
-                if let Some(reader) = self.reader.as_mut() {
+                if let Some(reader) = self.view.reader.as_mut() {
                     reader.apply_global_settings(self.settings.applied());
                 }
             }
@@ -587,8 +658,8 @@ impl DesktopApp {
                 && self.fonts.is_family_ready(family)
                 && let Some((_, change)) = self.pending_font_apply.take()
             {
-                if let Some(reader) = self.reader.as_mut() {
-                    self.reopen_text_settings_open = reader.is_text_settings_open();
+                if let Some(reader) = self.view.reader.as_mut() {
+                    self.view.reopen_text_settings_open = reader.is_text_settings_open();
                     reader.apply_downloaded_fonts();
                 }
                 let _ = self.settings.apply_reader_change(change);
@@ -625,15 +696,15 @@ impl DesktopApp {
                         crate::settings::ReaderSettingsChange::MonospaceFont(first_family)
                     }
                 };
-                if let Some(reader) = self.reader.as_mut() {
-                    self.reopen_text_settings_open = reader.is_text_settings_open();
+                if let Some(reader) = self.view.reader.as_mut() {
+                    self.view.reopen_text_settings_open = reader.is_text_settings_open();
                     reader.apply_downloaded_fonts();
                 }
                 let _ = self.settings.apply_reader_change(change);
             }
             Ok(_) => {}
             Err(_) => {
-                if let Some(reader) = self.reader.as_mut() {
+                if let Some(reader) = self.view.reader.as_mut() {
                     reader.show_notice(
                         language
                             .text("导入字体失败，请检查字体文件", "Failed to import font file")
@@ -654,14 +725,14 @@ impl DesktopApp {
     pub(crate) fn complete_shelf_sync(&mut self, message: SyncTaskMessage) {
         let succeeded = message.result.is_ok();
         self.shelf.complete_sync(message);
-        self.cloud_resume_check=true;
-        if succeeded && let Some(reader) = self.reader.as_mut() {
+        self.view.cloud_resume_check=true;
+        if succeeded && let Some(reader) = self.view.reader.as_mut() {
             reader.refresh_synced_pdf_ocr();
         }
     }
 
     pub(crate) fn update_shelf_sync_progress(&mut self, message: SyncProgressMessage) {
-        if matches!(&message.progress,crate::sync::SyncProgress::Stage {stage:crate::sync::SyncStage::ReadingApplied,..}) {self.cloud_resume_check=true;}
+        if matches!(&message.progress,crate::sync::SyncProgress::Stage {stage:crate::sync::SyncStage::ReadingApplied,..}) {self.view.cloud_resume_check=true;}
         self.shelf.update_sync_progress(message);
     }
 
@@ -692,7 +763,7 @@ impl DesktopApp {
         let request = self.updater.take_install_request();
         #[cfg(target_os = "windows")]
         if request.is_some()
-            && let Some(reader) = self.reader.as_ref()
+            && let Some(reader) = self.view.reader.as_ref()
         {
             reader.prepare_for_shutdown();
         }
@@ -709,44 +780,44 @@ impl DesktopApp {
     }
 
     pub(crate) fn update_save_job(&mut self) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
-        match self.reader.as_mut() {
+        match self.view.reader.as_mut() {
             Some(reader) => reader.update_save_job(),
             None => Box::new(crate::statistics::flush_checked),
         }
     }
 
     pub(crate) fn complete_reader_search(&mut self, message: SearchTaskMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_search(message);
         }
     }
 
     pub(crate) fn complete_reader_chat(&mut self, message: ChatTaskMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_chat(message);
         }
     }
 
     pub(crate) fn update_reader_chat_stream(&mut self, message: ChatStreamMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.update_chat_stream(message);
         }
     }
 
     pub(crate) fn complete_reader_translation(&mut self, message: TranslationTaskMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_translation(message);
         }
     }
 
     pub(crate) fn complete_reader_toc_translation(&mut self, message: TocTranslationTaskMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_toc_translation(message);
         }
     }
 
     pub(crate) fn complete_reader_pdf_toc(&mut self, message: PdfTocTaskMessage) {
-        let update = self
+        let update = self.view
             .reader
             .as_mut()
             .and_then(|reader| reader.complete_pdf_toc(message));
@@ -756,14 +827,14 @@ impl DesktopApp {
         if let Err(error) =
             self.shelf
                 .update_book_metadata(&update.book_id, &update.title, &update.authors)
-            && let Some(reader) = self.reader.as_mut()
+            && let Some(reader) = self.view.reader.as_mut()
         {
             reader.report_settings_error(format!("保存书架元数据失败：{error}"));
         }
     }
 
     pub(crate) fn complete_reader_pdf_ocr(&mut self, message: PdfOcrTaskMessage) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_pdf_ocr(message);
         }
     }
@@ -772,7 +843,7 @@ impl DesktopApp {
         &mut self,
         message: crate::reader::PdfOriginalTaskMessage,
     ) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_pdf_original(message);
         }
     }
@@ -781,13 +852,13 @@ impl DesktopApp {
         &mut self,
         message: crate::reader::PdfNativeTaskMessage,
     ) {
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_pdf_native(message);
         }
     }
 
     pub(crate) fn log_reader_diagnostics(&self, event: &'static str, focused: Option<bool>) {
-        if let Some(reader) = self.reader.as_ref() {
+        if let Some(reader) = self.view.reader.as_ref() {
             reader.log_diagnostic_snapshot(event, focused);
         } else {
             crate::diagnostics::log(
@@ -811,7 +882,7 @@ impl DesktopApp {
         if !ctx.input(|input| input.pointer.any_down()) {
             self.remember_reader_sidebar();
         }
-        let reopen = self.reader.as_mut().and_then(|reader| {
+        let reopen = self.view.reader.as_mut().and_then(|reader| {
             reader.take_reopen_request().map(|path| {
                 (
                     path,
@@ -822,27 +893,18 @@ impl DesktopApp {
             })
         });
         if let Some((path, notice, error, locator)) = reopen {
-            self.pending_reader_notice = notice;
-            self.pending_reader_error = error;
+            self.view.pending_reader_notice = notice;
+            self.view.pending_reader_error = error;
             if locator.is_none() {
-                self.reader = None;
-                rebook_layout::clear_raster_cache();
+                self.view.reader = None;
             }
-            self.shelf.open_book(&path);
+            self.shelf.reopen_reader(&path);
             if let Some(locator) = locator { self.shelf.restore_open_locator(locator); }
         }
-        if self
-            .reader
-            .as_ref()
-            .is_some_and(|reader| reader.exit_requested)
+        if let Some(reader) = self.view.reader.as_mut()
+            && std::mem::take(&mut reader.exit_requested)
         {
-            if let Some(reader) = &self.reader {
-                reader.prepare_for_shutdown();
-            }
-            self.reader = None;
-            self.pending_font_apply = None;
-            rebook_layout::clear_raster_cache();
-            self.shelf.resume();
+            self.view.back_to_shelf = true;
         }
         self.promote_opened_reader();
         self.apply_settings_if_changed(ctx);
@@ -856,30 +918,30 @@ impl DesktopApp {
                 // the layout. Start a new generation before showing it.
                 next_reader.apply_downloaded_fonts();
                 if let Some(path) = next_reader.take_reopen_request() {
-                    self.shelf.open_book(&path);
+                    self.shelf.reopen_reader(&path);
                     if let Some(locator) = next_reader.take_font_reopen_locator() {
                         self.shelf.restore_open_locator(locator);
                     }
                 }
                 return;
             }
-            if std::mem::take(&mut self.reopen_text_settings_open) {
+            if std::mem::take(&mut self.view.reopen_text_settings_open) {
                 next_reader.open_text_settings();
             }
-            self.font_notice_dismissed = None;
-            if let Some(current) = &self.reader {
+            self.view.font_notice_dismissed = None;
+            if let Some(current) = &self.view.reader {
                 current.prepare_for_shutdown();
             }
-            next_reader.activate_sync_reader();
+            if self.view.focused { next_reader.activate_sync_reader(); }
             next_reader.apply_global_settings(&applied);
-            if let Some(error) = self.pending_reader_error.take() {
-                self.pending_reader_notice = None;
+            if let Some(error) = self.view.pending_reader_error.take() {
+                self.view.pending_reader_notice = None;
                 next_reader.report_settings_error(error);
-            } else if let Some(notice) = self.pending_reader_notice.take() {
+            } else if let Some(notice) = self.view.pending_reader_notice.take() {
                 next_reader.show_notice(notice);
             }
-            self.reader = Some(next_reader);
-            self.cloud_resume_check=true;
+            self.view.reader = Some(next_reader);
+            self.view.cloud_resume_check=true;
         }
     }
 
@@ -887,7 +949,7 @@ impl DesktopApp {
         if self.shelf.opening_visible() {
             return;
         }
-        if let Some(reader) = &self.reader {
+        if let Some(reader) = &self.view.reader {
             self.shelf
                 .remember_reader_sidebar(reader.classic_sidebar_state());
         }
@@ -895,11 +957,11 @@ impl DesktopApp {
 
     fn apply_settings_if_changed(&mut self, ctx: &egui::Context) {
         let revision = self.settings.revision();
-        let revision_changed = revision != self.applied_settings_revision;
+        let revision_changed = revision != self.view.applied_settings_revision;
         let applied = self.settings.applied().clone();
         if revision_changed {
-            self.cloud_resume=None;
-            self.cloud_resume_accept=None;
+            self.view.cloud_resume=None;
+            self.view.cloud_resume_accept=None;
             crate::ui::apply_interface_typography(
                 ctx,
                 &applied.interface_typography,
@@ -915,7 +977,7 @@ impl DesktopApp {
         crate::ui::apply_visuals(ctx, &crate::ui::palette());
         ctx.request_repaint();
         self.shelf.apply_global_settings(&applied);
-        if let Some(reader) = self.reader.as_mut() {
+        if let Some(reader) = self.view.reader.as_mut() {
             let interface_dark = crate::ui::theme() == egui::Theme::Dark;
             let reader_dark = applied
                 .reader_theme
@@ -924,7 +986,7 @@ impl DesktopApp {
                 crate::ui::set_active_dark(reader_dark);
             }
             if reader.font_selection_changed(&applied.typography) {
-                self.reopen_text_settings_open = reader.is_text_settings_open();
+                self.view.reopen_text_settings_open = reader.is_text_settings_open();
                 reader.apply_downloaded_fonts();
             } else {
                 reader.apply_global_settings(&applied);
@@ -933,7 +995,7 @@ impl DesktopApp {
                 crate::ui::set_active_dark(interface_dark);
             }
         }
-        self.applied_settings_revision = revision;
+        self.view.applied_settings_revision = revision;
     }
 
     pub(crate) fn theme(&self) -> AppTheme {

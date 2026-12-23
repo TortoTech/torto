@@ -56,7 +56,7 @@ fn uppercase_label(block: &TextBlock) -> Option<String> {
 }
 
 fn other_block_candidate(block: &TextBlock, value: &str) -> bool {
-    let style = block.style;
+    let style = block.style.clone();
     if style.list_group.is_some()
         || style.authored_list_marker.is_some()
         || style.list_marker_format.is_some()

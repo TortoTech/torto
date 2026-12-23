@@ -2,11 +2,15 @@ mod application;
 mod clipboard;
 #[cfg(test)]
 mod egui_alpha_tests;
-#[cfg(test)]
-mod native_text_input_tests;
 mod egui_surface;
 mod gpu;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::capture_activation_token;
 pub(crate) mod gpu_startup;
+#[cfg(test)]
+mod native_text_input_tests;
 mod reader_cleanup;
 mod reader_layers;
 #[cfg(test)]
@@ -18,12 +22,47 @@ pub(crate) use clipboard::{
     ClipboardContent, ClipboardImage, chat_content, feedback_content, read_image_files,
 };
 
+/// Zero belongs to the shelf. Reader IDs are never recycled, even when the
+/// OS reuses the same native window handle after closing and reopening a book.
+pub(crate) type WindowKey = u64;
+pub(crate) const SHELF: WindowKey = 0;
+
+#[derive(Clone)]
+pub(crate) struct WindowProxy {
+    pub(super) key: WindowKey,
+    pub(super) global: winit::event_loop::EventLoopProxy<UserEvent>,
+}
+
+impl WindowProxy {
+    pub(crate) fn send_event(
+        &self,
+        event: UserEvent,
+    ) -> Result<(), winit::event_loop::EventLoopClosed<UserEvent>> {
+        if self.key == SHELF {
+            self.global.send_event(event)
+        } else {
+            self.global
+                .send_event(UserEvent::ForWindow(self.key, Box::new(event)))
+        }
+    }
+}
+
 pub(crate) enum UserEvent {
+    ForWindow(WindowKey, Box<UserEvent>),
+    ReaderSaved(WindowKey, Result<(), String>),
     #[cfg(target_os = "macos")]
     MemoryPressure,
-    ExitReady,
-    CloudResumeAccepted {account:String,offer:Option<rebook_app_core::sync::ResumeOffer>},
-    CloudResume {account:String,offer:Option<rebook_app_core::sync::ResumeOffer>},
+    #[cfg(target_os = "macos")]
+    Quit,
+    ExitReady(Result<(), String>),
+    CloudResumeAccepted {
+        account: String,
+        offer: Option<rebook_app_core::sync::ResumeOffer>,
+    },
+    CloudResume {
+        account: String,
+        offer: Option<rebook_app_core::sync::ResumeOffer>,
+    },
     Fonts(crate::fonts::Message),
     CustomFontsImported(crate::fonts::CustomImportMessage),
     Feedback(crate::feedback::Message),

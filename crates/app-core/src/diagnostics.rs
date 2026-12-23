@@ -35,6 +35,7 @@ mod imp {
                 | "render.fatal"
                 | "pdf.agent.finished"
                 | "pdf.native.converted"
+                | "window.protocol"
                 | "window.minimize"
                 | "memory.caches"
                 | "memory.fonts"

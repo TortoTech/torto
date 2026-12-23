@@ -947,30 +947,30 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
 
 fn typography_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     state.draft_plugin_settings.fill_layout_image_model();
-    reader_layout_settings(
-        ui,
-        state.draft_language,
-        &mut state.draft_reading_mode,
-        &mut state.draft_focus_style,
-        &mut state.draft_spread,
-        &mut state.draft_hide_cursor_in_focus_mode,
-        &mut state.draft_typesetting,
-        &mut state.draft_plugin_settings,
-    );
+    reader_layout_settings(ui, state);
     state.schedule_layout_probe();
     super::font_downloads::show(ui, state);
 }
 
-fn reader_layout_settings(
-    ui: &mut egui::Ui,
-    language: AppLanguage,
-    reading_mode: &mut ReadingMode,
-    focus_style: &mut FocusStyle,
-    spread: &mut SpreadMode,
-    hide_cursor_in_focus_mode: &mut bool,
-    typesetting: &mut rebook_layout::ReaderTypesetting,
-    plugin_settings: &mut PluginSettings,
-) {
+fn reader_layout_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
+    let language = state.draft_language;
+    let fixed = state.fixed_epub;
+    // Show this book's effective values without changing the preferences
+    // that will apply to reflowable books when the user saves a spread.
+    let mut reading_mode = if fixed {
+        ReadingMode::Classic
+    } else {
+        state.draft_reading_mode
+    };
+    let typesetting = if fixed {
+        TypesettingMode::Book
+    } else {
+        state.draft_typesetting.mode
+    };
+    let spread = &mut state.draft_spread;
+    let focus_style = &mut state.draft_focus_style;
+    let hide_cursor_in_focus_mode = &mut state.draft_hide_cursor_in_focus_mode;
+    let plugin_settings = &mut state.draft_plugin_settings;
     let model_options = configured_model_options(plugin_settings);
     settings_card(ui, |ui| {
         settings_module_label(ui, language.text("布局", "Layout"));
@@ -981,21 +981,22 @@ fn reader_layout_settings(
             .show(ui, |ui| {
                 settings_row_label(ui, language.text("界面布局", "Interface layout"));
                 settings_choice_row(ui, |ui| {
-                    let focus = *reading_mode == ReadingMode::Focus;
-                    if choice_button(ui, language.text("专注模式", "Focus mode"), focus).clicked()
-                    {
-                        *reading_mode = ReadingMode::Focus;
+                    if fixed {
+                        ui.disable();
                     }
-                    let classic = *reading_mode == ReadingMode::Classic;
-                    if choice_button(ui, language.text("经典模式", "Classic mode"), classic)
-                        .clicked()
-                    {
-                        *reading_mode = ReadingMode::Classic;
+                    for (mode, label) in [
+                        (ReadingMode::Focus, language.text("专注模式", "Focus mode")),
+                        (ReadingMode::Classic, language.text("经典模式", "Classic mode")),
+                    ] {
+                        if choice_button(ui, label, reading_mode == mode).clicked() {
+                            reading_mode = mode;
+                            state.draft_reading_mode = mode;
+                        }
                     }
                 });
                 ui.end_row();
 
-                if classic_content_settings_visible(*reading_mode) {
+                if classic_content_settings_visible(reading_mode) {
                     settings_row_label(ui, language.text("正文布局", "Content layout"));
                     settings_choice_row(ui, |ui| {
                         let single = *spread == SpreadMode::Single;
@@ -1015,28 +1016,28 @@ fn reader_layout_settings(
                         }
                     });
                     ui.end_row();
-                }
 
-                if classic_content_settings_visible(*reading_mode) {
                     settings_row_label(ui, language.text("正文样式", "Content style"));
                     settings_choice_row(ui, |ui| {
-                        let unified = typesetting.mode == TypesettingMode::Unified;
-                        if choice_button(ui, language.text("统一覆盖", "Unified override"), unified)
-                            .clicked()
-                        {
-                            typesetting.mode = TypesettingMode::Unified;
+                        if fixed {
+                            ui.disable();
                         }
-                        let book = typesetting.mode == TypesettingMode::Book;
-                        if choice_button(ui, language.text("跟随书籍", "Follow book"), book)
-                            .clicked()
-                        {
-                            typesetting.mode = TypesettingMode::Book;
+                        for (mode, label) in [
+                            (
+                                TypesettingMode::Unified,
+                                language.text("统一覆盖", "Unified override"),
+                            ),
+                            (TypesettingMode::Book, language.text("跟随书籍", "Follow book")),
+                        ] {
+                            if choice_button(ui, label, typesetting == mode).clicked() {
+                                state.draft_typesetting.mode = mode;
+                            }
                         }
                     });
                     ui.end_row();
                 }
 
-                if *reading_mode == ReadingMode::Focus {
+                if reading_mode == ReadingMode::Focus {
                     settings_row_label(ui, language.text("聚焦样式", "Focus style"));
                     settings_choice_row(ui, |ui| {
                         for (style, label) in [
@@ -2444,18 +2445,11 @@ fn text_field_sized_with_hint(
 mod tests {
     use super::*;
 
-    #[test]
-    fn settings_tabs_stop_requesting_frames_when_idle() {
+    fn settings_fixture() -> SettingsFeature {
         let preferences = crate::preferences::ReaderPreferences::default();
         let mut sync_settings = crate::sync::SyncSettings::new_device();
         sync_settings.enabled = true;
         sync_settings.base_url = "https://example.test/dav".into();
-        let sync_status = SyncButtonState::Running {
-            stage: crate::sync::SyncStage::Books,
-            completed: 2,
-            total: 5,
-            ready_books: (2, 5),
-        };
         let applied = crate::settings::AppliedSettings {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
@@ -2473,7 +2467,79 @@ mod tests {
             sync_settings,
             sync_password: String::new(),
         };
-        let mut state = SettingsFeature::from_applied(applied);
+        SettingsFeature::from_applied(applied)
+    }
+
+    #[test]
+    fn fixed_epub_layout_choices_leave_reflow_preferences_intact() {
+        let mut state = settings_fixture();
+        state.fixed_epub = true;
+        state.draft_reading_mode = ReadingMode::Focus;
+        state.draft_typesetting.mode = TypesettingMode::Unified;
+        state.draft_spread = SpreadMode::Single;
+        let ctx = egui::Context::default();
+        let frame = |state: &mut SettingsFeature, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| reader_layout_settings(ui, state),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        for _ in 0..3 {
+            frame(&mut state, vec![]);
+        }
+        let mut click = |label: &str, expected| {
+            let shapes = frame(&mut state, vec![]);
+            let pos = shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing choice {label}"));
+            frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(&mut state, vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(state.draft_spread, expected, "{label}");
+            assert_eq!(state.draft_reading_mode, ReadingMode::Focus);
+            assert_eq!(state.draft_typesetting.mode, TypesettingMode::Unified);
+        };
+        click("Two columns", SpreadMode::Double);
+        click("Scroll", SpreadMode::Scroll);
+        click("Single column", SpreadMode::Single);
+        click("Focus mode", SpreadMode::Single);
+        click("Classic mode", SpreadMode::Single);
+        click("Unified override", SpreadMode::Single);
+        click("Follow book", SpreadMode::Single);
+        state.fixed_epub = false;
+        let shapes = frame(&mut state, vec![]);
+        assert!(shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Focus style")
+        }));
+    }
+
+    #[test]
+    fn settings_tabs_stop_requesting_frames_when_idle() {
+        let sync_status = SyncButtonState::Running {
+            stage: crate::sync::SyncStage::Books,
+            completed: 2,
+            total: 5,
+            ready_books: (2, 5),
+        };
+        let mut state = settings_fixture();
         state.open = true;
         for tab in [
             SettingsTab::System,

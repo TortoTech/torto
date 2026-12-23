@@ -336,7 +336,7 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
                 val selected=state.focus==focus
                 ReadingChoiceCard(if(focus)tr("专注模式","Focus mode")else tr("经典模式","Classic mode"),selected,!state.busy&&(!focus||state.focusAvailable)){if(!selected)model.focus(focus)}
             }
-            if(!state.focus)SettingsGroup {SettingToggle(tr("统一版式","Unified layout"),state.unified,!state.busy){model.configure(state.fontSize,it,state.dark)}}
+            if(!state.focus && state.focusAvailable)SettingsGroup {SettingToggle(tr("统一版式","Unified layout"),state.unified,!state.busy){model.configure(state.fontSize,it,state.dark)}}
         }
     }
 }

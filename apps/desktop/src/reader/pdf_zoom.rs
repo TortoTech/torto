@@ -1,4 +1,4 @@
-//! Original-PDF viewport: source-preserving transforms and one coalesced worker.
+//! Shared PDF and fixed EPUB viewport: source-preserving transforms and one coalesced worker.
 use crate::ui::ActionTipExt as _;
 use super::*;
 use egui::{Pos2, Rect, Vec2};
@@ -179,6 +179,28 @@ pub(super) struct State {
     pub(super) progress_lock: Option<f32>,
 }
 impl State {
+    pub(super) fn settled_scale(&self) -> f32 {
+        if self.deadline.is_some() {
+            1.
+        } else {
+            self.transform.scale
+        }
+    }
+
+    pub(super) fn visible_rect(&self) -> Option<kurbo::Rect> {
+        if self.canvas.x <= 0. || self.canvas.y <= 0. {
+            return None;
+        }
+        let a = self.transform.to_document([0., 0.]);
+        let b = self.transform.to_document(self.canvas.into());
+        Some(kurbo::Rect::new(
+            a[0].into(),
+            a[1].into(),
+            b[0].into(),
+            b[1].into(),
+        ))
+    }
+
     pub(super) fn affine(&self) -> Affine {
         Affine::translate((
             self.transform.offset[0] as f64,
@@ -252,7 +274,8 @@ impl DesktopReader {
     }
 
     pub(super) fn pdf_zoom_enabled(&self) -> bool {
-        self.format == BookFormat::Pdf && self.pdf_ocr.mode == PdfOcrViewMode::Original
+        self.reader.current_page().authored_paper().is_some()
+            || (self.format == BookFormat::Pdf && self.pdf_ocr.mode == PdfOcrViewMode::Original)
     }
     pub(super) fn pdf_view_affine(&self) -> Affine {
         if self.pdf_zoom_enabled() {
@@ -274,7 +297,11 @@ impl DesktopReader {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
-                    let local = p.page.image_bounds()?;
+                    let local = p
+                        .page
+                        .authored_paper()
+                        .map(|p| p.0)
+                        .or_else(|| p.page.image_bounds())?;
                     let offset = layout.page_tops[i] - v.offset_y - layout.page_origins[i];
                     let scene = local + kurbo::Vec2::new(0., offset as f64);
                     (scene.y1 > 0. && scene.y0 < v.size.y as f64).then_some((
@@ -300,7 +327,11 @@ impl DesktopReader {
                 )
                 .enumerate()
             {
-                if let Some(bounds) = page.image_bounds() {
+                if let Some(bounds) = page
+                    .authored_paper()
+                    .map(|p| p.0)
+                    .or_else(|| page.image_bounds())
+                {
                     out.push((
                         positions
                             .get(i)
@@ -384,7 +415,11 @@ impl DesktopReader {
         let points = geometry
             .first()
             .and_then(|(page, _, _)| self.source.fixed_page_points(*page));
-        let actual = points.map_or(1., |p| p[0] * 96. / 72. / geometry[0].1.width());
+        let paper = self.reader.current_page().authored_paper();
+        let actual = match paper {
+            Some((bounds, width)) => (width / bounds.width()) as f32,
+            None => points.map_or(1., |p| p[0] * 96. / 72. / geometry[0].1.width()),
+        };
         let background = self.reader.style().background;
         if self.pdf_zoom.bounds != Some(bounds)
             || self.pdf_zoom.canvas != canvas
@@ -511,7 +546,7 @@ impl DesktopReader {
         let transform = self.pdf_zoom.transform;
         let raster_scale =
             bounded_pixels(canvas * ctx.pixels_per_point())[0] as f32 / canvas.x.max(1.);
-        if transform.scale > 1.01 {
+        if paper.is_none() && transform.scale > 1.01 {
             for (page, scene, local) in geometry {
                 let min = transform.to_document([0., 0.]);
                 let max = transform.to_document(canvas.into());
@@ -722,6 +757,210 @@ mod tests {
 #[cfg(test)]
 mod local_pdf_tests {
     use super::*;
+    #[test]
+    #[ignore = "set TORTO_FIXED_BOOK to a local Thing Explainer EPUB"]
+    fn local_epub_zoom_selection_and_overflow() {
+        let raw = rebook_formats::open_file_for_reading(
+            std::env::var_os("TORTO_FIXED_BOOK").unwrap(),
+            None,
+        )
+        .unwrap()
+        .source();
+        let index = raw
+            .book()
+            .sections
+            .iter()
+            .position(|s| s.href.path().ends_with("F-16.xhtml"))
+            .unwrap();
+        let source = Arc::new(TranslationBookSource::new(
+            raw.clone(),
+            crate::plugins::TranslationMode::Bilingual,
+        ));
+        let (mut desktop, _, _) = super::super::semantic_layout::tests::fixture();
+        desktop.format = BookFormat::Epub;
+        desktop.reading_mode = ReadingMode::Classic;
+        desktop.source = source.clone();
+        desktop.reader = ReaderSession::open(
+            source.clone(),
+            LayoutViewport::new(800, 700).unwrap(),
+            ReaderStyle::default(),
+        )
+        .unwrap();
+        desktop
+            .reader
+            .go_to_href(&raw.book().sections[index].href)
+            .unwrap();
+        desktop.snapshot = desktop.reader.snapshot();
+        let (wake, _rx) = mpsc::sync_channel(1);
+        desktop.pdf_zoom.worker = Some(Worker {
+            wake,
+            pending: Default::default(),
+            ready: Default::default(),
+            epoch: Arc::new(AtomicU64::new(0)),
+        });
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 700.))),
+                ..Default::default()
+            },
+            |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(800., 700.), egui::Sense::click_and_drag());
+                desktop.pdf_canvas_input(&response, false);
+                desktop.pdf_zoom_controls(&ctx, rect, false);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(desktop.pdf_zoom_enabled());
+        assert!((desktop.pdf_zoom.percentage() - 700. / 936. * 100.).abs() < 0.01);
+        let hits =
+            rebook_app_core::search::search_section(raw.as_ref(), "Earth", index, 20).unwrap();
+        let page = desktop.reader.current_page_arc();
+        assert_eq!(hits.len(), 5);
+        for h in &hits {
+            assert!(!page.source_rects(std::slice::from_ref(&h.range)).is_empty());
+        }
+        let rect = page.source_rects(&[hits[0].range.clone()])[0];
+        let anchor = [rect.center().x as f32, rect.center().y as f32];
+        desktop.pdf_zoom.set_mode(Mode::Manual(200.), anchor, &ctx);
+        let view = desktop.pdf_zoom.transform.to_view(anchor);
+        let point = desktop.pdf_document_point(view.into());
+        let hit = desktop
+            .hit_test_canvas(point.x, point.y, true)
+            .unwrap()
+            .unwrap();
+        let selected = desktop
+            .reader
+            .selection_between_with_granularity(&hit, &hit, SelectionGranularity::Word)
+            .unwrap()
+            .unwrap();
+        assert!(
+            selected.text.to_lowercase().contains("earth"),
+            "{selected:?}"
+        );
+        let inputs =
+            crate::plugins::prepare_translation_inputs(&raw.parse_section(index).unwrap(), true);
+        let wanted = TranslationBookSource::inputs_for_ranges(
+            &inputs,
+            &desktop.current_translation_ranges().unwrap()[0].1,
+        );
+        assert!(!wanted.is_empty() && wanted.len() < inputs.len());
+        let original = page.content_sources();
+        let full = "Sample overflowing translated text. "
+            .repeat(50)
+            .trim_end()
+            .to_owned();
+        let batch = inputs
+            .iter()
+            .map(|(x, _)| crate::plugins::BlockTranslation {
+                block_index: x.block_index,
+                segment_index: x.segment_index,
+                text: full.clone(),
+            })
+            .collect::<Vec<_>>();
+        source.store_batch(index, &batch).unwrap();
+        source.set_enabled(true).unwrap();
+        desktop.reader.refresh_source().unwrap();
+        let page = desktop.reader.current_page_arc();
+        let mut hovered = 0;
+        let mut pointer = None;
+        for i in 0..page.text_region_count() {
+            let sel = page.selection_fragment(i, 0..1).unwrap();
+            assert_eq!(sel.quote, full);
+            if let Some(rect) = sel.rects.iter().find(|rect| {
+                page.overflow_translation_at(rect.center().x as f32, rect.center().y as f32)
+                    == Some(&full)
+            }) {
+                hovered += 1;
+                let center = rect.center();
+                let view = desktop.pdf_zoom.transform.to_view([center.x as f32, center.y as f32]);
+                if (10.0..790.0).contains(&view[0]) && (10.0..690.0).contains(&view[1]) {
+                    pointer = Some(Pos2::from(view));
+                }
+            }
+        }
+        assert!(hovered > 0);
+        desktop.assert_translation_hover(pointer.expect("visible truncated translation"));
+        source.set_enabled(false).unwrap();
+        desktop.reader.refresh_source().unwrap();
+        assert_eq!(desktop.reader.current_page().content_sources(), original);
+
+        // Put the map on the right and check the right-page coordinate transform.
+        let mut style = desktop.reader.style();
+        style.spread = SpreadMode::Double;
+        style.column_gap = 0.;
+        desktop.reader.set_style(style).unwrap();
+        desktop
+            .reader
+            .resize(LayoutViewport::new(1600, 700).unwrap())
+            .unwrap();
+        desktop
+            .reader
+            .go_to_href(&raw.book().sections[index - 1].href)
+            .unwrap();
+        desktop.snapshot = desktop.reader.snapshot();
+        let spread = desktop.reader.current_spread().unwrap();
+        let left = spread.primary.authored_paper().unwrap().0;
+        let right = spread.secondary.as_ref().unwrap();
+        let paper = right.authored_paper().unwrap().0;
+        let seam = left.x1 as f32 + spread.primary_offset_x;
+        assert!((seam - 800.).abs() < 0.1);
+        assert!((paper.x0 as f32 + spread.secondary_offset_x - seam).abs() < 0.1);
+        let r = right.source_rects(&[hits[0].range.clone()])[0].center();
+        let x = r.x as f32 + spread.secondary_offset_x;
+        for exact in [true, false] {
+            let hit = desktop
+                .reader
+                .hit_test_current_spread(x, r.y as f32, exact)
+                .unwrap()
+                .unwrap();
+            let word = desktop
+                .reader
+                .selection_between_with_granularity(&hit, &hit, SelectionGranularity::Word)
+                .unwrap()
+                .unwrap();
+            assert!(word.text.to_lowercase().contains("earth"));
+        }
+        desktop.pdf_zoom.transform = FixedPageTransform::default();
+        desktop.pdf_zoom.canvas = Vec2::new(1600., 700.);
+        let sections = desktop.current_translation_ranges().unwrap();
+        assert_eq!(
+            sections.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [index - 1, index]
+        );
+        desktop.pdf_zoom.canvas.x = 800.;
+        desktop.pdf_zoom.transform.offset[0] = -800.;
+        let sections = desktop.current_translation_ranges().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].0, index);
+        desktop.reader.turn_page(PageDirection::Next).unwrap();
+        assert_eq!(desktop.reader.location().section_index, index + 1);
+        desktop.reader.turn_page(PageDirection::Previous).unwrap();
+        assert_eq!(desktop.reader.location().section_index, index - 1);
+        desktop
+            .reader
+            .resize(LayoutViewport::new(640, 700).unwrap())
+            .unwrap();
+        assert!(desktop.reader.current_spread().unwrap().secondary.is_none());
+        let mut style = desktop.reader.style();
+        style.spread = SpreadMode::Scroll;
+        desktop.reader.set_style(style).unwrap();
+        assert!(desktop.is_scroll_mode());
+        assert!(!desktop.focus_mode_allowed());
+        assert_eq!(
+            desktop.reader.style().typesetting.mode,
+            rebook_layout::TypesettingMode::Book
+        );
+        desktop
+            .reader
+            .go_to_href(&raw.book().sections[index].href)
+            .unwrap();
+        desktop.snapshot = desktop.reader.snapshot();
+        desktop.pdf_zoom = State::default();
+        check_scroll_zoom(desktop);
+    }
+
     fn local_source() -> Arc<dyn BookSource> {
         let path = std::env::var_os("TORTO_PDF_ZOOM_BOOK").expect("TORTO_PDF_ZOOM_BOOK");
         let raw = rebook_formats::open_file_for_reading(&path, None)
@@ -993,6 +1232,15 @@ mod local_pdf_tests {
         desktop.format = BookFormat::Pdf;
         desktop.pdf_ocr.mode = PdfOcrViewMode::Original;
         desktop.reading_mode = ReadingMode::Classic;
+        check_scroll_zoom(desktop);
+    }
+
+    fn check_scroll_zoom(mut desktop: DesktopReader) {
+        desktop
+            .reader
+            .resize(LayoutViewport::new(800, 700).unwrap())
+            .unwrap();
+        desktop.snapshot = desktop.reader.snapshot();
         desktop.scroll_section = None;
         desktop.scroll_viewport = None;
         desktop.scroll_target_position = Some(snapshot_position(&desktop.snapshot));
@@ -1023,9 +1271,20 @@ mod local_pdf_tests {
             );
             output.textures_delta.clear();
         };
-        for _ in 0..20 {
+        // Wait for the adjacent spine items to be materialized before
+        // measuring wheel distance. Fixed XHTML pages can take several frames.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
             frame(&mut desktop, vec![]);
-            std::thread::sleep(Duration::from_millis(2));
+            let layout = desktop.current_scroll_layout().unwrap();
+            if layout.pages.len() >= 3 || layout.pages.len() == desktop.reader.book().sections.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "adjacent scroll pages never appeared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            frame(&mut desktop, vec![]);
         }
         let before = desktop.reader.current_locator();
         desktop.set_pdf_mode(Mode::Manual(200.), [400., 350.], &ctx);
@@ -1064,15 +1323,23 @@ mod local_pdf_tests {
             "physical wheel travel must not be multiplied by zoom: {moved}"
         );
         let layout = desktop.current_scroll_layout().unwrap();
+        let last = layout.pages.last().unwrap().position;
         let bottom = (layout.content_height - desktop.scroll_viewport.unwrap().size.y).max(0.);
         desktop.pdf_zoom.scroll_target = Some(bottom);
         desktop.pdf_zoom.preserve_next_scroll = false;
         frame(&mut desktop, vec![]);
         let viewport = desktop.scroll_viewport.unwrap();
-        assert!(
-            (viewport.offset_y + viewport.size.y - layout.content_height).abs() < 1.,
-            "zoomed page bottom remains reachable"
+        // The scroll window drops distant pages and rebases all offsets.
+        // Compare the same physical page edge before and after that shift.
+        let updated = desktop.current_scroll_layout().unwrap();
+        let old_top = layout.page_top(last).unwrap();
+        let new_top = updated.page_top(last).expect("target page still visible");
+        let expected = layout.content_height + (new_top - old_top);
+        let actual = viewport.offset_y + viewport.size.y;
+        println!(
+            "SCROLL_ZOOM {:?} scale={scale} wheel={moved} pages={} old={} target={expected} actual={actual}",
+            desktop.format, layout.pages.len(), layout.content_height,
         );
-        println!("PDF_SCROLL_ZOOM scale={scale} physical_wheel={moved} bottom={bottom}");
+        assert!((actual - expected).abs() < 1., "zoomed page bottom remains reachable");
     }
 }

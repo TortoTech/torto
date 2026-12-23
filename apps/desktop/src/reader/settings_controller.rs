@@ -287,8 +287,13 @@ impl DesktopReader {
         std::mem::take(&mut self.settings_requested)
     }
 
-    pub(in crate::reader) fn pdf_focus_mode_hint(&self) -> &'static str {
-        if self.pdf_ocr.available {
+    pub(in crate::reader) fn focus_mode_hint(&self) -> &'static str {
+        if self.fixed_epub() {
+            self.language.text(
+                "固定版式书籍使用原书排版",
+                "Fixed-layout books use the original layout",
+            )
+        } else if self.pdf_ocr.available {
             self.language.text(
                 "专注模式需要文字版式，请先切换。",
                 "Focus mode requires text reflow. Switch to the text view first.",
@@ -305,7 +310,7 @@ impl DesktopReader {
         if change == ReaderSettingsChange::ReadingMode(crate::preferences::ReadingMode::Focus)
             && !self.focus_mode_allowed()
         {
-            let hint = self.pdf_focus_mode_hint();
+            let hint = self.focus_mode_hint();
             self.notice_timer
                 .show(&mut self.notice, hint.into(), std::time::Instant::now());
             return;
@@ -358,8 +363,9 @@ impl DesktopReader {
     )]
     pub(crate) fn apply_global_settings(&mut self, settings: &AppliedSettings) {
         let mut plugin_settings = settings.plugin_settings.clone();
-        if self.format == BookFormat::Pdf
-            && self.source.book().metadata.layout == RenditionLayout::PrePaginated
+        if self.fixed_epub()
+            || (self.format == BookFormat::Pdf
+                && self.source.book().metadata.layout == RenditionLayout::PrePaginated)
         {
             plugin_settings.translation_mode = TranslationMode::Replace;
         }
@@ -430,6 +436,9 @@ impl DesktopReader {
         style.minimum_horizontal_margin = if self.is_focus_mode() { 24.0 } else { 0.0 };
         style.typography.clone_from(&settings.typography);
         style.typesetting = super::effective_typesetting(self.reading_mode, &settings.typesetting);
+        if self.fixed_epub() {
+            style.typesetting.mode = rebook_layout::TypesettingMode::Book;
+        }
         self.selection_granularity = settings.selection_granularity;
         super::apply_theme_colors(&mut style, crate::ui::theme());
         let citation_mode_changed = self.semantic_source.configure_presentation(

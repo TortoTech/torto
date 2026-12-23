@@ -6,16 +6,17 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(not(target_os = "windows"))]
 use winit::window::Fullscreen;
 use winit::window::{Icon, Theme, Window, WindowId};
 
-use super::UserEvent;
 use super::gpu::GpuState;
+use super::{SHELF, UserEvent, WindowKey, WindowProxy};
 use crate::app::DesktopApp;
 use crate::preferences::AppTheme;
+use std::collections::BTreeMap;
 
 const INITIAL_WIDTH: u32 = 1200;
 const INITIAL_HEIGHT: u32 = 800;
@@ -45,8 +46,13 @@ pub(crate) fn run(
     #[cfg(target_os = "macos")]
     let _open_file_handler = rebook_macos_open_file::install({
         let proxy = proxy.clone();
-        move |path| {
-            let _ = proxy.send_event(UserEvent::OpenBook(path));
+        move |request| {
+            use rebook_macos_open_file::AppRequest;
+            let _ = proxy.send_event(match request {
+                AppRequest::Open(path) => UserEvent::OpenBook(path),
+                AppRequest::Reopen => UserEvent::ActivateInstance,
+                AppRequest::Quit => UserEvent::Quit,
+            });
         }
     })?;
     #[cfg(target_os = "macos")]
@@ -56,10 +62,20 @@ pub(crate) fn run(
             let _ = proxy.send_event(UserEvent::MemoryPressure);
         }
     });
+    // egui's Wayland clipboard workers borrow wl_display. Keep the event loop
+    // alive until all windows and their workers have been dropped and joined.
+    #[cfg(target_os = "linux")]
+    let mut event_loop = event_loop;
     let runtime = tokio::runtime::Runtime::new()?;
     crate::diagnostics::startup_step("runtime_ms");
     let mut application = Application::new(app, proxy, runtime, instance_server);
     crate::diagnostics::startup_step("ui_ms");
+    #[cfg(target_os = "linux")]
+    winit::platform::run_on_demand::EventLoopExtRunOnDemand::run_app_on_demand(
+        &mut event_loop,
+        &mut application,
+    )?;
+    #[cfg(not(target_os = "linux"))]
     event_loop.run_app(&mut application)?;
     if let Some(error) = application.fatal_error {
         return Err(error.into());
@@ -219,7 +235,8 @@ fn center_window_in_work_area(
     let work_area = monitor_work_area(&monitor);
     #[cfg(target_os = "windows")]
     if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
-        let (x, y, width, height) = windows_startup_rect(_requested, window.scale_factor(), work_area);
+        let (x, y, width, height) =
+            windows_startup_rect(_requested, window.scale_factor(), work_area);
         rebook_windows_window_background::set_outer_rect(handle.hwnd.get(), x, y, width, height);
         return;
     }
@@ -235,8 +252,12 @@ fn center_window_in_work_area(
     if clamped_inner_w != inner_size.width || clamped_inner_h != inner_size.height {
         let _ = window.request_inner_size(PhysicalSize::new(clamped_inner_w, clamped_inner_h));
     }
-    let final_outer_w = clamped_inner_w.saturating_add(frame_w).min(work_width.max(1));
-    let final_outer_h = clamped_inner_h.saturating_add(frame_h).min(work_height.max(1));
+    let final_outer_w = clamped_inner_w
+        .saturating_add(frame_w)
+        .min(work_width.max(1));
+    let final_outer_h = clamped_inner_h
+        .saturating_add(frame_h)
+        .min(work_height.max(1));
     let x = work_left + ((work_width as i32) - (final_outer_w as i32)) / 2;
     let y = work_top + ((work_height as i32) - (final_outer_h as i32)) / 2;
     window.set_outer_position(PhysicalPosition::new(x.max(work_left), y.max(work_top)));
@@ -389,65 +410,20 @@ struct WindowedPlacement {
     native: rebook_windows_window_background::WindowPlacement,
 }
 
-struct Application {
-    closing: bool,
-    exit_requested: bool,
-    instance_server: Option<Arc<crate::instance::InstanceServer>>,
-    app: DesktopApp,
+struct WindowHost {
     egui_ctx: egui::Context,
     window: Option<WindowState>,
     repaint: super::repaint::RepaintSchedule,
-    fatal_error: Option<String>,
-    proxy: EventLoopProxy<UserEvent>,
-    runtime: tokio::runtime::Runtime,
+    proxy: WindowProxy,
     modifiers: ModifiersState,
     last_windowed_size: Option<(f64, f64)>,
+    close_requested: bool,
     #[cfg(target_os = "windows")]
     open_settings_modifiers_released_at: Option<Instant>,
 }
 
-impl Application {
-    fn restore_and_focus(&self) {
-        let Some(state) = &self.window else {
-            return;
-        };
-        #[cfg(target_os = "windows")]
-        if let Ok(handle) = state.window.window_handle()
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            rebook_windows_window_background::instance::restore_and_focus_window(win32.hwnd.get());
-            return;
-        }
-        state.window.set_minimized(false);
-        state.window.focus_window();
-    }
-
-    fn begin_exit(&mut self) {
-        if self.closing{return;}self.closing=true;
-        if let Some(server) = &self.instance_server {
-            server.stop_accepting();
-        }
-        if let Some((w, h)) = self.last_windowed_size {
-            crate::preferences::save_window_size(w, h);
-        }
-        let (save,task)=self.app.begin_exit();let proxy=self.proxy.clone();
-        self.runtime.spawn(async move {
-            let saved=tokio::task::spawn_blocking(save).await;
-            if matches!(saved,Ok(Ok(()))) {
-                if let Some(task)=task {
-                    // Persisted quota gates still apply; never wait for a file download on exit.
-                    let _=tokio::time::timeout(Duration::from_secs(3),crate::sync::run_sync(task.settings,task.password,Vec::new(),task.mode,|_|{})).await;
-                }
-            }
-            let _=proxy.send_event(UserEvent::ExitReady);
-        });
-    }
-    fn new(
-        app: DesktopApp,
-        proxy: EventLoopProxy<UserEvent>,
-        runtime: tokio::runtime::Runtime,
-        instance_server: Option<Arc<crate::instance::InstanceServer>>,
-    ) -> Self {
+impl WindowHost {
+    fn new(app: &DesktopApp, proxy: WindowProxy, runtime: &tokio::runtime::Runtime) -> Self {
         let egui_ctx = egui::Context::default();
         crate::ui::configure(
             &egui_ctx,
@@ -468,6 +444,125 @@ impl Application {
                 });
             }
         });
+        Self {
+            egui_ctx,
+            window: None,
+            repaint: Default::default(),
+            proxy,
+            modifiers: Default::default(),
+            last_windowed_size: None,
+            close_requested: false,
+            #[cfg(target_os = "windows")]
+            open_settings_modifiers_released_at: None,
+        }
+    }
+
+    fn schedule(&mut self, now: Instant) -> Option<Instant> {
+        let current = self.egui_ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let state = self.window.as_mut()?;
+        state.gpu.cleanup_if_due();
+        if self.repaint.take_due(now, current) && !state.occluded {
+            state.window.request_redraw();
+        }
+        self.repaint
+            .next_deadline(current)
+            .into_iter()
+            .chain(state.gpu.cleanup_deadline())
+            .min()
+    }
+}
+
+struct ReaderWindow {
+    book_id: String,
+    host: WindowHost,
+    view: Box<crate::app::WindowView>,
+    pane: Box<crate::shelf::ReaderPane>,
+    saving: bool,
+    reactivate: bool,
+}
+
+struct Application {
+    closing: bool,
+    exit_requested: bool,
+    instance_server: Option<Arc<crate::instance::InstanceServer>>,
+    app: DesktopApp,
+    host: WindowHost,
+    readers: BTreeMap<WindowKey, ReaderWindow>,
+    next_key: WindowKey,
+    shelf_hidden: bool,
+    #[cfg(target_os = "linux")]
+    detached_shelf: Option<GpuState>,
+    window_check: Option<window_check::WindowCheck>,
+    fatal_error: Option<String>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Application {
+    fn restore_and_focus(&self) {
+        let Some(state) = &self.host.window else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        if let Ok(handle) = state.window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            rebook_windows_window_background::instance::restore_and_focus_window(win32.hwnd.get());
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(handle) = state.window.window_handle()
+            && matches!(handle.as_raw(), RawWindowHandle::Wayland(_))
+        {
+            if !state.window.has_focus() {
+                state.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+            return;
+        }
+        state.window.set_minimized(false);
+        state.window.focus_window();
+    }
+
+    fn begin_exit(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        if let Some((w, h)) = self.host.last_windowed_size {
+            crate::preferences::save_window_size(w, h);
+        }
+        let save = self.all_save_job();
+        let task = self.app.shutdown_sync();
+        let proxy = self.host.proxy.clone();
+        self.runtime.spawn(async move {
+            let saved = tokio::task::spawn_blocking(save)
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|r| r);
+            if saved.is_ok() {
+                if let Some(task) = task {
+                    // Persisted quota gates still apply; never wait for a file download on exit.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        crate::sync::run_sync(
+                            task.settings,
+                            task.password,
+                            Vec::new(),
+                            task.mode,
+                            |_| {},
+                        ),
+                    )
+                    .await;
+                }
+            }
+            let _ = proxy.send_event(UserEvent::ExitReady(saved));
+        });
+    }
+    fn new(
+        app: DesktopApp,
+        proxy: EventLoopProxy<UserEvent>,
+        runtime: tokio::runtime::Runtime,
+        instance_server: Option<Arc<crate::instance::InstanceServer>>,
+    ) -> Self {
         if crate::smoke::enabled() {
             let smoke_proxy = proxy.clone();
             runtime.spawn(async move {
@@ -478,7 +573,10 @@ impl Application {
                 // passes and native events that cancel a WaitUntil timer.
                 for _ in 0..=600 {
                     ticks.tick().await;
-                    if smoke_proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO)).is_err() {
+                    if smoke_proxy
+                        .send_event(UserEvent::RepaintAfter(Duration::ZERO))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -486,87 +584,39 @@ impl Application {
         }
         Self {
             instance_server,
+            host: WindowHost::new(
+                &app,
+                WindowProxy {
+                    key: SHELF,
+                    global: proxy,
+                },
+                &runtime,
+            ),
             app,
-            egui_ctx,
-            window: None,
-            repaint: super::repaint::RepaintSchedule::default(),
+            readers: BTreeMap::new(),
+            next_key: SHELF,
+            shelf_hidden: false,
+            #[cfg(target_os = "linux")]
+            detached_shelf: None,
+            window_check: window_check::WindowCheck::from_env(),
             fatal_error: None,
-            proxy,
             runtime,
-            modifiers: ModifiersState::default(),
-            last_windowed_size: None,
-            closing:false,exit_requested:false,
-            #[cfg(target_os = "windows")]
-            open_settings_modifiers_released_at: None,
+            closing: false,
+            exit_requested: false,
         }
     }
 
-    fn dispatch_pending_tasks(&mut self) {
-        // Sending a delayed event from about_to_wait wakes the loop immediately,
-        // which would enqueue the same event again until the deadline expires.
-        if !self.closing
-            && let Some(deadline) = self.app.spawn_pending_tasks(&self.runtime, &self.proxy)
-        {
-            self.repaint.external(deadline);
-        }
-    }
-
-    fn update_repaint_schedule(&mut self, event_loop: &ActiveEventLoop) {
-        let current = self.egui_ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
-        if self.repaint.take_due(Instant::now(), current)
-            && let Some(window) = &self.window
-        {
-            window.window.request_redraw();
-        }
-        let deadline = self
-            .repaint
-            .next_deadline(current)
-            .into_iter()
-            .chain(
-                self.window
-                    .as_ref()
-                    .and_then(|state| state.gpu.cleanup_deadline()),
-            )
-            .min();
-        event_loop.set_control_flow(match deadline {
-            Some(deadline) => ControlFlow::WaitUntil(deadline),
-            None => ControlFlow::Wait,
-        });
-    }
-
-    fn render_window_state(
-        state: &mut WindowState,
-        app: &mut DesktopApp,
-        egui_ctx: &egui::Context,
-    ) {
-        if state.occluded {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        sync_window_chrome(state, egui_ctx);
-        if let Err(error) = state
-            .gpu
-            .render(&state.window, app, egui_ctx, &mut state.egui_state,
-                #[cfg(target_os = "windows")] &mut state.native_input)
-        {
-            tracing::warn!(%error, "failed to present resized window frame");
-            state.window.request_redraw();
-        }
-        #[cfg(target_os = "windows")]
-        sync_window_chrome(state, egui_ctx);
-    }
-}
-
-impl ApplicationHandler<UserEvent> for Application {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+    fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        title: &str,
+        shared: Option<super::gpu::SharedGpu>,
+    ) -> Result<(), String> {
         let (initial_width, initial_height) = crate::preferences::load_window_size()
             .unwrap_or((f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)));
         let initial_size = LogicalSize::new(initial_width, initial_height);
         let attributes = Window::default_attributes()
-            .with_title("Torto")
+            .with_title(title)
             .with_window_icon(app_icon())
             .with_theme(native_window_theme(self.app.theme()))
             .with_inner_size(initial_size)
@@ -574,7 +624,9 @@ impl ApplicationHandler<UserEvent> for Application {
         #[cfg(target_os = "macos")]
         let attributes = {
             use winit::platform::macos::WindowAttributesExtMacOS as _;
-            attributes.with_title_hidden(true).with_titlebar_transparent(true)
+            attributes
+                .with_title_hidden(true)
+                .with_titlebar_transparent(true)
                 .with_fullsize_content_view(true)
         };
         #[cfg(target_os = "windows")]
@@ -587,12 +639,12 @@ impl ApplicationHandler<UserEvent> for Application {
             // before exposing the window to DWM.
             attributes.with_taskbar_icon(app_icon()).with_visible(false)
         };
+        #[cfg(target_os = "linux")]
+        let attributes = super::linux::attributes(event_loop, attributes);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                self.fatal_error = Some(error.to_string());
-                event_loop.exit();
-                return;
+                return Err(error.to_string());
             }
         };
         crate::smoke::stage("window-created");
@@ -602,14 +654,10 @@ impl ApplicationHandler<UserEvent> for Application {
             let hwnd = match window.window_handle().map(|handle| handle.as_raw()) {
                 Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
                 Ok(_) => {
-                    self.fatal_error = Some("当前窗口没有可用的 Win32 句柄".to_owned());
-                    event_loop.exit();
-                    return;
+                    return Err("当前窗口没有可用的 Win32 句柄".to_owned());
                 }
                 Err(error) => {
-                    self.fatal_error = Some(error.to_string());
-                    event_loop.exit();
-                    return;
+                    return Err(error.to_string());
                 }
             };
             match rebook_windows_window_background::WindowBackground::install(
@@ -620,42 +668,62 @@ impl ApplicationHandler<UserEvent> for Application {
                     match rebook_windows_window_background::WindowFrame::install(hwnd) {
                         Ok(frame) => (background, frame),
                         Err(error) => {
-                            self.fatal_error = Some(error.to_string());
-                            event_loop.exit();
-                            return;
+                            return Err(error.to_string());
                         }
                     }
                 }
                 Err(error) => {
-                    self.fatal_error = Some(error.to_string());
-                    event_loop.exit();
-                    return;
+                    return Err(error.to_string());
                 }
             }
         };
         center_window_in_work_area(&window, event_loop, initial_size);
+        if shared.is_some()
+            && let Ok(pos) = window.outer_position()
+        {
+            let delta = ((1 + self.readers.len() % 5) as f64 * 22.0 * window.scale_factor()) as i32;
+            window.set_outer_position(PhysicalPosition::new(pos.x + delta, pos.y + delta));
+        }
+        #[cfg(target_os = "macos")]
+        self.host.egui_ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("native-window-id"), u64::from(window.id()));
+        });
         let egui_state = egui_winit::State::new(
-            self.egui_ctx.clone(),
+            self.host.egui_ctx.clone(),
             egui::ViewportId::ROOT,
             window.as_ref(),
             None,
             window.theme(),
             None,
         );
-        let gpu = match pollster::block_on(GpuState::new(Arc::clone(&window))) {
-            Ok(gpu) => gpu,
-            Err(error) => {
-                self.fatal_error = Some(error);
-                event_loop.exit();
-                return;
-            }
+        #[cfg(target_os = "linux")]
+        let restored = if self.host.proxy.key == SHELF && let Some(gpu) = &mut self.detached_shelf {
+            gpu.attach_surface(window.clone())?;
+            self.detached_shelf.take()
+        } else {
+            None
         };
-        let mut gpu = gpu;
+        #[cfg(not(target_os = "linux"))]
+        let restored: Option<GpuState> = None;
+        let mut gpu = match (restored, shared) {
+            (Some(gpu), _) => gpu,
+            (None, Some(shared)) => match GpuState::for_reader(window.clone(), shared) {
+                Ok(gpu) => gpu,
+                Err(error) => {
+                    tracing::warn!(%error, "using a dedicated GPU adapter for this window");
+                    pollster::block_on(GpuState::new(window.clone()))?
+                }
+            },
+            (None, None) => pollster::block_on(GpuState::new(window.clone()))?,
+        };
         gpu.set_clear_color(clear_color());
         #[cfg(target_os = "windows")]
         let native_input = match rebook_windows_text_input::TextInput::new(window.clone()) {
             Ok(input) => Some(input),
-            Err(error) => { tracing::warn!(%error, "TSF unavailable; retaining legacy IME input"); None }
+            Err(error) => {
+                tracing::warn!(%error, "TSF unavailable; retaining legacy IME input");
+                None
+            }
         };
         let state = WindowState {
             occluded: false,
@@ -686,7 +754,7 @@ impl ApplicationHandler<UserEvent> for Application {
             // Present synchronously in the same handler that reveals the HWND.
             // The queued redraw covers drivers that initially report the surface
             // as occluded during the visibility transition.
-            Self::render_window_state(&mut state, &mut self.app, &self.egui_ctx);
+            Self::render_window_state(&mut state, &mut self.app, &self.host.egui_ctx);
             state.window.request_redraw();
             state
         };
@@ -695,25 +763,74 @@ impl ApplicationHandler<UserEvent> for Application {
             state.window.request_redraw();
             state
         };
-        self.window = Some(state);
+        self.host.window = Some(state);
+        Ok(())
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            self.update_repaint_schedule(event_loop);
+    fn dispatch_pending_tasks(&mut self) {
+        // Sending a delayed event from about_to_wait wakes the loop immediately,
+        // which would enqueue the same event again until the deadline expires.
+        if !self.closing
+            && let Some(deadline) = self
+                .app
+                .spawn_pending_tasks(&self.runtime, &self.host.proxy)
+        {
+            self.host.repaint.external(deadline);
         }
     }
 
-    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &mut self.window {
+    fn update_repaint_schedule(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let deadline = self
+            .host
+            .schedule(now)
+            .into_iter()
+            .chain(
+                self.readers
+                    .values_mut()
+                    .filter_map(|r| r.host.schedule(now)),
+            )
+            .min();
+        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn render_window_state(
+        state: &mut WindowState,
+        app: &mut DesktopApp,
+        egui_ctx: &egui::Context,
+    ) {
+        if state.occluded {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        sync_window_chrome(state, egui_ctx);
+        if let Err(error) = state.gpu.render(
+            &state.window,
+            app,
+            egui_ctx,
+            &mut state.egui_state,
+            #[cfg(target_os = "windows")]
+            &mut state.native_input,
+        ) {
+            tracing::warn!(%error, "failed to present resized window frame");
+            state.window.request_redraw();
+        }
+        #[cfg(target_os = "windows")]
+        sync_window_chrome(state, egui_ctx);
+    }
+}
+
+impl Application {
+    fn handle_pressure(&mut self) {
+        if let Some(state) = &mut self.host.window {
             state.gpu.reader_memory_warning();
             state
                 .gpu
-                .release_offscreen_covers(&mut self.app, &self.egui_ctx);
+                .release_offscreen_covers(&mut self.app, &self.host.egui_ctx);
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let sync_callback = match &event {
             UserEvent::ShelfSync(_) => Some("sync.complete"),
             UserEvent::ShelfSyncProgress(_) => Some("sync.progress"),
@@ -726,14 +843,19 @@ impl ApplicationHandler<UserEvent> for Application {
                 self.memory_warning(event_loop);
                 return;
             }
-            UserEvent::Fonts(message) => self.app.complete_fonts(message, &self.egui_ctx),
-            UserEvent::CustomFontsImported(message) => {
-                self.app.complete_custom_fonts_imported(message, &self.egui_ctx)
-            }
+            UserEvent::ForWindow(..) | UserEvent::ReaderSaved(..) => unreachable!(),
+            UserEvent::Fonts(message) => self.app.complete_fonts(message, &self.host.egui_ctx),
+            UserEvent::CustomFontsImported(message) => self
+                .app
+                .complete_custom_fonts_imported(message, &self.host.egui_ctx),
             UserEvent::RepaintAfter(delay) => {
+                if crate::smoke::enabled() && self.host.proxy.key == SHELF {
+                    for reader in self.readers.values_mut() {
+                        reader.host.repaint.external(Instant::now());
+                    }
+                }
                 if let Some(when) = Instant::now().checked_add(delay) {
-                    self.repaint.external(when);
-                    self.update_repaint_schedule(event_loop);
+                    self.host.repaint.external(when);
                 }
                 return;
             }
@@ -743,25 +865,44 @@ impl ApplicationHandler<UserEvent> for Application {
                 viewport_id,
             } => {
                 if viewport_id == egui::ViewportId::ROOT {
-                    let current = self.egui_ctx.cumulative_pass_nr_for(viewport_id);
-                    self.repaint.egui(when, cumulative_pass_nr, current);
-                    self.update_repaint_schedule(event_loop);
+                    let current = self.host.egui_ctx.cumulative_pass_nr_for(viewport_id);
+                    self.host.repaint.egui(when, cumulative_pass_nr, current);
                 }
                 return;
             }
-            UserEvent::ExitReady=>{event_loop.exit();return;}
-            UserEvent::CloudResume {account,offer}=>self.app.complete_cloud_resume(account,offer),
-            UserEvent::CloudResumeAccepted {account,offer}=>self.app.accept_cloud_resume(account,offer),
+            #[cfg(target_os = "macos")]
+            UserEvent::Quit => {
+                self.exit_requested = true;
+                return;
+            }
+            UserEvent::ExitReady(Ok(())) => {
+                if let Some(server) = &self.instance_server {
+                    server.stop_accepting();
+                }
+                event_loop.exit();
+                return;
+            }
+            UserEvent::ExitReady(Err(error)) => {
+                self.closing = false;
+                self.exit_requested = false;
+                self.app.report_open_error(error);
+                self.show_shelf(event_loop);
+            }
+            UserEvent::CloudResume { account, offer } => {
+                self.app.complete_cloud_resume(account, offer)
+            }
+            UserEvent::CloudResumeAccepted { account, offer } => {
+                self.app.accept_cloud_resume(account, offer)
+            }
             UserEvent::ShelfSyncCheck(message) => {
                 if !self.app.complete_shelf_sync_check(message) {
                     return;
                 }
             }
             UserEvent::ActivateInstance => {
-                self.restore_and_focus();
+                self.show_shelf(event_loop);
             }
             UserEvent::OpenBook(path) => {
-                self.restore_and_focus();
                 self.app.open_book(&path);
             }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -776,7 +917,9 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
                 Err(error) => {
                     self.app.report_update_install_error(request, error);
-                    if let Some(state) = &self.window { state.window.request_redraw(); }
+                    if let Some(state) = &self.host.window {
+                        state.window.request_redraw();
+                    }
                 }
             },
             UserEvent::Feedback(message) => self.app.complete_feedback(message),
@@ -786,7 +929,7 @@ impl ApplicationHandler<UserEvent> for Application {
             UserEvent::ShelfOpen(message) => self.app.complete_shelf_open(message, &self.runtime),
             UserEvent::ShelfOpenHeader(message) => self.app.complete_shelf_open_header(message),
             UserEvent::ReaderRendererReady(message) => {
-                if let Some(state) = self.window.as_mut() {
+                if let Some(state) = self.host.window.as_mut() {
                     state
                         .gpu
                         .complete_prewarm(message, self.app.reader_expected(), &self.runtime);
@@ -796,7 +939,9 @@ impl ApplicationHandler<UserEvent> for Application {
             }
             UserEvent::ShelfSyncProgress(message) => self.app.update_shelf_sync_progress(message),
             UserEvent::ShelfSync(message) => self.app.complete_shelf_sync(message),
-            UserEvent::SettingsCredentials(message) => self.app.complete_settings_credentials(message),
+            UserEvent::SettingsCredentials(message) => {
+                self.app.complete_settings_credentials(message)
+            }
             UserEvent::SettingsProviderModels(message) => {
                 self.app.complete_settings_provider_models(message);
             }
@@ -829,18 +974,18 @@ impl ApplicationHandler<UserEvent> for Application {
         }
         // Worker admission is independent of rendering: minimized windows do not draw.
         self.dispatch_pending_tasks();
-        if let Some(window) = &self.window {
+        if let Some(window) = &self.host.window {
             window.window.request_redraw();
         }
     }
 
-    fn window_event(
+    fn handle_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(state) = self.window.as_mut() else {
+        let Some(state) = self.host.window.as_mut() else {
             return;
         };
         if state.window.id() != window_id {
@@ -851,52 +996,55 @@ impl ApplicationHandler<UserEvent> for Application {
             let open_settings_shortcut = self.app.open_settings_shortcut();
             if let WindowEvent::ModifiersChanged(modifiers) = &event {
                 let matched_before =
-                    native_shortcut_modifiers_match(self.modifiers, open_settings_shortcut);
-                self.modifiers = modifiers.state();
+                    native_shortcut_modifiers_match(self.host.modifiers, open_settings_shortcut);
+                self.host.modifiers = modifiers.state();
                 let matches_now =
-                    native_shortcut_modifiers_match(self.modifiers, open_settings_shortcut);
+                    native_shortcut_modifiers_match(self.host.modifiers, open_settings_shortcut);
                 if open_settings_shortcut.logical_key == egui::Key::Comma
                     && open_settings_shortcut.modifiers != egui::Modifiers::NONE
                     && matched_before
                     && !matches_now
                 {
-                    self.open_settings_modifiers_released_at = Some(Instant::now());
+                    self.host.open_settings_modifiers_released_at = Some(Instant::now());
                 } else if matches_now {
-                    self.open_settings_modifiers_released_at = None;
+                    self.host.open_settings_modifiers_released_at = None;
                 }
             }
             let modifiers_were_just_released = self
+                .host
                 .open_settings_modifiers_released_at
                 .is_some_and(|released_at| {
                     released_at.elapsed() <= IME_SHORTCUT_MODIFIER_RELEASE_GRACE
                 });
-            if self.open_settings_modifiers_released_at.is_some() && !modifiers_were_just_released {
-                self.open_settings_modifiers_released_at = None;
+            if self.host.open_settings_modifiers_released_at.is_some()
+                && !modifiers_were_just_released
+            {
+                self.host.open_settings_modifiers_released_at = None;
             }
             if native_open_settings_shortcut_matches(
                 &event,
-                self.modifiers,
+                self.host.modifiers,
                 modifiers_were_just_released,
                 open_settings_shortcut,
             ) {
                 // Handle this before egui so WeType's missing key-down can fall
                 // back to the physical comma key-up event.
                 self.app.open_settings();
-                self.open_settings_modifiers_released_at = None;
+                self.host.open_settings_modifiers_released_at = None;
                 state.window.request_redraw();
             }
         }
         #[cfg(not(target_os = "windows"))]
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
-            self.modifiers = modifiers.state();
+            self.host.modifiers = modifiers.state();
         }
-        if is_paste_shortcut(&event, self.modifiers) && self.app.feedback_accepts_paste() {
+        if is_paste_shortcut(&event, self.host.modifiers) && self.app.feedback_accepts_paste() {
             self.app.paste_feedback_images();
             state.window.request_redraw();
-        } else if is_paste_shortcut(&event, self.modifiers)
-            && self.app.chat_composer_accepts_paste(&self.egui_ctx)
+        } else if is_paste_shortcut(&event, self.host.modifiers)
+            && self.app.chat_composer_accepts_paste(&self.host.egui_ctx)
         {
-            self.app.paste_chat_images(&self.runtime, &self.proxy);
+            self.app.paste_chat_images(&self.runtime, &self.host.proxy);
             state.window.request_redraw();
             // Keep egui's ordinary text paste. The clipboard is read here, on
             // the same thread egui-winit reads it on, and the worker only
@@ -910,11 +1058,13 @@ impl ApplicationHandler<UserEvent> for Application {
             state.window.request_redraw();
         }
         match event {
-            WindowEvent::CloseRequested => self.exit_requested=true,
+            WindowEvent::CloseRequested => self.host.close_requested = true,
             WindowEvent::Focused(focused) => {
                 self.app.sync_lifecycle(focused);
                 #[cfg(target_os = "windows")]
-                if let Some(native) = &mut state.native_input { native.set_focused(focused); }
+                if let Some(native) = &mut state.native_input {
+                    native.set_focused(focused);
+                }
                 let size = state.window.inner_size();
                 crate::diagnostics::log(
                     "window.focus",
@@ -938,7 +1088,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 if occluded {
                     state
                         .gpu
-                        .release_offscreen_covers(&mut self.app, &self.egui_ctx);
+                        .release_offscreen_covers(&mut self.app, &self.host.egui_ctx);
                 } else {
                     state.window.request_redraw();
                 }
@@ -956,7 +1106,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 if hidden {
                     state
                         .gpu
-                        .release_offscreen_covers(&mut self.app, &self.egui_ctx);
+                        .release_offscreen_covers(&mut self.app, &self.host.egui_ctx);
                     crate::diagnostics::log(
                         "window.minimize",
                         &[
@@ -980,33 +1130,35 @@ impl ApplicationHandler<UserEvent> for Application {
                             logical_w >= mon_w - 80.0 && logical_h >= mon_h - 160.0
                         });
                         if !fills_monitor {
-                            self.last_windowed_size = Some((logical_w, logical_h));
+                            self.host.last_windowed_size = Some((logical_w, logical_h));
                         }
                     }
                 }
                 state.gpu.resize(size);
                 // Keep Windows' synchronous resize presentation, but compose
                 // current chrome and the retained body in a single frame.
-                Self::render_window_state(state, &mut self.app, &self.egui_ctx);
+                Self::render_window_state(state, &mut self.app, &self.host.egui_ctx);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 state.gpu.resize(state.window.inner_size());
-                Self::render_window_state(state, &mut self.app, &self.egui_ctx);
+                Self::render_window_state(state, &mut self.app, &self.host.egui_ctx);
             }
             WindowEvent::RedrawRequested => {
-                self.repaint.on_redraw(
+                self.host.repaint.on_redraw(
                     Instant::now(),
-                    self.egui_ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT),
+                    self.host
+                        .egui_ctx
+                        .cumulative_pass_nr_for(egui::ViewportId::ROOT),
                 );
                 if state.occluded || !super::gpu::window_can_render(&state.window) {
                     return;
                 }
                 #[cfg(target_os = "windows")]
-                sync_window_chrome(state, &self.egui_ctx);
+                sync_window_chrome(state, &self.host.egui_ctx);
                 if let Err(error) = state.gpu.render(
                     &state.window,
                     &mut self.app,
-                    &self.egui_ctx,
+                    &self.host.egui_ctx,
                     &mut state.egui_state,
                     #[cfg(target_os = "windows")]
                     &mut state.native_input,
@@ -1031,9 +1183,9 @@ impl ApplicationHandler<UserEvent> for Application {
                 } else {
                     #[cfg(target_os = "windows")]
                     {
-                        sync_window_chrome(state, &self.egui_ctx);
-                        if crate::app::window_chrome::take_close_request(&self.egui_ctx) {
-                            self.exit_requested=true;
+                        sync_window_chrome(state, &self.host.egui_ctx);
+                        if crate::app::window_chrome::take_close_request(&self.host.egui_ctx) {
+                            self.host.close_requested = true;
                         }
                     }
                     // A theme switch lands during render; keep the surface
@@ -1046,74 +1198,47 @@ impl ApplicationHandler<UserEvent> for Application {
                     }
                     state
                         .gpu
-                        .prewarm_reader(&self.app, &self.runtime, &self.proxy);
+                        .prewarm_reader(&self.app, &self.runtime, &self.host.proxy);
                     self.dispatch_pending_tasks();
-                    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
-                    {
-                        crate::updater::macos::confirm_health(&self.runtime);
-                        if let Some(request) = self.app.take_update_install_request() {
-                            let save = self.app.update_save_job();
-                            let proxy = self.proxy.clone();
-                            self.runtime.spawn_blocking(move || {
-                                let result = crate::updater::macos::prepare(&request.update, save);
-                                let _ = proxy.send_event(UserEvent::UpdatePrepared { request, result });
-                            });
-                        }
-                    }
-                    #[cfg(target_os = "windows")]
-                    {
-                        crate::updater::portable::confirm_health(&self.runtime);
-                        if let Some(request) = self.app.take_update_install_request() {
-                            let save = self.app.update_save_job();
-                            let proxy = self.proxy.clone();
-                            self.runtime.spawn_blocking(move || {
-                                let result = save().and_then(|()| crate::updater::launch_installer_after_exit(&request));
-                                let _ = proxy.send_event(UserEvent::UpdatePrepared { request, result });
-                            });
-                            }
-                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.exit_requested&&!self.closing {self.begin_exit();}
-        self.dispatch_pending_tasks();
-        if crate::smoke::enabled() {
-            if let Some(state) = &self.window
-                && let Err(error) = crate::smoke::window_tick(&self.egui_ctx, &state.window)
-            {
-                self.fatal_error = Some(error);
-                event_loop.exit();
-                return;
-            }
-            match crate::smoke::should_exit() {
-                Ok(true) => {
-                    event_loop.exit();
-                    return;
-                }
-                Err(error) => {
-                    self.fatal_error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
-                Ok(false) => {}
+    fn check_installer(&mut self) {
+        #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+        {
+            crate::updater::macos::confirm_health(&self.runtime);
+            if let Some(request) = self.app.take_update_install_request() {
+                let save = self.all_save_job();
+                let proxy = self.host.proxy.clone();
+                self.runtime.spawn_blocking(move || {
+                    let result = crate::updater::macos::prepare(&request.update, save);
+                    let _ = proxy.send_event(UserEvent::UpdatePrepared { request, result });
+                });
             }
         }
-        if let Some(state) = &mut self.window {
-            state.gpu.cleanup_if_due();
-        }
-        self.update_repaint_schedule(event_loop);
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some((w, h)) = self.last_windowed_size {
-            crate::preferences::save_window_size(w, h);
+        #[cfg(target_os = "windows")]
+        {
+            crate::updater::portable::confirm_health(&self.runtime);
+            if let Some(request) = self.app.take_update_install_request() {
+                let save = self.all_save_job();
+                let proxy = self.host.proxy.clone();
+                self.runtime.spawn_blocking(move || {
+                    let result =
+                        save().and_then(|()| crate::updater::launch_installer_after_exit(&request));
+                    let _ = proxy.send_event(UserEvent::UpdatePrepared { request, result });
+                });
+            }
         }
     }
 }
+
+#[path = "window_check.rs"]
+mod window_check;
+#[path = "windows.rs"]
+mod windows;
 
 #[cfg(test)]
 mod tests {
@@ -1184,7 +1309,11 @@ mod tests {
     #[test]
     fn windows_startup_clamps_and_centers_on_the_target_work_area() {
         assert_eq!(
-            windows_startup_rect(LogicalSize::new(1000.0, 720.0), 1.25, (-1600, 40, 1600, 860)),
+            windows_startup_rect(
+                LogicalSize::new(1000.0, 720.0),
+                1.25,
+                (-1600, 40, 1600, 860)
+            ),
             (-1425, 40, 1250, 860)
         );
     }

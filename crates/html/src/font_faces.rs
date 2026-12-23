@@ -231,7 +231,11 @@ impl FontFaces {
         }
     }
 
-    pub(super) fn resolve(&self, family: &str, requested: u16, italic: bool) -> Option<FontTraits> {
+    pub(super) fn sources(&self, family: &str, weight: u16, italic: bool) -> &[PublicationUrl] {
+        self.best_face(family, weight, italic).map_or(&[], |face| &face.urls)
+    }
+
+    fn best_face(&self, family: &str, requested: u16, italic: bool) -> Option<&Face> {
         if let Some(faces) = self.families.get(family) {
             // CSS weight search: 400..500 prefers the remaining part of that
             // interval, then lighter faces, then faces above 500.
@@ -252,7 +256,13 @@ impl FontFaces {
                 };
                 (face.italic != italic, rank)
             };
-            let face = faces.iter().rev().min_by_key(|face| rank(face))?;
+            return faces.iter().rev().min_by_key(|face| rank(face));
+        }
+        None
+    }
+
+    pub(super) fn resolve(&self, family: &str, requested: u16, italic: bool) -> Option<FontTraits> {
+        if let Some(face) = self.best_face(family, requested, italic) {
             let family_hint = FontTraits::from_style_name(family);
             let mut traits = face.intrinsic.unwrap_or(FontTraits {
                 bold: face.hints.bold || family_hint.bold || face.weight.0 >= 600,

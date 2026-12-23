@@ -63,10 +63,15 @@ pub(crate) fn state(ctx: &egui::Context) -> WindowState {
     ctx.data(|data| data.get_temp(state_id()))
         .unwrap_or_default()
 }
+#[cfg(target_os = "macos")]
+fn native_id(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp(egui::Id::unique("native-window-id"))).unwrap_or_default()
+}
+
 pub(crate) fn begin_frame(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     {
-        if let Some(inset) = rebook_macos_open_file::layout_titlebar_buttons(HEIGHT) {
+        if let Some(inset) = rebook_macos_open_file::layout_titlebar_buttons(native_id(ctx), HEIGHT) {
             ctx.data_mut(|data| data.insert_temp(egui::Id::unique("mac-titlebar-inset"), inset));
         }
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
@@ -576,6 +581,7 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let controls = Rect::from_min_max(screen.min, Pos2::new(left_edge(ctx), screen.top() + HEIGHT));
     rebook_macos_open_file::set_titlebar_buttons_visibility(
+        native_id(ctx),
         geometry.controls_visibility.unwrap_or(1.0) * (1.0 - geometry.overlay_dim),
         !geometry.controls_covered(controls),
     );

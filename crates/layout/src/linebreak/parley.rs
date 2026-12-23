@@ -1375,6 +1375,8 @@ mod tests {
             let mut fonts = FontContext::new();
             let mut context = LayoutContext::<TextBrush>::new();
             let mut builder = context.ranged_builder(&mut fonts, text, 1.0, false);
+            #[cfg(target_os = "linux")]
+            builder.push_default(StyleProperty::FontFamily("Noto Sans CJK SC".into()));
             builder.push_default(StyleProperty::FontSize(18.0));
             for inline_box in &boxes {
                 builder.push_inline_box(inline_box.clone());
@@ -1422,7 +1424,7 @@ mod tests {
                             .any(|a| range.contains(&a.range.start))
                     );
                 } else {
-                    assert!((positioned_line_content_end(line) - width).abs() < 0.1);
+                    assert!((positioned_line_content_end(line) - width).abs() < 0.1, "width {width} end {} text {:?}", positioned_line_content_end(line), &text[range.clone()]);
                 }
                 for run in line.runs() {
                     for cluster in run.clusters() {
@@ -1446,7 +1448,13 @@ mod tests {
         let name_space = text.find("Harry Harlow").unwrap() + "Harry".len();
         let mut checked_name = false;
         for width in [360.0, 520.0, 800.0] {
-            let mut natural = layout_for(text, 18.0);
+            let mut fonts = FontContext::new();
+            let mut context = LayoutContext::<TextBrush>::new();
+            let mut builder = context.ranged_builder(&mut fonts, text, 1.0, false);
+            #[cfg(target_os = "linux")]
+            builder.push_default(StyleProperty::FontFamily("Noto Sans CJK SC".into()));
+            builder.push_default(StyleProperty::FontSize(18.0));
+            let mut natural = builder.build(text).into();
             let plan = plan_wrapped_justification(&mut natural, text, width).unwrap();
             let original_lines: Vec<_> = natural
                 .lines()
@@ -1502,6 +1510,8 @@ mod tests {
             let mut fonts = FontContext::new();
             let mut context = LayoutContext::<TextBrush>::new();
             let mut builder = context.ranged_builder(&mut fonts, text, 1.0, false);
+            #[cfg(target_os = "linux")]
+            builder.push_default(StyleProperty::FontFamily("Noto Sans CJK SC".into()));
             builder.push_default(StyleProperty::FontSize(18.0));
             for adjustment in &plan.adjustments {
                 builder.push(
@@ -1524,7 +1534,7 @@ mod tests {
                 ) {
                     assert!((line.metrics().advance - advance).abs() < 0.01);
                 } else {
-                    assert!((positioned_line_content_end(line) - width).abs() < 0.1);
+                    assert!((positioned_line_content_end(line) - width).abs() < 0.1, "width {width} end {} text {:?}", positioned_line_content_end(line), &text[range.clone()]);
                 }
             }
         }

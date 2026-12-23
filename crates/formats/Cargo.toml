@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+data-url = "0.3"
 anyrender.workspace = true
 arc-swap = "1.9.2"
 anyrender_vello_cpu = { version = "0.18.0", default-features = false }

@@ -173,7 +173,7 @@ impl DesktopReader {
     pub(super) fn tick_semantic_enhancements(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
         demand: &Demand,
     ) {
         let completion = self

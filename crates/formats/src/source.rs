@@ -475,6 +475,7 @@ impl DirectBookSource {
                     id: descriptor.id.clone(),
                     href: descriptor.href.clone(),
                     blocks: vec![Block::Image(ImageBlock {
+                        decoration: None,
                         ocr_text: None,
                         formula_image: false,
                         formula: None,
@@ -492,6 +493,14 @@ impl DirectBookSource {
 }
 
 impl BookSource for DirectBookSource {
+    fn image_resource_dimensions(
+        &self,
+        href: &PublicationUrl,
+    ) -> Result<Option<[u32; 2]>, PublicationError> {
+        Ok(self.resources.get(href.path()).map(|r| r.bytes.as_ref())
+            .and_then(crate::html_context::image_dimensions))
+    }
+
     fn raster_resource(&self, href: &PublicationUrl) -> Result<Option<rebook_publication::RasterResource>, PublicationError> {
         if self.resources.get(href.path()).is_some_and(|r| r.media_type == "image/svg+xml") { crate::svg::raster(self, href) } else { Ok(None) }
     }

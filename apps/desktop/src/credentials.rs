@@ -1,10 +1,10 @@
 //! Keep unit tests away from the user's system credential store.
-#[cfg(not(test))]
+#[cfg(all(not(target_os = "linux"), not(test)))]
 pub(crate) fn entry(service: &str, account: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(service, account)
 }
 
-#[cfg(test)]
+#[cfg(all(not(target_os = "linux"), test))]
 pub(crate) fn entry(service: &str, account: &str) -> keyring::Result<keyring::Entry> {
     use keyring_core::api::CredentialStoreApi;
     use std::sync::{Arc, OnceLock};
@@ -19,7 +19,7 @@ pub(crate) fn entry(service: &str, account: &str) -> keyring::Result<keyring::En
     })
 }
 
-#[cfg(test)]
+#[cfg(all(not(target_os = "linux"), test))]
 mod tests {
     use super::entry;
 
@@ -55,7 +55,9 @@ mod tests {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 struct CoreSecrets;
+#[cfg(not(target_os = "linux"))]
 impl rebook_app_core::credentials::SecretStore for CoreSecrets {
     fn read(&self, s: &str, a: &str) -> rebook_app_core::credentials::Result<String> {
         entry(s, a)
@@ -72,7 +74,7 @@ impl rebook_app_core::credentials::SecretStore for CoreSecrets {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(all(not(target_os = "linux"), any(not(target_os = "macos"), test)))]
 fn delete_native(s: &str, a: &str) -> rebook_app_core::credentials::Result<()> {
     entry(s, a)
         .and_then(|e| e.delete_credential())
@@ -107,6 +109,7 @@ fn delete_native(s: &str, a: &str) -> rebook_app_core::credentials::Result<()> {
         _ => rebook_app_core::credentials::Error::Store(error.to_string()),
     })
 }
+#[cfg(not(target_os = "linux"))]
 fn core_error(e: keyring::Error) -> rebook_app_core::credentials::Error {
     match e {
         keyring::Error::NoEntry => rebook_app_core::credentials::Error::NoEntry,
@@ -121,8 +124,12 @@ pub fn initialize_core() -> Result<(), Box<dyn std::error::Error>> {
             let config = rebook_app_core::environment::paths().ok_or("Core environment unavailable")?.config;
             // Capture this before services create default settings. A fresh
             // profile must never query a native credential store at all.
+            #[cfg(target_os = "linux")]
+            let legacy = None;
+            #[cfg(not(target_os = "linux"))]
             let has_legacy = !crate::profile::is_portable() &&
                 ["credentials.v1.vault", "plugins.json", "webdav-sync.json"].iter().any(|name| config.join(name).exists());
+            #[cfg(not(target_os = "linux"))]
             let legacy = has_legacy.then(|| {
                 std::sync::Arc::new(DesktopMigration {
                     vault: rebook_app_core::credentials::VaultStore::new(config.join("credentials.v1.vault"), std::sync::Arc::new(CoreSecrets)),
@@ -135,10 +142,12 @@ pub fn initialize_core() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 struct DesktopMigration {
     vault: rebook_app_core::credentials::VaultStore,
     config: std::path::PathBuf,
 }
+#[cfg(not(target_os = "linux"))]
 impl rebook_app_core::credentials::LegacyCredentials for DesktopMigration {
     fn load(&self) -> rebook_app_core::credentials::Result<rebook_app_core::credentials::Migration> {
         use rebook_app_core::credentials::{Error, Migration, SecretStore, identity};

@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod blank_lines_tests;
 mod citations;
+mod decoration;
+mod fixed;
 #[cfg(test)]
 mod heading_tests;
 #[cfg(test)]
@@ -79,6 +81,8 @@ pub struct PageQuoteBridge {
 /// occurs while this list is replayed.
 #[derive(Clone)]
 pub struct PageDisplayList {
+    fixed: Vec<fixed::State>,
+    paper: Option<(Rect, f64)>,
     width: u32,
     height: u32,
     content_top: Option<f32>,
@@ -437,6 +441,9 @@ impl PageDisplayList {
         focused_ranges: Option<&[SourceRange]>,
     ) -> Vec<ImageData> {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
+        if !self.fixed.is_empty() {
+            return self.paint_fixed(scene, transform, clip, |r| r.best_ready());
+        }
         let focused_owners: Vec<u64> = focused_ranges
             .map(|ranges| {
                 ranges
@@ -558,6 +565,12 @@ impl PageDisplayList {
         }
         let mut bytes = std::mem::size_of::<Self>()
             + allocation(&self.commands)
+            + allocation(&self.fixed)
+            + self
+                .fixed
+                .iter()
+                .map(|state| std::mem::size_of_val(state.clips.as_ref()))
+                .sum::<usize>()
             + allocation(&self.text_regions)
             + allocation(&self.inline_content_regions)
             + allocation(&self.table_regions)
@@ -586,6 +599,7 @@ impl PageDisplayList {
                 }
                 TextRegion::Fixed(region) => {
                     region.text.len() + std::mem::size_of_val(region.spans.as_ref())
+                        + region.spans.iter().filter_map(|s| s.shape.as_deref()).map(std::mem::size_of_val).sum::<usize>()
                 }
                 _ => 0,
             };
@@ -595,13 +609,26 @@ impl PageDisplayList {
 
     /// Returns the top-most retained raster image under the given page coordinate.
     pub fn image_at(&self, x: f32, y: f32) -> Option<PageImageHit> {
+        if self.paper.is_some() && self.hit_test_text(x, y, true).is_some() {
+            return None;
+        }
         let point = kurbo::Point::new(f64::from(x), f64::from(y));
         self.commands
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|command| match command {
+            .find_map(|(index, command)| match command {
                 DisplayCommand::Image(command)
-                    if command.interactive && command.bounds.contains(point) =>
+                    if command.interactive
+                        && command.bounds.contains(point)
+                        && self.fixed.get(index).is_none_or(|state| {
+                            Rect::new(0., 0., command.width as f64, command.height as f64)
+                                .contains(command.transform.inverse() * point)
+                                && state
+                                    .clips
+                                    .iter()
+                                    .all(|(m, r)| r.contains(m.inverse() * point))
+                        }) =>
                 {
                     let ready = command
                         .deferred
@@ -845,6 +872,9 @@ impl PageDisplayList {
     /// Hit-tests source-backed text. Exact mode is used when a drag starts;
     /// nearest mode lets a drag extend naturally through line/column whitespace.
     pub fn hit_test_text(&self, x: f32, y: f32, exact: bool) -> Option<PageTextHit> {
+        if self.paper.is_some() {
+            return self.hit_fixed(x, y, exact);
+        }
         let direct = self
             .text_regions
             .iter()
@@ -1135,6 +1165,11 @@ impl PageDisplayList {
     }
 
     pub fn source_ranges_contain_point(&self, ranges: &[SourceRange], x: f32, y: f32) -> bool {
+        if self.paper.is_some() {
+            return self
+                .fixed_highlight(ranges, None)
+                .contains(Point::new(x.into(), y.into()));
+        }
         self.source_rects(ranges)
             .iter()
             .any(|rect| rect.contains(kurbo::Point::new(f64::from(x), f64::from(y))))
@@ -1214,6 +1249,45 @@ impl PageDisplayList {
             }
         }
         fills
+    }
+
+    /// Replay a clipped bitmap on a worker. Resolve images at the point of
+    /// use so later cache evictions cannot leave holes in a completed bitmap.
+    /// The clip is specified in page coordinates, before scaling/translation.
+    pub fn paint_on_worker(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        clip: Rect,
+        foreground_only: bool,
+        mut resolve: impl FnMut(&rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage>,
+    ) {
+        if !foreground_only {
+            self.paint_background_with_transform(scene, transform);
+        }
+        if !self.fixed.is_empty() {
+            self.paint_fixed(scene, transform, Some(clip), resolve);
+            return;
+        }
+        for command in &self.commands {
+            match command {
+                DisplayCommand::FillRect(_) | DisplayCommand::FillRoundedRect(_)
+                    if foreground_only => {}
+                DisplayCommand::Image(image) => {
+                    if image.bounds.intersect(clip).is_zero_area() {
+                        continue;
+                    }
+                    if let Some(request) = &image.deferred {
+                        if let Some(data) = resolve(request).and_then(ImageCommand::raster_data) {
+                            image.paint_data(scene, transform, data);
+                        }
+                    } else {
+                        image.paint_ready(scene, transform);
+                    }
+                }
+                _ => command.paint(scene, transform),
+            }
+        }
     }
 
     pub fn paint_foreground_scaled_at(
@@ -1379,6 +1453,9 @@ impl PageDisplayList {
     }
 
     pub fn paint_non_image_content_at(&self, scene: &mut impl PaintScene, offset_x: f32) {
+        if !self.fixed.is_empty() {
+            return;
+        }
         let transform = Affine::translate((f64::from(offset_x), 0.0));
         for command in &self.commands {
             if matches!(command, DisplayCommand::Glyphs(_) | DisplayCommand::Rule(_)) {
@@ -1391,6 +1468,9 @@ impl PageDisplayList {
     /// Clip rectangles before adding the AA overlap so adjacent scroll pages
     /// can share one fill without separately antialiasing their clip edges.
     pub fn source_highlight_path_in(&self, ranges: &[SourceRange], clip: Rect) -> BezPath {
+        if self.paper.is_some() {
+            return self.fixed_highlight(ranges, Some(clip));
+        }
         source_range_highlight_path(
             self.source_rects(ranges)
                 .into_iter()
@@ -1409,11 +1489,15 @@ impl PageDisplayList {
         offset_x: f32,
     ) {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
-        let path = source_range_highlight_path(
-            self.source_rects(ranges)
-                .into_iter()
-                .chain(self.selected_separator_rects(ranges)),
-        );
+        let path = if self.paper.is_some() {
+            self.fixed_highlight(ranges, None)
+        } else {
+            source_range_highlight_path(
+                self.source_rects(ranges)
+                    .into_iter()
+                    .chain(self.selected_separator_rects(ranges)),
+            )
+        };
         if !path.is_empty() {
             // Separate translucent AA rectangles can expose one-pixel conflation
             // seams at shared line edges in Vello. Paint one slightly-overlapped
@@ -1773,6 +1857,10 @@ impl PageDisplayList {
     }
 
     fn paint_content_with_transform(&self, scene: &mut impl PaintScene, transform: Affine) {
+        if !self.fixed.is_empty() {
+            self.paint_fixed(scene, transform, None, |r| r.ready());
+            return;
+        }
         for command in &self.commands {
             command.paint(scene, transform);
         }
@@ -2473,6 +2561,8 @@ fn scale_source_offset_to_text(
 
 #[derive(Clone)]
 struct FixedTextRegion {
+    translated: bool,
+    truncated: bool,
     text: Arc<str>,
     spans: Arc<[FixedTextSpan]>,
     source: SourceRange,
@@ -2480,6 +2570,8 @@ struct FixedTextRegion {
 
 #[derive(Clone)]
 struct FixedTextSpan {
+    shape: Option<Arc<[Point]>>,
+    direction: Vec2,
     byte_range: Range<usize>,
     rect: Rect,
 }
@@ -2523,7 +2615,7 @@ impl FixedTextRegion {
     fn hit_test(&self, x: f32, y: f32, exact: bool) -> Option<TextRegionHit> {
         let point = kurbo::Point::new(f64::from(x), f64::from(y));
         let span = if exact {
-            self.spans.iter().find(|span| span.rect.contains(point))?
+            self.spans.iter().find(|span| span.contains(point))?
         } else {
             self.spans.iter().min_by(|left, right| {
                 rect_distance_squared(left.rect, point)
@@ -2531,7 +2623,9 @@ impl FixedTextRegion {
             })?
         };
         let vertical = span.rect.height().abs() > span.rect.width().abs() * 1.5;
-        let after_middle = if vertical {
+        let after_middle = if span.direction != Vec2::ZERO {
+            (point - span.rect.center()).dot(span.direction) >= 0.
+        } else if vertical {
             point.y >= span.rect.center().y
         } else {
             point.x >= span.rect.center().x
@@ -2550,6 +2644,11 @@ impl FixedTextRegion {
 
     fn selection_fragment(&self, byte_range: Range<usize>) -> Option<PageSelectionFragment> {
         let visible = self.visible_byte_range()?;
+        let byte_range = if self.translated {
+            visible.clone()
+        } else {
+            byte_range
+        };
         let start = floor_char_boundary(
             &self.text,
             byte_range.start.clamp(visible.start, visible.end),
@@ -2582,6 +2681,9 @@ impl FixedTextRegion {
             || self.source.start.node != self.source.end.node
         {
             return None;
+        }
+        if self.translated {
+            return Some(self.source.clone());
         }
         let start = self.source.start.text_offset
             + u64::try_from(self.text.get(..byte_range.start)?.chars().count()).ok()?;
@@ -2623,6 +2725,9 @@ impl FixedTextRegion {
             .min(self.source.end.text_offset);
         if end_offset <= start_offset {
             return None;
+        }
+        if self.translated {
+            return Some(0..self.text.len());
         }
         let start_chars = usize::try_from(start_offset - self.source.start.text_offset).ok()?;
         let end_chars = usize::try_from(end_offset - self.source.start.text_offset).ok()?;
@@ -2796,17 +2901,20 @@ struct ImageCommand {
 impl ImageCommand {
     fn ready_data(&self) -> Option<ImageData> {
         if let Some(request) = &self.deferred {
-            let raster = request.ready()?;
-            Some(ImageData {
-                data: raster.blob?,
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::Alpha,
-                width: raster.width,
-                height: raster.height,
-            })
+            Self::raster_data(request.ready()?)
         } else {
             Some(self.image.image.clone())
         }
+    }
+
+    fn raster_data(raster: rebook_layout::RasterImage) -> Option<ImageData> {
+        Some(ImageData {
+            data: raster.blob?,
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: raster.width,
+            height: raster.height,
+        })
     }
 
     fn paint_ready(
@@ -2815,6 +2923,15 @@ impl ImageCommand {
         page_transform: Affine,
     ) -> Option<ImageData> {
         let data = self.ready_data()?;
+        Some(self.paint_data(scene, page_transform, data))
+    }
+
+    fn paint_data(
+        &self,
+        scene: &mut impl PaintScene,
+        page_transform: Affine,
+        data: ImageData,
+    ) -> ImageData {
         let transform = self.transform
             * Affine::scale_non_uniform(
                 f64::from(self.image.image.width.max(1)) / f64::from(data.width.max(1)),
@@ -2826,7 +2943,7 @@ impl ImageCommand {
             page_transform * transform,
         );
         if self.clip.is_some() { scene.pop_layer(); }
-        Some(data)
+        data
     }
 
     fn grayscale_data(&self) -> Option<ImageData> {
@@ -2917,6 +3034,9 @@ impl DisplayListCompiler {
             .filter_map(page_item_bottom)
             .reduce(f32::max);
         let mut commands = Vec::new();
+        let mut fixed = Vec::new();
+        let mut paper = None;
+        let cells = decoration::page(&mut commands, page);
         let mut text_regions = Vec::new();
         let mut inline_content_regions = Vec::new();
         let mut table_regions = Vec::new();
@@ -2930,6 +3050,11 @@ impl DisplayListCompiler {
                 parent_text_region = None;
             }
             match item {
+                PageItem::Fixed(canvas) => {
+                    paper = Some((canvas.bounds, canvas.original_width));
+                    fixed = fixed::compile(canvas, &mut commands);
+                    fixed::regions(canvas, &mut text_regions);
+                }
                 PageItem::FigureBody(body) => {
                     figure_regions.push(FigureRegion {
                         bounds: Rect::new(body.x.into(), body.y.into(),
@@ -3046,6 +3171,7 @@ impl DisplayListCompiler {
                         &mut inline_content_regions,
                         &mut footnote_regions,
                         table,
+                        &cells,
                     );
                 }
                 PageItem::Image(image) => {
@@ -3105,7 +3231,11 @@ impl DisplayListCompiler {
                                 ),
                                 color: fixed_page_mask_color(image, segment.rect),
                             }));
-                            text_regions.extend(shaped_text_regions(&segment.text));
+                            if let Some(full) = &segment.full_text {
+                                fixed::pdf_overflow(&segment.text, full, &mut text_regions);
+                            } else {
+                                text_regions.extend(shaped_text_regions(&segment.text));
+                            }
                             compile_text_commands(
                                 &mut commands,
                                 &mut inline_content_regions,
@@ -3118,6 +3248,9 @@ impl DisplayListCompiler {
                     }
                 }
                 PageItem::Separator(separator) => {
+                    if separator.decoration.is_some() {
+                        continue;
+                    }
                     commands.push(DisplayCommand::Rule(RuleCommand {
                         start: (f64::from(separator.x), f64::from(separator.y)),
                         end: (
@@ -3132,6 +3265,8 @@ impl DisplayListCompiler {
         }
 
         PageDisplayList {
+            paper,
+            fixed,
             text_groups,
             width: page.viewport.width,
             height: page.viewport.height,
@@ -3192,9 +3327,10 @@ fn compile_table_commands(
     inline_content_regions: &mut Vec<InlineContentRegion>,
     footnote_regions: &mut Vec<FootnoteRegion>,
     table: &TablePlacement,
+    styles: &decoration::Cells,
 ) {
     for cell in &table.cells {
-        if cell.header {
+        if cell.header && !decoration::has_fill(styles, cell) {
             commands.push(DisplayCommand::FillRect(FillRectCommand {
                 rect: Rect::new(
                     f64::from(cell.x),
@@ -3212,26 +3348,7 @@ fn compile_table_commands(
             compile_text_commands(commands, inline_content_regions, footnote_regions, text);
         }
     }
-    for cell in &table.cells {
-        let left = f64::from(cell.x);
-        let top = f64::from(cell.y);
-        let right = f64::from(cell.x + cell.width);
-        let bottom = f64::from(cell.y + cell.height);
-        let border = color(table.border);
-        for (start, end) in [
-            ((left, top), (right, top)),
-            ((right, top), (right, bottom)),
-            ((right, bottom), (left, bottom)),
-            ((left, bottom), (left, top)),
-        ] {
-            commands.push(DisplayCommand::Rule(RuleCommand {
-                start,
-                end,
-                width: 1.0,
-                color: border,
-            }));
-        }
-    }
+    decoration::table(commands, table, styles);
 }
 
 fn page_item_top(item: &PageItem) -> Option<f32> {
@@ -3244,6 +3361,7 @@ fn page_item_top(item: &PageItem) -> Option<f32> {
         PageItem::Quote(quote) => (!quote.continued_before).then_some(quote.y),
         PageItem::Image(image) => Some(image.visible_rect().y),
         PageItem::Table(table) => Some(table.y),
+        PageItem::Fixed(c) => Some(c.bounds.y0 as f32),
         PageItem::Separator(separator) => Some(separator.y),
     }
 }
@@ -3260,7 +3378,8 @@ fn page_item_bottom(item: &PageItem) -> Option<f32> {
         PageItem::Quote(quote) => (!quote.continued_after).then_some(quote.y + quote.height),
         PageItem::Image(image) => Some(image.visible_rect().y + image.visible_rect().height),
         PageItem::Table(table) => Some(table.y + table.height),
-        PageItem::Separator(separator) => Some(separator.y + 1.0),
+        PageItem::Fixed(c) => Some(c.bounds.y1 as f32),
+        PageItem::Separator(separator) => Some(separator.y + separator.height),
     }
 }
 
@@ -3468,6 +3587,8 @@ fn fixed_text_region(image: &ImagePlacement) -> Option<TextRegion> {
             }
             let rect = &span.rect;
             Some(FixedTextSpan {
+                shape: None,
+                direction: Vec2::ZERO,
                 byte_range: byte_start..byte_end,
                 rect: Rect::new(
                     f64::from(image.x) + f64::from(rect.x) * scale_x,
@@ -3480,6 +3601,8 @@ fn fixed_text_region(image: &ImagePlacement) -> Option<TextRegion> {
         .collect::<Vec<_>>();
     (!spans.is_empty()).then(|| {
         TextRegion::Fixed(FixedTextRegion {
+            translated: false,
+            truncated: false,
             text: Arc::from(layer.text.as_str()),
             spans: spans.into(),
             source,
@@ -3502,6 +3625,21 @@ fn compile_text_commands(
         .skip(text.lines.start)
         .take(text.lines.len())
     {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(g) = item
+                && let Some(paint) = g.style().brush.paint
+            {
+                let x = text.origin_x + g.offset();
+                let metrics = line.metrics();
+                let r = Rect::new(
+                    x.into(),
+                    (text.origin_y + metrics.content_block_min_coord).into(),
+                    (x + g.advance()).into(),
+                    (text.origin_y + metrics.content_block_max_coord).into(),
+                );
+                decoration::inline(commands, r, paint, g.style().brush.color)
+            }
+        }
         for ruby in text
             .ruby
             .iter()
@@ -3513,7 +3651,12 @@ fn compile_text_commands(
             let right = Cursor::from_byte_index(&text.layout, ruby.range.end, Affinity::Upstream)
                 .geometry(&text.layout, 0.0)
                 .x0 as f32;
-            let x = text.origin_x + (left + right - ruby.layout.width()) * 0.5;
+            let x = text.origin_x
+                + if ruby.align_start {
+                    left.min(right)
+                } else {
+                    (left + right - ruby.layout.width()) * 0.5
+                };
             let y = text.origin_y + line.metrics().baseline + ruby.offset_y;
             let transform = Affine::translate((f64::from(x), f64::from(y)));
             for annotation_line in ruby.layout.lines() {
@@ -3787,7 +3930,7 @@ fn compile_text_commands(
                 .positioned_glyphs()
                 .map(|glyph| Glyph {
                     id: glyph.id,
-                    x: glyph.x,
+                    x: glyph.x + brush.ruby_inset,
                     y: glyph.y + baseline_offset,
                 })
                 .collect::<Vec<_>>()
@@ -3866,6 +4009,7 @@ mod tests {
     #[test]
     fn rounded_quote_decorations_are_painted_below_source_overlays() {
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(200, 200).unwrap(),
             background: Rgba {
                 red: 255,
@@ -3912,6 +4056,7 @@ mod tests {
     #[test]
     fn continued_quote_segments_trim_page_padding_and_join_the_accent() {
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(200, 200).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -3931,6 +4076,8 @@ mod tests {
                     sources: Vec::new(),
                 }),
                 PageItem::Separator(SeparatorPlacement {
+                    height: 1.,
+                    decoration: None,
                     x: 40.0,
                     y: 50.0,
                     width: 80.0,
@@ -3970,6 +4117,7 @@ mod tests {
         };
         let page = |continued_before, continued_after| {
             DisplayListCompiler.compile(&PageLayout {
+                decorations: Vec::new(),
                 viewport: LayoutViewport::new(200, 200).unwrap(),
                 background: Rgba::BLACK,
                 leading_gap: 0.0,
@@ -4036,6 +4184,7 @@ mod tests {
         };
         let pixels = original.pixels.clone();
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4080,6 +4229,7 @@ mod tests {
         other.start.node = "other-cell".into();
         other.end.node = "other-cell".into();
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(500, 500).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4106,6 +4256,7 @@ mod tests {
     #[test]
     fn empty_page_still_has_a_background() {
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4128,6 +4279,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4137,6 +4290,8 @@ mod tests {
         }));
         builder.push(
             StyleProperty::Brush(TextBrush {
+                ruby_inset: 0.0,
+                paint: None,
                 media_reference: None,
                 color: Rgba::BLACK,
                 underline: false,
@@ -4165,6 +4320,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4265,6 +4421,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4289,6 +4447,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4362,6 +4521,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4387,6 +4548,7 @@ mod tests {
         };
         let line_count = layout.len();
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4422,6 +4584,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4465,6 +4629,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 360).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4518,6 +4683,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4552,6 +4719,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 180).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4602,6 +4770,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4649,6 +4819,7 @@ mod tests {
         let origin_x = 24.0;
         let origin_y = 24.0;
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4691,6 +4862,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -4737,6 +4910,7 @@ mod tests {
         };
         let line_count = layout.len();
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(240, 240).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -4988,6 +5162,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -5036,6 +5212,7 @@ mod tests {
         let origin_x = 24.0;
         let origin_y = 24.0;
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(320, 300).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -5111,6 +5288,7 @@ mod tests {
             })
             .collect();
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(200, 200).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -5180,6 +5358,8 @@ mod tests {
             layout_context.ranged_builder(&mut font_context, text.as_ref(), 1.0, false);
         builder.push_default(StyleProperty::FontSize(14.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -5205,6 +5385,7 @@ mod tests {
             },
         };
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(200, 200).unwrap(),
             background: Rgba::BLACK,
             leading_gap: 0.0,
@@ -5227,6 +5408,7 @@ mod tests {
                 text_layer: None,
                 replacement: Some(FixedPageTextReplacementPlacement {
                     segments: vec![FixedPageTextReplacementSegmentPlacement {
+                        full_text: None,
                         rect: FixedPageTextRect {
                             x: 60.0,
                             y: 60.0,
@@ -5280,6 +5462,7 @@ mod tests {
     #[test]
     fn overflow_clip_limits_paint_and_hit_bounds_without_resizing_the_original_image() {
         let page = PageLayout {
+            decorations: Vec::new(),
             viewport: LayoutViewport::new(300, 300).unwrap(), background: Rgba::BLACK, leading_gap: 0.0,
             items: vec![PageItem::Image(ImagePlacement {
                 clip: Some(rebook_publication::FixedPageTextRect { x:10.0,y:20.0,width:40.0,height:50.0 }),

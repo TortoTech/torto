@@ -86,7 +86,7 @@ pub(super) fn group_images_and_captions(blocks: Vec<Block>, style: BlockStyle) -
                 body: Vec::new(),
                 images,
                 captions,
-                style,
+                style: style.clone(),
                 caption_position: if before {
                     CaptionPosition::Before
                 } else {

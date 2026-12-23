@@ -571,7 +571,7 @@ struct ReaderScreen: View {
                         preferFocus = false
                         if focused { model.changeMode(false) }
                     }.disabled(model.working)
-                    if !focused {
+                    if !focused && model.focusAvailable {
                         MobileGroup {
                             MobileToggle(title: mobileText("统一版式", "Unified layout"), value: Binding(get: { unified }, set: { value in
                                 unified = value

@@ -632,6 +632,7 @@ fn live_computational_formula_images() {
         let resource = source.resource(&href).unwrap();
         let candidate = Candidate {
             image: ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,

@@ -570,6 +570,7 @@ impl Builder<'_> {
             image_sources: Vec::new(),
         });
         Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: formula,
             formula: None,

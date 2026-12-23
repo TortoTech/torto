@@ -477,6 +477,7 @@ mod tests {
                 }),
                 Inline::Image(Box::new(rebook_publication::InlineImageRun {
                     image: ImageBlock {
+                        decoration: None,
                         ocr_text: Some(rebook_publication::ImageText {
                             text: "か".into(),
                             literal: true,
@@ -681,6 +682,7 @@ mod tests {
                 id: spine,
                 href,
                 blocks: vec![Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,

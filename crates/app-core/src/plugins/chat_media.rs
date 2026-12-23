@@ -398,6 +398,7 @@ mod tests {
             },
         };
         let image = |name: &str| ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,

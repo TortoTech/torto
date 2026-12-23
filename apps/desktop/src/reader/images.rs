@@ -358,10 +358,11 @@ impl DesktopReader {
                 }
                 self.images.previous_offset = Some(viewport.offset_y);
                 let height = f64::from(viewport.size.y.max(1.0));
+                let view = self.pdf_zoom.visible_rect().filter(|_| self.fixed_epub());
                 let visible = Rect::new(
-                    0.0,
+                    view.map_or(0., |v| v.x0),
                     f64::from(viewport.offset_y),
-                    f64::from(viewport.size.x),
+                    view.map_or(f64::from(viewport.size.x), |v| v.x1),
                     f64::from(viewport.offset_y) + height,
                 );
                 let (before, after) = match self.images.direction {
@@ -395,7 +396,12 @@ impl DesktopReader {
                                 .max(visible.y0 - bounds.y1)
                                 .max(0.0);
                             interests.push(Interest {
-                                request: request.clone(),
+                                request: if is_visible && entry.page.authored_paper().is_some() {
+                                    request
+                                        .zoomed(self.source.as_ref(), self.pdf_zoom.settled_scale())
+                                } else {
+                                    request.clone()
+                                },
                                 visible: is_visible,
                                 distance,
                                 queued: now,
@@ -406,13 +412,33 @@ impl DesktopReader {
             }
         } else {
             if let Ok(spread) = self.reader.current_spread() {
-                for page in std::iter::once(&spread.primary).chain(spread.secondary.as_ref()) {
-                    interests.extend(page.deferred_rasters().map(|(request, _)| Interest {
-                        request: request.clone(),
-                        visible: true,
-                        distance: 0.0,
-                        queued: now,
-                    }));
+                for (page, x) in std::iter::once((&spread.primary, spread.primary_offset_x)).chain(
+                    spread
+                        .secondary
+                        .as_ref()
+                        .map(|p| (p, spread.secondary_offset_x)),
+                ) {
+                    let paper = page.authored_paper().is_some();
+                    let view = self
+                        .pdf_zoom
+                        .visible_rect()
+                        .filter(|_| paper)
+                        .map(|v| v - kurbo::Vec2::new(f64::from(x), 0.));
+                    interests.extend(
+                        page.deferred_rasters()
+                            .filter(|(_, bounds)| view.is_none_or(|v| intersects(*bounds, v)))
+                            .map(|(request, _)| Interest {
+                                request: if paper {
+                                    request
+                                        .zoomed(self.source.as_ref(), self.pdf_zoom.settled_scale())
+                                } else {
+                                    request.clone()
+                                },
+                                visible: true,
+                                distance: 0.0,
+                                queued: now,
+                            }),
+                    );
                 }
             }
             let pages = self.reader.cached_reading_unit_pages();

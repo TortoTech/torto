@@ -1113,8 +1113,11 @@ fn has_embedded_bitmap_glyphs(font: &FontRef<'_>) -> bool {
 }
 
 /// Brush carried through Parley without coupling layout to a paint backend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TextBrush {
+    pub paint: Option<rebook_publication::InlinePaint>,
+    /// Inset the base ink within its reserved annotation width.
+    pub ruby_inset: f32,
     pub media_reference: Option<rebook_publication::media_references::MediaKind>,
     pub color: Rgba,
     pub underline: bool,
@@ -1136,6 +1139,8 @@ impl TextBrush {
         media_reference: Option<rebook_publication::media_references::MediaKind>,
     ) -> Self {
         Self {
+            paint: None,
+            ruby_inset: 0.0,
             color,
             underline,
             baseline,
@@ -1156,8 +1161,13 @@ pub struct SectionLayout {
     pub continuation_offset_x: f32,
 }
 
+pub mod fixed;
+mod decoration;
+pub use decoration::DecorationFragment;
+
 /// Renderer-independent display data for one page.
 pub struct PageLayout {
+    pub decorations: Vec<DecorationFragment>,
     pub viewport: LayoutViewport,
     pub background: Rgba,
     /// Semantic spacing that preceded the first block before pagination moved
@@ -1169,6 +1179,7 @@ pub struct PageLayout {
 
 /// Positioned page content.
 pub enum PageItem {
+    Fixed(fixed::Canvas),
     Text(TextPlacement),
     /// Background of a structured text figure; child text remains selectable.
     FigureBody(FigureBodyPlacement),
@@ -1422,12 +1433,15 @@ pub struct FixedPageTextReplacementPlacement {
 
 /// One shaped translated fragment inside a fixed-page replacement overlay.
 pub struct FixedPageTextReplacementSegmentPlacement {
+    pub full_text: Option<Arc<str>>,
     pub rect: FixedPageTextRect,
     pub text: TextPlacement,
 }
 
 /// Positioned thematic break.
 pub struct SeparatorPlacement {
+    pub decoration: Option<Arc<rebook_publication::AuthoredBox>>,
+    pub height: f32,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -1435,6 +1449,7 @@ pub struct SeparatorPlacement {
 
 /// Stateful layout engine. Font discovery and shaping caches live for the reader session.
 pub struct LayoutEngine {
+    fixed_faces: fixed::Faces,
     formula_fonts: Vec<rebook_math::math::TextFont>,
     page_text_start: Option<PageTextStart>,
     font_context: FontContext,
@@ -1720,6 +1735,7 @@ impl LayoutEngine {
             publication_writing_system: WritingSystem::Unknown,
             raster_target: [2048, 2048],
             raster_generation: raster_cache::generation(),
+            fixed_faces: Default::default(),
             deferred_images: false,
             table_widths: table_widths::Cache::default(),
         }
@@ -1810,14 +1826,19 @@ impl LayoutEngine {
     ) -> Result<RasterImage, LayoutError> {
         // Exact text overlays inspect pixels before painting. Formula geometry
         // only needs intrinsic dimensions; its original preview can load on use.
-        if self.deferred_images
+        let raster = if self.deferred_images
             && source.book().metadata.layout != RenditionLayout::PrePaginated
             && image.text_layer.is_none()
         {
             raster_cache::prepare(source, image, self.raster_target, self.raster_generation)
         } else {
             raster_cache::load(source, image, self.raster_target, self.raster_generation)
+        };
+        // A truncated image can have a valid header but fail during pixel decode.
+        if raster.is_err() && image.href.path().starts_with(".torto/inline/") {
+            return Ok(raster_cache::raster(1, 1, Arc::from([0u8; 4]), None));
         }
+        raster
     }
 
     pub fn available_font_families(&mut self) -> Vec<String> {
@@ -2000,6 +2021,16 @@ impl LayoutEngine {
         viewport: LayoutViewport,
         reader_style: &ReaderStyle,
     ) -> Result<SectionLayout, LayoutError> {
+        if let Some(index) = source
+            .book()
+            .sections
+            .iter()
+            .position(|s| s.id == section.id && s.is_fixed_epub())
+            && let Some(layout) =
+                self.layout_fixed_document(source, index, viewport, reader_style)?
+        {
+            return Ok(layout);
+        }
         self.layout_blocks(source, &section.blocks, viewport, reader_style)
     }
 
@@ -2124,6 +2155,7 @@ impl LayoutEngine {
             center_standalone_image,
             reader_style.minimum_paragraph_gap,
         );
+        paginator.authored = reader_style.typesetting.mode == TypesettingMode::Book;
         paginator.media_start_offset = media_start_offset;
         if reader_style.spread != SpreadMode::Scroll
             && source.book().metadata.layout == RenditionLayout::Reflowable
@@ -2177,23 +2209,48 @@ impl LayoutEngine {
         let layout_blocks: Vec<_> = numbered_blocks.iter().map(|b| b.as_ref()).collect();
         let list_insets = self.list_body_insets(&layout_blocks, &list_groups, reader_style);
         let mut block_index = 0;
-        let mut side_float: Option<authored_floats::Band> = None;
+        let mut floats: Vec<authored_floats::Band> = Vec::new();
         while block_index < layout_blocks.len() {
-            if let Some(band) = &side_float
-                && (!band.active(&paginator) || !band.accepts(layout_blocks[block_index]))
-            {
-                band.settle(&mut paginator);
-                side_float = None;
+            floats.retain(|band| band.active(&paginator));
+            let current = layout_blocks[block_index];
+            if !unified_reflow && let Some(side) = authored_floats::side(current) {
+                if floats.iter().any(|band| band.right == side) {
+                    for band in floats.drain(..) {
+                        band.settle(&mut paginator);
+                    }
+                }
+                // Opposing images can share a row. Both must leave room for the
+                // same following text, otherwise fall back to ordinary flow.
+                let mut following = block_index + 1;
+                if layout_blocks
+                    .get(following)
+                    .and_then(|b| authored_floats::side(b))
+                    == Some(!side)
+                {
+                    following += 1;
+                }
+                if let Some(next) = layout_blocks.get(following)
+                    && let Some(band) = self.try_authored_float(
+                        &mut paginator,
+                        source,
+                        current,
+                        next,
+                        reader_style,
+                        content_width,
+                        floats.first(),
+                    )?
+                {
+                    floats.push(band);
+                    block_index += 1;
+                    continue;
+                }
             }
-            if !unified_reflow && let Some(next) = layout_blocks.get(block_index + 1)
-                && let Some(band) = self.try_authored_float(
-                    &mut paginator, source, layout_blocks[block_index], next, reader_style, content_width,
-                )?
-            {
-                side_float = Some(band);
-                block_index += 1;
-                continue;
+            for band in &floats {
+                if !band.accepts(current) {
+                    band.settle(&mut paginator);
+                }
             }
+            floats.retain(|band| band.active(&paginator));
             if unified_reflow
                 && let (Some(Block::Image(image)), Some(Block::Text(caption))) = (
                     layout_blocks.get(block_index).copied(),
@@ -2314,15 +2371,33 @@ impl LayoutEngine {
                     {
                         resolved.to_mut().style.margin_start += list_insets[block_index];
                     }
-                    let mut prepared = if side_float.is_some() {
+                    if !floats.is_empty() && paginator.previous_block_was_paragraph {
+                        // A float is out of flow. Collapse adjacent paragraph margins
+                        // across it, retaining the preceding border and padding.
+                        let preceding = layout_blocks[..block_index]
+                            .iter()
+                            .rev()
+                            .find(|block| authored_floats::side(block).is_none());
+                        if let Some(Block::Text(prev)) = preceding {
+                            resolved.to_mut().style.margin_before = (resolved.style.margin_before
+                                - prev.style.margin_after.max(0.0))
+                            .max(0.0);
+                        }
+                    }
+                    let mut prepared = if !floats.is_empty() {
                         let rasters = self.load_inline_rasters(source, &resolved)?;
                         self.shape_text_with_sources(&resolved, reader_style, content_width, 40.0,
                             &rasters, Vec::new(), false, None, TextContext::Flow)
                     } else {
                         self.shape_text_from_source(source, &resolved, reader_style, content_width)?
                     };
-                    if let Some(band) = &side_float {
-                        band.wrap(&mut prepared, &paginator, &resolved);
+                    if !floats.is_empty() {
+                        authored_floats::Band::wrap(
+                            &floats,
+                            &mut prepared,
+                            &mut paginator,
+                            &resolved,
+                        );
                     }
                     if block.source.is_none()
                         && let Some(Block::Text(primary)) = block_index
@@ -2467,6 +2542,7 @@ impl LayoutEngine {
                                     paginator.push_text(&prepared, text.as_ref())?;
                                 }
                                 let image = rebook_publication::ImageBlock {
+                                    decoration: None,
                                     ocr_text: None,
                                     formula_image: false,
                                     formula: None,
@@ -2643,12 +2719,42 @@ impl LayoutEngine {
                     &figure.images,
                     &figure.captions,
                     figure.caption_position,
-                    figure.style,
+                    figure.style.clone(),
                     reader_style,
                     content_width,
                     media_start_offset,
                     unified_reflow,
                 )?,
+                Block::Separator(separator)
+                    if paginator.authored && separator.style.decoration.is_some() =>
+                {
+                    let style = &separator.style;
+                    let height = style
+                        .decoration
+                        .as_ref()
+                        .unwrap()
+                        .height
+                        .max(1.)
+                        .min(paginator.bottom - paginator.top);
+                    paginator.add_spacing(style.margin_before);
+                    if paginator.cursor_y + height > paginator.bottom
+                        && paginator.column_has_content
+                    {
+                        paginator.advance_column()
+                    }
+                    paginator
+                        .items
+                        .push(PageItem::Separator(SeparatorPlacement {
+                            decoration: style.decoration.clone(),
+                            height,
+                            x: paginator.left,
+                            y: paginator.cursor_y,
+                            width: paginator.width,
+                        }));
+                    paginator.cursor_y += height;
+                    paginator.column_has_content = true;
+                    paginator.add_spacing(style.margin_after);
+                }
                 Block::Separator(separator) => {
                     if !unified_reflow || separator.in_quote || separator.kind == SeparatorKind::AuthoredSpacing {
                         match separator.kind {
@@ -2711,8 +2817,12 @@ impl LayoutEngine {
             block_index += 1;
         }
 
+        let mut pages = paginator.finish();
+        if reader_style.typesetting.mode == TypesettingMode::Book {
+            self.decorate(source, &layout_blocks, geometry, &mut pages);
+        }
         Ok(SectionLayout {
-            pages: paginator.finish(),
+            pages,
             visible_pages,
             continuation_offset_x,
         })
@@ -3585,6 +3695,11 @@ impl LayoutEngine {
         if image_text { source_spans = image_text::source_spans(block, &source_spans); }
         let (mut start_offset, mut available_width, first_line_indent) =
             resolve_text_measure(block, content_width, minimum_width);
+        if reader_style.typesetting.mode == TypesettingMode::Book && context == TextContext::Flow {
+            let [_, right, _, left] = decoration::insets(&block.style);
+            start_offset += left;
+            available_width = (available_width - left - right).max(minimum_width);
+        }
         let sentence_reference = if block.style.sentence_indents
             && block.style.preserve_sentence_prefix
             && matches!(
@@ -3637,6 +3752,12 @@ impl LayoutEngine {
                     .is_some_and(|line| line.text_range().start < end)
             })
         });
+        if reader_style.typesetting.mode == TypesettingMode::Unified {
+            for span in &mut spans {
+                span.style.paint = None;
+                span.style.tracking = None;
+            }
+        }
         let font_stack = typography.block_stack(block, reader_style.writing_system);
         let mut ruby = Vec::new();
         for spec in &ruby_specs {
@@ -3652,7 +3773,7 @@ impl LayoutEngine {
             };
             let mut annotation_style = reader_style.clone();
             annotation_style.typography.minimum_font_size = 1.0;
-            let annotation = self.shape_text_with_min_width(
+            let mut annotation = self.shape_text_with_min_width(
                 &make_block(&spec.run.annotation),
                 &annotation_style,
                 f32::MAX,
@@ -3666,6 +3787,39 @@ impl LayoutEngine {
             );
             let base_width = base.layout.width();
             let annotation_width = annotation.layout.width();
+            use rebook_publication::RubyAlign;
+            let align = if reader_style.typesetting.mode == TypesettingMode::Book {
+                spec.run
+                    .base
+                    .first()
+                    .map_or(RubyAlign::default(), |r| r.style.ruby_align)
+            } else {
+                RubyAlign::Center
+            };
+            let count = annotation.text.graphemes(true).count();
+            if annotation_width < base_width
+                && count > 1
+                && !annotation.text.is_ascii()
+                && matches!(align, RubyAlign::Around | RubyAlign::Between)
+            {
+                let intervals = if align == RubyAlign::Around {
+                    count
+                } else {
+                    count - 1
+                };
+                let extra = (base_width - annotation_width) / intervals as f32;
+                let mut runs = spec.run.annotation.clone();
+                for run in &mut runs {
+                    let existing = authored_tracking(&run.style, typography.font_size);
+                    run.style.tracking = Some(ImageLength::Pixels(existing + extra));
+                }
+                annotation = self.shape_text_with_min_width(
+                    &make_block(&runs),
+                    &annotation_style,
+                    f32::MAX,
+                    1.0,
+                );
+            }
             let width = base_width.max(annotation_width);
             let metrics = base.layout.get(0).map(|line| line.metrics());
             let gap = typography.font_size * 0.06;
@@ -3679,12 +3833,31 @@ impl LayoutEngine {
                 }) - annotation.layout.height()
                     - gap
             };
+            let base_text = &text[spec.range.clone()];
+            let count = base_text.graphemes(true).count().max(1);
+            let spare = width - base_width;
+            let (spacing, tail, inset) = match align {
+                RubyAlign::Start => (0.0, spare, 0.0),
+                RubyAlign::Between if count > 1 => (spare / (count - 1) as f32, 0.0, 0.0),
+                RubyAlign::Around if !base_text.is_ascii() => {
+                    let step = spare / count as f32;
+                    (step, step, step / 2.0)
+                }
+                _ => (0.0, spare, spare / 2.0),
+            };
             let placement = RubyPlacement {
                 range: spec.range.clone(),
+                align_start: align == RubyAlign::Start,
                 layout: annotation.layout,
                 offset_y,
-                spacing: (width - base_width)
-                    / text[spec.range.clone()].chars().count().max(1) as f32,
+                spacing,
+                inset,
+                tail,
+                last: spec.range.start
+                    + base_text
+                        .grapheme_indices(true)
+                        .next_back()
+                        .map_or(0, |(i, _)| i),
             };
             let shared = Arc::new(placement.clone());
             for span in spans.iter_mut().filter(|span| {
@@ -4411,18 +4584,52 @@ impl LayoutEngine {
             }
         }
 
+        // Apply tracking to typographic units without inserting characters.
+        // The final grapheme has no following gap. Ruby still reserves its full advance.
+        let terminal = if spans.iter().any(|s| s.style.tracking.is_some()) {
+            text.grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        } else {
+            text.len()
+        };
+        let tracking_at = |at| {
+            spans
+                .iter()
+                .find(|span| span.range.contains(&at))
+                .map_or(0.0, |span| {
+                    let tracking = if at < terminal {
+                        authored_tracking(&span.style, typography.font_size)
+                    } else {
+                        0.0
+                    };
+                    tracking
+                        + span.ruby.as_ref().map_or(0.0, |ruby| {
+                            if at >= ruby.last {
+                                ruby.tail
+                            } else {
+                                ruby.spacing
+                            }
+                        })
+                })
+        };
         for span in spans {
-            if let Some(ruby) = &span.ruby {
+            let reserve = span.ruby.as_ref().map_or(0.0, |ruby| ruby.spacing);
+            if span.ruby.is_some() {
                 builder.push(
                     StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap),
                     span.range.clone(),
                 );
-                if ruby.spacing > 0.0 {
-                    builder.push(
-                        StyleProperty::LetterSpacing(ruby.spacing),
-                        span.range.clone(),
-                    );
+                if reserve > 0.0 {
+                    builder.push(StyleProperty::LetterSpacing(reserve), span.range.clone());
                 }
+            }
+            let tracking = authored_tracking(&span.style, typography.font_size);
+            if tracking != 0.0 && span.range.start < terminal {
+                builder.push(
+                    StyleProperty::LetterSpacing(tracking + reserve),
+                    span.range.start..span.range.end.min(terminal),
+                );
             }
             let size = if span.style.inline_citation != 0
                 || span.footnote_reference_group & 0x2000_0000 != 0
@@ -4435,6 +4642,16 @@ impl LayoutEngine {
                 (typography.font_size * span.style.size_scale.clamp(0.5, max_scale))
                     .max(typography.minimum_font_size)
             };
+            if let Some(ruby) = &span.ruby
+                && ruby.tail != ruby.spacing
+                && span.range.end > ruby.last
+            {
+                let start = ruby.last.max(span.range.start);
+                builder.push(
+                    StyleProperty::LetterSpacing(tracking_at(start)),
+                    start..span.range.end,
+                );
+            }
             builder.push(StyleProperty::FontSize(size), span.range.clone());
             let variations = optical_size_variations(size);
             builder.push(
@@ -4442,13 +4659,17 @@ impl LayoutEngine {
                 span.range.clone(),
             );
             builder.push(
-                StyleProperty::Brush(TextBrush::new(
-                    span.style.color,
-                    span.style.underline,
-                    span.style.baseline,
-                    span.footnote_reference_group,
-                    span.style.media_reference,
-                )),
+                StyleProperty::Brush(TextBrush {
+                    paint: span.style.paint,
+                    ruby_inset: span.ruby.as_ref().map_or(0.0, |ruby| ruby.inset),
+                    ..TextBrush::new(
+                        span.style.color,
+                        span.style.underline,
+                        span.style.baseline,
+                        span.footnote_reference_group,
+                        span.style.media_reference,
+                    )
+                }),
                 span.range.clone(),
             );
             if span.style.bold {
@@ -4472,7 +4693,9 @@ impl LayoutEngine {
 
         for adjustment in spacing {
             builder.push(
-                StyleProperty::LetterSpacing(adjustment.amount),
+                StyleProperty::LetterSpacing(
+                    adjustment.amount + tracking_at(adjustment.range.start),
+                ),
                 adjustment.range.clone(),
             );
         }
@@ -4494,7 +4717,10 @@ impl LayoutEngine {
                     .map_or(0.0, |item| item.amount);
                 builder.push(
                     StyleProperty::LetterSpacing(
-                        adjustment + (size * 0.78).clamp(8.0, 12.0) + size * 0.16,
+                        adjustment
+                            + tracking_at(span.range.start)
+                            + (size * 0.78).clamp(8.0, 12.0)
+                            + size * 0.16,
                     ),
                     span.range.start..span.range.start + first.len_utf8(),
                 );
@@ -4515,7 +4741,9 @@ impl LayoutEngine {
                     .find(|item| item.range.contains(&start))
                     .map_or(0.0, |item| item.amount);
                 builder.push(
-                    StyleProperty::LetterSpacing(adjustment + typography.font_size * 0.12),
+                    StyleProperty::LetterSpacing(
+                        adjustment + tracking_at(start) + typography.font_size * 0.12,
+                    ),
                     start..span.range.start,
                 );
             }
@@ -4532,6 +4760,7 @@ impl LayoutEngine {
             builder.push(
                 StyleProperty::LetterSpacing(
                     base + item.amount
+                        + tracking_at(item.range.start)
                         + if leading {
                             typography.font_size * 0.12
                         } else {
@@ -4655,23 +4884,20 @@ impl LayoutEngine {
         request: &FixedPageReplacementRequest,
         reader_style: &ReaderStyle,
     ) -> PreparedText {
-        let block = fixed_page_replacement_block(&request.text, request.source.clone());
         let mut style = reader_style.clone();
-        style.typography.font_size = style.typography.font_size.min(14.0);
-        style.typography.minimum_font_size = 5.0;
-        let available_width = (request.rect.width - 3.0).max(2.0);
-        let available_height = (request.rect.height - 3.0).max(2.0);
-
-        loop {
-            let prepared = self.shape_text_with_min_width(&block, &style, available_width, 2.0);
-            let height = prepared_text_height(&prepared);
-            if height <= available_height || style.typography.font_size <= 5.0 {
-                return prepared;
-            }
-            let next_size = (style.typography.font_size * available_height / height)
-                .clamp(5.0, style.typography.font_size - 0.5);
-            style.typography.font_size = next_size;
-        }
+        let initial = style.typography.font_size.clamp(5., 14.);
+        let width = (request.rect.width - 3.).max(2.);
+        let height = (request.rect.height - 3.).max(2.);
+        fixed::fit_text(&request.text, initial, 5., |text, size| {
+            style.typography.font_size = size;
+            style.typography.minimum_font_size = size.min(5.);
+            let block = fixed_page_replacement_block(text, request.source.clone());
+            let prepared = self.shape_text_with_min_width(&block, &style, width, 2.);
+            let ratio = (height / prepared_text_height(&prepared).max(0.01))
+                .min(width / prepared.layout.full_width().max(0.01));
+            (prepared, ratio)
+        })
+        .0
     }
 }
 
@@ -5657,10 +5883,23 @@ struct PreparedText {
 /// A pronunciation layout anchored to its prose base's UTF-8 range.
 #[derive(Clone)]
 pub struct RubyPlacement {
+    pub align_start: bool,
     pub range: Range<usize>,
     pub layout: Arc<Layout<TextBrush>>,
     pub offset_y: f32,
     pub spacing: f32,
+    inset: f32,
+    tail: f32,
+    last: usize,
+}
+
+fn authored_tracking(style: &TextStyle, em: f32) -> f32 {
+    match style.tracking {
+        Some(ImageLength::Pixels(px)) => px,
+        Some(ImageLength::Fraction(ratio)) => ratio * em,
+        None => 0.0,
+    }
+    .clamp(-0.45 * em * style.size_scale, 4.0 * em)
 }
 
 struct RubySpec {
@@ -6584,6 +6823,7 @@ struct Paginator {
     forced_page_break: bool,
     active_quote: Option<ActiveQuote>,
     quote_padding: f32,
+    authored: bool,
     filled_quotes: bool,
 }
 
@@ -6636,6 +6876,7 @@ impl Paginator {
             forced_page_break: false,
             active_quote: None,
             quote_padding: QUOTE_VERTICAL_PADDING,
+            authored: false,
             filled_quotes: false,
         }
     }
@@ -6752,6 +6993,16 @@ impl Paginator {
         if !display_formula {
             self.add_preserved_spacing(block.style.margin_before);
         }
+        let [above, _, below, _] = if self.authored {
+            decoration::insets(&block.style)
+        } else {
+            [0.; 4]
+        };
+        let clone_edges = block
+            .style
+            .decoration
+            .as_ref()
+            .is_some_and(|d| d.clone_edges);
         let initial_lines = if prepared.lines.start == 0 {
             prepared.layout.initial_line_count().min(prepared.lines.end)
         } else { 0 };
@@ -6776,6 +7027,11 @@ impl Paginator {
                 .get(line_start)
                 .ok_or(LayoutError::InvalidLayout)?;
             let first_top = first.metrics().block_min_coord;
+            let extra_top = if clone_edges || line_start == prepared.lines.start {
+                above.min((self.bottom - self.top) * 0.25)
+            } else {
+                0.
+            };
             let mut line_end = line_start;
             let mut slice_height = 0.0;
             while line_end < prepared.lines.end {
@@ -6787,7 +7043,16 @@ impl Paginator {
                     .get(line_end)
                     .ok_or(LayoutError::InvalidLayout)?;
                 let candidate_height = line.metrics().block_max_coord - first_top;
-                let remaining = self.bottom - self.cursor_y - self.pending_quote_padding();
+                let extra_end = if clone_edges || line_end + 1 == prepared.lines.end {
+                    below.min((self.bottom - self.top) * 0.25)
+                } else {
+                    0.
+                };
+                let remaining = self.bottom
+                    - self.cursor_y
+                    - self.pending_quote_padding()
+                    - extra_top
+                    - extra_end;
                 if candidate_height > remaining && line_end > line_start {
                     break;
                 }
@@ -6805,6 +7070,7 @@ impl Paginator {
             // this column. Otherwise a page boundary can retain an orphaned
             // accent bar above the actual quotation.
             self.ensure_quote_decoration();
+            self.cursor_y += extra_top;
             let origin_x = self.column_left() + prepared.start_offset;
             let origin_y = self.cursor_y - first_top;
             self.items.push(PageItem::Text(TextPlacement {
@@ -6864,7 +7130,7 @@ impl Paginator {
         // Selection/highlight geometry covers the line box, so anchor the
         // authored paragraph margin after that same box before advancing.
         self.ensure_minimum_spacing(0.0);
-        self.add_preserved_spacing(block.style.margin_after);
+        self.add_preserved_spacing(block.style.margin_after + below);
         self.update_quote_decoration();
         self.previous_block_was_paragraph = is_paragraph;
         Ok(())
@@ -7220,6 +7486,8 @@ impl Paginator {
         };
         let padding = 1.5;
         let segment = FixedPageTextReplacementSegmentPlacement {
+            full_text: (prepared.text.ends_with('…') && prepared.text.as_ref() != request.text)
+                .then(|| Arc::from(request.text.as_str())),
             rect: request.rect,
             text: TextPlacement {
                 source_spans: empty_text_source_spans(),
@@ -7285,7 +7553,8 @@ impl Paginator {
             PageItem::FigureBody(body) => Some(body.y + body.height),
             PageItem::Image(image) => Some(image.visible_rect().y + image.visible_rect().height),
             PageItem::Table(table) => Some(table.y + table.height),
-            PageItem::Separator(separator) => Some(separator.y + 1.0),
+            PageItem::Fixed(canvas) => Some(canvas.bounds.y1 as f32),
+            PageItem::Separator(separator) => Some(separator.y + separator.height),
         })
     }
 
@@ -7298,6 +7567,8 @@ impl Paginator {
             self.advance_column();
         }
         self.items.push(PageItem::Separator(SeparatorPlacement {
+            decoration: None,
+            height: 1.,
             x: self.column_left() + self.width * 0.25,
             y: self.cursor_y,
             width: self.width * 0.5,
@@ -7403,6 +7674,7 @@ impl Paginator {
             }
         }
         self.pages.push(PageLayout {
+            decorations: Vec::new(),
             viewport: self.viewport,
             background: self.background,
             leading_gap: std::mem::take(&mut self.leading_gap),
@@ -7417,6 +7689,7 @@ impl Paginator {
         self.commit_page();
         if self.pages.is_empty() {
             self.pages.push(PageLayout {
+                decorations: Vec::new(),
                 viewport: self.viewport,
                 background: self.background,
                 leading_gap: 0.0,
@@ -7504,19 +7777,64 @@ mod tests {
     }
     #[test]
     fn unified_illustration_recovers_tiny_css_without_resizing_icons_formulas_or_classic() {
-        let mut image=rebook_publication::ImageBlock { href:PublicationUrl::parse("figure.png").unwrap(),
-            alt:String::new(), style:ImageStyle{width:Some(ImageLength::Pixels(68.64)),max_width:Some(ImageLength::Fraction(1.0)),..Default::default()},
-            source:None,text_layer:None,formula:None,formula_image:false,ocr_text:None };
-        let mut raster=RasterImage {width:1358,height:525,pixels:vec![].into(),origin:None,blob:None,deferred:None};
-        assert!(normalized_image_style(&image,&raster,true,None).width.is_none());
-        assert_eq!(normalized_image_style(&image,&raster,false,None),image.style);
-        let original=image.style;
-        image.style.width=Some(ImageLength::Fraction(1.0));image.style.max_width=Some(ImageLength::Pixels(68.64));
-        assert!(normalized_image_style(&image,&raster,true,None).max_width.is_none());
-        image.style=original;
-        image.formula_image=true;assert_eq!(normalized_image_style(&image,&raster,true,None),image.style);
-        image.formula_image=false;raster.width=96;assert_eq!(normalized_image_style(&image,&raster,true,None),image.style);
-        raster.width=1358;image.style.width=Some(ImageLength::Fraction(0.2));assert_eq!(normalized_image_style(&image,&raster,true,None),image.style);
+        let mut image = rebook_publication::ImageBlock {
+            decoration: None,
+            href: PublicationUrl::parse("figure.png").unwrap(),
+            alt: String::new(),
+            style: ImageStyle {
+                width: Some(ImageLength::Pixels(68.64)),
+                max_width: Some(ImageLength::Fraction(1.0)),
+                ..Default::default()
+            },
+            source: None,
+            text_layer: None,
+            formula: None,
+            formula_image: false,
+            ocr_text: None,
+        };
+        let mut raster = RasterImage {
+            width: 1358,
+            height: 525,
+            pixels: vec![].into(),
+            origin: None,
+            blob: None,
+            deferred: None,
+        };
+        assert!(
+            normalized_image_style(&image, &raster, true, None)
+                .width
+                .is_none()
+        );
+        assert_eq!(
+            normalized_image_style(&image, &raster, false, None),
+            image.style
+        );
+        let original = image.style;
+        image.style.width = Some(ImageLength::Fraction(1.0));
+        image.style.max_width = Some(ImageLength::Pixels(68.64));
+        assert!(
+            normalized_image_style(&image, &raster, true, None)
+                .max_width
+                .is_none()
+        );
+        image.style = original;
+        image.formula_image = true;
+        assert_eq!(
+            normalized_image_style(&image, &raster, true, None),
+            image.style
+        );
+        image.formula_image = false;
+        raster.width = 96;
+        assert_eq!(
+            normalized_image_style(&image, &raster, true, None),
+            image.style
+        );
+        raster.width = 1358;
+        image.style.width = Some(ImageLength::Fraction(0.2));
+        assert_eq!(
+            normalized_image_style(&image, &raster, true, None),
+            image.style
+        );
     }
     #[test]
     fn filled_mobile_quotes_share_body_width_without_an_accent_and_continue_across_pages() {
@@ -8280,6 +8598,7 @@ mod tests {
                 for width in [180.0, 480.0] {
                     let image = Inline::Image(Box::new(rebook_publication::InlineImageRun {
                         image: ImageBlock {
+                            decoration: None,
                             ocr_text: None,
                             formula_image: false,
                             formula: None,
@@ -8380,6 +8699,7 @@ mod tests {
             content: vec![
                 Inline::Image(Box::new(rebook_publication::InlineImageRun {
                     image: ImageBlock {
+                        decoration: None,
                         ocr_text: None,
                         formula_image: false,
                         formula: None,
@@ -8444,6 +8764,7 @@ mod tests {
             content: vec![Inline::Image(Box::new(
                 rebook_publication::InlineImageRun {
                     image: ImageBlock {
+                        decoration: None,
                         ocr_text: None,
                         formula_image: false,
                         formula: None,
@@ -8504,7 +8825,7 @@ mod tests {
             kind: TextBlockKind::ListItem { ordered: false, ordinal: 1, depth: 0, marker_visible: false },
             content: vec![
                 Inline::Image(Box::new(rebook_publication::InlineImageRun {
-                    image: ImageBlock { ocr_text: None, formula_image: false, formula: None,
+                    image: ImageBlock { decoration: None, ocr_text: None, formula_image: false, formula: None,
                         href: PublicationUrl::parse("images/diamond.gif").unwrap(), alt: "image".into(),
                         style: ImageStyle::default(), source: None, text_layer: None },
                     size_scale: 1.0, intrinsic_sizing: true,
@@ -11406,6 +11727,7 @@ mod tests {
             })
         };
         let ornament = ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -11702,6 +12024,7 @@ mod tests {
                 | PageItem::FigureBody(_)
                 | PageItem::Table(_)
                 | PageItem::Image(_)
+                | PageItem::Fixed(_)
                 | PageItem::Separator(_) => None,
             })
             .sum::<usize>();
@@ -12052,7 +12375,7 @@ mod tests {
                 style: TextStyle::default(),
                 link: None,
             })],
-            style: paragraph_style,
+            style: paragraph_style.clone(),
             source: None,
         };
         let section = Section {
@@ -12076,6 +12399,7 @@ mod tests {
                     source: None,
                 }),
                 Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -12115,7 +12439,7 @@ mod tests {
                 }
                 PageItem::Quote(_) => {}
                 PageItem::FigureBody(_) => {}
-                PageItem::Separator(_) => {}
+                PageItem::Fixed(_) | PageItem::Separator(_) => {}
             }
         }
         let expected_left = geometry.left + 32.0;
@@ -12182,6 +12506,7 @@ mod tests {
                 PageItem::Quote(_) | PageItem::FigureBody(_)
                 | PageItem::Table(_)
                 | PageItem::Image(_)
+                | PageItem::Fixed(_)
                 | PageItem::Separator(_) => None,
             })
             .collect::<Vec<_>>();
@@ -12388,6 +12713,7 @@ mod tests {
                     source: None,
                 }),
                 Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -12440,6 +12766,7 @@ mod tests {
             blocks: vec![Block::Figure(rebook_publication::FigureBlock {
                 body: Vec::new(),
                 images: vec![ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -12572,6 +12899,7 @@ mod tests {
         let block = Block::Figure(rebook_publication::FigureBlock {
             body: Vec::new(),
             images: vec![ImageBlock {
+                decoration: None,
                 ocr_text: None, formula_image: false, formula: None,
                 href: PublicationUrl::parse("table.png").unwrap(), alt: "Table".into(),
                 style: ImageStyle::default(), source: None, text_layer: None,
@@ -12608,6 +12936,7 @@ mod tests {
             href: PublicationUrl::parse("chapter.xhtml").unwrap(),
             blocks: vec![
                 Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -12793,6 +13122,7 @@ mod tests {
         with_symbol.content.push(Inline::Image(Box::new(
             rebook_publication::InlineImageRun {
                 image: ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -13281,6 +13611,7 @@ mod tests {
                     source: None,
                 }),
                 Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -13338,6 +13669,7 @@ mod tests {
                     source: None,
                 }),
                 Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -13634,6 +13966,7 @@ mod tests {
             id: SpineItemId::new("pdf-page-1").unwrap(),
             href: PublicationUrl::parse("page-1.pdf").unwrap(),
             blocks: vec![Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -13686,6 +14019,36 @@ mod tests {
         assert!(segment.rect.x + segment.rect.width <= image.x + image.width);
         assert!(segment.rect.y + segment.rect.height <= image.y + image.height);
         assert_eq!(segment.text.text.as_ref(), "译文");
+        assert!(segment.full_text.is_none());
+        let mut section = section;
+        let Block::Image(input) = &mut section.blocks[0] else {
+            unreachable!()
+        };
+        let long = "A long translated paragraph ".repeat(120);
+        input
+            .text_layer
+            .as_mut()
+            .unwrap()
+            .replacement
+            .as_mut()
+            .unwrap()
+            .segments[0]
+            .text = long.clone();
+        let layout = LayoutEngine::new()
+            .layout_section(
+                &source,
+                &section,
+                LayoutViewport::new(400, 500).unwrap(),
+                &ReaderStyle::default(),
+            )
+            .unwrap();
+        let PageItem::Image(img) = &layout.pages[0].items[0] else {
+            unreachable!()
+        };
+        let segment = &img.replacement.as_ref().unwrap().segments[0];
+        assert!(segment.text.text.ends_with('…'));
+        assert_eq!(segment.full_text.as_deref(), Some(long.as_str()));
+        assert!(segment.text.layout.height() <= segment.rect.height);
     }
 
     #[test]
@@ -13704,6 +14067,7 @@ mod tests {
             id: SpineItemId::new("cover").unwrap(),
             href: PublicationUrl::parse("cover.xhtml").unwrap(),
             blocks: vec![Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -13750,6 +14114,7 @@ mod tests {
             id: SpineItemId::new("illustration").unwrap(),
             href: PublicationUrl::parse("illustration.xhtml").unwrap(),
             blocks: vec![Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -13798,6 +14163,7 @@ mod tests {
                 }),
                 Inline::Image(Box::new(rebook_publication::InlineImageRun {
                     image: ImageBlock {
+                        decoration: None,
                         ocr_text: None,
                         formula_image: false,
                         formula: None,

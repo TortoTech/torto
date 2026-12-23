@@ -144,6 +144,7 @@ fn staged_for(snapshot: &Snapshot, target: &Target) -> Vec<Staged> {
         .collect()
 }
 fn unify(s: &mut ReaderState) -> Result<()> {
+    if s.source.book().is_fixed_epub() { return Ok(()); }
     if !s.focus {
         s.classic_typesetting =
             rebook_app_core::reading::typesetting(&s.classic_typesetting, TypesettingMode::Unified);

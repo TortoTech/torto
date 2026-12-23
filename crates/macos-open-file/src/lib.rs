@@ -17,7 +17,7 @@ mod macos {
     /// Align the existing traffic lights with the custom header and return the
     /// horizontal inset in logical content coordinates. AppKit owns fullscreen
     /// layout; only windowed full-size content windows are adjusted.
-    pub fn layout_titlebar_buttons(header_height: f32) -> Option<f32> {
+    pub fn layout_titlebar_buttons(window_id: u64, header_height: f32) -> Option<f32> {
         if !header_height.is_finite() || header_height <= 0.0 {
             return None;
         }
@@ -27,10 +27,11 @@ mod macos {
         // operation. Only public NSWindow/NSView methods are used, with no retained
         // raw references, delegate changes, replacement buttons or reparenting.
         unsafe {
-            let mut window: *mut AnyObject = objc2::msg_send![&application, mainWindow];
-            if window.is_null() {
-                window = objc2::msg_send![&application, keyWindow];
-            }
+            // winit 0.30 uses the NSWindow address as its opaque ID. Match
+            // against live AppKit objects; never dereference the supplied ID.
+            let windows = application.windows();
+            let window = windows.iter().find(|w| (&**w as *const _ as usize as u64) == window_id)
+                .map_or(std::ptr::null_mut(), |w| &*w as *const _ as *mut AnyObject);
             if window.is_null() { return None; }
             let style: NSWindowStyleMask = objc2::msg_send![window, styleMask];
             if !style.contains(NSWindowStyleMask::FullSizeContentView)
@@ -104,7 +105,7 @@ mod macos {
 
     /// Synchronize the native macOS traffic-light buttons' opacity and visibility
     /// with the custom reader header fade.
-    pub fn set_titlebar_buttons_visibility(visibility: f32, interactive: bool) {
+    pub fn set_titlebar_buttons_visibility(window_id: u64, visibility: f32, interactive: bool) {
         let Some(marker) = MainThreadMarker::new() else {
             return;
         };
@@ -113,10 +114,11 @@ mod macos {
         // SAFETY: synchronous main-thread AppKit/Core Animation property update on
         // the existing standard window buttons; no retained pointers or delegate changes.
         unsafe {
-            let mut window: *mut AnyObject = objc2::msg_send![&application, mainWindow];
-            if window.is_null() {
-                window = objc2::msg_send![&application, keyWindow];
-            }
+            // winit 0.30 uses the NSWindow address as its opaque ID. Match
+            // against live AppKit objects; never dereference the supplied ID.
+            let windows = application.windows();
+            let window = windows.iter().find(|w| (&**w as *const _ as usize as u64) == window_id)
+                .map_or(std::ptr::null_mut(), |w| &*w as *const _ as *mut AnyObject);
             if window.is_null() {
                 return;
             }
@@ -158,7 +160,12 @@ mod macos {
         }
     }
 
-    type Callback = Rc<dyn Fn(PathBuf)>;
+    pub enum AppRequest {
+        Open(PathBuf),
+        Reopen,
+        Quit,
+    }
+    type Callback = Rc<dyn Fn(AppRequest)>;
     thread_local! {
         static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
     }
@@ -188,9 +195,27 @@ mod macos {
                 continue;
             }
             if let Some(path) = unsafe { url.path() } {
-                callback(path.to_string().into());
+                callback(AppRequest::Open(path.to_string().into()));
             }
         }
+    }
+
+    unsafe extern "C" fn reopen(_: &AnyObject, _: Sel, _: &NSApplication, _: Bool) -> Bool {
+        if let Some(callback) = CALLBACK.with(|slot| slot.borrow().clone()) {
+            callback(AppRequest::Reopen);
+            return Bool::NO;
+        }
+        Bool::YES
+    }
+
+    unsafe extern "C" fn should_terminate(_: &AnyObject, _: Sel, _: &NSApplication) -> usize {
+        if let Some(callback) = CALLBACK.with(|slot| slot.borrow().clone()) {
+            // Defer termination to the normal save-and-exit path. AppKit's
+            // immediate termination would skip saving background readers.
+            callback(AppRequest::Quit);
+            return 0; // NSTerminateCancel
+        }
+        1 // NSTerminateNow
     }
 
     /// Keeps the file-open callback alive on AppKit's main thread.
@@ -205,7 +230,7 @@ mod macos {
 
     /// Extends winit 0.30's delegate without replacing it. Call after building
     /// the event loop and before entering it.
-    pub fn install(on_open: impl Fn(PathBuf) + 'static) -> Result<OpenFileHandler, std::io::Error> {
+    pub fn install(on_open: impl Fn(AppRequest) + 'static) -> Result<OpenFileHandler, std::io::Error> {
         let mtm = MainThreadMarker::new().ok_or_else(|| {
             std::io::Error::other("macOS application must start on the main thread")
         })?;
@@ -252,13 +277,35 @@ mod macos {
                 ));
             }
         }
+        // SAFETY: signatures are the NSApplicationDelegate methods, with
+        // NSUInteger for NSApplicationTerminateReply and a target-specific BOOL.
+        // Only fill absent methods on winit's existing delegate.
+        unsafe {
+            let reopen_imp = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, &NSApplication, Bool) -> Bool, Imp
+            >(reopen);
+            let quit_imp = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, &NSApplication) -> usize, Imp
+            >(should_terminate);
+            let boolean = if cfg!(target_arch = "aarch64") {c"B@:@B"} else {c"c@:@c"};
+            for (sel, imp, signature) in [
+                (sel!(applicationShouldHandleReopen:hasVisibleWindows:), reopen_imp, boolean),
+                (sel!(applicationShouldTerminate:), quit_imp, c"Q@:@"),
+            ] {
+                if class.instance_method(sel).is_none()
+                    && !class_addMethod(class, sel, imp, signature.as_ptr()).as_bool()
+                {
+                    return Err(std::io::Error::other("could not register window lifecycle handling"));
+                }
+            }
+        }
         CALLBACK.with(|slot| *slot.borrow_mut() = Some(Rc::new(on_open)));
         Ok(OpenFileHandler { _main_thread: mtm })
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{OpenFileHandler, install};
+pub use macos::{AppRequest, OpenFileHandler, install};
 
 #[cfg(target_os = "macos")]
 pub use macos::{layout_titlebar_buttons, set_titlebar_buttons_visibility};

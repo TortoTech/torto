@@ -65,6 +65,7 @@ impl ReaderSettingsChange {
 }
 
 pub(crate) struct SettingsFeature {
+    pub(crate) fixed_epub: bool,
     pub(crate) font_statuses: Vec<crate::fonts::Status>,
     pub(crate) font_retry_requested: bool,
     settings_tab: SettingsTab,
@@ -173,6 +174,7 @@ impl SettingsFeature {
             credential_error: None,
             credentials_task: TaskSlot::default(),
             draft_spread: applied.spread,
+            fixed_epub: false,
             draft_reading_mode: applied.reading_mode,
             draft_focus_style: applied.focus_style,
             draft_hide_cursor_in_focus_mode: applied.hide_cursor_in_focus_mode,

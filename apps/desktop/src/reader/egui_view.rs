@@ -646,7 +646,9 @@ fn pdf_toc_editor_table(
     reason = "reader page geometry is viewport-bounded and represented as f32 by egui"
 )]
 fn page_image_left(page: &rebook_renderer::PageDisplayList) -> Option<f32> {
-    page.image_bounds()
+    page.authored_paper()
+        .map(|p| p.0)
+        .or_else(|| page.image_bounds())
         .map(|bounds| bounds.x0)
         .filter(|left| left.is_finite())
         .map(|left| left as f32)
@@ -2512,8 +2514,10 @@ impl DesktopReader {
             .pointer_hover_pos()
             .is_some_and(|position| {
                 response.rect.contains(position)
-                    && (self.thought_popup.is_none()
-                        || response.ctx.layer_id_at(position).is_none_or(|layer| layer.id != thought_popup_id()))
+                    && response.ctx.layer_id_at(position).is_none_or(|layer| {
+                        layer.order != egui::Order::Tooltip
+                            && (self.thought_popup.is_none() || layer.id != thought_popup_id())
+                    })
             });
         if interaction_blocked
             || !pointer_over_page
@@ -2597,8 +2601,10 @@ impl DesktopReader {
             .pointer_hover_pos()
             .is_some_and(|position| {
                 response.rect.contains(position)
-                    && (self.thought_popup.is_none()
-                        || response.ctx.layer_id_at(position).is_none_or(|layer| layer.id != thought_popup_id()))
+                    && response.ctx.layer_id_at(position).is_none_or(|layer| {
+                        layer.order != egui::Order::Tooltip
+                            && (self.thought_popup.is_none() || layer.id != thought_popup_id())
+                    })
             });
         let blocked = interaction_blocked
             || self.ui.overlay_visible()
@@ -3181,7 +3187,7 @@ impl DesktopReader {
 
     fn toolbar_content_left(&mut self, toolbar_width: f32) -> f32 {
         let default = reading_content_left(toolbar_width, &self.reader.style());
-        if !uses_pdf_page_alignment(self.format, self.pdf_ocr.mode) {
+        if !self.pdf_zoom_enabled() {
             return default;
         }
         self.reader
@@ -5866,6 +5872,7 @@ impl DesktopReader {
             return;
         }
         let backdrop_rect = ctx.content_rect();
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::app::window_chrome::dim_controls(ctx, 0.06 * progress);
         let backdrop = egui::Area::new(egui::Id::unique("reader-menu-backdrop"))
             .fade_in(false)
@@ -5949,7 +5956,7 @@ impl DesktopReader {
                         } else {
                             mode_button
                                 .inner
-                                .disabled_action_tip(self.pdf_focus_mode_hint())
+                                .disabled_action_tip(self.focus_mode_hint())
                         };
                         if mode_button.clicked() {
                             let mode = if self.is_focus_mode() {
@@ -7439,6 +7446,9 @@ impl DesktopReader {
                 response.ctx.memory_mut(egui::Memory::stop_text_input);
             }
         }
+        if self.translation.enabled && self.pdf_zoom_enabled() {
+            self.translation_tooltip(response, offset_x);
+        }
         if let Some(position) = response.hover_pos() {
             let point = self.pdf_document_point(position - response.rect.min - Vec2::new(offset_x, 0.0));
             if let Some((url, bounds)) = self.website_at_canvas(
@@ -7649,6 +7659,111 @@ impl DesktopReader {
         if !primary_down && !response.clicked() {
             self.image_pointer_state = ImagePointerState::Idle;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_translation_hover(&mut self, position: Pos2) {
+        let ctx = egui::Context::default();
+        let size = Vec2::new(800., 700.);
+        let mut tip_center = None;
+        for frame in 0..10 {
+            let mut events = Vec::new();
+            if frame == 0 || frame == 7 {
+                events.push(egui::Event::PointerMoved(tip_center.unwrap_or(position)));
+            }
+            if frame == 8 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    phase: egui::TouchPhase::Move,
+                    delta: egui::vec2(0., -60.),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(frame as f64 * 0.3),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                    self.translation_tooltip(&response, 0.);
+                    if frame >= 6 {
+                        assert!(response.is_tooltip_open(), "tooltip closed at frame {frame}");
+                        let id = response.id.with("translation-hover");
+                        let (_, rect) = ctx.data(|d| d.get_temp::<(Pos2, Rect)>(id)).unwrap();
+                        tip_center = Some(rect.center());
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    fn translation_tooltip(&mut self, response: &egui::Response, offset_x: f32) {
+        let ctx = &response.ctx;
+        let id = response.id.with("translation-hover");
+        // Keep the anchor on the original glyph while scrolling a long tooltip.
+        let previous = ctx.data(|data| data.get_temp::<(Pos2, Rect)>(id));
+        let (pointer, down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+        let retained = previous
+            .filter(|(_, rect)| {
+                response.is_tooltip_open() && pointer.is_some_and(|p| rect.expand(5.).contains(p))
+            })
+            .map(|(anchor, _)| anchor);
+        let anchor = retained.or_else(|| response.hover_pos().filter(|_| !down));
+        let Some(anchor) = anchor else { return };
+        let point = self.pdf_document_point(anchor - response.rect.min - Vec2::new(offset_x, 0.));
+        let Some(text) = self.overflow_at_canvas(point.x, point.y) else {
+            return;
+        };
+        let mut target = response.clone();
+        target.interact_rect = Rect::from_center_size(anchor, Vec2::splat(2.));
+        let screen = ctx.content_rect();
+        // Normal tooltip delays hide a tooltip on every wheel event. Once
+        // inside it, let its ScrollArea handle the wheel without closing it.
+        let tooltip = if retained.is_some() {
+            egui::Tooltip::for_widget(&target)
+        } else {
+            egui::Tooltip::for_enabled(&target)
+        };
+        if let Some(shown) = tooltip
+            .width((screen.width() - 24.).clamp(1., 420.))
+            .show(|ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("translation", text.as_str()))
+                    .max_height(screen.height() * 0.65)
+                    .show(ui, |ui| ui.add(egui::Label::new(text.as_str()).wrap()));
+            })
+        {
+            ctx.data_mut(|data| data.insert_temp(id, (anchor, shown.response.rect)));
+        }
+    }
+
+    fn overflow_at_canvas(&mut self, x: f32, y: f32) -> Option<String> {
+        if self.is_scroll_mode() {
+            let (position, x, y) = self.scroll_page_coordinates(x, y)?;
+            let entry = self
+                .scroll_section
+                .as_ref()?
+                .pages
+                .iter()
+                .find(|p| p.position == position)?;
+            return entry.page.overflow_translation_at(x, y).map(str::to_owned);
+        }
+        let spread = self.reader.current_spread().ok()?;
+        spread
+            .primary
+            .overflow_translation_at(x - spread.primary_offset_x, y)
+            .or_else(|| {
+                spread
+                    .secondary
+                    .as_ref()?
+                    .overflow_translation_at(x - spread.secondary_offset_x, y)
+            })
+            .map(str::to_owned)
     }
 
     fn image_at_canvas(
@@ -11012,7 +11127,14 @@ mod reference_suggestion_label_tests {
                     reader.toolbar(root, false);
                 });
                 output.textures_delta.clear();
-                let alpha = output.shapes.iter().filter_map(|shape| match &shape.shape { egui::Shape::Rect(icon) if icon.brush.is_some() => Some(icon.fill.a()), _ => None }).max().unwrap_or(0);
+                // Only the left navigation group moves. Linux also paints a
+                // stationary menu icon on the right under native decorations.
+                let alpha = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(icon) if icon.brush.is_some() && icon.rect.center().x < 600.0 => {
+                        Some(icon.fill.a())
+                    }
+                    _ => None,
+                }).max().unwrap_or(0);
                 samples.push(alpha);
             }
             assert!(samples[0] > samples[1] && samples[1] > samples[2], "moving controls must fade out: {mode:?}, {samples:?}");

@@ -2,7 +2,6 @@
 //! resource bytes are retained. Unsupported headers use the normal fallback.
 use super::*;
 use std::collections::BTreeMap;
-use std::io::Cursor;
 
 const MAX_IMAGES: usize = 512;
 const MAX_URI_BYTES: usize = 4096;
@@ -70,12 +69,14 @@ impl ImageDimensions {
         if let Some(dimensions) = self.get(href) {
             return dimensions;
         }
-        let dimensions = image::ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()
-            .and_then(|reader| reader.into_dimensions().ok())
-            .filter(|(width, height)| *width > 0 && *height > 0)
-            .map(|(width, height)| [width, height]);
+        self.record_size(href, crate::html_context::image_dimensions(bytes))
+    }
+
+    pub(super) fn record_size(
+        self: &Arc<Self>,
+        href: &PublicationUrl,
+        dimensions: Option<[u32; 2]>,
+    ) -> Option<[u32; 2]> {
         let uri = href.resource_url().to_string();
         if uri.len() > MAX_URI_BYTES {
             return dimensions;

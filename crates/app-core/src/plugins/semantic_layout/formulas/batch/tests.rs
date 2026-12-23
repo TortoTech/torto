@@ -192,6 +192,7 @@ fn batch_retries_only_missing_items_without_reviewing_valid_siblings() {
             url: "data:image/jpeg;base64,fixture".into(),
             candidate: Candidate {
                 image: ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -316,6 +317,7 @@ fn run_batch_fixture(replies: Vec<(Value, Vec<usize>)>) -> Vec<Option<Response>>
             url: "data:image/jpeg;base64,fixture".into(),
             candidate: Candidate {
                 image: ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,

@@ -3959,6 +3959,7 @@ mod tests {
                     href: descriptor.href.clone(),
                     blocks: vec![rebook_publication::Block::Image(
                         rebook_publication::ImageBlock {
+                            decoration: None,
                             ocr_text: None,
                             formula_image: false,
                             formula: None,

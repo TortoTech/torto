@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,29 @@ pub(crate) use rebook_app_core::environment::{INSTANCE_LOCK, UPDATE_LOCK};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum InstanceRequest {
-    Activate { request_id: String },
-    OpenBook { path: PathBuf, request_id: String },
+    Activate {
+        request_id: String,
+    },
+    OpenBook {
+        #[cfg_attr(target_os = "linux", serde(with = "linux_path"))]
+        path: PathBuf,
+        request_id: String,
+    },
+}
+
+// Linux file names need not be UTF-8. Preserve the exact bytes from args_os.
+#[cfg(target_os = "linux")]
+mod linux_path {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    pub(super) fn serialize<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(path.as_os_str().as_bytes())
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        Vec::<u8>::deserialize(d).map(|bytes| std::ffi::OsString::from_vec(bytes).into())
+    }
 }
 
 impl InstanceRequest {
@@ -103,8 +124,14 @@ fn data_dir_hash(data: &Path) -> String {
     #[cfg(target_os = "windows")]
     let identity = rebook_windows_window_background::instance::directory_identity_key(data)
         .unwrap_or_else(|| canonical_fallback_key(data));
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let identity = canonical_fallback_key(data);
+    #[cfg(target_os = "linux")]
+    let identity = fs::canonicalize(data)
+        .unwrap_or_else(|_| data.to_owned())
+        .into_os_string();
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
 
     let digest = Sha256::digest(identity.as_bytes());
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
@@ -118,7 +145,7 @@ pub(crate) fn pipe_name_for_data_dir(data: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn unix_socket_path_for_data_dir(data: &Path) -> PathBuf {
+pub(crate) fn unix_socket_path_for_data_dir(data: &Path) -> std::io::Result<PathBuf> {
     // Use a fixed short path in `/tmp` scoped to the effective user so it never
     // depends on per-process `TMPDIR` or exceeds `SUN_LEN` (104 bytes).
     let uid = std::fs::metadata(data)
@@ -126,9 +153,37 @@ pub(crate) fn unix_socket_path_for_data_dir(data: &Path) -> PathBuf {
         .unwrap_or(0);
     let hash = data_dir_hash(data);
     let short = &hash[..16.min(hash.len())];
-    PathBuf::from(format!("/tmp/torto-ipc-{uid}-{short}.sock"))
+    Ok(PathBuf::from(format!("/tmp/torto-ipc-{uid}-{short}.sock")))
 }
 
+#[cfg(target_os = "linux")]
+fn unix_socket_path_for_data_dir(data: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let uid = rustix::process::geteuid().as_raw();
+    let private = |dir: &Path| {
+        dir.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    };
+    let name = format!("{}.sock", data_dir_hash(data));
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute() && private(root))
+        .map(|root| root.join("torto"))
+        .filter(|dir| dir.join(&name).as_os_str().len() < 108)
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/torto-ipc-{uid}")));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if !private(&dir) {
+        return Err(std::io::Error::other(
+            "Torto IPC directory must be private and owned by the current user",
+        ));
+    }
+    Ok(dir.join(name))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn canonical_fallback_key(data: &Path) -> String {
     let path = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
     #[cfg(target_os = "windows")]
@@ -141,7 +196,7 @@ fn canonical_fallback_key(data: &Path) -> String {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) enum ForwardOutcome {
     Forwarded,
     NotListening,
@@ -171,7 +226,7 @@ pub(crate) fn try_forward_request(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn try_forward_request(
     data: &Path,
     request: &InstanceRequest,
@@ -180,7 +235,10 @@ pub(crate) fn try_forward_request(
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    let socket_path = unix_socket_path_for_data_dir(data);
+    let socket_path = match unix_socket_path_for_data_dir(data) {
+        Ok(path) => path,
+        Err(e) => return ForwardOutcome::Failed(e),
+    };
     let Ok(payload) = serde_json::to_vec(request) else {
         return ForwardOutcome::Failed(std::io::Error::other("Failed to serialize IPC request"));
     };
@@ -199,7 +257,10 @@ pub(crate) fn try_forward_request(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let len = (payload.len() as u32).to_le_bytes();
-    if let Err(err) = stream.write_all(&len).and_then(|_| stream.write_all(&payload)) {
+    if let Err(err) = stream
+        .write_all(&len)
+        .and_then(|_| stream.write_all(&payload))
+    {
         return ForwardOutcome::Failed(err);
     }
     let mut reply_len = [0u8; 4];
@@ -300,15 +361,17 @@ fn dispatch_to_proxy(proxy: &EventLoopProxy<UserEvent>, request: InstanceRequest
 pub(crate) struct InstanceServer {
     #[cfg(target_os = "windows")]
     pipe_name: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     socket_path: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    wakeup: std::os::unix::net::UnixStream,
     stop: Arc<AtomicBool>,
     inbox: Arc<ServerInbox>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InstanceServer {
-    pub(crate) fn start(data: &Path) -> Self {
+    pub(crate) fn start(data: &Path) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let inbox = Arc::new(ServerInbox::new());
         #[cfg(target_os = "windows")]
@@ -338,32 +401,46 @@ impl InstanceServer {
                 })
                 .ok()
         };
-        #[cfg(target_os = "macos")]
-        let socket_path = unix_socket_path_for_data_dir(data);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let socket_path = unix_socket_path_for_data_dir(data)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (wakeup, shutdown) = std::os::unix::net::UnixStream::pair()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let thread = {
-            let socket_path = socket_path.clone();
+            use std::os::unix::fs::FileTypeExt;
+            // Only the holder of the library lock may remove a stale socket.
+            if socket_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+            {
+                fs::remove_file(&socket_path)?;
+            }
+            let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+            listener.set_nonblocking(true)?;
             let stop = Arc::clone(&stop);
             let inbox = Arc::clone(&inbox);
-            std::thread::Builder::new()
-                .name("torto-instance-ipc".into())
-                .spawn(move || serve_unix_socket(&socket_path, stop, inbox))
-                .ok()
+            Some(
+                std::thread::Builder::new()
+                    .name("torto-instance-ipc".into())
+                    .spawn(move || serve_unix_socket(listener, shutdown, stop, inbox))?,
+            )
         };
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let thread = {
             let _ = data;
             None
         };
-        Self {
+        Ok(Self {
             #[cfg(target_os = "windows")]
             pipe_name,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             socket_path,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            wakeup,
             stop,
             inbox,
             thread,
-        }
+        })
     }
 
     pub(crate) fn attach_proxy(&self, proxy: EventLoopProxy<UserEvent>) {
@@ -375,19 +452,33 @@ impl InstanceServer {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn serve_unix_socket(socket_path: &Path, stop: Arc<AtomicBool>, inbox: Arc<ServerInbox>) {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn serve_unix_socket(
+    listener: std::os::unix::net::UnixListener,
+    shutdown: std::os::unix::net::UnixStream,
+    stop: Arc<AtomicBool>,
+    inbox: Arc<ServerInbox>,
+) {
+    use rustix::event::{PollFd, PollFlags, poll};
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-
-    let _ = fs::remove_file(socket_path);
-    let Ok(listener) = UnixListener::bind(socket_path) else {
-        return;
-    };
-    let _ = listener.set_nonblocking(true);
+    // A private wakeup fd works even if the session's runtime directory
+    // disappears at logout. No timer, and no blocking connect during shutdown.
+    let mut fds = [
+        PollFd::new(&listener, PollFlags::IN),
+        PollFd::new(&shutdown, PollFlags::IN),
+    ];
     while !stop.load(Ordering::Acquire) {
+        match poll(&mut fds, None) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+            Ok(_) if !fds[1].revents().is_empty() => break,
+            Ok(_) => {}
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -413,15 +504,11 @@ fn serve_unix_socket(socket_path: &Path, stop: Arc<AtomicBool>, inbox: Arc<Serve
                     }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(40));
-            }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
-    let _ = fs::remove_file(socket_path);
 }
 
 impl Drop for InstanceServer {
@@ -430,17 +517,63 @@ impl Drop for InstanceServer {
         self.stop.store(true, Ordering::Release);
         #[cfg(target_os = "windows")]
         rebook_windows_window_background::instance::wake_pipe_for_shutdown(&self.pipe_name);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let _ = self.wakeup.shutdown(std::net::Shutdown::Both);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        #[cfg(target_os = "macos")]
-        let _ = fs::remove_file(&self.socket_path);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if self
+                .socket_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+            {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_private_socket_recovers_and_forwards_exact_paths_once() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("torto-ipc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = unix_socket_path_for_data_dir(&dir).unwrap();
+        assert_eq!(
+            path.parent().unwrap().metadata().unwrap().mode() & 0o777,
+            0o700
+        );
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let server = InstanceServer::start(&dir).unwrap();
+        let file = dir.join(std::ffi::OsStr::from_bytes(b"test \xff.epub"));
+        let request = InstanceRequest::open_book(&file);
+        for _ in 0..2 {
+            assert!(matches!(
+                try_forward_request(&dir, &request, Duration::from_secs(1)),
+                ForwardOutcome::Forwarded
+            ));
+        }
+        assert_eq!(server.inbox.state.lock().unwrap().pending, [request]);
+        drop(server);
+        assert!(!path.exists());
+        let server = InstanceServer::start(&dir).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"keep").unwrap();
+        drop(server);
+        assert!(InstanceServer::start(&dir).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn open_book_request_resolves_relative_paths_and_roundtrips_json() {
