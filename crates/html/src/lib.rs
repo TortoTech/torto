@@ -73,6 +73,8 @@ pub struct SectionParseHints<'a> {
     pub ignore_body_margins: bool,
     /// The publication navigation identifies this entire resource as Notes/Endnotes.
     pub note_section: bool,
+    /// Resources identified exclusively as notes by the publication TOC.
+    pub note_documents: Option<&'a HashSet<String>>,
     /// Known navigation resources and ancestor chapter targets, not guessed filenames.
     pub navigation_documents: &'a [PublicationUrl],
     pub ancestor_targets: &'a [PublicationUrl],
@@ -83,10 +85,14 @@ pub struct SectionParseHints<'a> {
 }
 
 mod linked_footnotes;
+mod one_way_notes;
+pub use one_way_notes::is_notes_title;
 
 fn classify_footnote_links(
     document: &Document<'_>,
     base: &PublicationUrl,
+    hints: SectionParseHints<'_>,
+    definitions: &mut HashSet<roxmltree::NodeId>,
 ) -> HashMap<usize, LinkRole> {
     let anchors = document
         .descendants()
@@ -119,8 +125,12 @@ fn classify_footnote_links(
         }
     }
 
+    // Table legends can link back to just the first cell using a symbol.
+    // Establish one exact reciprocal pair before accepting other cells.
+    let mut table_symbols = HashSet::new();
     for (index, node) in anchors.iter().copied().enumerate() {
-        if media_return_link(node)
+        let cell = table_symbol(node);
+        if cell.is_none() && media_return_link(node)
             && roles.get(&node.range().start) != Some(&LinkRole::FootnoteReference)
         {
             roles.insert(node.range().start, LinkRole::Normal);
@@ -170,6 +180,19 @@ fn classify_footnote_links(
             continue;
         };
 
+        if let Some((table, marker)) = cell {
+            if link_has_preceding_block_text(counterpart)
+                || !counterpart.ancestors().any(|n| n.has_tag_name("p")
+                    && node_text(n).chars().any(char::is_alphanumeric))
+                || explicit_link_role(node) == Some(LinkRole::Normal)
+            {
+                continue;
+            }
+            table_symbols.insert((table, target_fragment, marker));
+            roles.entry(node.range().start).or_insert(LinkRole::FootnoteReference);
+            roles.entry(counterpart.range().start).or_insert(LinkRole::FootnoteBacklink);
+            continue;
+        }
         let node_has_prose_before = link_has_preceding_block_text(node);
         let counterpart_has_prose_before = link_has_preceding_block_text(counterpart);
         let (reference, backlink) = match (node_has_prose_before, counterpart_has_prose_before) {
@@ -184,6 +207,25 @@ fn classify_footnote_links(
         roles
             .entry(backlink.range().start)
             .or_insert(LinkRole::FootnoteBacklink);
+    }
+    if !table_symbols.is_empty() {
+        for (&node, target) in anchors.iter().zip(&targets) {
+            if !roles.contains_key(&node.range().start)
+                && let Some(target) = target
+                && target.path() == base.path()
+                && let Some(id) = target.fragment()
+                && let Some((table, marker)) = table_symbol(node)
+                && table_symbols.contains(&(table, id, marker))
+            {
+                roles.insert(node.range().start, LinkRole::FootnoteReference);
+            }
+        }
+    }
+    let pending = one_way_notes::collect(
+        &anchors, &targets, &by_fragment, base, hints, &mut roles, definitions,
+    );
+    if let Some(load) = hints.linked_footnote_document {
+        linked_footnotes::classify(document, base, load, &mut roles, pending, hints.note_documents);
     }
     roles
 }
@@ -232,6 +274,13 @@ fn explicit_link_role(node: Node<'_, '_>) -> Option<LinkRole> {
         }
     }
     None
+}
+
+fn table_symbol(node: Node<'_, '_>) -> Option<(roxmltree::NodeId, String)> {
+    let cell = node.ancestors().find(|n| n.has_tag_name("td") || n.has_tag_name("th"))?;
+    let table = cell.ancestors().find(|n| n.has_tag_name("table"))?;
+    let text = node_text(node);
+    rebook_publication::is_note_symbol(&text).then(|| (table.id(), text.trim().to_owned()))
 }
 
 fn media_return_link(node: Node<'_, '_>) -> bool {
@@ -287,7 +336,7 @@ fn normalize_footnote_marker(marker: &str) -> Option<String> {
     let compact = !marker.is_empty()
         && marker.chars().count() <= 8
         && marker.chars().all(|character| {
-            character.is_alphanumeric() || matches!(character, '*' | '†' | '‡' | '§')
+            character.is_alphanumeric() || matches!(character, '*' | '†' | '‡' | '§' | '¶' | '＊' | '※')
         });
     compact.then(|| marker.to_owned())
 }
@@ -419,10 +468,8 @@ pub fn parse_section_with_canvas(
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "body")
         .unwrap_or_else(|| document.root_element());
-    let mut footnote_links = classify_footnote_links(&document, &descriptor.href);
-    if let Some(load) = hints.linked_footnote_document {
-        linked_footnotes::classify(&document, &descriptor.href, load, &mut footnote_links);
-    }
+    let mut definitions = HashSet::new();
+    let footnote_links = classify_footnote_links(&document, &descriptor.href, hints, &mut definitions);
     #[cfg(debug_assertions)]
     let links_finished = profile_started.elapsed();
     let mut parser = ReadingIrParser::new(
@@ -432,6 +479,7 @@ pub fn parse_section_with_canvas(
         footnote_links,
         &mut is_decorative_separator_image,
     );
+    parser.numbered_definitions = definitions;
     parser.enable_math_delimiters = document_enables_math_delimiters(&document);
     if !hints.note_section {
         parser.inferred_lists = paragraph_lists::detect(
@@ -537,6 +585,7 @@ struct ReadingIrParser<'a> {
     seen_anchors: HashSet<String>,
     styles: StyleSheet,
     footnote_links: HashMap<usize, LinkRole>,
+    numbered_definitions: HashSet<roxmltree::NodeId>,
     paragraph_list_indents: Vec<f32>,
     suppressed_content: bool,
     inside_breadcrumb: bool,
@@ -580,6 +629,7 @@ impl<'a> ReadingIrParser<'a> {
             seen_anchors: HashSet::new(),
             styles,
             footnote_links,
+            numbered_definitions: HashSet::new(),
             paragraph_list_indents: Vec::new(),
             suppressed_content: false,
             inside_breadcrumb: false,
@@ -1227,6 +1277,7 @@ impl<'a> ReadingIrParser<'a> {
             && self.styles.visually_hidden(node)
             && !node.descendants().filter(Node::is_element).any(|n|
                 is_semantic_footnote_definition(n)
+                    || self.numbered_definitions.contains(&n.id())
                     || is_implicit_note_container(n, &self.footnote_links)
                     || note_entry_starts_at(n, &self.footnote_links, false))
         {
@@ -1303,7 +1354,11 @@ impl<'a> ReadingIrParser<'a> {
             self.parse_implicit_note_container(node)?;
             return Ok(());
         }
-        if !self.inside_note_definition && note_entry_starts_at(node, &self.footnote_links, false) {
+        if !self.inside_note_definition
+            && (self.numbered_definitions.contains(&node.id())
+                || note_entry_starts_at(node, &self.footnote_links, false))
+        {
+            self.inferred_lists.remove(&node.id());
             self.parse_note_definition_nodes(&[node])?;
             return Ok(());
         }

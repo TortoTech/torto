@@ -7,6 +7,8 @@ mod headings;
 pub mod links;
 pub mod media_notes;
 pub mod media_references;
+mod note_numbers;
+pub use note_numbers::{is_note_symbol, split_note_number};
 mod toc;
 pub use headings::{heading_ordinal_key, is_heading_separator};
 pub use toc::{TocMatch, toc_entry_for_href};

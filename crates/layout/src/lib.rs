@@ -3735,7 +3735,7 @@ impl LayoutEngine {
                 typography,
                 available_width,
                 self.formula_fonts(),
-                reader_style.focus_footnote_icons,
+                reader_style.focus_footnote_icons.then_some(context),
                 reader_style.typesetting.mode == TypesettingMode::Unified,
                 reader_style.typesetting.mode == TypesettingMode::Unified
                     || reader_style.website_icons,
@@ -6213,7 +6213,7 @@ fn prepare_inline_content(
     typography: &ReaderTypography,
     available_width: f32,
     formula_fonts: formula_raster::Fonts<'_>,
-    focus_footnote_icons: bool,
+    note_context: Option<TextContext>,
     unified_math: bool,
     website_icons: bool,
     inline_rasters: &[Option<RasterImage>],
@@ -6235,7 +6235,7 @@ fn prepare_inline_content(
     let mut spans = Vec::new();
     let mut inline_images = Vec::new();
     let mut next_footnote_reference_group = 1_u32;
-    let footnote_groups = if focus_footnote_icons {
+    let footnote_groups = if note_context.is_some() {
         paragraph_footnotes(block)
     } else {
         Vec::new()
@@ -6311,7 +6311,13 @@ fn prepare_inline_content(
                 if footnote_group.is_some_and(|(_, range)| range.start != inline_index) {
                     continue;
                 }
-                let numbered_note = footnote_group.filter(|_| unified_math);
+                // A table symbol may also encode information in the cell itself.
+                // Paint the authored glyph with the same hit target as a numbered note.
+                let keep_symbol = note_context == Some(TextContext::Table)
+                    && footnote_group.is_some()
+                    && run.style.link_role == LinkRole::FootnoteReference
+                    && rebook_publication::is_note_symbol(&run.text);
+                let numbered_note = footnote_group.filter(|_| unified_math || keep_symbol);
                 if run.style.inline_citation != 0
                     && inline_index > 0
                     && matches!(&block.content[inline_index-1], Inline::Text(previous) if previous.style.inline_citation == run.style.inline_citation)
@@ -6396,18 +6402,26 @@ fn prepare_inline_content(
                         .flat_map(Inline::text_runs)
                         .map(|run| run.text.as_str())
                         .collect();
-                    if unified_math {
+                    if unified_math || keep_symbol {
                         let number = if run.style.footnote_number == 0 {
                             index as u32 + 1
                         } else {
                             run.style.footnote_number
                         };
-                        let label = number.to_string();
-                        text.push_str(&label);
-                        text.extend(std::iter::repeat_n(
-                            '\u{2060}',
-                            original.chars().count().saturating_sub(label.len()),
-                        ));
+                        if keep_symbol {
+                            text.push_str(&original);
+                        } else {
+                            let label = number.to_string();
+                            text.push_str(&label);
+                            text.extend(std::iter::repeat_n(
+                                '\u{2060}',
+                                original.chars().count().saturating_sub(label.len()),
+                            ));
+                            style.size_scale = 0.78;
+                            style.baseline = TextBaseline::Superscript;
+                            style.bold = false;
+                            style.italic = false;
+                        }
                         citations.push(InlineCitationPlacement {
                             owner_id: block.style.reference_owner.or_else(|| {
                                 block
@@ -6421,10 +6435,6 @@ fn prepare_inline_content(
                             original,
                             number: 0x2000_0000 | number,
                         });
-                        style.size_scale = 0.78;
-                        style.baseline = TextBaseline::Superscript;
-                        style.bold = false;
-                        style.italic = false;
                     } else {
                         text.push_str(&footnote_icon_placeholder(&original));
                     }
@@ -8324,6 +8334,38 @@ mod tests {
     }
 
     #[test]
+    fn table_footnotes_keep_the_symbol_and_clickable_group_in_both_styles() {
+        for marker in ["*", "**", "†"] {
+            let block = TextBlock {
+                kind: TextBlockKind::Paragraph,
+                content: vec![Inline::Text(TextRun {
+                    text: marker.into(),
+                    style: TextStyle {
+                        link_role: LinkRole::FootnoteReference,
+                        footnote_number: 12,
+                        ..Default::default()
+                    },
+                    link: Some(PublicationUrl::parse("chapter.xhtml#legend").unwrap()),
+                })],
+                style: Default::default(),
+                source: None,
+            };
+            for unified in [true, false] {
+                let (text, spans, _, _, citations, _, _) = prepare_inline_content(
+                    &block, Rgba::BLACK, &ReaderTypography::default(), 320.0,
+                    formula_raster::Fonts::default(), Some(TextContext::Table), unified,
+                    false, &[], &mut [], None,
+                );
+                assert_eq!(text, marker);
+                assert_eq!(spans[0].style.baseline, TextBaseline::Normal);
+                assert_eq!(spans[0].footnote_reference_group, 0x2000_0000 | 12);
+                assert_eq!(citations[0].number, spans[0].footnote_reference_group);
+                assert_eq!(citations[0].original, marker);
+            }
+        }
+    }
+
+    #[test]
     fn unified_footnotes_are_numbered_per_paragraph_and_preserve_original_markers() {
         let mut content = Vec::new();
         for index in 0..12 {
@@ -8355,7 +8397,7 @@ mod tests {
                 &ReaderTypography::default(),
                 320.0,
                 formula_raster::Fonts::default(),
-                true,
+                Some(TextContext::Flow),
                 true,
                 true,
                 &[],
@@ -8444,7 +8486,7 @@ mod tests {
             &ReaderTypography::default(),
             320.0,
             formula_raster::Fonts::default(),
-            true,
+            Some(TextContext::Flow),
             false,
             false,
             &[],
@@ -8473,7 +8515,7 @@ mod tests {
             &ReaderTypography::default(),
             320.0,
             formula_raster::Fonts::default(),
-            false,
+            None,
             false,
             false,
             &[],
@@ -8510,7 +8552,7 @@ mod tests {
         for unified in [false, true] {
             let (value, spans, _, _, _, _, _) = prepare_inline_content(
                 &block, Rgba::BLACK, &ReaderTypography::default(), 320.0,
-                formula_raster::Fonts::default(), true, unified, false, &[], &mut [], None,
+                formula_raster::Fonts::default(), Some(TextContext::Flow), unified, false, &[], &mut [], None,
             );
             assert_eq!(spans.iter().filter(|span| span.footnote_reference_group != 0).count(), 1);
             assert_eq!(value.chars().count(), 6);
@@ -8739,7 +8781,7 @@ mod tests {
             &typography,
             320.0,
             formula_raster::Fonts::default(),
-            false,
+            None,
             false,
             false,
             &[Some(raster), None],
@@ -8799,7 +8841,7 @@ mod tests {
             &typography,
             320.0,
             formula_raster::Fonts::default(),
-            false,
+            None,
             false,
             false,
             &[Some(raster)],

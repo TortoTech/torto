@@ -86,7 +86,10 @@ impl StoredBlockTranslation {
                 || self.whole.as_deref(),
                 |segment| self.segments.get(&segment).map(String::as_str),
             )
-            .is_some_and(|text| validate_translation_image_placeholders(&input.text, text).is_ok())
+            .is_some_and(|text| {
+                validate_translation_image_placeholders(&input.text, text).is_ok()
+                    && validate_translation_footnotes(&input.text, text).is_ok()
+            })
     }
 }
 
@@ -3593,6 +3596,22 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn stale_translation_without_newly_detected_notes_needs_refresh() {
+        let cached = StoredBlockTranslation {
+            whole: Some("正文*".into()),
+            ..Default::default()
+        };
+        let mut input = TranslationBlockInput {
+            block_index: 0,
+            segment_index: None,
+            text: "Text*".into(),
+        };
+        assert!(cached.matches_input(&input));
+        input.text = "Text<t-note-1/>".into();
+        assert!(!cached.matches_input(&input));
     }
 
     #[test]
