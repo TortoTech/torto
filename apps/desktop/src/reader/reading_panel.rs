@@ -42,7 +42,6 @@ enum Dialog {
     Cache(u64),
     Delete(u64),
     Changes(After),
-    Save(After),
     Name(Option<u64>, After),
 }
 #[derive(Default)]
@@ -695,7 +694,11 @@ impl DesktopReader {
             if dirty && !managing {
                 let save = l.text("保存当前设置", "Save current settings");
                 if ui::settings_action_button(ui, save, true, Some(size)).clicked() {
-                    self.save_theme(After::Stay);
+                    self.panel.open(if themes.selected == 0 {
+                        Dialog::Name(None, After::Stay)
+                    } else {
+                        Dialog::Changes(After::Stay)
+                    });
                 }
             } else {
                 // Keep the management action in the right column in every state.
@@ -846,13 +849,6 @@ impl DesktopReader {
         }
     }
 
-    fn save_theme(&mut self, after: After) {
-        self.panel.open(if self.panel.profiles.selected == 0 {
-            Dialog::Name(None, after)
-        } else {
-            Dialog::Save(after)
-        });
-    }
     fn finish_theme(&mut self, mut themes: Themes, after: After) {
         self.panel.dismiss();
         match after {
@@ -950,48 +946,26 @@ impl DesktopReader {
                     }
                 });
             }
-            Dialog::Save(after) => {
-                ui.label(l.text(
-                    "更新当前主题，或另存为新主题。",
-                    "Update this theme or save a copy.",
-                ));
+            Dialog::Changes(after) => {
+                let stay = after == After::Stay;
+                // Standard is read-only, and a theme pending deletion can only be copied.
+                let can_update = p.selected != 0 && !matches!(after, After::Delete(_));
+                ui.label(if stay {
+                    l.text("更新当前主题，或另存为新主题。", "Update this theme or save a copy.")
+                } else {
+                    l.text("保存当前修改？", "Save the current changes?")
+                });
                 ui::dialog_actions(ui, |ui| {
-                    if ui::dialog_action_button(ui, l.text("更新", "Update"), true).clicked() {
-                        let mut t = (*p).clone();
-                        t.update();
-                        self.finish_theme(t, after)
+                    let save = if stay { l.text("更新", "Update") } else { l.text("保存", "Save") };
+                    if can_update && ui::dialog_action_button(ui, save, true).clicked() {
+                        let mut themes = (*p).clone();
+                        themes.update();
+                        self.finish_theme(themes, after);
                     }
-                    if ui::dialog_action_button(ui, l.text("另存为", "Save as"), false).clicked()
-                    {
+                    if ui::dialog_action_button(ui, l.text("另存为", "Save as"), !can_update).clicked() {
                         self.panel.open(Dialog::Name(None, after));
                     }
-                    if ui::dialog_action_button(ui, cancel, false).clicked() {
-                        self.panel.dismiss();
-                    }
-                });
-            }
-            Dialog::Changes(after) => {
-                ui.label(l.text("保存当前修改？", "Save the current changes?"));
-                ui::dialog_actions(ui, |ui| {
-                    if ui::dialog_action_button(
-                        ui,
-                        if matches!(after, After::Delete(_)) {
-                            l.text("另存为", "Save as")
-                        } else {
-                            l.text("保存", "Save")
-                        },
-                        true,
-                    )
-                    .clicked()
-                    {
-                        if matches!(after, After::Delete(_)) {
-                            self.panel.open(Dialog::Name(None, after))
-                        } else {
-                            self.save_theme(after)
-                        }
-                    }
-                    if ui::dialog_action_button(ui, l.text("不保存", "Discard"), false).clicked()
-                    {
+                    if !stay && ui::dialog_action_button(ui, l.text("不保存", "Discard"), false).clicked() {
                         if let After::Delete(id) = after {
                             self.panel.open(Dialog::Delete(id))
                         } else {
@@ -1594,7 +1568,39 @@ mod tests {
         let saved = apply_profiles(&mut reader);
         assert!(saved.contains_key("Evening") && !saved.contains_key("Save current settings"));
         let id = reader.panel.profiles.selected;
+
+        // Switching away from a named theme saves the draft and selects the
+        // destination in a single settings change, without another prompt.
+        Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 75;
+        click(&mut reader, "Standard");
+        click(&mut reader, "Save");
+        assert!(reader.panel.dialog.is_none(), "Save prompted again");
+        apply_profiles(&mut reader);
+        assert_eq!(reader.panel.profiles.selected, 0);
+        assert_eq!(reader.panel.profiles.draft.brightness, brightness);
+        assert_eq!(reader.panel.profiles.list.len(), 2);
+        assert!(!reader.panel.profiles.dirty());
+
+        // The built-in theme cannot be overwritten.
+        Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 65;
+        click(&mut reader, "Evening");
+        let prompt = frame(&mut reader, vec![]);
+        assert!(prompt.contains_key("Save as") && !prompt.contains_key("Save"));
+        click(&mut reader, "Discard");
+        apply_profiles(&mut reader);
+        assert_eq!(reader.panel.profiles.selected, id);
+        assert_eq!(reader.panel.profiles.draft.brightness, 75);
+
         Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 80;
+        click(&mut reader, "Standard");
+        click(&mut reader, "Save as");
+        check_name_dialog(&mut reader);
+        click(&mut reader, "Cancel");
+        assert!(reader.panel.dialog.is_none());
+        assert!(reader.take_settings_change_request().is_none());
+        assert_eq!(reader.panel.profiles.selected, id);
+        assert_eq!(reader.panel.profiles.draft.brightness, 80);
+        assert!(reader.panel.profiles.dirty());
         click(&mut reader, "Manage themes");
         let managing = frame(&mut reader, vec![]);
         assert!(!managing.contains_key("Save current settings"));

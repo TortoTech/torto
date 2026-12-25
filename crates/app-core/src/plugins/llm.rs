@@ -5,7 +5,7 @@ mod history;
 pub(super) mod tests;
 mod transport;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -112,7 +112,7 @@ fn cache_key(
         request.additional_params, request.tools
     ));
     // Don't put book text or image data in cache keys.
-    hash.update([u8::from(request.chat_history.iter().any(|m| matches!(m, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::Image(_))))))]);
+    hash.update([u8::from(request.chat_history.iter().any(|m| matches!(m.as_ref(), Message::User { content } if content.iter().any(|c| matches!(c, UserContent::Image(_))))))]);
     format!("{:x}", hash.finalize())
 }
 
@@ -339,6 +339,7 @@ fn build_request(
                 .iter()
                 .map(|tool| {
                     serde_json::from_value::<ToolDefinition>(tool["function"].clone())
+                        .map(Arc::new)
                         .map_err(|e| e.to_string())
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -353,11 +354,12 @@ fn build_request(
     // Do not add our sampling default to models that reason by default and
     // reject it. Explicit caller options still go through SDK validation.
     let sampling = rig_core::providers::registry::ProviderId::catalog("openai")
-        .and_then(|id| rig_core::catalog::Catalog::builtin().find(id, model));
+        .and_then(|id| rig_core::catalog::Catalog::builtin().get(id, model))
+        .map(|entry| entry.spec);
     let default_temperature = sampling.is_none_or(|spec| match spec.sampling {
         Some(rig_core::catalog::Sampling::Never) => false,
         Some(rig_core::catalog::Sampling::ReasoningOff) => {
-            effort == ReasoningEffort::None || spec.reasoning.default.is_none()
+            effort == ReasoningEffort::None || spec.reasoning.default_effort().is_none()
         }
         _ => true,
     });
@@ -366,7 +368,10 @@ fn build_request(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mut request = CompletionRequest::new("");
-    request.chat_history = history::messages(provider, model, messages)?;
+    request.chat_history = history::messages(provider, model, messages)?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
     request.tool_choice = (!tools.is_empty()).then_some(ToolChoice::Auto);
     request.tools = tools;
     request.temperature = if thinking {
@@ -409,12 +414,13 @@ fn prepare_output(
             if !request.tools.is_empty() {
                 return Err("结构化结果工具不能覆盖已有业务工具".into());
             }
-            request.tools = vec![ToolDefinition {
+            request.tools = vec![Arc::new(ToolDefinition {
                 name: rig_core::message::ToolName::new(OUTPUT_TOOL).expect("nonempty tool name"),
                 description: "Return the final structured result; this does not execute an action."
                     .into(),
                 parameters: wire_schema,
-            }];
+                annotations: Default::default(),
+            })];
             request.tool_choice = Some(ToolChoice::Specific {
                 function_names: vec![
                     rig_core::message::ToolName::new(OUTPUT_TOOL).expect("nonempty tool name"),
@@ -439,14 +445,14 @@ fn prepare_output(
                     }
                 }
             }
-            request.chat_history.push(Message::system(format!(
-                "Return one complete JSON value that follows this Schema and its field descriptions. Omit Markdown fences and commentary. JSON Schema:\n{wire_schema}")));
+            request.chat_history.push(Arc::new(Message::system(format!(
+                "Return one complete JSON value that follows this Schema and its field descriptions. Omit Markdown fences and commentary. JSON Schema:\n{wire_schema}"))));
         }
         OutputMode::Auto => return Err("内部错误：未选择结构化输出模式".into()),
     }
     let mut instructions = Vec::new();
     request.chat_history.retain(|message| {
-        if let Message::System { content } = message {
+        if let Message::System { content } = message.as_ref() {
             instructions.push(content.clone());
             false
         } else {
@@ -456,7 +462,7 @@ fn prepare_output(
     if !instructions.is_empty() {
         request
             .chat_history
-            .insert(0, Message::system(instructions.join("\n\n")));
+            .insert(0, Arc::new(Message::system(instructions.join("\n\n"))));
     }
     Ok((request, wrapped))
 }
@@ -849,7 +855,7 @@ async fn dispatch(
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     let http = HTTP
         .get_or_init(|| {
-            crate::http::builder()
+            crate::http::model_client_builder()
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .expect("HTTP client initialization")

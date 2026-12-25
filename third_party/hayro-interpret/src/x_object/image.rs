@@ -13,8 +13,8 @@ use kurbo::Affine;
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+    width: u32,
+    height: u32,
     pub(crate) color_space: Option<ColorSpace>,
     pub(crate) cache: Cache,
     pub(crate) interpolate: bool,
@@ -83,7 +83,6 @@ impl<'a> ImageXObject<'a> {
         }
 
         let image_cs = if kind.is_mask() {
-            // Masks are always single-channel.
             Some(ColorSpace::device_gray())
         } else {
             let cs_obj = dict
@@ -93,9 +92,7 @@ impl<'a> ImageXObject<'a> {
             cs_obj
                 .clone()
                 .and_then(|c| ColorSpace::new(c, cache))
-                // Inline images can also refer to color spaces by name.
-                // Apparently, some PDF producers also do this for normal images,
-                // though the PDF spec forbids it. See https://github.com/LaurenzV/hayro/pull/1311.
+                // Against the spec, some producers name color spaces in image XObjects (#1311).
                 .or_else(|| {
                     cs_obj
                         .and_then(|c| c.into_name())
@@ -153,24 +150,27 @@ impl<'a> ImageXObject<'a> {
             0.0,
             1.0,
         ]));
-        let transform = context.get().ctm;
+        let transform = context.ctm();
 
         let has_alpha = self.has_mask();
 
-        let mut soft_mask = std::mem::take(&mut context.get_mut().graphics_state.soft_mask);
-        let blend_mode = std::mem::take(&mut context.get_mut().graphics_state.blend_mode);
+        let mut soft_mask = std::mem::take(&mut context.compositing_mut().soft_mask);
+        let blend_mode = std::mem::take(&mut context.compositing_mut().blend_mode);
 
-        // If image has a soft mask, the soft mask from the graphics state
-        // should be discarded.
         if has_alpha {
             soft_mask = None;
         }
 
         device.push_transparency_group(
-            context.get().graphics_state.non_stroke_alpha,
+            context.fill_paint().alpha,
             std::mem::take(&mut soft_mask),
             blend_mode,
+            false,
+            false,
         );
+
+        // The transparency group already applies the fill alpha.
+        context.fill_paint_mut().alpha = 1.0;
 
         let image = if self.kind.is_mask() {
             Image::Stencil(StencilImage {

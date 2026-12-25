@@ -1196,32 +1196,6 @@ impl GpuState {
         }
         let init_finished = started.elapsed();
         let renderer = self.vello_renderer.as_mut().unwrap();
-        // Vello 0.10 can still omit a previously resolved ImageData on subsequent
-        // render_to_texture calls (linebender/vello#1809). Explicitly marking
-        // every image referenced by this scene dirty makes the persistent atlas
-        // re-upload those pixels before the scene is replayed.
-        if scene.refresh_image_atlas {
-            #[cfg(debug_assertions)]
-            if !scene.images.is_empty() && {
-                // Keep the atlas workaround, but avoid opening a log file for
-                // every animation frame containing an image.
-                static SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 60 == 0
-            } {
-                crate::diagnostics::log(
-                    "render.reader_images",
-                    &[
-                        crate::diagnostics::Field::Text("action", "refresh_atlas"),
-                        crate::diagnostics::Field::Usize("count", scene.images.len()),
-                        crate::diagnostics::Field::Bool("sampled", true),
-                    ],
-                );
-            }
-            for image in scene.images.iter() {
-                renderer.mark_override_image_dirty(image);
-            }
-        }
-        let atlas_finished = started.elapsed();
         let Some(target) = self.page_target.as_mut() else {
             return Ok(());
         };
@@ -1254,8 +1228,7 @@ impl GpuState {
                 "render.reader_breakdown",
                 &[
                     Field::F32("renderer_init_ms", ms(init_finished)),
-                    Field::F32("atlas_prepare_ms", ms(atlas_finished - init_finished)),
-                    Field::F32("scene_append_ms", ms(append_finished - atlas_finished)),
+                    Field::F32("scene_append_ms", ms(append_finished - init_finished)),
                     Field::F32("render_submit_ms", ms(submit_finished - append_finished)),
                 ],
             );
@@ -1269,7 +1242,6 @@ impl GpuState {
                         started.elapsed().as_secs_f32() * 1000.0,
                     ),
                     crate::diagnostics::Field::Usize("images", scene.images.len()),
-                    crate::diagnostics::Field::Bool("refresh_atlas", scene.refresh_image_atlas),
                 ],
             );
         }

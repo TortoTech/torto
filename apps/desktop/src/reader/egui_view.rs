@@ -6257,13 +6257,13 @@ fn capsule_slider(
     let mut right_rect = rect;
     left_rect.max.x = (rect.left() + height).min(thumb_x - radius);
     right_rect.min.x = (rect.right() - height).max(thumb_x + radius);
-    let left_visible = thumb_x - start >= radius + 8.0;
-    let right_visible = rect.right() - half - thumb_x >= radius + 10.0;
+    let left_clickable = thumb_x - start >= radius + 8.0;
+    let right_clickable = rect.right() - half - thumb_x >= radius + 10.0;
     let mut track_rect = rect;
-    if left_visible {
+    if left_clickable {
         track_rect.min.x = left_rect.right();
     }
-    if right_visible {
+    if right_clickable {
         track_rect.max.x = right_rect.left();
     }
 
@@ -6272,7 +6272,7 @@ fn capsule_slider(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .action_tip(tip)
     };
-    let left = left_visible.then(|| {
+    let left = left_clickable.then(|| {
         size_button(
             left_rect,
             "capsule-font-dec",
@@ -6283,7 +6283,7 @@ fn capsule_slider(
             },
         )
     });
-    let right = right_visible.then(|| {
+    let right = right_clickable.then(|| {
         size_button(
             right_rect,
             "capsule-font-inc",
@@ -6338,13 +6338,12 @@ fn capsule_slider(
     filled.max.x = center.x + height * 0.5;
     painter.rect_filled(rect, height * 0.5, p.pill_fill);
     painter.rect_filled(filled, height * 0.5, selected);
+    // Draw both endpoints below the thumb. Only their hit targets need to
+    // disappear near the ends, so the thumb remains draggable there.
     for (icon_x, button, icon_size, font_size) in [
         (start, left, 15., 12.),
         (rect.right() - half, right, 20., 17.),
     ] {
-        if (center.x - icon_x).abs() < radius + icon_size * 0.5 {
-            continue;
-        }
         let icon_center = Pos2::new(icon_x, center.y);
         if let Some(response) = button {
             painter.circle_filled(
@@ -6397,6 +6396,48 @@ fn capsule_slider(
         text,
     );
     (next != index).then_some(next)
+}
+
+#[test]
+fn capsule_slider_keeps_partially_covered_icons_under_the_thumb() {
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    crate::ui::configure(
+        &ctx,
+        &Default::default(),
+        rebook_layout::default_monospace_font(),
+        AppLanguage::English,
+        runtime.handle(),
+    );
+    // At these widths the thumb overlaps each endpoint in turn.
+    for (brightness, width, values) in [(true, 360., [34., 96.]), (false, 250., [17., 36.])] {
+        for value in values {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 60.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if brightness {
+                        brightness_slider(ui, value as u8, AppLanguage::English);
+                    } else {
+                        capsule_font_size_slider(ui, value, AppLanguage::English);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            let mut endpoints = 0;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Rect(r) if brightness && r.brush.is_some() => endpoints += 1,
+                    egui::Shape::Text(t) if !brightness && t.galley.text() == "A" => endpoints += 1,
+                    egui::Shape::Rect(r) if r.blur_width > 0. => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(endpoints, 2, "brightness={brightness}, value={value}");
+        }
+    }
 }
 
 #[test]
@@ -14599,7 +14640,7 @@ mod edge_gradient_tests {
                         let shadow = shadow.unwrap();
                         assert_eq!(shadow.calc_bounds().x_range(), header.x_range());
                         assert_eq!(shadow.calc_bounds().height(), 6.0);
-                        let alpha = if paper == Color32::WHITE { 20.0 } else { 38.0 };
+                        let alpha = if paper == Color32::WHITE { 12.0 } else { 24.0 };
                         assert_eq!(shadow.vertices[0].color.a(), (alpha * opacity) as u8);
                         assert_eq!(shadow.vertices[2].color.a(), 0);
                     }

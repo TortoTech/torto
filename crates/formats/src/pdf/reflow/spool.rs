@@ -70,7 +70,7 @@ mod tests {
             images: vec![[1.0, 2.0, 3.0, 4.0]],
             encoded_images: vec![
                 Some(EncodedImage {
-                    object: [27, 1],
+                    object: (27, 1),
                     width: 250,
                     height: 600,
                 }),

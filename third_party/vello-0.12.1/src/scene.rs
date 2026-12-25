@@ -254,19 +254,34 @@ impl Scene {
         let kernel_size = 2.5 * std_dev;
 
         let shape: Rect = rect.inflate(kernel_size, kernel_size);
-        self.draw_blurred_rounded_rect_in(&shape, transform, rect, brush, radius, std_dev);
+        self.draw_blurred_rounded_rect_in(&shape, transform, rect, brush, radius, std_dev, false);
     }
 
     /// Draw a rounded rectangle blurred with a gaussian filter in `shape`.
-    ///
-    /// For performance reasons, `shape` should not extend more than approximately 2.5 times
-    /// `std_dev` away from the edges of `rect` (as any such points will not be perceptably painted to,
-    /// but calculations will still be performed for them).
     ///
     /// This method effectively draws the blurred rounded rectangle clipped to the given shape.
     /// If just the blurred rounded rectangle is desired without clipping,
     /// use the simpler [`Self::draw_blurred_rounded_rect`].
     /// For many users, that method will be easier to use.
+    ///
+    /// The blurred rounded rectangle is `rect` with its corners rounded by `radius`, blurred by
+    /// a gaussian filter with a standard deviation of `std_dev`. Negative values of `std_dev`
+    /// are treated as zero.
+    ///
+    /// When `invert` is `false`, `brush` is painted with the coverage (`alpha`) of the blurred
+    /// rounded rectangle. Points which are more than approximately 2.5 times `std_dev` outside
+    /// of the edges of `rect` will not be perceptibly painted to, but calculations will still
+    /// be performed for them. So for performance reasons, `shape` should not extend further
+    /// than that.
+    ///
+    /// When `invert` is `true`, the inverse (`1 - alpha`) of that coverage is painted instead.
+    /// The coverage then falls off towards the inside of `rect`, and is effectively full at
+    /// all points of `shape` which are more than approximately 2.5 times `std_dev` outside of
+    /// the edges of `rect`. This means that the extent of the painted area is determined only
+    /// by `shape`, which can extend as far beyond `rect` as is needed.
+    /// This can be used to implement inset box shadows, by using the box as `shape`, the box
+    /// shrunk by the spread of the shadow and translated by its offset as `rect`, and the
+    /// corner radius of the box reduced by the spread as `radius`.
     pub fn draw_blurred_rounded_rect_in(
         &mut self,
         shape: &impl Shape,
@@ -275,6 +290,7 @@ impl Scene {
         brush: Color,
         radius: f64,
         std_dev: f64,
+        invert: bool,
     ) {
         let t = Transform::from_kurbo(&transform);
         self.encoding.encode_transform(t);
@@ -292,6 +308,7 @@ impl Scene {
                 rect.height() as _,
                 radius as _,
                 std_dev as _,
+                invert,
             );
         }
     }
@@ -598,6 +615,8 @@ impl<'a> DrawGlyphs<'a> {
     ///
     /// This supports emoji fonts in COLR and bitmap formats.
     /// `style` is ignored for these fonts.
+    /// Grayscale and monochrome bitmaps aren't supported; glyphs that have them are drawn from
+    /// their outlines.
     ///
     /// For these glyphs, the given [brush](Self::brush) is used as the "foreground color", and should
     /// be [`Solid`](Brush::Solid) for maximum compatibility.
@@ -605,7 +624,8 @@ impl<'a> DrawGlyphs<'a> {
         let font_index = self.run.font.index;
         let font = skrifa::FontRef::from_index(self.run.font.data.as_ref(), font_index).unwrap();
         let bitmaps = font.bitmap_strikes();
-        if font.colr().is_ok() && font.cpal().is_ok() || !bitmaps.is_empty() {
+        let has_color_bitmaps = !bitmaps.is_empty() && bitmaps.format() != Some(BitmapFormat::Ebdt);
+        if font.colr().is_ok() && font.cpal().is_ok() || has_color_bitmaps {
             self.try_draw_colr(style.into(), glyphs);
         } else {
             // Shortcut path - no need to test each glyph for a colr outline
@@ -680,11 +700,14 @@ impl<'a> DrawGlyphs<'a> {
                         false
                     }
                     None => match bitmaps.glyph_for_size(Size::new(ppem), glyph_id) {
-                        Some(bitmap) => {
+                        // Grayscale and monochrome masks aren't supported, so those glyphs are
+                        // drawn from their outlines, as in glifo. In a font with outlines, such as
+                        // Calibri, mask strikes are only meant for their exact sizes anyway.
+                        Some(bitmap) if !matches!(bitmap.data, bitmap::BitmapData::Mask(_)) => {
                             final_glyph = Some((EmojiLikeGlyph::Bitmap(bitmap), *glyph));
                             false
                         }
-                        None => true,
+                        _ => true,
                     },
                 }
             });
@@ -710,11 +733,10 @@ impl<'a> DrawGlyphs<'a> {
                                 continue;
                             }
                             let data: Box<[u8]> = data
-                                .chunks_exact(4)
-                                .flat_map(|bytes| {
-                                    let [b, g, r, a] = bytes.try_into().unwrap();
-                                    [r, g, b, a]
-                                })
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .flat_map(|&[b, g, r, a]| [r, g, b, a])
                                 .collect();
                             ImageData {
                                 // TODO: The design of the Blob type forces the double boxing
@@ -758,37 +780,8 @@ impl<'a> DrawGlyphs<'a> {
                                 height: bitmap.height,
                             }
                         }
-                        bitmap::BitmapData::Mask(mask) => {
-                            // TODO: Is this code worth having?
-                            let Some(masks) = bitmap_masks(mask.bpp) else {
-                                // TODO: Error once?
-                                log::warn!("Invalid bpp in bitmap glyph");
-                                continue;
-                            };
-
-                            if !mask.is_packed {
-                                // TODO: Error once?
-                                log::warn!("Unpacked mask data in font not yet supported");
-                                // TODO: How do we get the font name here?
-                                continue;
-                            }
-                            let alphas = mask.data.iter().flat_map(|it| {
-                                masks
-                                    .iter()
-                                    .map(move |mask| (it & mask.mask) >> mask.right_shift)
-                            });
-                            let data: Box<[u8]> = alphas
-                                .flat_map(|alpha| [u8::MAX, u8::MAX, u8::MAX, alpha])
-                                .collect();
-
-                            ImageData {
-                                // TODO: The design of the Blob type forces the double boxing
-                                data: Blob::new(Arc::new(data)),
-                                format: peniko::ImageFormat::Rgba8,
-                                alpha_type: peniko::ImageAlphaType::Alpha,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                            }
+                        bitmap::BitmapData::Mask(_) => {
+                            unreachable!("glyphs with masks are drawn from their outlines")
                         }
                     };
                     let image = ImageBrush::new(image).multiply_alpha(self.brush_alpha);
@@ -869,59 +862,6 @@ impl<'a> DrawGlyphs<'a> {
                 .normalized_coords
                 .truncate(self.run.normalized_coords.start);
         }
-    }
-}
-
-struct BitmapMask {
-    mask: u8,
-    right_shift: u8,
-}
-
-fn bitmap_masks(bpp: u8) -> Option<&'static [BitmapMask]> {
-    const fn m(mask: u8, right_shift: u8) -> BitmapMask {
-        BitmapMask { mask, right_shift }
-    }
-    const fn byte(value: u8) -> BitmapMask {
-        BitmapMask {
-            mask: 1 << value,
-            right_shift: value,
-        }
-    }
-    match bpp {
-        1 => {
-            const BPP_1_MASK: &[BitmapMask] = &[
-                byte(0),
-                byte(1),
-                byte(2),
-                byte(3),
-                byte(4),
-                byte(5),
-                byte(6),
-                byte(7),
-            ];
-            Some(BPP_1_MASK)
-        }
-
-        2 => {
-            const BPP_2_MASK: &[BitmapMask] = {
-                &[
-                    m(0b0000_0011, 0),
-                    m(0b0000_1100, 2),
-                    m(0b0011_0000, 4),
-                    m(0b1100_0000, 6),
-                ]
-            };
-            Some(BPP_2_MASK)
-        }
-        4 => {
-            const BPP_4_MASK: &[BitmapMask] = &[m(0b0000_1111, 0), m(0b1111_0000, 4)];
-            Some(BPP_4_MASK)
-        }
-        8 => {
-            const BPP_8_MASK: &[BitmapMask] = &[m(u8::MAX, 0)];
-            Some(BPP_8_MASK)
-        }
-        _ => None,
     }
 }
 

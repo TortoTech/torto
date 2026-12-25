@@ -1103,13 +1103,18 @@ fn supports_common_latin(charmap: &parley::fontique::Charmap<'_>) -> bool {
         .all(|character| charmap.map(character).is_some())
 }
 
-fn has_embedded_bitmap_glyphs(font: &FontRef<'_>) -> bool {
-    const BITMAP_TABLES: [[u8; 4]; 6] =
-        [*b"EBDT", *b"EBLC", *b"CBDT", *b"CBLC", *b"bdat", *b"bloc"];
-    font.table_directory()
-        .table_records()
-        .iter()
-        .any(|record| BITMAP_TABLES.contains(&record.tag().to_be_bytes()))
+fn has_only_bitmap_glyphs(font: &FontRef<'_>) -> bool {
+    // Vello 0.12.1 skips unsupported bitmap masks and draws outlines instead.
+    // Keep bitmap-only families out of the reader if there is no fallback.
+    let mut has_bitmap = false;
+    for record in font.table_directory().table_records() {
+        match &record.tag().to_be_bytes() {
+            b"glyf" | b"CFF " | b"CFF2" if record.length() > 0 => return false,
+            b"EBDT" | b"EBLC" | b"CBDT" | b"CBLC" | b"bdat" | b"bloc" => has_bitmap = true,
+            _ => {}
+        }
+    }
+    has_bitmap
 }
 
 /// Brush carried through Parley without coupling layout to a paint backend.
@@ -1920,12 +1925,7 @@ impl LayoutEngine {
             let Ok(font) = FontRef::from_index(data.as_ref(), font_info.index()) else {
                 continue;
             };
-            // Vello 0.10 prefers a matching embedded bitmap strike over the
-            // outline. Several Windows fonts (notably SimSun/宋体) expose EBDT
-            // masks that Vello cannot paint and does not fall back from,
-            // leaving matching glyphs blank. Keep such families out of every
-            // reader selector until the renderer supports that bitmap format.
-            if has_embedded_bitmap_glyphs(&font) {
+            if has_only_bitmap_glyphs(&font) {
                 continue;
             }
             let os2 = font.os2().ok();
@@ -11093,6 +11093,29 @@ mod tests {
         assert!(typography.latin_cjk_font.is_none());
         assert_eq!(typography.monospace_font, "Consolas");
         assert!(!families.repair_typography(&mut typography));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Windows SimSun and NSimSun fonts"]
+    fn simsun_outlines_are_selectable_and_survive_settings_repair() {
+        let mut engine = LayoutEngine::new();
+        for prefer_cjk in [false, true] {
+            let families = engine.available_reader_font_families_with_locale(prefer_cjk);
+            for names in [["SimSun", "宋体"], ["NSimSun", "新宋体"]] {
+                let family = families
+                    .chinese
+                    .iter()
+                    .find(|name| names.contains(&name.as_str()))
+                    .unwrap_or_else(|| panic!("missing {names:?} in Chinese reader fonts"));
+                let mut typography = ReaderTypography {
+                    default_cjk_font: family.clone(),
+                    ..ReaderTypography::default()
+                };
+                families.repair_typography(&mut typography);
+                assert_eq!(&typography.default_cjk_font, family);
+            }
+        }
     }
 
     #[test]

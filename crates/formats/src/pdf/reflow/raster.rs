@@ -182,7 +182,7 @@ fn export_simple_images(
 impl Device<'_> for Exporter<'_> {
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn pop_clip(&mut self) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode, _: bool, _: bool) {}
     fn pop_transparency_group(&mut self) {}
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {}
     fn draw_glyph_run(&mut self, _: &GlyphRun<'_, '_>, _: DrawProps<'_>, _: &DrawMode) {}
@@ -206,7 +206,7 @@ impl Device<'_> for Exporter<'_> {
             let Some((i, encoded)) = direct_candidate(self.page, crop) else {
                 continue;
             };
-            if encoded.object != [id.obj_number, id.gen_number]
+            if encoded.object != (id.obj_number, id.gen_number)
                 || self.page.images[i]
                     .iter()
                     .zip([bounds.x0, bounds.y0, bounds.x1, bounds.y1])

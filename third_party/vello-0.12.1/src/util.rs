@@ -3,7 +3,7 @@
 
 //! Simple helpers for managing wgpu state and surfaces.
 
-use std::future::Future;
+use std::{future::Future, task::Waker};
 
 use wgpu::{
     Adapter, Device, Instance, Limits, Queue, Surface, SurfaceConfiguration, SurfaceTarget,
@@ -194,6 +194,11 @@ impl RenderContext {
 ///
 /// Because of this, we need to create an "intermediate" texture which we render to, and then blit to the surface.
 fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, TextureView) {
+    let mut usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+    // Debug layers are drawn into the target with a render pass.
+    if cfg!(feature = "debug_layers") {
+        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
     let target_texture = device.create_texture(&wgpu::TextureDescriptor {
         texture_binding_view_dimension: None,
         label: None,
@@ -205,7 +210,7 @@ fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, Texture
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage,
         format: TextureFormat::Rgba8Unorm,
         view_formats: &[],
     });
@@ -245,12 +250,6 @@ impl std::fmt::Debug for RenderSurface<'_> {
     }
 }
 
-struct NullWake;
-
-impl std::task::Wake for NullWake {
-    fn wake(self: std::sync::Arc<Self>) {}
-}
-
 /// Block on a future, polling the device as needed.
 ///
 /// This will deadlock if the future is awaiting anything other than GPU progress.
@@ -259,8 +258,8 @@ pub fn block_on_wgpu<F: Future>(device: &Device, fut: F) -> F::Output {
     if cfg!(target_arch = "wasm32") {
         panic!("Blocking can't work on WASM, so don't try");
     }
-    let waker = std::task::Waker::from(std::sync::Arc::new(NullWake));
-    let mut context = std::task::Context::from_waker(&waker);
+    let waker = Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
     // Same logic as `pin_mut!` macro from `pin_utils`.
     let mut fut = std::pin::pin!(fut);
     loop {

@@ -303,16 +303,99 @@ fn server_payloads(
                                 .nth(1)
                                 .unwrap()
                         );
+                        if headers.lines().any(|line| {
+                            line.split_once(':').is_some_and(|(name, value)| {
+                                name.eq_ignore_ascii_case("x-goog-api-key")
+                                    && value.trim() == "gemini-fixture-key"
+                            })
+                        }) {
+                            body["_fixture_gemini_key_header"] = json!(true);
+                        }
                         break body;
                     }
                 }
             };
             requests.push(request);
+            if status == 307 {
+                write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {body}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                continue;
+            }
             write!(stream,"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
         requests
     });
     (url, handle)
+}
+
+#[test]
+fn gemini_uses_a_header_for_unary_and_streaming_and_rejects_cross_origin_redirects() {
+    // Only a port change is required to cross origins. A second server makes
+    // unexpected forwarding observable without ever contacting a live provider.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let redirect = format!("http://{}/foreign", other.local_addr().unwrap());
+    let (url, handle) = server_payloads(vec![
+        (307, "application/json", "/same-origin".into()),
+        (400, "application/json", "{}".into()),
+        (307, "application/json", redirect),
+    ]);
+    let provider = AiProvider {
+        kind: AiProviderKind::Gemini,
+        base_url: url,
+        api_key: "gemini-fixture-key".into(),
+        ..Default::default()
+    };
+    let messages = [json!({"role":"user","content":"hello"})];
+    let model = "gemini-3-pro";
+    let first = run(complete(
+        &provider,
+        model,
+        &messages,
+        None,
+        None,
+        ReasoningEffort::Default,
+        None,
+    ));
+    let second = run(async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream(
+                &provider,
+                model,
+                &messages,
+                None,
+                ReasoningEffort::Default,
+                &mut |_| {},
+            ),
+        )
+        .await
+        .expect("a cross-origin redirect must stop before connecting to the other port")
+    });
+    for error in [first.unwrap_err(), second.unwrap_err()] {
+        assert!(!error.contains("gemini-fixture-key"));
+    }
+    let requests = handle.join().unwrap();
+    assert!(
+        requests[0]["_fixture_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(":generateContent")
+    );
+    assert_eq!(requests[1]["_fixture_path"], "/same-origin");
+    assert!(
+        requests[2]["_fixture_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(":streamGenerateContent?alt=sse")
+    );
+    for request in requests {
+        assert_eq!(request["_fixture_gemini_key_header"], true);
+        assert!(!request["_fixture_path"].as_str().unwrap().contains("key="));
+    }
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 fn run<T>(future: impl std::future::Future<Output = T>) -> T {

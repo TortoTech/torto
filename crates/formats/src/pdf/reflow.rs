@@ -238,7 +238,7 @@ struct NativePage {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct EncodedImage {
-    object: [i32; 2],
+    object: (u32, i32),
     width: u32,
     height: u32,
 }

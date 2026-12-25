@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.92"
 name = "hayro-interpret"
-version = "0.8.0"
+version = "0.10.0"
 authors = ["Laurenz Stampfl <laurenz.stampfl@gmail.com>"]
 build = false
 autolib = false
@@ -33,11 +33,7 @@ default = [
     "embed-cmaps",
 ]
 embed-cmaps = ["hayro-cmap/embed-cmaps"]
-embed-fonts = []
-logging = [
-    "dep:log",
-    "hayro-syntax/logging",
-]
+embed-fonts = ["hayro-font/embed-fonts"]
 
 [lib]
 name = "hayro_interpret"
@@ -55,11 +51,19 @@ path = "examples/extract_images.rs"
 version = "2.10"
 
 [dependencies.hayro-cmap]
-version = "0.1.0"
+version = "0.1.2"
+default-features = false
+
+[dependencies.hayro-font]
+version = "0.6.0"
+default-features = false
+
+[dependencies.hayro-postscript]
+version = "0.2.0"
 default-features = false
 
 [dependencies.hayro-syntax]
-version = "0.8.0"
+version = "0.10.0"
 features = [
     "std",
     "images",
@@ -70,18 +74,9 @@ default-features = false
 [dependencies.kurbo]
 version = "0.13.0"
 
-[dependencies.log]
-version = "0.4"
-optional = true
-
 [dependencies.moxcms]
 version = "0.8.1"
 features = ["in_place"]
-
-[dependencies.phf]
-version = "0.13.1"
-features = ["macros"]
-default-features = false
 
 [dependencies.rustc-hash]
 version = "2"
@@ -89,15 +84,8 @@ version = "2"
 [dependencies.siphasher]
 version = "1"
 
-[dependencies.skrifa]
-version = "0.46.0"
-
 [dependencies.smallvec]
 version = "1"
-
-[dependencies.yoke]
-version = "0.8"
-features = ["derive"]
 
 [dev-dependencies.image]
 version = "0.25"

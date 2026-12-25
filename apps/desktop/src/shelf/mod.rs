@@ -1629,7 +1629,11 @@ impl ShelfFeature {
                     let expanded_x = sidebar_right - nav_group_width - 10.0;
                     collapsed_x.max(expanded_x)
                 };
-                #[cfg(not(target_os = "macos"))]
+                // On Windows, mirror the toggle's inset on the far side of the fixed
+                // icon rail. Keep history controls stationary as the drawer slides.
+                #[cfg(target_os = "windows")]
+                let nav_left = toggle_rect.left() + SHELF_ICON_RAIL_WIDTH;
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 let nav_left = toggle_rect.right() + crate::ui::TOOLBAR_GAP;
                 let nav_rect = egui::Rect::from_min_size(
                     egui::pos2(nav_left, row.top()),

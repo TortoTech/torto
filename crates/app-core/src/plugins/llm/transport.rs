@@ -18,23 +18,19 @@ pub(super) struct CompatHttp {
 }
 
 impl HttpClientExt for CompatHttp {
-    fn send<T, U>(
+    fn send(
         &self,
-        request: Request<T>,
-    ) -> impl std::future::Future<Output = http::Result<Response<LazyBody<U>>>> + Send + 'static
-    where
-        T: Into<Bytes> + Send,
-        U: From<Bytes> + Send + 'static,
-    {
+        request: Request<Bytes>,
+    ) -> impl std::future::Future<Output = http::Result<Response<LazyBody>>> + Send + 'static {
         let compatible = request.uri().path().ends_with("/chat/completions");
-        let pending = self.inner.send::<T, Bytes>(request);
+        let pending = self.inner.send(request);
         let sources = self.sources.clone();
         async move {
             let response = pending.await?;
             let success = response.status().is_success();
             let (mut parts, body) = response.into_parts();
             parts.headers.remove("content-length");
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: LazyBody = Box::pin(async move {
                 let bytes = body.await?;
                 if compatible
                     && success
@@ -48,29 +44,23 @@ impl HttpClientExt for CompatHttp {
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
                     );
                 }
-                Ok(U::from(bytes))
+                Ok(bytes)
             });
             Ok(Response::from_parts(parts, body))
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl std::future::Future<Output = http::Result<Response<LazyBody<U>>>> + Send + 'static
-    where
-        U: From<Bytes> + Send + 'static,
-    {
+    ) -> impl std::future::Future<Output = http::Result<Response<LazyBody>>> + Send + 'static {
         self.inner.send_multipart(request)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        request: Request<T>,
-    ) -> impl std::future::Future<Output = http::Result<StreamingResponse>> + Send
-    where
-        T: Into<Bytes> + Send,
-    {
+        request: Request<Bytes>,
+    ) -> impl std::future::Future<Output = http::Result<StreamingResponse>> + Send {
         let compatible = request.uri().path().ends_with("/chat/completions");
         let sources = self.sources.clone();
         async move {
@@ -119,7 +109,7 @@ impl HttpClientExt for CompatHttp {
                 bytes.extend_from_slice(&chunk?);
             }
             let payload: Value =
-                serde_json::from_slice(&bytes).map_err(|e| http::Error::Instance(Box::new(e)))?;
+                serde_json::from_slice(&bytes).map_err(http::Error::permanent)?;
             if let Some(sources) = sources {
                 crate::plugins::web_search::collect_sources(
                     &payload,
@@ -132,7 +122,7 @@ impl HttpClientExt for CompatHttp {
             payload["object"] = json!("chat.completion.chunk");
             let choices = payload["choices"]
                 .as_array_mut()
-                .ok_or_else(|| http::Error::Instance("AI 响应缺少 choices".into()))?;
+                .ok_or_else(|| http::Error::permanent("AI 响应缺少 choices"))?;
             for choice in choices {
                 let mut delta = choice
                     .as_object_mut()

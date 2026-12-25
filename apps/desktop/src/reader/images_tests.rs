@@ -310,7 +310,6 @@ fn painting_uses_only_visible_ready_blobs_and_preserves_geometry_and_hits() {
         ready_scene.images[0].data.id(),
         ready[0].blob.as_ref().unwrap().id()
     );
-    assert!(ready_scene.refresh_image_atlas);
     assert!(Arc::ptr_eq(
         &retained,
         desktop.page_scenes.values().next().unwrap()

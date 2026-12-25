@@ -16,15 +16,17 @@ pub(crate) struct FormXObject<'a> {
     pub(crate) bbox: [f32; 4],
     is_transparency_group: bool,
     can_use_backdrop: bool,
+    isolated: bool,
+    knockout: bool,
     pub(crate) dict: Dict<'a>,
-    resources: Option<Resources<'a>>,
+    pub(crate) resources: Option<Resources<'a>>,
 }
 
 impl<'a> FormXObject<'a> {
     pub(crate) fn new(stream: &Stream<'a>) -> Option<Self> {
         let dict = stream.dict();
 
-        let decoded = stream.decoded().ok()?;
+        let decoded = stream.decoded_data().ok()?;
         let resources = dict.get(RESOURCES).map(Resources::new);
 
         let matrix = Affine::new(
@@ -33,19 +35,23 @@ impl<'a> FormXObject<'a> {
         );
         let bbox = dict.get::<[f32; 4]>(BBOX)?;
         let group = dict.get::<Dict<'_>>(GROUP);
-        let is_transparency_group = group.is_some();
-        let can_use_backdrop = group.is_some_and(|g| {
-            g.get::<hayro_syntax::object::Name<'_>>(b"S")
-                .is_some_and(|s| s.as_str() == "Transparency")
-                && !g.get::<bool>(b"I").unwrap_or(false)
-                && !g.get::<bool>(b"K").unwrap_or(false)
-        });
+        let flag = |key| {
+            group
+                .as_ref()
+                .and_then(|g| g.get::<bool>(key))
+                .unwrap_or(false)
+        };
 
         Some(Self {
             decoded,
             matrix,
-            is_transparency_group,
-            can_use_backdrop,
+            is_transparency_group: group.is_some(),
+            can_use_backdrop: group.as_ref().is_some_and(|g| {
+                g.get::<hayro_syntax::object::Name<'_>>(b"S")
+                    .is_some_and(|s| s.as_str() == "Transparency")
+            }),
+            isolated: flag(I),
+            knockout: flag(K),
             bbox,
             dict: dict.clone(),
             resources,
@@ -82,29 +88,31 @@ impl<'a> FormXObject<'a> {
         context.pre_concat_affine(self.matrix);
         context.push_root_transform();
 
-        // Torto: a neutral, non-isolated, non-knockout group is equivalent to
-        // painting into the existing backdrop (ISO 32000-2, 11.4). An isolated
-        // layer here would make Multiply highlights paint over the text.
-        let state = &context.get().graphics_state;
+        // A neutral non-isolated group must retain the page backdrop for
+        // Multiply highlights. Keep the layer for masks or group effects.
         let needs_layer = self.is_transparency_group
             && !(self.can_use_backdrop
-                && state.blend_mode == BlendMode::Normal
-                && state.non_stroke_alpha == 1.0
-                && state.stroke_alpha == 1.0
-                && state.soft_mask.is_none());
+                && !self.isolated
+                && !self.knockout
+                && context.compositing().blend_mode == BlendMode::Normal
+                && context.fill_paint().alpha == 1.0
+                && context.stroke_paint().alpha == 1.0
+                && context.compositing().soft_mask.is_none());
         if needs_layer {
             device.push_transparency_group(
-                context.get().graphics_state.non_stroke_alpha,
-                std::mem::take(&mut context.get_mut().graphics_state.soft_mask),
-                std::mem::take(&mut context.get_mut().graphics_state.blend_mode),
+                context.fill_paint().alpha,
+                std::mem::take(&mut context.compositing_mut().soft_mask),
+                std::mem::take(&mut context.compositing_mut().blend_mode),
+                self.isolated,
+                self.knockout,
             );
 
-            context.get_mut().graphics_state.non_stroke_alpha = 1.0;
-            context.get_mut().graphics_state.stroke_alpha = 1.0;
+            context.fill_paint_mut().alpha = 1.0;
+            context.stroke_paint_mut().alpha = 1.0;
         }
 
         device.push_clip_path(&ClipPath {
-            path: context.get().ctm
+            path: context.ctm()
                 * Rect::new(
                     self.bbox[0] as f64,
                     self.bbox[1] as f64,

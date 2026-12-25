@@ -55,6 +55,13 @@ pub fn validate_provider_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn sensitive_key(key: &str) -> Result<reqwest::header::HeaderValue, String> {
+    let mut value = reqwest::header::HeaderValue::from_str(key.trim())
+        .map_err(|_| "API 密钥格式无效".to_owned())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 pub async fn fetch_provider_models(request: &ProviderModelsRequest) -> Result<Vec<String>, String> {
     use crate::plugins::AiProviderKind as P;
     validate_provider_url(&request.base_url)?;
@@ -65,7 +72,7 @@ pub async fn fetch_provider_models(request: &ProviderModelsRequest) -> Result<Ve
         P::Ollama => format!("{}/api/tags", base.trim_end_matches("/api")),
         _ => models_url(base)?,
     };
-    let client = crate::http::builder()
+    let client = crate::http::model_client_builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|error| format!("创建模型请求失败：{error}"))?;
@@ -77,14 +84,14 @@ pub async fn fetch_provider_models(request: &ProviderModelsRequest) -> Result<Ve
         match request.kind {
             P::Anthropic => {
                 builder = builder
-                    .header("x-api-key", request.api_key.trim())
+                    .header("x-api-key", sensitive_key(&request.api_key)?)
                     .header("anthropic-version", "2023-06-01");
                 if let Some(cursor) = &cursor {
                     builder = builder.query(&[("after_id", cursor)]);
                 }
             }
             P::Gemini => {
-                builder = builder.header("x-goog-api-key", request.api_key.trim());
+                builder = builder.header("x-goog-api-key", sensitive_key(&request.api_key)?);
                 if let Some(cursor) = &cursor {
                     builder = builder.query(&[("pageToken", cursor)]);
                 }
@@ -221,6 +228,49 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn model_list_credentials_are_sensitive_and_stay_on_the_provider_origin() {
+        assert!(sensitive_key("fixture-key").unwrap().is_sensitive());
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", origin.local_addr().unwrap());
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let target = other.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            use std::io::{BufRead, BufReader};
+            let headers = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert!(headers[0].starts_with("GET /v1beta/models HTTP/"));
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("x-goog-api-key: fixture-key"))
+            );
+            write!(socket, "HTTP/1.1 302 Found\r\nLocation: http://{target}/models\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let request = ProviderModelsRequest {
+            provider_id: "test".into(),
+            kind: crate::plugins::AiProviderKind::Gemini,
+            base_url,
+            api_key: "fixture-key".into(),
+        };
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(fetch_provider_models(&request))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(error.contains("302"));
+        assert!(!error.contains("fixture-key"));
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn native_model_lists_keep_chat_models_and_local_names() {

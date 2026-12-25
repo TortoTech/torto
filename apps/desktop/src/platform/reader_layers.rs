@@ -440,7 +440,6 @@ impl LayerRenderer {
                 scene.pop_layer();
                 for image in &slot.images {
                     if seen_images.insert(image.data.id()) {
-                        renderer.mark_override_image_dirty(image);
                         stats.image_bytes += image.data.len();
                         stats.images.push(image.clone());
                     }

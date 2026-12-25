@@ -25,7 +25,7 @@ pub(crate) fn paint_header_shadow(
     if opacity <= 0.0 || !header.is_positive() {
         return;
     }
-    let alpha = if paper.r() < 128 { 38.0 } else { 20.0 };
+    let alpha = if paper.r() < 128 { 24.0 } else { 12.0 };
     let color = egui::Color32::from_black_alpha((alpha * opacity).round() as u8);
     if color.a() == 0 {
         return;

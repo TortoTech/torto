@@ -86,7 +86,6 @@ pub(crate) struct PageSceneLayers {
 pub(crate) struct ReaderScene {
     pub(crate) scene: Arc<Scene>,
     pub(crate) images: Arc<[ImageData]>,
-    pub(crate) refresh_image_atlas: bool,
 }
 
 /// Retained scene streams excluding font files and image blobs shared with
@@ -118,15 +117,9 @@ const fn focus_unit_activation_visible(
 
 impl ReaderScene {
     fn new(scene: Scene, images: Arc<[ImageData]>) -> Self {
-        // Vello's persistent image atlas must be refreshed whenever a rendered
-        // scene references images. This is a scene-content invariant, not a
-        // reading-mode behavior: classic and focus modes replay the same
-        // ImageData through the same renderer.
-        let refresh_image_atlas = !images.is_empty();
         Self {
             scene: Arc::new(scene),
             images,
-            refresh_image_atlas,
         }
     }
 }
@@ -899,17 +892,4 @@ mod tests {
         assert_eq!(lru, VecDeque::from([text_key]));
     }
 
-    #[test]
-    fn every_scene_with_images_refreshes_the_vello_atlas() {
-        let image = ImageData {
-            data: peniko::Blob::new(Arc::new(vec![255, 255, 255, 255])),
-            format: peniko::ImageFormat::Rgba8,
-            alpha_type: peniko::ImageAlphaType::Alpha,
-            width: 1,
-            height: 1,
-        };
-
-        assert!(!ReaderScene::new(Scene::new(), Arc::from([])).refresh_image_atlas);
-        assert!(ReaderScene::new(Scene::new(), vec![image].into()).refresh_image_atlas);
-    }
 }

@@ -14,6 +14,23 @@ pub fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
+/// Reqwest does not strip provider-specific headers such as x-goog-api-key
+/// when changing origins. Keep same-origin redirects and the usual hop limit.
+pub(crate) fn model_client_builder() -> reqwest::ClientBuilder {
+    let policy = reqwest::redirect::Policy::default();
+    builder().redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin())
+        {
+            policy.redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    }))
+}
+
 #[cfg(test)]
 pub fn client() -> reqwest::Client {
     builder().build().expect("HTTP client")
