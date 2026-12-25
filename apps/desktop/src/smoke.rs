@@ -211,7 +211,8 @@ pub(crate) fn project_dirs() -> Option<rebook_app_core::environment::AppPaths> {
 
 pub(crate) fn stage(stage: &str) {
     if let Some(check) = CHECK.get() {
-        eprintln!("TORTO_SMOKE {stage}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "TORTO_SMOKE {stage}");
         let _ = std::fs::write(check.output.join("stage.txt"), stage);
     }
 }

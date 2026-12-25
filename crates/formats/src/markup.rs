@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
@@ -47,17 +48,18 @@ fn normalize(
     mode: Mode,
     allow_empty: bool,
 ) -> Result<Cow<'_, str>, String> {
-    preflight(source, limits, mode)?;
-    if valid_xml(source, limits).is_ok() {
-        return Ok(Cow::Borrowed(source));
+    let candidate = preflight(source, limits, mode)?;
+    if valid_xml(&candidate, limits).is_ok() {
+        return Ok(candidate);
     }
+    drop(candidate);
     if let Ok(repaired) = repair_xml(source, limits, mode)
         && valid_xml(&repaired, limits).is_ok()
     {
-        eprintln!(
-            "publication markup: recovered malformed {} content",
-            if mode == Mode::Html { "HTML" } else { "FB2" }
-        );
+        log_recovery(match mode {
+            Mode::Html => "recovered malformed HTML content",
+            Mode::Fb2 => "recovered malformed FB2 content",
+        });
         return Ok(Cow::Owned(repaired));
     }
     if mode == Mode::Fb2 {
@@ -75,8 +77,13 @@ fn normalize(
     }) { return Err("HTML recovery produced no readable content".into()); }
     let repaired = serialize_html(&document, limits)?;
     valid_xml(&repaired, limits)?;
-    eprintln!("publication markup: recovered malformed HTML using HTML5 parsing");
+    log_recovery("recovered malformed HTML using HTML5 parsing");
     Ok(Cow::Owned(repaired))
+}
+
+fn log_recovery(message: &str) {
+    // A desktop launcher may close the read end of stderr while we are importing.
+    let _ = writeln!(std::io::stderr().lock(), "publication markup: {message}");
 }
 
 fn is_math_tex_script(element: &scraper::node::Element) -> bool {
@@ -90,7 +97,7 @@ fn is_math_tex_script(element: &scraper::node::Element) -> bool {
 }
 
 // Check before building a DOM, including when tokenization itself fails.
-fn preflight(source: &str, limits: Limits, mode: Mode) -> Result<(), String> {
+fn preflight(source: &str, limits: Limits, mode: Mode) -> Result<Cow<'_, str>, String> {
     if source.len() > limits.bytes {
         return Err("markup byte limit exceeded".into());
     }
@@ -101,9 +108,24 @@ fn preflight(source: &str, limits: Limits, mode: Mode) -> Result<(), String> {
     let mut reader = Reader::from_str(source);
     reader.config_mut().check_end_names = false;
     let mut stack = Vec::<String>::new();
+    let mut in_prolog = true;
+    let mut doctype = None;
     loop {
         match reader.read_event() {
+            // Downstream XML readers reject all DTDs. Strip only the simple HTML5
+            // declaration so well-formed XHTML needs no full document rewrite.
+            Ok(Event::DocType(name)) if mode == Mode::Html && in_prolog => {
+                in_prolog = false;
+                if name.trim_ascii().eq_ignore_ascii_case(b"html") {
+                    let end = source.len() - reader.get_ref().len();
+                    if let Some(start) = source[..end].rfind('<') {
+                        doctype = Some(start..end);
+                    }
+                }
+            }
+            Ok(Event::Empty(_)) => in_prolog = false,
             Ok(Event::Start(start)) => {
+                in_prolog = false;
                 let name = String::from_utf8_lossy(start.name().as_ref()).to_ascii_lowercase();
                 if mode == Mode::Html
                     && let Some(position) = optional_end(&stack, &name)
@@ -127,7 +149,13 @@ fn preflight(source: &str, limits: Limits, mode: Mode) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
+    let Some(range) = doctype else {
+        return Ok(Cow::Borrowed(source));
+    };
+    let mut xml = String::with_capacity(source.len() - range.len());
+    xml.push_str(&source[..range.start]);
+    xml.push_str(&source[range.end..]);
+    Ok(Cow::Owned(xml))
 }
 
 fn check_declarations(source: &str) -> Result<(), String> {
@@ -554,6 +582,51 @@ mod tests {
             html(example, Limits::default()).unwrap(),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn html5_doctype_preserves_the_rest_of_well_formed_xhtml() {
+        let prefix = "<?xml version=\"1.0\"?>\n<!-- <!DOCTYPE html> -->\n";
+        let body = "\n<html xmlns='http://www.w3.org/1999/xhtml'><body><p id='a'>A &amp; B</p><br /></body></html>";
+        for declaration in ["<!DOCTYPE html>", "<!doctype HTML  >"] {
+            let source = format!("{prefix}{declaration}{body}");
+            let output = html(&source, Limits::default()).unwrap();
+            assert_eq!(output, format!("{prefix}{body}"));
+            assert_eq!(text(&output), "A & B");
+        }
+        assert!(fb2("<!DOCTYPE html><FictionBook><body/></FictionBook>").is_err());
+    }
+
+    #[test]
+    fn recovery_survives_broken_stderr() {
+        // Isolate the closed pipe from other tests and disable libtest's stderr capture.
+        const CHILD: &str = "TORTO_TEST_BROKEN_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            for source in [
+                "<html><body><p>A<br>B</p></body></html>",
+                "<html><body><p>A<p>B",
+            ] {
+                assert_eq!(text(&html(source, Limits::default()).unwrap()), "AB");
+            }
+            return;
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--nocapture",
+                "markup::tests::recovery_survives_broken_stderr",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
     }
 
     #[test]
