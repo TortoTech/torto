@@ -461,6 +461,7 @@ mod tests {
         Block::Figure(FigureBlock {
             body: Vec::new(),
             images: vec![ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,

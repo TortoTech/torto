@@ -17,6 +17,7 @@ pub(crate) struct State {
     view_dirty: bool,
     replan: bool,
     manual_layout: bool,
+    allow_enhancements: bool,
     listener: Option<Arc<dyn ReaderAiListener>>,
     requests: HashMap<String, Running>,
     done: VecDeque<String>,
@@ -72,7 +73,7 @@ impl MobileReader {
     ) -> Result<()> {
         let generation = self.ai.lock().map_err(error)?.stop_generation;
         runtime()
-            .spawn(update(self, activity, listener, Some(generation)))
+            .spawn(reading_cache::scoped(Some(self.cache.ticket()), update(self, activity, listener, Some(generation))))
             .await
             .map_err(error)?
     }
@@ -106,6 +107,11 @@ impl MobileReader {
     }
 }
 
+// Tokio task locals are not inherited when the driver forks work.
+fn spawn_ai(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    runtime().spawn(reading_cache::scoped(reading_cache::current(), task));
+}
+
 async fn update(
     reader: Arc<MobileReader>,
     activity: ReaderAiActivity,
@@ -124,34 +130,42 @@ async fn update(
         current
     };
     let r = reader.clone();
-    let (target, source, book, toc, settings, translated, revision, popup) =
+    let Some((original_demand, source, book, toc, settings, translated, revision, popup, allow_layout)) =
         work(move || {
             r.with(|s| {
+                if s.auto_paused || !r.cache.available() { return Ok(None); }
                 let mut settings = PluginSettings::load_default().map_err(error)?;
                 settings.target_language = settings.resolved_target_language(
                     rebook_app_core::preferences::AppLanguage::system_translation_target(),
                 );
-            let popup = s.document.is_some();
-                let target = documents::translation_target(s).map(Ok).unwrap_or_else(|| requests::target(s))?;
-                Ok((
-                    target,
+                let allow_layout = s.allows_layout() && settings.semantic_layout_endpoint().is_ok();
+                settings.semantic_layout.enabled &= allow_layout;
+                let popup = s.document.is_some();
+                let demand = if s.vertical() && !popup {
+                    vertical::visible_demand(s)
+                } else {
+                    let target = documents::translation_target(s).map(Ok).unwrap_or_else(|| requests::target(s))?;
+                    vec![(target.index, target.ranges)]
+                };
+                Ok(Some((
+                    demand,
                     s.pipeline.rewrite.clone(),
                     s.book_id.clone(),
                     s.session.toc_items().to_vec(),
                     settings,
-                s.options.translated,
+                    s.options.translated,
                     s.pipeline.rewrite.revision(),
-                    popup,
-                ))
+                    popup, allow_layout,
+                )))
             })
         })
-        .await?;
+        .await? else { return Ok(()); };
+    let manual_layout = activity.manual_layout && allow_layout;
     let context = blake3::hash(
-        &serde_json::to_vec(&serde_json::json!([book, settings, translated, revision])).unwrap(),
+        &serde_json::to_vec(&serde_json::json!([book, settings, translated, revision, allow_layout])).unwrap(),
     )
     .to_hex()
     .to_string();
-    let original_demand = vec![(target.index, target.ranges.clone())];
     let demand = if translated && !popup && !activity.interacting {
         let source = source.clone();
         let mut demand = original_demand.clone();
@@ -188,7 +202,8 @@ async fn update(
         state.active = true;
         state.interacting = activity.interacting;
         state.popup = popup;
-        state.manual_layout = activity.manual_layout;
+        state.manual_layout = manual_layout;
+        state.allow_enhancements = settings.semantic_layout.enabled || manual_layout;
         state.epoch = activity.ui_epoch;
         state.demand = demand.clone();
         let obsolete = state.requests.iter().filter(|(key,work)| {
@@ -214,7 +229,7 @@ async fn update(
         emit(&reader, None, None);
         return Ok(());
     }
-    if !settings.semantic_layout.enabled && !translated && !activity.manual_layout {
+    if !settings.semantic_layout.enabled && !translated && !manual_layout {
         content_changed(&reader).await;
         return Ok(());
     }
@@ -239,26 +254,30 @@ async fn update(
         return Ok(());
     }
     // Planning and source parsing are worker work, and never own ReaderState.
-    let prepared = work({
+    let plans = work({
         let r = reader.clone();
         move || {
-            r.ai_snapshots
-                .load(target.index, revision, source.as_ref(), &toc)
-                .map_err(error)
+            let mut plans = Vec::new();
+            for (index, ranges) in original_demand {
+                let prepared = r.ai_snapshots.load(index, revision, source.as_ref(), &toc).map_err(error)?;
+                for batch in prepared.plan.select(&ranges) {
+                    plans.push((prepared.clone(), batch));
+                }
+            }
+            plans.sort_by_key(|(_, batch)| !batch.visible);
+            Ok(plans)
         }
-    })
-    .await?;
-    let plans = prepared.plan.select(&target.ranges);
+    }).await?;
     // As on desktop, current-unit structure warming is automatic. The shared
     // scheduler defers these background batches behind visible work.
-    for batch in plans {
+    for (prepared, batch) in plans {
         let index = batch.index;
         let sources = prepared.section.blocks[batch.target.clone()]
             .iter()
             .flat_map(plugins::semantic_layout::block_ranges)
             .collect::<Vec<_>>();
         let flow = reading_ai::Flow::scope(
-            settings.semantic_layout.enabled || (activity.manual_layout && batch.visible),
+            settings.semantic_layout.enabled || (manual_layout && batch.visible),
             translated,
             batch.visible,
             true,
@@ -279,7 +298,7 @@ async fn update(
         .to_string();
         let request = {
             let mut state = reader.ai.lock().map_err(error)?;
-            if !state.active || state.context != context {
+            if !state.active || state.context != context || state.stop_generation != start_generation {
                 return Ok(());
             }
             if state.done.contains(&key) || state.requests.contains_key(&key) {
@@ -358,7 +377,7 @@ async fn update(
             prefetch: !batch.visible,
             defer: scoped_translation,
         };
-        runtime().spawn(async move {
+        spawn_ai(async move {
             let result = async {
                 for stage in flow.stages() {
                     phase(&reader, &key, stage);
@@ -402,6 +421,7 @@ async fn update(
                 Ok::<(), CoreError>(())
             }
             .await;
+            if reading_cache::check().is_err() { return; }
             finish(&reader, &context, &key, &request, result);
             ensure_enhancements(&reader);
             content_changed(&reader).await;
@@ -412,7 +432,8 @@ async fn update(
         let key = format!("{context}:contents");
         let request = {
             let mut state = reader.ai.lock().map_err(error)?;
-            if state.done.contains(&key) || state.requests.contains_key(&key) {
+            if !state.active || state.context != context || state.stop_generation != start_generation
+                || state.done.contains(&key) || state.requests.contains_key(&key) {
                 None
             } else {
                 let request = chat::ChatRequest::new();
@@ -431,7 +452,7 @@ async fn update(
         if let Some(request) = request {
             let reader = reader.clone();
             let context = context.clone();
-            runtime().spawn(async move {
+            spawn_ai(async move {
                 let result = requests::contents(reader.clone(), request.clone()).await;
                 let toc = result.as_ref().ok().cloned();
                 finish(&reader, &context, &key, &request, result.map(|_| ()));
@@ -457,7 +478,7 @@ fn start_note_translation(reader: &Arc<MobileReader>, context: &str, target: req
         request
     };
     let reader=reader.clone();let context=context.to_owned();
-    runtime().spawn(async move {
+    spawn_ai(async move {
         let result = requests::translate(reader.clone(),target,true,request.clone()).await;
         finish(&reader,&context,&key,&request,result);
         content_changed(&reader).await;
@@ -494,7 +515,7 @@ fn replan(reader: &Arc<MobileReader>) {
         Box::pin(async move {
             let _ = update(reader, activity.0, activity.1, Some(activity.2)).await;
         });
-    runtime().spawn(task);
+    spawn_ai(task);
 }
 
 fn phase(reader: &MobileReader, key: &str, kind: Kind) {
@@ -605,7 +626,7 @@ fn ensure_enhancements(reader: &Arc<MobileReader>) {
         let Ok(mut state) = reader.ai.lock() else {
             return;
         };
-        if !state.active || state.interacting {
+        if !state.active || state.interacting || !state.allow_enhancements {
             return;
         }
         let key = format!("{}:enhancements", state.context);
@@ -626,7 +647,7 @@ fn ensure_enhancements(reader: &Arc<MobileReader>) {
         (key, request, context)
     };
     let reader = reader.clone();
-    runtime().spawn(async move {
+    spawn_ai(async move {
         let (key, request, context) = registered;
         loop {
             let epoch = reader.ai.lock().map(|s| s.epoch).unwrap_or(0);

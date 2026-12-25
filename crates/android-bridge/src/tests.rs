@@ -12,7 +12,7 @@ async fn check_legacy_cover_backfill(source: &std::path::Path) {
     let mut library = LocalLibrary::load_from(library_root.clone()).unwrap();
     library.import_files(&[source.to_owned()]).unwrap();
     let book = library.books()[0].clone();
-    let expected = book.cover_bytes.as_ref().expect("fixture must contain a cover");
+    let expected = std::fs::read(book.cover_path.as_ref().expect("fixture must contain a cover")).unwrap();
     // Reproduce an old import made before the format's cover extraction was fixed.
     let manifest = library_root.join("library.json");
     let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -29,7 +29,7 @@ async fn check_legacy_cover_backfill(source: &std::path::Path) {
     let thumbnail = core.clone().cover(book.id.clone()).await.unwrap().expect("visible legacy book must recover its cover");
     let image = image::load_from_memory(&thumbnail).unwrap();
     assert!(image.width() <= 240 && image.height() <= 360);
-    assert_eq!(LocalLibrary::load_cover_from(&library_root, &book.id).unwrap().as_ref(), Some(expected));
+    assert_eq!(LocalLibrary::load_cover_from(&library_root, &book.id).unwrap(), Some(expected));
     // Later requests use the persistent thumbnail, even without parsing the book.
     std::fs::remove_file(&book.path).unwrap();
     assert_eq!(core.clone().cover(book.id).await.unwrap(), Some(thumbnail));
@@ -360,6 +360,10 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
             let headers_end = request.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
             let payload: serde_json::Value = serde_json::from_slice(&request[headers_end..]).unwrap();
             assert!(payload.to_string().contains("data:image/png;base64,"));
+            let tools = payload["tools"].to_string();
+            for retired in ["rewriteBlocks", "clearRewrites", "listRewrites"] {
+                assert!(!tools.contains(retired));
+            }
             let body = concat!("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"第一\"}}]}\n\n","data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"第二\"}}]}\n\n","data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"共享阅读助手 [1](link://j/0)\"}}]}\n\n", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", "data: [DONE]\n\n");
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
@@ -375,6 +379,14 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         #[derive(Default)] struct Stream(Mutex<Vec<String>>);
         impl chat::ChatListener for Stream { fn update(&self, content: String, _: String, _: String) { self.0.lock().unwrap().push(content); } }
         let stream = Arc::new(Stream::default());
+        let retired = reader.clone().chat(
+            "/ReWrItE simplify".into(),
+            chat::ChatRequest::new(),
+            stream.clone(),
+        ).await;
+        assert!(retired.is_err());
+        assert!(stream.0.lock().unwrap().is_empty());
+        assert!(reader.clone().chat_history().await.unwrap().is_empty());
         let image_path = root.join("chat-fixture.png");
         image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 120, 70, 255])).save(&image_path).unwrap();
         let attachment = reader.clone().add_chat_image(image_path.to_string_lossy().into_owned(), "fixture".into()).await.unwrap();
@@ -414,68 +426,21 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         assert!(reader.clone().chat_history().await.unwrap().is_empty());
         assert!(reader.clone().chat_image(attachment.id).await.is_err());
 
-        // Reviewing/discarding tools must not mutate saved notes or temporary rewrites.
-        let response = || rebook_app_core::plugins::ChatResponse {
-            content: "proposed deletion".into(),
-            rewrites: vec![],
-            rewrite_transactions: vec![],
-            annotation_actions: vec![rebook_app_core::plugins::ChatAnnotationAction::Delete {
-                annotation_id: annotation.id.clone(),
-            }],
+        // Only annotation proposals can be applied after review.
+        let deletion = || rebook_app_core::plugins::ChatAnnotationAction::Delete {
+            annotation_id: annotation.id.clone(),
         };
-        reader
-            .with(|s| {
-                s.pending = Some(chat::PendingChanges {
-                    response: response(),
-                    rewrites: vec![],
-                    replace_rewrites: false,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(false).await.unwrap();
-        assert_eq!(reader.clone().annotations().await.unwrap().len(), 1);
-        reader
-            .with(|s| {
-                s.pending = Some(chat::PendingChanges {
-                    response: response(),
-                    rewrites: vec![],
-                    replace_rewrites: false,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(true).await.unwrap();
-        assert!(reader.clone().annotations().await.unwrap().is_empty());
+        for accept in [false, true] {
+            reader
+                .with(|s| {
+                    s.pending = Some(vec![deletion()]);
+                    Ok(())
+                })
+                .unwrap();
+            reader.clone().resolve_chat_changes(accept).await.unwrap();
+            assert_eq!(reader.clone().annotations().await.unwrap().is_empty(), accept);
+        }
         assert!(reader.clone().page().await.unwrap().info().marks.is_empty());
-        // An AI-requested clear has an empty final rewrite set but still needs applying.
-        reader
-            .with(|s| {
-                s.pipeline
-                    .rewrite
-                    .apply_rewrites(&[rebook_app_core::plugins::BlockRewrite {
-                        section_index: 0,
-                        block_id: "test-block".into(),
-                        text: "temporary".into(),
-                    }])
-                    .map_err(error)?;
-                let mut proposal = response();
-                proposal.annotation_actions.clear();
-                s.pending = Some(chat::PendingChanges {
-                    response: proposal,
-                    rewrites: vec![],
-                    replace_rewrites: true,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(true).await.unwrap();
-        reader
-            .with(|s| {
-                assert!(s.pipeline.rewrite.list_rewrites(None).unwrap().is_empty());
-                Ok(())
-            })
-            .unwrap();
         reader.clone().reading_activity(false, false).await.unwrap();
         reader.clone().mark_finished().await.unwrap();
         let count=core.clone().book_statistics(books[0].id.clone()).await.unwrap().history.iter().filter(|e|e.kind=="finished").count();
@@ -505,6 +470,7 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         cached_translation_roundtrip(&core,&books[0].id).await;
         reflow::tests::verify(&core, &root).await;
         touch_and_focus(&core, &root).await;
+        fixed_epub_modes(&core, &root).await;
         media_and_presentation(&core,&root).await;
         ai_parity::verify(&core, &root).await;
         ai_parity::driver_delivery(&core).await;
@@ -588,6 +554,27 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
         )
         .await
         .unwrap();
+    // Pagination should reserve geometry without allocating pixels, even
+    // before the host requests the first bitmap.
+    let request = reader
+        .with(|s| {
+            Ok(s.session
+                .current_page()
+                .deferred_rasters()
+                .next()
+                .expect("deferred image")
+                .0
+                .clone())
+        })
+        .unwrap();
+    assert!(request.ready().is_none());
+    let painted = reader.clone().page().await.unwrap();
+    assert!(
+        painted
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p == [30, 120, 70, 255])
+    );
     reflow::tests::stable_mobile_image_presentation(&reader).await;
     let page = reader.clone().page().await.unwrap();
     assert!(page.info().focus_bounds.is_empty());
@@ -1443,7 +1430,7 @@ async fn statistics_cloud_and_diagnostics(
     // resume action is bound to both its original book position and account.
     let settings=core.clone().cloud_options().await.unwrap();
     let reader=core.clone().open_book(book.into(),Viewport {width:360,height:640,scale:1.0}).await.unwrap();
-    let baseline=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus))).unwrap();
+    let baseline=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus()))).unwrap();
     let store=services::store().unwrap();
     let mut remote=baseline.clone();remote.source=None;remote.total_progression=Some(0.8);remote.progression=Some(0.8);
     let mut updated=store.tick().unwrap();updated.device_id="remote-resume-peer".into();
@@ -1470,7 +1457,7 @@ async fn statistics_cloud_and_diagnostics(
         scroll::invalidate(s);
         Ok(())
     }).unwrap();
-    let normalized=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus))).unwrap();
+    let normalized=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus()))).unwrap();
     assert!(store.resume_offer(book,&normalized).unwrap().is_some(),"fixture must still contain a distinct foreign locator");
     assert!(reader.clone().cloud_resume_offer().await.unwrap().is_none(),"accepted progress must stay consumed after reflow");
 
@@ -1517,6 +1504,7 @@ async fn retained_focus_chapter_boundaries(core: &Arc<MobileCore>, root: &std::p
     let reader=core.clone().open_book(book.id.clone(),Viewport {width:360,height:640,scale:1.0,
             },
         ).await.unwrap();
+    continuous_reading(&reader).await;
     reader.clone().focus_mode(true).await.unwrap();
     reader.with(|s| {
         let expected=s.session.current_reading_unit_pages().map_err(error)?.iter().map(|p|p.position).collect::<Vec<_>>();
@@ -1721,5 +1709,262 @@ async fn media_and_presentation(core:&Arc<MobileCore>,root:&std::path::Path) {
     assert!(updated.info().controls.iter().any(|c|c.kind=="formula"&&c.active));
     reader.clone().close_document(action.target).await.unwrap();
     reflow::tests::media(&reader).await;
+    let ticket = reader.cache.ticket();
+    let generation = reader.clone().layout_cache_generation().await.unwrap().unwrap();
+    reader.with(|s| {
+        s.toc_labels.insert("one".into(), "目录".into());
+        Ok(())
+    }).unwrap();
+    let clean = reader.clone().delete_layout_cache(generation).await.unwrap();
+    assert!(!clean.info().controls.iter().any(|c| matches!(c.kind.as_str(), "formula" | "chart")));
+    assert!(!ticket.valid());
+    assert!(ticket.sync(|| reader.with(|_| Ok(()))).is_err());
+    assert!(reader.clone().layout_cache_generation().await.unwrap().is_none());
+    assert!(reader.clone().delete_layout_cache(generation).await.is_err());
+    reader.with(|s| {
+        assert_eq!(s.toc_labels["one"], "目录");
+        assert!(s.auto_paused);
+        assert!(s.staged_layout.is_empty());
+        Ok(())
+    }).unwrap();
+    reader.clone().turn_reading_unit(true).await.unwrap();
+    reader.with(|s| { assert!(!s.auto_paused); Ok(()) }).unwrap();
     reader.clone().shutdown().await.unwrap();
+}
+
+#[test]
+#[ignore = "set TORTO_TEST_BOOKS to a local book directory"]
+fn local_mobile_reflow_images() {
+    runtime().block_on(async {
+        let root = root();
+        let core = MobileCore::new(root.to_string_lossy().into_owned()).unwrap();
+        let mut counts = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for file in std::fs::read_dir(std::env::var_os("TORTO_TEST_BOOKS").unwrap()).unwrap() {
+            let path = file.unwrap().path();
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit"
+            ) {
+                continue;
+            }
+            let count = counts.entry(ext).or_insert((0, 0));
+            if count.0 >= 5 {
+                continue;
+            }
+            let book = core
+                .clone()
+                .import_book(path.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let id = book
+                .into_iter()
+                .find(|b| seen.insert(b.id.clone()))
+                .unwrap()
+                .id;
+            let reader = core
+                .clone()
+                .open_book(
+                    id,
+                    Viewport {
+                        width: 390,
+                        height: 800,
+                        scale: 2.0,
+                    },
+                )
+                .await
+                .unwrap();
+            count.0 += 1;
+            let image = reader
+                .with(|s| {
+                    for index in 0..s.session.book().sections.len().min(48) {
+                        s.session.go_to_section(index).map_err(error)?;
+                        let request = s
+                            .session
+                            .current_page()
+                            .deferred_rasters()
+                            .find(|(_, rect)| rect.y1 > 0.0 && rect.y0 < 800.0)
+                            .map(|(r, _)| r.clone());
+                        if let Some(request) = request {
+                            let page = render_page_with_progress(s, false)?;
+                            assert!(!page.pixels.is_empty());
+                            assert!(request.ready().is_some(), "{path:?}");
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap();
+            if image {
+                count.1 += 1;
+                reader.clone().focus_mode(true).await.unwrap();
+                reader.clone().scroll_by(240.0).await.unwrap();
+                reader.clone().focus_mode(false).await.unwrap();
+                reader.clone().turn(true).await.unwrap();
+            }
+            reader.shutdown().await.unwrap();
+        }
+        println!("format (opened, with deferred page rendered) = {counts:?}");
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    });
+}
+
+async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
+    use std::io::Write;
+    let path = root.join("fixed.epub");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, body) in [
+        ("mimetype", "application/epub+zip"),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "book.opf",
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fixed labels</dc:title><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>"#,
+        ),
+        (
+            "one.xhtml",
+            r#"<html><head><meta name="viewport" content="width=360,height=640"/></head><body><div style="position:absolute;top:30px;left:30px;width:100px;height:100px;background-color:#ef2030;transform:scale(0.5);transform-origin:0 0"></div></body></html>"#,
+        ),
+        (
+            "two.xhtml",
+            r#"<html><head><meta name="viewport" content="width=360,height=640"/></head><body><p style="position:absolute;top:30px;left:20px;font-size:130px;transform:scale(0.05);transform-origin:0 0">A label</p></body></html>"#,
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let book = core
+        .clone()
+        .import_book(path.to_string_lossy().into_owned())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.title == "Fixed labels")
+        .unwrap();
+    let reader = core
+        .clone()
+        .open_book(
+            book.id,
+            Viewport {
+                width: 360,
+                height: 640,
+                scale: 1.,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!reader.clone().focus_mode_available().await.unwrap());
+    let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
+    assert!(first.info().vertical && first.info().focus_bounds.is_empty());
+    let second = reader.clone().scroll_by(900.).await.unwrap().info();
+    assert!(second.at_scroll_end);
+    assert_eq!(second.section, 1);
+    assert!(second.regions.iter().any(|r| r.text.contains("A label")));
+    assert!((second.scroll_distance - 648.).abs() < 0.1);
+    let top = reader.clone().scroll_by(-1000.).await.unwrap().info();
+    assert_eq!(top.section, 0);
+    assert!(top.scroll_distance.abs() < 0.1);
+    reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap();
+    let page = reader.clone().configure(26., true, false).await.unwrap();
+    let at = |x: usize, y: usize| &page.pixels[(y * 360 + x) * 4..(y * 360 + x) * 4 + 4];
+    assert_eq!(at(40, 40), [239, 32, 48, 255]);
+    assert_eq!(at(100, 100), [255, 255, 255, 255]);
+    assert!(
+        !reader
+            .clone()
+            .focus_mode(true)
+            .await
+            .unwrap()
+            .info()
+            .is_scroll
+    );
+    reader
+        .with(|s| {
+            assert_eq!(s.session.style().typesetting.mode, TypesettingMode::Book);
+            Ok(())
+        })
+        .unwrap();
+    let second = reader.clone().turn(true).await.unwrap();
+    assert_ne!(second.info().section, page.info().section);
+    reader
+        .with(|s| {
+            let display = s.session.current_page();
+            assert_eq!(display.text_region_text(0), Some("A label"));
+            assert!(display.hit_test_text(21., 33., true).is_some());
+            assert_eq!(
+                display.selection_fragment(0, 0..7).unwrap().quote,
+                "A label"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        second
+            .pixels
+            .chunks_exact(4)
+            .any(|p| p[0] < 200 && p[3] > 0)
+    );
+    reader.shutdown().await.unwrap();
+}
+
+async fn continuous_reading(reader: &Arc<MobileReader>) {
+    let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
+    let info = first.info();
+    assert!(info.vertical && info.is_scroll && info.focus_bounds.is_empty());
+    assert!(info.previous_focus.is_none() && info.next_focus.is_none());
+    assert!(info.regions.iter().any(|r|r.text.contains("First unit")));
+    reader.with(|s| {
+        let demand = vertical::visible_demand(s);
+        assert!(demand.len() >= 2);
+        for (index,ranges) in demand {
+            assert!(ranges.iter().all(|r|r.start.spine==s.session.book().sections[index].id));
+        }
+        Ok(())
+    }).unwrap();
+    let small = reader.clone().scroll_by(20.).await.unwrap();
+    assert_eq!(first.raster_id(),small.raster_id());
+    assert_eq!(small.info().scroll_distance,20.);
+    let moved = reader.clone().scroll_by(400.).await.unwrap().info();
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    reader.with(|s| {
+        assert!(s.pending_save.is_none());
+        assert_eq!(s.store.load_progress(&s.book_id).map_err(error)?.unwrap().locator, sync_locator(s,0,true));
+        Ok(())
+    }).unwrap();
+    assert_eq!(moved.section,2);
+    assert_eq!(moved.scroll_context, info.scroll_context);
+    let hit = moved.regions.iter().flat_map(|r|&r.bounds).find(|r|r.y>1. && r.y<500.).unwrap();
+    let y = hit.y + hit.height/2.;
+    let selected = reader.clone().select(hit.x+1.,y,hit.x+50.,y).await.unwrap().unwrap();
+    assert!(!selected.text.is_empty());
+    assert!(selected.bounds.iter().any(|r|r.y<=y && r.y+r.height>=y));
+    let changed = reader.clone().configure(22.,false,false).await.unwrap().info();
+    assert!(changed.vertical && changed.section==2);
+    let mut last = changed;
+    for _ in 0..80 {
+        last=reader.clone().scroll_by(540.).await.unwrap().info();
+        if last.at_scroll_end { break; }
+    }
+    assert!(last.at_scroll_end && last.section==3);
+    assert!(last.regions.iter().any(|r|r.text.contains("B block 9:")));
+    assert!(reader.clone().turn_with_result(true,false).await.unwrap().reached_end);
+    for _ in 0..80 {
+        let back=reader.clone().scroll_by(-500.).await.unwrap().info();
+        if back.section==0 {break;}
+    }
+    let start=reader.clone().scroll_by(-500.).await.unwrap().info();
+    assert_eq!(start.section,0);
+    assert_eq!(start.scroll_distance,reader.clone().scroll_by(-20.).await.unwrap().info().scroll_distance);
+    let single=reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap().info();
+    assert!(!single.vertical && !single.is_scroll);
 }

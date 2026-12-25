@@ -169,12 +169,12 @@ impl MobileReader {
         enabled: bool,
         request: Arc<chat::ChatRequest>,
     ) -> Result<Arc<MobilePage>> {
-        runtime().spawn(async move {
+        runtime().spawn(reading_cache::scoped(Some(self.cache.ticket()), async move {
             let target=work({let reader=self.clone();move||reader.with(requests::target)}).await?;
             self.scheduler.update(vec![(target.index,target.ranges.clone())],false);
             requests::translate(self.clone(),target,enabled,request.clone()).await?;
             work(move||self.with(render)).await
-        }).await.map_err(error)?
+        })).await.map_err(error)?
     }
     pub async fn recognize_page(self: Arc<Self>) -> Result<Arc<MobilePage>> {
         self.recognize_page_cancellable(chat::ChatRequest::new())
@@ -184,12 +184,12 @@ impl MobileReader {
         self: Arc<Self>,
         request: Arc<chat::ChatRequest>,
     ) -> Result<Arc<MobilePage>> {
-        runtime().spawn(async move {
+        runtime().spawn(reading_cache::scoped(Some(self.cache.ticket()), async move {
             let target=work({let reader=self.clone();move||reader.with(requests::target)}).await?;
             self.scheduler.update(vec![(target.index,target.ranges.clone())],false);
             requests::recognize(self.clone(),target,request).await?;
             work(move||self.with(render)).await
-        }).await.map_err(error)?
+        })).await.map_err(error)?
     }
     pub async fn trim_memory(self: Arc<Self>) -> Result<()> {
         work(move || {
@@ -225,7 +225,7 @@ impl MobileReader {
         self: Arc<Self>,
         request: Arc<chat::ChatRequest>,
     ) -> Result<Vec<TocItem>> {
-        runtime().spawn(requests::contents(self,request)).await.map_err(error)?
+        runtime().spawn(reading_cache::scoped(Some(self.cache.ticket()), requests::contents(self,request))).await.map_err(error)?
     }
     pub async fn prefetch_ai(
         self: Arc<Self>,
@@ -233,7 +233,7 @@ impl MobileReader {
         layout: bool,
         request: Arc<chat::ChatRequest>,
     ) -> Result<()> {
-        runtime().spawn(async move {
+        runtime().spawn(reading_cache::scoped(Some(self.cache.ticket()), async move {
             let next=work({let reader=self.clone();move||reader.with(|s|{
                 if request.cancelled.load(std::sync::atomic::Ordering::Acquire){return Err(error("已停止处理"));}
                 let original=s.session.current_locator();let before=scroll::position(s);
@@ -255,6 +255,6 @@ impl MobileReader {
             if layout{requests::recognize(self.clone(),target.clone(),request.clone()).await?;}
             if translate{requests::translate(self.clone(),target,true,request.clone()).await?;}
             request.report("prefetch",1,1);Ok(())
-        }).await.map_err(error)?
+        })).await.map_err(error)?
     }
 }

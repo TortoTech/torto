@@ -5,6 +5,15 @@ use egui::{Color32, FontId, Rect, Response, Role, Sense, Stroke, TextStyle, Ui, 
 
 const MIN_SIZE: Vec2 = Vec2::new(68.0, 32.0);
 
+/// Lay out the primary action first on the right, without inheriting the previous dialog's height.
+pub(crate) fn dialog_actions(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), MIN_SIZE.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        actions,
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Primary,
@@ -39,6 +48,75 @@ impl Action {
             },
         }
     }
+
+    fn overlay(self, p: Palette, response: &Response) -> Color32 {
+        // A filled action inverts the surface. Its overlay must also invert
+        // so a white button in dark mode still changes on hover.
+        if matches!(self, Self::Secondary) {
+            action_fill(response, false)
+        } else if response.enabled() {
+            let alpha = if response.is_pointer_button_down_on() {
+                44
+            } else if response.hovered() || response.has_focus() {
+                22
+            } else {
+                0
+            };
+            if p.dark {
+                Color32::from_black_alpha(alpha)
+            } else {
+                Color32::from_white_alpha(alpha)
+            }
+        } else {
+            Color32::TRANSPARENT
+        }
+    }
+}
+
+/// Compact controls for settings cards and the reader's settings panel.
+pub(crate) fn settings_action_button(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    size: Option<Vec2>,
+) -> Response {
+    let p = palette();
+    let (action, colors) = if primary {
+        (Action::Primary, Action::Primary.colors(p))
+    } else {
+        (
+            Action::Secondary,
+            Colors {
+                fill: p.surface,
+                text: p.text,
+                border: Stroke::new(1.0, p.border),
+            },
+        )
+    };
+    let font = TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, colors.text);
+    if let Some(size) = size {
+        job.wrap = egui::text::TextWrapping::truncate_at_width((size.x - 4.0).max(1.0));
+    }
+    let galley = ui.painter().layout_job(job);
+    let size =
+        size.unwrap_or_else(|| Vec2::new((galley.mesh_bounds.width() + 28.0).max(56.0), 32.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            6.0,
+            colors.fill.blend(action.overlay(p, &response)),
+            colors.border,
+            egui::StrokeKind::Inside,
+        );
+        let origin = rect.center() - galley.mesh_bounds.center().to_vec2();
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(origin, galley, colors.text);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(crate) fn dialog_action_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
@@ -91,30 +169,10 @@ fn button(ui: &mut Ui, label: &str, action: Action, minimum: Vec2, busy: bool) -
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
-        // A filled action inverts the surface. Its overlay must also invert
-        // so a white button in dark mode still changes on hover.
-        let overlay = if matches!(action, Action::Secondary) {
-            action_fill(&response, false)
-        } else if response.enabled() {
-            let alpha = if response.is_pointer_button_down_on() {
-                44
-            } else if response.hovered() || response.has_focus() {
-                22
-            } else {
-                0
-            };
-            if p.dark {
-                Color32::from_black_alpha(alpha)
-            } else {
-                Color32::from_white_alpha(alpha)
-            }
-        } else {
-            Color32::TRANSPARENT
-        };
         ui.painter().rect(
             rect,
             rect.height() / 2.0,
-            colors.fill.blend(overlay),
+            colors.fill.blend(action.overlay(p, &response)),
             colors.border,
             egui::StrokeKind::Inside,
         );

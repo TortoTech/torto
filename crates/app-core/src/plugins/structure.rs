@@ -338,6 +338,7 @@ mod list_structure_tests {
         ] {
             let image = Inline::Image(Box::new(rebook_publication::InlineImageRun {
                 image: rebook_publication::ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: true,
                     formula: None,

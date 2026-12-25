@@ -87,13 +87,35 @@ where
 }
 
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_file_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "持久化路径没有父目录"))?;
     fs::create_dir_all(parent)?;
+    // atomicwrites passes both paths directly to MoveFileExW. Canonicalizing the
+    // existing directory gives both the temporary file and the destination a
+    // verbatim Windows path, even when the destination does not exist yet.
+    #[cfg(windows)]
+    let path = {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少文件名"))?;
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::canonicalize(directory)?.join(name)
+    };
     AtomicFile::new(path, AllowOverwrite)
         .write(|file| {
-            file.write_all(bytes)?;
+            write(file)?;
             file.sync_all()
         })
         .map_err(io::Error::other)
@@ -110,4 +132,25 @@ pub fn book_data_path(
         .data
         .join(directory)
         .join(format!("{}.{suffix}", safe_book_id(book_id))))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_creates_and_replaces_cache_files_beyond_max_path() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("torto-cache-{}", uuid::Uuid::new_v4()));
+        let path = root
+            .join("deep".repeat(32))
+            .join("reading-ai-v2")
+            .join("a".repeat(64))
+            .join("0/layout")
+            .join(format!("{}.json", "b".repeat(64)));
+        for value in [b"first".as_slice(), b"replacement"] {
+            write_bytes_atomic(&path, value)?;
+            assert_eq!(fs::read(&path)?, value);
+        }
+        fs::remove_dir_all(root)
+    }
 }

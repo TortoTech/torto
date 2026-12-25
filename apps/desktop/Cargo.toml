@@ -56,7 +56,6 @@ egui-winit.workspace = true
 fontdb.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image.workspace = true
-keyring.workspace = true
 kurbo.workspace = true
 mermaid-rs-renderer.workspace = true
 peniko.workspace = true
@@ -104,6 +103,7 @@ wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSPathUtilities", "NSString"], optional = true }
+rustix = { version = "1.1", features = ["event"] }
 rebook-macos-updater = { path = "../../crates/macos-updater" }
 rebook-macos-open-file = { path = "../../crates/macos-open-file" }
 security-framework = { version = "3.7.0", default-features = false }
@@ -115,4 +115,13 @@ wgpu = { workspace = true, features = ["vulkan", "gles"] }
 rebook-app-core = { path = "../../crates/app-core", features = ["test-support"] }
 # Framework fixtures may use default Latin fonts; release builds use system fonts only.
 egui = { workspace = true, features = ["default_fonts"] }
+
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 keyring-core = "1.0.0"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process", "event"] }
+arboard = { workspace = true, features = ["wayland-data-control"] }

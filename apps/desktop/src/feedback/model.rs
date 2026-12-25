@@ -1,12 +1,27 @@
 pub(crate) use rebook_app_core::feedback::model::*;
 
 #[derive(Clone)]
+pub(crate) enum SectionPayload {
+    Json(String, Vec<u8>),
+    // The retry seed may outlive the reader. Do not pin an entire PDF.
+    Pdf(std::sync::Weak<dyn rebook_publication::BookSource>, usize),
+}
+
+impl SectionPayload {
+    pub fn pack(self) -> Option<SectionArchive> {
+        match self {
+            Self::Json(name, bytes) => pack_section_archive(&name, &bytes),
+            Self::Pdf(source, index) => pack_pdf_page(source.upgrade()?.as_ref(), index),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct OpenContext {
     pub context: Context,
     // Used only by the preparation worker to determine PDF text source. Never uploaded.
     pub pdf_id: Option<String>,
-    // Raw current sub-section payload (filename, bytes) compressed asynchronously by the worker.
-    pub section_payload: Option<(String, Vec<u8>)>,
+    pub section_payload: Option<SectionPayload>,
 }
 
 impl OpenContext {

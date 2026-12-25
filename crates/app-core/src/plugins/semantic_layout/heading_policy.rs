@@ -45,6 +45,7 @@ pub(super) fn read_presentation_cache(
     scopes: bool,
 ) -> Option<Vec<u8>> {
     for path in presentation_cache_paths(identity, hash, scopes) {
+        let path = crate::reading_cache::layout_read_path(&path);
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

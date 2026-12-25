@@ -58,9 +58,9 @@ pub(crate) struct DirectBookSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TocHeadingHint {
-    label: String,
-    fragment: Option<String>,
-    level: u8,
+    pub(crate) label: String,
+    pub(crate) fragment: Option<String>,
+    pub(crate) level: u8,
 }
 
 const PATH_ONLY_HEADING_SEARCH_BLOCKS: usize = 8;
@@ -93,28 +93,36 @@ pub(crate) fn collect_toc_heading_hints(
 }
 
 pub(crate) fn promote_toc_headings(section: &mut Section, hints: &[TocHeadingHint]) {
+    // Two adjacent destinations such as "Chapter 1" and "1.1 Design"
+    // must never be joined into one split title. Index once per document.
+    let nodes: HashMap<_, _> = section
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, block)| {
+            let Block::Text(t) = block else { return None };
+            Some((&t.source.as_ref()?.start.node, i))
+        })
+        .collect();
+    let anchors: HashMap<_, _> = section
+        .anchors
+        .iter()
+        .filter_map(|a| Some((a.fragment.as_str(), *nodes.get(&a.source.node)?)))
+        .collect();
+    let target = |hint: &TocHeadingHint| anchors.get(hint.fragment.as_deref()?).copied();
+    let destinations: std::collections::HashSet<_> = hints.iter().filter_map(target).collect();
     for hint in hints {
-        let anchored_index = hint.fragment.as_deref().and_then(|fragment| {
-            let node = section
-                .anchors
-                .iter()
-                .find(|anchor| anchor.fragment == fragment)?
-                .source
-                .node
-                .as_str();
-            section.blocks.iter().position(|block| {
-                matches!(
-                    block,
-                    Block::Text(text)
-                        if text.source.as_ref().is_some_and(|source| source.start.node == node)
-                )
-            })
-        });
-
+        let anchored_index = target(hint);
         let search_range = heading_search_range(section.blocks.len(), anchored_index);
         let mut matches = search_range
             .clone()
             .filter_map(|index| heading_candidate(&section.blocks, index, hint))
+            .filter(|candidate| match candidate {
+                HeadingCandidate::Split { ordinal, title } => [ordinal, title]
+                    .into_iter()
+                    .all(|i| Some(*i) == anchored_index || !destinations.contains(i)),
+                HeadingCandidate::Single(_) => true,
+            })
             .collect::<Vec<_>>();
         // A title-only TOC label can identify the second half of a split
         // heading. Prefer its validated pair over that same title on its own.
@@ -134,7 +142,7 @@ pub(crate) fn promote_toc_headings(section: &mut Section, hints: &[TocHeadingHin
                 if let Some(Block::Text(text)) = section.blocks.get_mut(index)
                     && text.kind == TextBlockKind::Paragraph
                 {
-                    text.kind = TextBlockKind::Heading(hint.level);
+                    text.set_unified_heading(TextBlockKind::Heading(hint.level));
                 }
             }
             HeadingCandidate::Split { ordinal, title } => {
@@ -143,8 +151,8 @@ pub(crate) fn promote_toc_headings(section: &mut Section, hints: &[TocHeadingHin
                 else {
                     continue;
                 };
-                ordinal.kind = TextBlockKind::HeadingOrdinal(hint.level);
-                title.kind = TextBlockKind::Heading(hint.level);
+                ordinal.set_unified_heading(TextBlockKind::HeadingOrdinal(hint.level));
+                title.set_unified_heading(TextBlockKind::Heading(hint.level));
             }
         }
     }
@@ -292,6 +300,25 @@ struct StoredResource {
     bytes: Arc<[u8]>,
 }
 
+/// Preserve structural roots. Only a redundant book/contents wrapper may
+/// be hidden, and its children must not be reinterpreted as a flat index.
+pub(crate) fn publication_toc(entries: Vec<TocEntry>, title: &str) -> Vec<TocEntry> {
+    if let [row] = &entries[..]
+        && !row.children.is_empty()
+    {
+        let label = normalize_heading_text(&row.label);
+        if label == normalize_heading_text(title)
+            || matches!(
+                label.as_str(),
+                "目录" | "目 录" | "目錄" | "contents" | "table of contents"
+            )
+        {
+            return promote_single_toc_root(entries);
+        }
+    }
+    rebook_publication::resolve_toc(entries)
+}
+
 impl DirectBookSource {
     pub(crate) fn open(book: SourceBook, format: BookFormat) -> Result<Self, FormatError> {
         let mut descriptors = Vec::with_capacity(book.sections.len());
@@ -334,7 +361,21 @@ impl DirectBookSource {
                 .map(parse_toc_entry)
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let table_of_contents = promote_single_toc_root(table_of_contents);
+        // Synthetic page/chunk labels (notably MOBI6 "Chapter N") are not
+        // authored chapter boundaries and cannot enclose an unnumbered row.
+        let synthetic = table_of_contents_origin == TableOfContentsOrigin::Fallback
+            && table_of_contents.iter().enumerate().any(|(i, row)| {
+                row.label == format!("Chapter {}", i + 1) || row.label == format!("Page {}", i + 1)
+            });
+        let table_of_contents = if synthetic {
+            table_of_contents
+        } else if format == BookFormat::Pdf
+            && table_of_contents.iter().all(|r| r.children.is_empty())
+        {
+            crate::pdf_reflow::resolve_outline(table_of_contents, &mut descriptors)
+        } else {
+            publication_toc(table_of_contents, &book.metadata.title)
+        };
         let toc_heading_hints = if book.metadata.layout == RenditionLayout::Reflowable {
             collect_toc_heading_hints(&table_of_contents)
         } else {
@@ -475,6 +516,7 @@ impl DirectBookSource {
                     id: descriptor.id.clone(),
                     href: descriptor.href.clone(),
                     blocks: vec![Block::Image(ImageBlock {
+                        decoration: None,
                         ocr_text: None,
                         formula_image: false,
                         formula: None,
@@ -492,6 +534,14 @@ impl DirectBookSource {
 }
 
 impl BookSource for DirectBookSource {
+    fn image_resource_dimensions(
+        &self,
+        href: &PublicationUrl,
+    ) -> Result<Option<[u32; 2]>, PublicationError> {
+        Ok(self.resources.get(href.path()).map(|r| r.bytes.as_ref())
+            .and_then(crate::html_context::image_dimensions))
+    }
+
     fn raster_resource(&self, href: &PublicationUrl) -> Result<Option<rebook_publication::RasterResource>, PublicationError> {
         if self.resources.get(href.path()).is_some_and(|r| r.media_type == "image/svg+xml") { crate::svg::raster(self, href) } else { Ok(None) }
     }

@@ -21,6 +21,11 @@ enum ReferenceSheetStyle {
     }
 }
 
+extension PageInfo {
+    var isFocus: Bool { isScroll && !vertical }
+    var pageMode: PageTurnMode { isFocus ? .focus : (vertical ? .vertical : .horizontal) }
+}
+
 struct ReadingFrame: Sendable {
     let raster: ReaderRaster
     let info: PageInfo
@@ -81,6 +86,9 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var showingChrome = false
     @Published private(set) var turnPending = false
     @Published private(set) var neighbours = Neighbours()
+    @Published var thoughts: [Annotation] = []
+    @Published var pendingThoughtDeletion: [String] = []
+    @Published private(set) var savingNote = false
     @Published private(set) var editingNote: Annotation?
     @Published private(set) var documentMedia: ReaderPreview?
     private var previewTask: Task<Void, Never>?
@@ -109,6 +117,15 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var chatStream: ChatStream?
     @Published var chatError: String?
     @Published var chatDraft = ""
+    @Published private(set) var focusKey: String?
+    @Published private(set) var focusMessages: [ChatMessage] = []
+    @Published private(set) var focusStream: ChatStream?
+    @Published private(set) var focusWorkingKey: String?
+    @Published private(set) var focusDrafts: [String: String] = [:]
+    @Published private(set) var focusError: String?
+    @Published private(set) var focusCounts: [String: Int] = [:]
+    private var focusTask: Task<Void, Never>?
+    private var focusRequest: ChatRequest?
     @Published private(set) var markedFinished = false
 
     private var reader: MobileReader?
@@ -119,9 +136,9 @@ final class ReaderModel: ObservableObject {
     private var checkResumePending = false
     private var paperDark = false
     private var initialFont: Float = 20
-    private var prefersFocus = false
+    private var preferredMode: PageTurnMode = .focus
     private var unified = false
-    private var aiEnabled = false
+    @Published private(set) var aiEnabled = false
     private var active = false
     private var obscured = false
     private var aiDirty = false
@@ -133,7 +150,6 @@ final class ReaderModel: ObservableObject {
     private var aiDocumentRevision: UInt64 = 0
     private var lastAIError: UInt64?
     private var pendingOptions: ReadingOptions?
-    private var reloadPending = false
     private var chatRequest: ChatRequest?
     private var chatTask: Task<Void, Never>?
     private var pendingDocumentClose: String?
@@ -170,7 +186,7 @@ final class ReaderModel: ObservableObject {
         self.book = book
     }
 
-    func updateViewport(size: CGSize, scale: CGFloat, dark: Bool, font: Float, focus: Bool, unified: Bool) {
+    func updateViewport(size: CGSize, scale: CGFloat, dark: Bool, font: Float, mode: PageTurnMode, unified: Bool) {
         guard size.width.isFinite, size.height.isFinite, size.width >= 100, size.height >= 100 else { return }
         let width = UInt32(min(size.width, 4096))
         let height = UInt32(min(size.height, 4096))
@@ -181,7 +197,7 @@ final class ReaderModel: ObservableObject {
         let appearanceChanged = paperDark != dark
         paperDark = dark
         initialFont = font
-        prefersFocus = focus
+        preferredMode = mode
         self.unified = unified
         if appearanceChanged, reader != nil { appearancePending = true }
         reconcile()
@@ -190,9 +206,9 @@ final class ReaderModel: ObservableObject {
     private var appearancePending = false
 
     private func reconcile() {
-        guard !closing, operation == nil, chatTask == nil, selectionTask == nil, let viewport = desiredViewport else { return }
+        guard !closing, operation == nil, chatTask == nil, selectionTask == nil, scrollTask == nil, let viewport = desiredViewport else { return }
         if reader == nil, !openFailed {
-            let dark = paperDark, font = initialFont, focus = prefersFocus, unified = unified
+            let dark = paperDark, font = initialFont, preference = preferredMode, unified = unified
             run { [self] in
                 let opened = try await core.openBook(id: book.id, viewport: viewport)
                 do {
@@ -200,9 +216,10 @@ final class ReaderModel: ObservableObject {
                     let language = try await opened.bookLanguages()
                     let autoLayout = (try? await core.aiOptions().layoutEnabled) ?? false
                     let bookTranslated = opened.translationEnabled()
-                    let configured = try await opened.configure(fontSize: font, unified: unified, dark: dark)
-                    let page = focus && available ? try await opened.focusMode(enabled: true) : configured
-                    let mode = Self.preferredSelection(focus && available, words: Self.supportsWords(language))
+                    let effective: PageTurnMode = preference == .focus && !available ? .vertical : preference
+                    _ = try await opened.pageTurnMode(mode: effective)
+                    let page = try await opened.configure(fontSize: font, unified: unified, dark: dark)
+                    let mode = Self.preferredSelection(effective == .focus, words: Self.supportsWords(language))
                     try await opened.selectionMode(mode: bookTranslated ? "paragraph" : mode)
                     let rendered = try ReadingFrame(page, viewport: viewport, retaining: nil)
                     guard !closing else {
@@ -244,12 +261,6 @@ final class ReaderModel: ObservableObject {
         } else if let options = pendingOptions, let reader {
             pendingOptions = nil
             run { [self] in try show(try await reader.applyReadingOptions(options: options)) }
-        } else if reloadPending, let reader {
-            reloadPending = false
-            run { [self] in
-                aiEnabled = try await core.aiOptions().layoutEnabled
-                try show(try await reader.reloadAiOptions())
-            }
         } else if trimPending, let reader {
             trimPending = false
             run { try await reader.trimMemory() }
@@ -285,7 +296,7 @@ final class ReaderModel: ObservableObject {
 
     private func prepareNeighbours() {
         guard active, !obscured, !finished, preview == nil, selection == nil,
-              let reader, let frame, previewTask == nil else { return }
+              let reader, let frame, !frame.info.vertical, previewTask == nil else { return }
         let id = frame.raster.id
         guard previewedFrame != id else { return }
         let v = frame.viewport
@@ -332,6 +343,7 @@ final class ReaderModel: ObservableObject {
             guard let self else { return }
             do {
                 await previewTask?.value
+                await scrollTask?.value
                 await selectionTask?.value
                 if refreshAI {
                     await aiDemand?.value
@@ -354,6 +366,8 @@ final class ReaderModel: ObservableObject {
         guard !closing, let viewport = viewport ?? frame?.viewport else { return }
         let rendered = try ReadingFrame(page, viewport: viewport, retaining: frame)
         if frame?.raster.id != rendered.raster.id || frame?.info != rendered.info { invalidateNeighbours() }
+        if let focusKey, !rendered.info.isFocus || (focusKey != rendered.info.focusChatKey &&
+            !rendered.info.focusChatBadges.contains(where: { $0.key == focusKey })) { closeFocusChat() }
         frame = rendered
         selection = nil
     }
@@ -404,14 +418,17 @@ final class ReaderModel: ObservableObject {
         }
     }
 
-    func changeMode(_ focus: Bool) {
-        guard let reader, focusAvailable else { return }
+    func changeMode(_ target: PageTurnMode, saved: @escaping () -> Void) {
+        let focus = target == .focus
+        guard let reader, !focus || focusAvailable else { return }
         run { [self] in
-            let page = try await reader.focusMode(enabled: focus)
+            let page = try await reader.pageTurnMode(mode: target)
             let mode = Self.preferredSelection(focus, words: wordSelectionAvailable)
             try await reader.selectionMode(mode: translated ? "paragraph" : mode)
             selectionMode = mode
             try show(page)
+            preferredMode = target
+            saved()
         }
     }
 
@@ -442,9 +459,32 @@ final class ReaderModel: ObservableObject {
         reconcile()
     }
 
-    func reloadAI() {
-        reloadPending = true
-        reconcile()
+    func setAiLayoutEnabled(_ enabled: Bool) {
+        guard let reader else { return }
+        run { [self] in
+            aiEnabled = try await reader.setAiLayoutEnabled(enabled: enabled).layoutEnabled
+            lastAIError = nil
+            aiNotice = nil
+        }
+    }
+
+    func checkLayoutCache(_ ready: @escaping (UInt64?) -> Void) {
+        guard let reader else { return }
+        run(refreshAI: false) {
+            ready(try await reader.layoutCacheGeneration())
+        }
+    }
+
+    func deleteLayoutCache(_ version: UInt64, completed: @escaping () -> Void) {
+        guard let reader else { return }
+        run { [self] in
+            let refreshed = try await reader.deleteLayoutCache(expected: version)
+            invalidateNeighbours()
+            try show(refreshed)
+            lastAIError = nil
+            aiNotice = nil
+            completed()
+        }
     }
 
     private func prepareReferences(_ reader: MobileReader) {
@@ -480,7 +520,7 @@ final class ReaderModel: ObservableObject {
 
     func chooseSelection(_ mode: String) {
         guard let reader, !translated, mode != "word" || wordSelectionAvailable else { return }
-        let key = frame?.info.isScroll == true ? "reader.focusSelection" : "reader.classicSelection"
+        let key = frame?.info.isFocus == true ? "reader.focusSelection" : "reader.classicSelection"
         run { [self] in
             try await reader.selectionMode(mode: mode)
             UserDefaults.standard.set(mode, forKey: key)
@@ -539,7 +579,7 @@ final class ReaderModel: ObservableObject {
         guard active != self.active || obscured != self.obscured else { return }
         self.active = active
         self.obscured = obscured
-        if !active { stopChat(); reader?.stopAi(); invalidateNeighbours() }
+        if !active { stopChat(); stopFocusChat(); reader?.stopAi(); invalidateNeighbours() }
         invalidateAiDemand()
         reconcile()
     }
@@ -615,9 +655,79 @@ final class ReaderModel: ObservableObject {
 
     func clearAiNotice() { aiNotice = nil }
 
+    func openFocusChat(_ key: String) {
+        guard let reader, let frame, frame.info.isFocus, selection == nil, previewedNote == nil,
+              key == frame.info.focusChatKey || frame.info.focusChatBadges.contains(where: { $0.key == key }) else { return }
+        run(refreshAI: false) { [self] in
+            let history = try await reader.focusChatHistory(focusKey: key)
+            guard !closing else { return }
+            focusMessages = history
+            focusError = nil
+            focusKey = key
+            showingChrome = false
+        }
+    }
+
+    func closeFocusChat() {
+        focusKey = nil
+        focusMessages = []
+        focusError = nil
+    }
+
+    func editFocusDraft(_ text: String, key: String) {
+        guard key == focusKey else { return }
+        focusDrafts[key] = text.isEmpty ? nil : String(text.prefix(16000))
+    }
+
+    func clearFocusChat() {
+        guard let reader, let key = focusKey, focusTask == nil else { return }
+        run { [self] in
+            try await reader.clearFocusChat(focusKey: key)
+            focusCounts[key] = 0
+            if key == focusKey { focusMessages = []; focusError = nil }
+            try show(try await reader.page())
+        }
+    }
+
+    func stopFocusChat() { focusRequest?.cancel() }
+
+    func sendFocusChat() {
+        guard let key = focusKey, let reader, !closing, operation == nil, focusTask == nil,
+              let question = focusDrafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !question.isEmpty else { return }
+        let request = ChatRequest(), id = request.id()
+        focusWorkingKey = key
+        focusRequest = request
+        focusDrafts[key] = nil
+        focusError = nil
+        focusStream = ChatStream(id: id, question: question)
+        let sink = AssistantUpdateSink { [weak self] content, reasoning, activity in
+            guard let self, self.focusStream?.id == id, !self.closing else { return }
+            self.focusStream = ChatStream(id: id, question: question, content: content, reasoning: reasoning, activity: activity)
+        }
+        focusTask = Task {
+            defer {
+                focusStream = nil; focusWorkingKey = nil; focusRequest = nil; focusTask = nil
+            }
+            do {
+                let messages = try await reader.focusChat(focusKey: key, question: question, request: request, listener: sink)
+                guard !closing else { return }
+                focusCounts[key] = messages.count / 2
+                if focusKey == key { focusMessages = messages }
+                if messages.last?.id != id, focusDrafts[key] == nil {
+                    focusDrafts[key] = question
+                }
+            } catch {
+                guard !closing else { return }
+                if focusDrafts[key] == nil { focusDrafts[key] = question }
+                if focusKey == key { focusError = message(error) }
+            }
+        }
+    }
+
     func sendChat(_ raw: String) {
         let question = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, !closing, operation == nil, chatTask == nil, let reader else { return }
+        guard !question.isEmpty, chatChanges.isEmpty, !closing, operation == nil, chatTask == nil, let reader else { return }
         invalidateAiDemand()
         let request = ChatRequest(), id = request.id()
         chatRequest = request
@@ -638,7 +748,9 @@ final class ReaderModel: ObservableObject {
                 if !closing { chatMessages = result.messages; chatChanges = result.changes }
             } catch {
                 if !closing, !message(error).contains("已停止") {
-                    chatDraft = question
+                    if chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        chatDraft = question
+                    }
                     chatError = message(error)
                 }
             }
@@ -655,9 +767,14 @@ final class ReaderModel: ObservableObject {
         }
     }
 
-    func sources(_ locators: [String]) async -> [ChatSource] {
+    func sources(_ locators: [String]) async throws -> [ChatSource] {
         guard let reader, !closing, !locators.isEmpty else { return [] }
-        return (try? await reader.chatSources(locators: locators)) ?? []
+        return try await reader.chatSources(locators: locators)
+    }
+
+    func assistantFontFile() async -> FontFile? {
+        guard let family = try? await core.readingOptions().monospaceFont else { return nil }
+        return try? await core.monospaceFile(family: family)
     }
 
     func followCitation(_ locator: String) {
@@ -673,53 +790,45 @@ final class ReaderModel: ObservableObject {
         }
     }
 
-    func undoChatRewrites() {
-        guard let reader, chatChanges.isEmpty else { return }
-        run { [self] in try show(try await reader.undoRewrites()) }
-    }
-
-    func setSentenceSplit(_ split: Bool) {
-        guard let control = frame?.info.controls.first(where: { $0.kind == "sentences" }), control.active != split else { return }
+    func setSentenceSplit(_ split: Bool, source: String) {
+        guard let control = frame?.info.controls.first(where: { $0.kind == "sentences" && $0.source == source }),
+              control.active != split else { return }
         toggleControl(control)
     }
 
     func focusHighlightGesture(_ add: Bool) {
-        guard let reader, let bounds = frame?.info.focusBounds, let first = bounds.first, let last = bounds.last,
-              frame?.info.isScroll == true else { return }
+        guard let reader, frame?.info.isFocus == true else { return }
         run { [self] in
-            if let sel = try await reader.select(x: first.x + 2, y: first.y + first.height / 2,
-                                                 endX: last.x + last.width - 2, endY: last.y + last.height / 2),
-               sel.highlighted != add {
-                notes = try await reader.toggleSelectionHighlight(remove: !add)
-            }
-            try await reader.clearSelection()
-            selection = nil
+            guard let updated = try await reader.setFocusHighlight(enabled: add) else { return }
+            notes = updated
             try show(try await reader.page())
         }
     }
 
     func focusNoteGesture(_ add: Bool, openComposer: @escaping () -> Void) {
-        guard let reader, let bounds = frame?.info.focusBounds, let first = bounds.first, let last = bounds.last,
-              frame?.info.isScroll == true else { return }
+        guard let reader, frame?.info.isFocus == true, selection == nil, previewedNote == nil else { return }
         run { [self] in
-            guard let sel = try await reader.select(x: first.x + 2, y: first.y + first.height / 2,
-                                                    endX: last.x + last.width - 2, endY: last.y + last.height / 2) else { return }
             if add {
-                selection = sel
+                guard let unit = try await reader.selectFocusUnit() else { return }
+                selection = unit
                 showingChrome = false
                 openComposer()
             } else {
-                let trimmed = sel.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let existing = notes.first(where: {
-                    $0.quote.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed &&
-                    !($0.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                }) {
-                    notes = try await reader.editAnnotation(id: existing.id, note: nil)
-                }
-                try await reader.clearSelection()
-                selection = nil
-                try show(try await reader.page())
+                pendingThoughtDeletion = try await reader.focusThoughtIds()
             }
+        }
+    }
+
+    func editThought(_ item: Annotation) {
+        editingNote = item
+    }
+
+    func deleteThoughts(_ ids: [String]) {
+        guard let reader, !ids.isEmpty else { return }
+        run { [self] in
+            notes = try await reader.deleteAnnotations(ids: ids)
+            thoughts.removeAll { ids.contains($0.id) }
+            try show(try await reader.page())
         }
     }
 
@@ -782,6 +891,38 @@ final class ReaderModel: ObservableObject {
         enqueueSelection(.range(start, end))
     }
 
+    private var scrollTask: Task<Void, Never>?
+    private var pendingDelta: Float = 0
+
+    // One native request in flight. Accumulate movement while a strip is rasterizing.
+    func scroll(_ delta: Float) {
+        guard let reader, let current = frame, current.info.vertical, !closing,
+              operation == nil, selectionTask == nil, !finished, delta != 0 else { return }
+        showingChrome = false
+        pendingDelta += delta
+        guard scrollTask == nil else { return }
+        let context = current.info.scrollContext
+        scrollTask = Task {
+            defer {
+                pendingDelta = 0
+                scrollTask = nil
+                reconcile()
+            }
+            do {
+                while !closing, pendingDelta != 0, context == frame?.info.scrollContext {
+                    let amount = pendingDelta
+                    pendingDelta = 0
+                    let page = try await reader.scrollBy(delta: amount)
+                    guard !closing, context == frame?.info.scrollContext else { return }
+                    frame = try ReadingFrame(page, viewport: current.viewport, retaining: frame)
+                    if selection != nil { selection = try await reader.selection() }
+                }
+            } catch {
+                if !closing { self.error = message(error) }
+            }
+        }
+    }
+
     func moveHandle(start: Bool, to point: CGPoint, scroll: Float) {
         enqueueSelection(.handle(start, point, scroll))
     }
@@ -801,6 +942,7 @@ final class ReaderModel: ObservableObject {
         invalidateAiDemand()
         if previewTask != nil { previewedFrame = nil; previewTask?.cancel() }
         selectionTask = Task {
+            await scrollTask?.value
             await previewTask?.value
             await aiDemand?.value
             while epoch == selectionEpoch, !closing, let next = pendingSelection {
@@ -845,12 +987,17 @@ final class ReaderModel: ObservableObject {
         run { try await reader.clearSelection() }
     }
 
-    func stopEditingNote() { editingNote = nil }
+    func stopEditingNote() {
+        editingNote = nil
+        if selection?.bounds.isEmpty == true { clearSelection() }
+    }
 
     func writeNote(_ text: String, saved: @escaping () -> Void) {
         guard let reader, editingNote != nil || selection != nil else { return }
         let existing = editingNote
         run { [self] in
+            savingNote = true
+            defer { savingNote = false }
             if let existing { notes = try await reader.editAnnotation(id: existing.id, note: text) }
             else { notes = try await reader.saveAnnotation(note: text) }
             try show(try await reader.page())
@@ -898,13 +1045,14 @@ final class ReaderModel: ObservableObject {
                                         documentID: page.id, pages: Int(page.total), contentHeight: CGFloat(page.contentHeight),
                                         firstBaseline: page.firstTextBaseline, controls: page.controls, regions: page.page.info().regions)
             case "annotation":
-                if let note = try await reader.annotations().first(where: { $0.id == action.target }) {
-                    if previewedNote == nil { editingNote = note }
-                }
+                guard previewedNote == nil else { return }
+                notes = try await reader.annotations()
+                let byID = Dictionary(uniqueKeysWithValues: notes.map { ($0.id, $0) })
+                thoughts = action.target.split(separator: ",").compactMap { byID[String($0)] }
             default:
                 guard previewedNote == nil else { return }
                 let width = CGFloat(frame.viewport.width)
-                if (!frame.info.isScroll || frame.info.focusCount == 0), point.x < width * 0.2 || point.x > width * 0.8 {
+                if !frame.info.vertical, (!frame.info.isFocus || frame.info.focusCount == 0), point.x < width * 0.2 || point.x > width * 0.8 {
                     let forward = point.x > width * 0.8
                     queuedTurn = (forward, false, true)
                 } else { toggleChrome() }
@@ -1052,9 +1200,11 @@ final class ReaderModel: ObservableObject {
     func close() async {
         guard !closing else { return }
         closing = true
+        await scrollTask?.value
         // A cancelled Swift task may still have an in-flight Rust worker.
         // Wait for the command, then release its session and pixel storage.
         stopChat()
+        stopFocusChat()
         invalidateNeighbours()
         await previewTask?.value
         selectionEpoch &+= 1
@@ -1066,6 +1216,7 @@ final class ReaderModel: ObservableObject {
         aiSink = nil
         aiDelivery?.cancel()
         aiDelivery = nil
+        await focusTask?.value
         await chatTask?.value
         await operation?.value
         if let reader { try? await reader.shutdown() }

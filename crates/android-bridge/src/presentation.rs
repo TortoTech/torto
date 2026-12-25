@@ -11,7 +11,7 @@ pub(crate) fn controls(s: &mut ReaderState) -> Result<Vec<ReadingControl>> {
     if s.session.style().typesetting.mode != TypesettingMode::Unified {
         return Ok(vec![]);
     }
-    let mut ranges = if s.focus {
+    let mut ranges = if s.focus() {
         s.focus_units
             .iter()
             .find(|u| {
@@ -110,7 +110,7 @@ pub(crate) fn for_ranges(s: &ReaderState, ranges: &[SourceRange]) -> Result<Vec<
 
 type SentenceCandidate = (SourceRange, plugins::ParagraphStructureKey, bool);
 fn sentence_candidates(s: &ReaderState, ranges: &[SourceRange]) -> Result<Vec<SentenceCandidate>> {
-    if !s.focus {
+    if !s.focus() {
         return Ok(vec![]);
     }
     let mut candidates = Vec::new();
@@ -202,7 +202,7 @@ impl MobileReader {
             self.with(|s| {
                 let anchor = toggle(s, &control)?;
                 reflow::refresh(s)?;
-                if !s.focus && let Some(anchor) = anchor {
+                if !s.focus() && let Some(anchor) = anchor {
                     s.session.go_to_source(&anchor.start).map_err(error)?;
                 }
                 render(s)

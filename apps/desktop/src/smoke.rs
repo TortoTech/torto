@@ -80,6 +80,10 @@ pub(crate) fn start(
     Ok(())
 }
 
+pub(crate) fn expects_book() -> bool {
+    CHECK.get().is_some_and(|check| check.expects_book)
+}
+
 pub(crate) fn enabled() -> bool {
     CHECK.get().is_some()
 }

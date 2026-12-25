@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 enum ReadingFontSize {
+    static let defaultSize = 20
+    static let defaultIndex = index(for: defaultSize)
     static let stops = readingFontSizes().map { Int($0) }
 
     static func index(for size: Int) -> Int {
@@ -9,10 +11,108 @@ enum ReadingFontSize {
     }
 }
 
+extension PageTurnMode {
+    var title: String {
+        switch self {
+        case .focus: mobileText("专注模式", "Focus mode")
+        case .horizontal: mobileText("左右滑动", "Swipe horizontally")
+        case .vertical: mobileText("上下滚动", "Scroll vertically")
+        }
+    }
+}
+
+struct ReaderLayoutPanel: View {
+    @ObservedObject var model: ReaderModel
+    let unified: Bool
+    let setBookLayout: (Bool) -> Void
+    @State private var pending: UInt64?
+    @State private var notice: String?
+
+    var body: some View {
+        let fixed = !model.focusAvailable
+        let focus = model.frame?.info.pageMode == .focus
+        MobileGroup {
+            LayoutToggle(title: mobileText("使用书籍排版", "Use book layout"),
+                         help: fixed ? mobileText("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.") : mobileText("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting."),
+                         checked: fixed || (!focus && !unified),
+                         enabled: !model.working && !fixed && !focus,
+                         change: setBookLayout)
+            LayoutToggle(title: mobileText("使用 AI 排版", "Use AI layout"),
+                         help: mobileText("生效前提：\n1. 书籍为流式版式，如流式版式的epub和重排后的PDF\n2. 关闭「使用书籍排版」\n3. 在「设置 - AI排版」中，已配置排版模型\n\n功能说明：\n1. 补充未被识别的块（如脚注、引用、代码块等）\n2. 公式图片转latex、公式符号说明、可视化", "Requirements\n1. Reflowable text such as EPUB or reflowed PDF\n2. “Use book layout” is off\n3. A model in Settings → AI layout\n\nFeatures\n1. Identify missed footnotes, quotes and code blocks.\n2. Convert formula images to LaTeX, explain symbols and generate charts."),
+                         checked: model.aiEnabled, enabled: !model.working, change: model.setAiLayoutEnabled,
+                         delete: {
+                model.checkLayoutCache { version in
+                    if let version { pending = version }
+                    else { notice = mobileText("本书暂无可删除的 AI 排版缓存", "This book has no AI layout cache to delete.") }
+                }
+            })
+        }
+        .padding(16)
+        .overlay(alignment: .top) {
+            if let notice {
+                Text(notice).font(.system(size: 13)).foregroundStyle(.white)
+                    .padding(10).background(.black.opacity(0.8), in: .rect(cornerRadius: 12))
+                    .padding(.horizontal, 16).offset(y: -42).allowsHitTesting(false)
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { self.notice = nil }
+                    }
+            }
+        }
+        .alert("", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { version in
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("删除", "Delete"), role: .destructive) {
+                model.deleteLayoutCache(version) {
+                    notice = mobileText("已删除本书的 AI 排版缓存、正文译文缓存和段落可视化", "Deleted the AI layout cache, body translations and passage charts for this book.")
+                }
+            }
+        } message: { _ in Text(mobileText("删除本书的 AI 排版缓存后，正文译文缓存和手动生成的段落可视化也会被删除。目录译文和翻译术语表会保留。", "Deleting this book’s AI layout cache also deletes body translations and manually generated passage charts. The translated table of contents and glossary are kept.")) }
+    }
+}
+
+private struct LayoutToggle: View {
+    let title: String
+    let help: String
+    let checked: Bool
+    let enabled: Bool
+    let change: (Bool) -> Void
+    var delete: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
+    @State private var showingHelp = false
+
+    var body: some View {
+        let palette = MobilePalette(scheme)
+        HStack(spacing: 0) {
+            Button(title) { change(!checked) }
+                .font(.system(size: 16)).foregroundStyle(palette.ink)
+                .disabled(!enabled).opacity(enabled ? 1 : 0.38).accessibilityHidden(true)
+            Button { showingHelp = true } label: {
+                Image(systemName: "questionmark.circle").foregroundStyle(palette.secondary)
+                    .frame(width: 36, height: 44)
+            }
+            .accessibilityLabel(title + "?")
+            .alert(title, isPresented: $showingHelp) {
+                Button(mobileText("知道了", "OK"), role: .cancel) {}
+            } message: { Text(help) }
+            Spacer(minLength: 0)
+            if let delete {
+                Button(mobileText("删除缓存", "Delete cache"), action: delete)
+                    .font(.system(size: 14)).foregroundStyle(.red).disabled(!enabled)
+                    .frame(minHeight: 44).padding(.trailing, 12)
+            }
+            Button { change(!checked) } label: { MobileSwitchTrack(isOn: checked).frame(height: 44) }
+                .disabled(!enabled).opacity(enabled ? 1 : 0.38)
+                .accessibilityLabel(title).accessibilityAddTraits(.isToggle)
+                .accessibilityValue(checked ? "1" : "0")
+        }
+        .buttonStyle(MobileInkButtonStyle())
+        .padding(.horizontal, 16).padding(.vertical, 6)
+    }
+}
+
 struct ReaderTypographyPanel: View {
     let size: Int
-    let canFocus: Bool
-    let focused: Bool
+    let pageMode: PageTurnMode
     let change: (Int) -> Void
     let fonts: () -> Void
     let layout: () -> Void
@@ -24,14 +124,15 @@ struct ReaderTypographyPanel: View {
         VStack(spacing: 16) {
             let sizes = ReadingFontSize.stops
             ReadingCapsuleSlider(value: $pending, range: 0...Double(sizes.count - 1), step: 1,
-                                 label: mobileText("字号", "Font size"), thumbText: String(sizes[Int(pending)])) { index in
+                                 label: mobileText("字号", "Font size"), thumbText: String(sizes[Int(pending)]),
+                                 marker: Double(ReadingFontSize.defaultIndex)) { index in
                 let next = sizes[Int(index)]
                 if next != size { change(next) }
             }
             HStack(spacing: 10) {
                 pill(mobileText("字体样式", "Font styles"), fonts)
-                pill(mobileText("AI 排版", "AI layout"), layout)
-                if canFocus { pill(focused ? mobileText("专注模式", "Focus mode") : mobileText("经典模式", "Classic mode"), mode) }
+                pill(mobileText("布局样式", "Layout style"), layout)
+                pill(pageMode.title, mode)
             }
         }.padding(.horizontal, 20).padding(.vertical, 16)
             .onChange(of: size, initial: true) { _, value in pending = Double(ReadingFontSize.index(for: value)) }
@@ -55,13 +156,15 @@ struct NoteComposer: View {
     let quote: String
     let submit: (String) -> Void
     let saving: Bool
+    let busy: Bool
     @State private var draft: String
     @FocusState private var editing: Bool
     @Environment(\.colorScheme) private var scheme
 
-    init(quote: String, initial: String = "", saving: Bool = false, submit: @escaping (String) -> Void) {
+    init(quote: String, initial: String = "", saving: Bool, busy: Bool, submit: @escaping (String) -> Void) {
         self.quote = quote
         self.saving = saving
+        self.busy = busy
         self.submit = submit
         _draft = State(initialValue: initial)
     }
@@ -79,7 +182,7 @@ struct NoteComposer: View {
                 Button { submit(value) } label: {
                     MobileIcon("up", size: 24, tint: .white).frame(width: 42, height: 42)
                         .background(palette.active, in: .circle)
-                }.buttonStyle(MobileInkButtonStyle()).disabled(value.isEmpty || saving)
+                }.buttonStyle(MobileInkButtonStyle()).disabled(value.isEmpty || busy)
                     .accessibilityLabel(mobileText("保存笔记", "Save note"))
             }
             if !quote.isEmpty {
@@ -636,4 +739,115 @@ private struct ImageZoomView: UIViewRepresentable {
             }
         }
     }
+}
+
+struct ThoughtList: View {
+    @ObservedObject var model: ReaderModel
+    @Binding var progress: CGFloat
+    @State private var expanded = false
+    @State private var deleting: Annotation?
+    @State private var quoteHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    private let card = MobilePalette.hex(0x2c2c2e)
+
+    var body: some View {
+        GeometryReader { geometry in
+            let height = max(1, geometry.size.height)
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.52 * (1 - progress)).ignoresSafeArea()
+                    .onTapGesture(perform: close).accessibilityHidden(true)
+                VStack(spacing: 10) {
+                    Capsule().fill(.white.opacity(0.35)).frame(width: 36, height: 4)
+                        .frame(maxWidth: .infinity, minHeight: 34).contentShape(Rectangle())
+                        .accessibilityLabel(mobileText("下拉关闭想法列表", "Drag down to close thoughts"))
+                        .gesture(dismissGesture(height))
+                    if let first = model.thoughts.first {
+                        quote(first.quote, height: height)
+                            .simultaneousGesture(dismissGesture(height), including: expanded ? .subviews : .all)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(model.thoughts, id: \.id) { item in
+                                HStack(alignment: .top, spacing: 0) {
+                                    Text(item.note ?? "").font(.body).textSelection(.enabled)
+                                        .padding(.vertical, 14).padding(.leading, 16)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    icon("edit", mobileText("编辑想法", "Edit thought")) {
+                                        close()
+                                        model.editThought(item)
+                                    }
+                                    icon("close", mobileText("删除想法", "Delete thought")) { deleting = item }
+                                }
+                                .padding(.trailing, 4)
+                                .background(card, in: .rect(cornerRadius: 16))
+                                .disabled(model.working)
+                            }
+                        }
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
+                .padding(.horizontal, 20).padding(.bottom, 72)
+                .offset(y: progress * height)
+                VStack {
+                    Spacer()
+                    Button(action: close) {
+                        MobileIcon("close", size: 18, tint: .white)
+                            .frame(width: 44, height: 44).background(MobilePalette.hex(0x1c1c1e), in: Circle())
+                    }.accessibilityLabel(mobileText("关闭", "Close")).opacity(1 - progress)
+                }.padding(.bottom, 20)
+            }.foregroundStyle(.white)
+        }
+        .accessibilityAction(.escape, close)
+        .onDisappear { progress = 0 }
+        .alert(mobileText("删除这条想法？", "Delete this thought?"), isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { item in
+            Button(mobileText("删除", "Delete"), role: .destructive) { model.deleteThoughts([item.id]) }
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        }
+    }
+
+    private func icon(_ name: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            MobileIcon(name, size: 24, tint: .white.opacity(0.8)).frame(width: 48, height: 48)
+        }.accessibilityLabel(title)
+    }
+
+    private func quote(_ value: String, height: CGFloat) -> some View {
+        let text = Text(value).font(.system(size: 15)).lineSpacing(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        let limit = min(height * 0.4, quoteHeight)
+        return VStack(alignment: .leading, spacing: 6) {
+            MobileIcon("quote", size: 22, tint: .white.opacity(0.45))
+            HStack(alignment: .bottom, spacing: 0) {
+                Group {
+                    if expanded {
+                        ScrollView { text }.frame(height: limit)
+                    } else {
+                        text.lineLimit(3)
+                    }
+                }
+                .background {
+                    text.fixedSize(horizontal: false, vertical: true).hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { quoteHeight = $0 }
+                }
+                if quoteHeight > 66 {
+                    Button { expanded.toggle() } label: {
+                        MobileIcon("expand", size: 22, tint: .white.opacity(0.8))
+                            .rotationEffect(.degrees(expanded ? 180 : 0)).frame(width: 44, height: 44)
+                    }.accessibilityLabel(expanded ? mobileText("收起引文", "Collapse quotation") : mobileText("展开引文", "Expand quotation"))
+                }
+            }
+        }.padding(16).background(card, in: .rect(cornerRadius: 16))
+    }
+
+    private func dismissGesture(_ height: CGFloat) -> some Gesture {
+        DragGesture(coordinateSpace: .global).onChanged { drag in
+            progress = min(1, max(0, drag.translation.height / height))
+        }.onEnded { drag in
+            if progress > 0.4 || drag.predictedEndTranslation.height > height * 0.6 { close() }
+            else { withAnimation(reduced ? nil : .spring(duration: 0.25)) { progress = 0 } }
+        }
+    }
+
+    private func close() { model.thoughts = [] }
 }

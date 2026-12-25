@@ -108,6 +108,7 @@ Torto（中文名“小龟阅读”）是一款围绕**专注模式**设计、�
 | Windows 便携版 | `Torto-*-windows-x86_64-portable.zip` | 解压即用，设置和书库保存在程序旁的 `Data` 目录 |
 | macOS，Apple 芯片 | `Torto-*-macos-arm64.dmg` | macOS 15 或更高版本 |
 | macOS，Intel | `Torto-*-macos-x86_64.dmg` | macOS 15 或更高版本 |
+| Linux 预览版，amd64 和 arm64 | [CI 测试包与安装说明](docs/linux.md) | X11 或 Wayland，glibc 2.35+，Vulkan |
 | Android，ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 或更高版本 |
 | Android，x86_64 | `Torto-*-android-x86_64.apk` | Android 8 或更高版本 |
 

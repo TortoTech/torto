@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Torto
+GenericName=E-book Reader
+GenericName[zh_CN]=电子书阅读器
+Comment=Read and annotate books and PDF files
+Comment[zh_CN]=阅读和批注电子书与 PDF
+Exec=torto %f
+Icon=org.tortotech.torto
+Terminal=false
+Categories=Office;Viewer;
+StartupWMClass=org.tortotech.torto
+StartupNotify=true
+MimeType=application/epub+zip;application/pdf;application/x-mobipocket-ebook;application/vnd.amazon.ebook;application/x-fictionbook+xml;application/vnd.comicbook+zip;application/x-cbz;application/vnd.ms-htmlhelp;application/x-chm;

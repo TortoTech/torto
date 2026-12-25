@@ -324,6 +324,7 @@ struct WindowCache {
 }
 
 pub struct SemanticLayoutSource {
+    pub reading_cache: std::sync::OnceLock<crate::reading_cache::BookCache>,
     chart_fonts: arc_swap::ArcSwap<enhancements::ChartFonts>,
     formula_note_views: RwLock<HashSet<String>>,
     chart_views: RwLock<HashSet<String>>,
@@ -375,6 +376,7 @@ impl SemanticLayoutSource {
         fonts: Arc<[peniko::Blob<u8>]>,
     ) -> Self {
         Self {
+            reading_cache: Default::default(),
             chart_fonts: arc_swap::ArcSwap::from_pointee(enhancements::ChartFonts::new(fonts)),
             formula_note_views: RwLock::new(HashSet::new()),
             chart_views: RwLock::new(HashSet::new()),
@@ -518,6 +520,12 @@ impl SemanticLayoutSource {
         recognition
     }
 
+    pub fn ticket(&self) -> Option<crate::reading_cache::Ticket> {
+        self.reading_cache.get().map(|cache|cache.ticket())
+    }
+    fn with_cache<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.ticket() { Some(t) => t.sync(f), None => f() }
+    }
     pub fn clear(&self) {
         self.clear_passage_charts();
         if let Ok(mut views) = self.formula_note_views.write() {
@@ -586,10 +594,10 @@ impl SemanticLayoutSource {
             groups.retain(|(start, end), _| *end <= range.start || range.end <= *start);
             if groups.len() >= 128 { if let Some(key)=groups.keys().next().copied(){groups.remove(&key);} }
             groups.insert((range.start, range.end), result);
-            if let Some(path)=identity.as_ref().and_then(|identity|scope_presentation_path(identity,full_hash)) {
+            self.with_cache(|| if let Some(path)=identity.as_ref().and_then(|identity|scope_presentation_path(identity,full_hash)) {
                 let stored=groups.iter().map(|(&(start,end),result)|(start,end,result.clone())).collect::<Vec<_>>();
-                if let Err(error)=crate::persistence::write_json_atomic(&path,&stored){tracing::warn!(%error,"failed to cache displayed layout scopes");}
-            }
+                crate::reading_cache::save_scope(path, stored);
+            });
         }
         changed
     }
@@ -610,14 +618,25 @@ impl SemanticLayoutSource {
     /// Cached presentation is independent of whether the host schedules AI work.
     /// This method never invokes a model. Identities still validate model,
     /// endpoint, language and content before any cached result can be applied.
+    // Desktop presentation policy is independent of whether new work is enabled.
+    pub fn configure_desktop(&self, book_id: &str, settings: &PluginSettings, unified: bool) -> bool {
+        let unified = unified && self.original.book().metadata.layout != rebook_publication::RenditionLayout::PrePaginated;
+        let mut effective = settings.clone();
+        effective.semantic_layout.enabled = unified;
+        self.configure_presentation_inner(book_id, &effective, unified)
+    }
+
     pub fn configure_presentation(&self, book_id: &str, settings: &PluginSettings, unified: bool) -> bool {
         if self.original.book().metadata.layout==rebook_publication::RenditionLayout::PrePaginated { return self.set_unified_citations(false); }
         let mut effective=settings.clone();
         effective.semantic_layout.enabled |= unified;
-        let identity=recognition_identity(book_id,&effective);
+        self.configure_presentation_inner(book_id,&effective,unified)
+    }
+    fn configure_presentation_inner(&self, book_id:&str, effective:&PluginSettings, unified:bool)->bool{
+        let identity=recognition_identity(book_id,effective);
         let changed=self.enabled.load(std::sync::atomic::Ordering::Relaxed)!=effective.semantic_layout.enabled
             || self.cache_identity.read().ok().is_none_or(|old| *old!=identity);
-        if changed { self.configure(book_id,&effective); }
+        if changed { self.configure(book_id,effective); }
         self.set_unified_citations(unified) || changed
     }
 
@@ -650,6 +669,12 @@ impl SemanticLayoutSource {
                 }
             }
         }
+    }
+
+    /// Includes completed empty recognitions, even before a queued disk save.
+    pub fn has_layout_results(&self) -> bool {
+        self.state.try_read().is_ok_and(|state| !state.is_empty())
+            || self.partial.try_read().is_ok_and(|scopes| !scopes.is_empty())
     }
 
     pub fn has_recognition(&self, index: usize, hash: &str) -> bool {
@@ -769,7 +794,7 @@ impl BookSource for SemanticLayoutSource {
                 .transpose()?;
         if recognition.is_none() {
             if let (Some(identity), Some((original, hash))) = (identity, snapshot.as_ref()) {
-                recognition = self.cached_recognition(index, original, hash, &identity);
+                recognition = self.with_cache(|| self.cached_recognition(index, original, hash, &identity));
                 if let Ok(current) = self.cache_identity.read() {
                     if current.as_ref() == Some(&identity) {
                         if let Some(result) = &recognition
@@ -785,7 +810,7 @@ impl BookSource for SemanticLayoutSource {
         }
         if partial.is_none()
             && let (Some(identity),Some((original,hash)))=(self.cache_identity.read().ok().and_then(|v|v.clone()),snapshot.as_ref())
-            && let Some(restored)=load_scope_presentation(&identity,original,hash)
+            && let Some(restored)=self.with_cache(|| load_scope_presentation(&identity,original,hash))
             && let Ok(current)=self.cache_identity.read()
             && current.as_ref()==Some(&identity)
             && let Ok(mut scopes)=self.partial.write()
@@ -1211,6 +1236,9 @@ fn completion_options(roles: &RecognitionRoles) -> Value {
 }
 
 fn cache_path(key: &str) -> Option<PathBuf> {
+    if let Some(ticket) = crate::reading_cache::current() {
+        return Some(ticket.path("layout", format!("{key}.json")));
+    }
     crate::environment::paths().map(|dirs| {
         dirs.cache_dir()
             .join("semantic-layout-v1")
@@ -1688,7 +1716,7 @@ async fn recognize_inner(
             if failed == 0
                 && let Some(path) = recognition_path(identity, &fingerprint)
             {
-                let _ = crate::persistence::write_json_atomic(&path, &cached);
+                let _ = crate::reading_cache::write_layout(&path, &cached);
             }
         }
         return Ok(cached);
@@ -1764,7 +1792,7 @@ async fn recognize_inner(
         && enhancements_ok
         && result.skipped_groups == 0
         && result.formulas_checked
-        && let Err(error) = crate::persistence::write_json_atomic(&path, &result)
+        && let Err(error) = crate::reading_cache::write_layout(&path, &result)
     {
         tracing::warn!(%error, "failed to cache semantic chapter");
     }
@@ -1852,7 +1880,7 @@ async fn recognize_windows(
             let path = cache_path(&key);
             let cached = path
                 .as_ref()
-                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|path| std::fs::read(crate::reading_cache::layout_read_path(path)).ok())
                 .and_then(|bytes| serde_json::from_slice::<WindowCache>(&bytes).ok())
                 .filter(|cache| {
                     cache.key == key
@@ -1923,7 +1951,7 @@ async fn recognize_windows(
                 };
                 if let Some(path) = &path
                     && groups.skipped_groups == 0
-                    && let Err(error) = crate::persistence::write_json_atomic(
+                    && let Err(error) = crate::reading_cache::write_layout(
                         path,
                         &WindowCache {
                             key,

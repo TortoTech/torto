@@ -376,7 +376,6 @@ mod tests {
             let scene = crate::reader::ReaderScene {
                 scene: std::sync::Arc::new(layers.flatten()),
                 images: std::sync::Arc::from([]),
-                refresh_image_atlas: false,
             };
             audit.direct(&scene, plan, scale);
             let pixels = audit.pixels();
@@ -396,7 +395,6 @@ mod tests {
             let legacy = crate::reader::ReaderScene {
                 scene: std::sync::Arc::new(page_masked.clone()),
                 images: std::sync::Arc::from([]),
-                refresh_image_atlas: false,
             };
             audit.direct(&legacy, plan, scale);
             let legacy_pixels = audit.pixels();

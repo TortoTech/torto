@@ -91,6 +91,10 @@ impl PdfModeSource {
 }
 
 impl BookSource for PdfModeSource {
+    fn pdf_feedback_page(&self, index: usize) -> Option<Vec<u8>> {
+        self.source().ok()?.pdf_feedback_page(index)
+    }
+
     fn fixed_page_points(&self, index: usize) -> Option<[f32; 2]> {
         // UI geometry queries must never initialize an unopened PDF.
         let generation = self.generation.load();

@@ -47,6 +47,7 @@ impl BookSource for Source {
 }
 fn image(name: &str) -> ImageBlock {
     ImageBlock {
+        decoration: None,
         href: PublicationUrl::parse(name).unwrap(),
         alt: name.into(),
         style: ImageStyle::default(),
@@ -158,7 +159,7 @@ fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
             &typography,
             320.0,
             formula_raster::Fonts::default(),
-            false,
+            None,
             true,
             false,
             &[],
@@ -172,7 +173,7 @@ fn formulas_reserve_exact_geometry_and_rasterize_only_when_requested() {
             &typography,
             320.0,
             formula_raster::Fonts::default(),
-            false,
+            None,
             true,
             false,
             &[],
@@ -392,6 +393,23 @@ fn cached_encoded_dimensions_reserve_geometry_without_reading_pixels_and_keep_re
         ready.blob.as_ref().unwrap().id()
     );
     retire_publication_rasters(source.book().id.as_str(), false);
+}
+
+#[test]
+fn worker_can_paint_an_image_larger_than_its_cache_budget() {
+    let source = MetadataSource {
+        inner: Source::new("one-shot-image-no-cache"),
+        dimensions: [240, 160],
+        reads: Default::default(),
+    };
+    let mut engine = LayoutEngine::new();
+    engine.set_deferred_images(true);
+    let image = engine.load_raster(&source, &image("picture.png")).unwrap();
+    let request = image.deferred.unwrap();
+    let raster = request.load_for_paint(&source, 1).unwrap().unwrap();
+    assert!(raster.blob.is_some());
+    assert_eq!(raster.pixels.len(), 240 * 160 * 4);
+    assert!(request.ready_for_test().is_none());
 }
 
 #[test]

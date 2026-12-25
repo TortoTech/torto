@@ -176,6 +176,31 @@ class ReaderView(context: Context) : View(context) {
     private var dragStart=0.0
     private var dragDistance=0f
     private val pendingOffset get()=if(frame?.info?.isScroll==true)((displayPosition-(frame?.info?.scrollDistance ?: 0.0))*density).roundToInt().toFloat() else 0f
+    private val fling = android.widget.OverScroller(context)
+    private var draggingVertical = false
+    private var stoppedFling = false
+    private var startedAtEnd = false
+    private var verticalStartY = 0f
+    private var flingY = 0
+    private val flingFrame = object : Runnable {
+        override fun run() {
+            if (!isShown || !isEnabled || !hasWindowFocus() || frame?.info?.vertical != true || !fling.computeScrollOffset()) {
+                stopFling()
+                return
+            }
+            val dy = fling.currY - flingY
+            flingY = fling.currY
+            if (dy > 0 && frame?.info?.atScrollEnd == true) { stopFling(); return }
+            if (dy != 0) onScroll?.invoke(dy / density)
+            postOnAnimation(this)
+        }
+    }
+    private fun stopFling() {
+        removeCallbacks(flingFrame)
+        fling.forceFinished(true)
+        reportMotion()
+    }
+
     private val edgeScroll = object : Runnable {
         override fun run() {
             if (!draggingHandle || frame?.info?.isScroll != true || !isShown) return
@@ -213,7 +238,7 @@ class ReaderView(context: Context) : View(context) {
         override fun onPerformActionForVirtualView(id: Int, action: Int, args: Bundle?): Boolean = false
     }
     private fun reportMotion() {
-        val active = pinchConsuming || selecting || draggingFocus || draggingUnit || draggingPage || draggingHandle || motion != null || contentFade != null || navigationPending
+        val active = draggingVertical || !fling.isFinished || pinchConsuming || selecting || draggingFocus || draggingUnit || draggingPage || draggingHandle || motion != null || contentFade != null || navigationPending
         if (active != reportedMotion) { reportedMotion = active; onMotion?.invoke(active) }
     }
     private fun reportContentLoading(active:Boolean){
@@ -309,7 +334,7 @@ class ReaderView(context: Context) : View(context) {
     }
     private fun stepFocus(forward:Boolean,velocity:Float=0f) {
         val current=frame ?: return
-        if(!current.info.isScroll){onTurn?.invoke(forward);return}
+        if(!current.info.isScroll || current.info.vertical){onTurn?.invoke(forward);return}
         if(navigationPending||!isEnabled)return
         val target=if(forward)current.info.nextFocus else current.info.previousFocus
         navigationPending=true
@@ -392,6 +417,7 @@ class ReaderView(context: Context) : View(context) {
     private val gestures=GestureDetector(context,object:GestureDetector.SimpleOnGestureListener(){
         override fun onDown(e:MotionEvent)=true
         override fun onSingleTapUp(e:MotionEvent):Boolean {
+            if(stoppedFling) return true
             performClick()
             val current = frame
             if (current != null && inlineGaps.isEmpty()) {
@@ -421,6 +447,15 @@ class ReaderView(context: Context) : View(context) {
             if(embeddedInScrollContainer)return false
             if(gestureAxis==0)gestureAxis=if(abs(b.x-a.x)>abs(b.y-a.y))1 else 2
             if(!reportedGesture&&(current.info.isScroll||abs(b.x-a.x)>abs(b.y-a.y))){reportedGesture=true;onReadingGesture?.invoke()}
+            if(current.info.vertical) {
+                if(gestureAxis!=2) return false
+                val distance = if(draggingVertical) dy else afterSlop(a.y-b.y)
+                draggingVertical = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+                reportMotion()
+                if(distance!=0f) onScroll?.invoke(distance/density)
+                return true
+            }
             if(!current.info.isScroll){
                 if(current.info.focusCount>0u||gestureAxis!=1)return false
                 dragHorizontal(b.x-a.x,-dx,false);return true
@@ -443,6 +478,12 @@ class ReaderView(context: Context) : View(context) {
             setPosition(focusDragPosition(dragStart+dragDistance,low,high,height/density,dragStart));reportMotion();return true
         }
         override fun onFling(a:MotionEvent?,b:MotionEvent,vx:Float,vy:Float):Boolean {
+            if(draggingVertical && !selecting && (!startedAtEnd || vy > 0) && frame?.info?.vertical==true) {
+                flingY = 0
+                fling.fling(0,0,0,(-vy).roundToInt(),0,0,Int.MIN_VALUE,Int.MAX_VALUE)
+                postOnAnimation(flingFrame)
+                return true
+            }
             if(selecting||draggingFocus||draggingPage||a==null)return false
             return false
         }
@@ -489,6 +530,10 @@ class ReaderView(context: Context) : View(context) {
                 if(next!=null&&(fadeIn||old==null&&animateOpening)&&!continuing&&replayFocus==null&&replayUnit==null){
                     contentOpacity=0f;fadeContent(1f,90)
                 }
+            }else if(next.info.vertical){
+                frame=next
+                displayPosition=next.info.scrollDistance
+                navigationPending=false
             }else{
                 if(old.rasterId!=next.rasterId&&(motion!=null||pending||draggingFocus))previousFrame=old
                 frame=next;navigationPending=false;pendingFocusTarget=null;deferredFocusGesture=false
@@ -759,7 +804,7 @@ class ReaderView(context: Context) : View(context) {
             }
             if(!pinchConsuming){
                 val control=frame?.info?.controls?.find {it.kind=="sentences"}
-                val focusOk=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true
+                val focusOk=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true&&frame?.info?.vertical!=true
                 val source=control?.source
                 val (cx,cy)=centroid(event)
                 multiMaxPointers=event.pointerCount
@@ -768,7 +813,7 @@ class ReaderView(context: Context) : View(context) {
                 val cancel=MotionEvent.obtain(event);cancel.action=MotionEvent.ACTION_CANCEL;gestures.onTouchEvent(cancel);cancel.recycle()
                 if(draggingHandle)onHandleEnd?.invoke()
                 removeCallbacks(edgeScroll);finishContentTransition();cancelAnimation()
-                draggingFocus=false;draggingPage=false;draggingUnit=false;draggingHandle=false;selecting=false
+                draggingVertical=false;draggingFocus=false;draggingPage=false;draggingUnit=false;draggingHandle=false;selecting=false
                 pageDirection=0;pageOffset=0f;pageDistance=0f;unitDistance=0f;turnNeighbour=null;focusPreview=null
                 queuedFocusRelease=false;queuedFocusTurn=null;queuedUnitTurn=null
                 setPosition(frame?.info?.scrollDistance ?: 0.0)
@@ -791,7 +836,7 @@ class ReaderView(context: Context) : View(context) {
                 multiStartX=cx;multiStartY=cy;multiEndX=cx;multiEndY=cy
                 if(event.pointerCount==3&&!threeFingerFrozen){
                     if(!focusMultiEligible){
-                        focusMultiEligible=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true
+                        focusMultiEligible=isEnabled&&!navigationPending&&!draggingHandle&&!selecting&&frame?.info?.isScroll==true&&frame?.info?.vertical!=true
                     }
                     for(i in 0 until 3){
                         threeFingerIds[i]=event.getPointerId(i)
@@ -854,6 +899,10 @@ class ReaderView(context: Context) : View(context) {
             return true
         }
         if(event.actionMasked==MotionEvent.ACTION_DOWN){
+            stoppedFling = !fling.isFinished
+            if(stoppedFling) stopFling()
+            verticalStartY = event.y
+            startedAtEnd = frame?.info?.atScrollEnd == true
             finishContentTransition()
             // Complete the stable endpoint before accepting a rapid subsequent drag.
             if((pageDirection!=0||boundaryTransition)&&motion!=null)motion?.end()
@@ -888,6 +937,12 @@ class ReaderView(context: Context) : View(context) {
         gestures.onTouchEvent(event)
         if(selecting&&(event.actionMasked==MotionEvent.ACTION_MOVE||event.actionMasked==MotionEvent.ACTION_UP))onSelect?.invoke(anchorX,anchorY,event.x/density,(event.y+pendingOffset)/density)
         if(event.actionMasked==MotionEvent.ACTION_UP||event.actionMasked==MotionEvent.ACTION_CANCEL){
+            if (draggingVertical) {
+                draggingVertical = false
+                // Only a separate deliberate upward drag at the end opens completion.
+                if(startedAtEnd && frame?.info?.atScrollEnd == true && event.actionMasked == MotionEvent.ACTION_UP &&
+                    event.y < verticalStartY - 64f*density) onTurn?.invoke(true)
+            }
             val held=event.eventTime-lastMoveTime>100
             finishDrag(if(held)0f else -releaseVelocityY/density,event.actionMasked==MotionEvent.ACTION_CANCEL)
             finishUnitDrag(if(held)0f else releaseVelocityX/density,event.actionMasked==MotionEvent.ACTION_CANCEL)
@@ -898,6 +953,8 @@ class ReaderView(context: Context) : View(context) {
         return true
     }
     private fun stopMotion(preserveGesture:Boolean=false){
+        draggingVertical=false
+        stopFling()
         val hadHandle=draggingHandle
         cancelContentFade()
         cancelAnimation();navigationPending=false;blockedGesture=false;pageDirection=0;pageDistance=0f;pageOffset=0f;draggingHandle=false;selecting=false

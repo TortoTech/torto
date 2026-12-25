@@ -15,7 +15,7 @@ use rebook_html::{
 };
 use rebook_publication::{
     Book, BookSource, Metadata, PublicationError, PublicationId, PublicationUrl, RenditionLayout,
-    Resource, Section, SpineItem, SpineItemId, TocEntry, promote_single_toc_root,
+    Resource, Section, SpineItem, SpineItemId, TocEntry,
 };
 use roxmltree::{Document, Node};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,9 @@ use crate::source::{TocHeadingHint, collect_toc_heading_hints, promote_toc_headi
 use crate::continuations;
 mod html_context;
 mod navigation;
+mod embedded;
+mod storage;
+pub(super) use storage::Storage;
 mod font_encryption;
 mod metadata;
 mod covers;
@@ -75,9 +78,10 @@ struct EpubOpenOptions {
     strict_container: bool,
 }
 
-/// Parsed EPUB backed by an immutable in-memory archive and lazy resource reads.
+/// Parsed EPUB backed by an open file or caller-provided bytes, with lazy resource reads.
 #[derive(Debug)]
 pub(super) struct EpubPublication {
+    embedded: Arc<std::sync::Mutex<embedded::Images>>,
     navigation: rebook_publication::NavigationMetadata,
     cover_candidates: Vec<PublicationUrl>,
     font_decoders: HashMap<String, crate::font_data::Decoder>,
@@ -131,13 +135,13 @@ impl EpubPublication {
     }
 
     pub(super) fn from_reading_index(
-        bytes: Arc<[u8]>,
+        source: impl Into<Storage>,
         index: ReadingIndex,
     ) -> Result<Self, EpubError> {
         let limits = EpubLimits::default();
-        ensure_limit(bytes.len() as u64 <= limits.archive_bytes, "archive exceeds configured byte limit")?;
-        let archive = EpubArchive::new(bytes, limits)?;
+        let archive = EpubArchive::new(source.into(), limits)?;
         Ok(Self {
+            embedded: Default::default(),
             navigation: index.navigation,
             cover_candidates: index.cover_candidates,
             font_decoders: index.font_decoders,
@@ -161,29 +165,27 @@ impl EpubPublication {
         bytes: impl Into<Arc<[u8]>>,
         options: EpubOpenOptions,
     ) -> Result<Self, EpubError> {
-        Self::open_bytes_with_identity(bytes, options, None)
+        Self::open_with_identity(Storage::Bytes(bytes.into()), options, None)
     }
 
-    /// The cache opener has already hashed these immutable bytes. Reuse that
-    /// identity rather than hashing a multi-megabyte EPUB for a second time.
+    /// Converted publications may already have a source identity.
     pub(super) fn open_bytes_with_id(
         bytes: Arc<[u8]>,
         id: PublicationId,
     ) -> Result<Self, EpubError> {
-        Self::open_bytes_with_identity(bytes, EpubOpenOptions::default(), Some(id))
+        Self::open_with_identity(bytes.into(), EpubOpenOptions::default(), Some(id))
     }
 
-    fn open_bytes_with_identity(
-        bytes: impl Into<Arc<[u8]>>,
+    pub(super) fn open_storage(source: Storage) -> Result<Self, EpubError> {
+        Self::open_with_identity(source, EpubOpenOptions::default(), None)
+    }
+
+    fn open_with_identity(
+        source: Storage,
         options: EpubOpenOptions,
         id: Option<PublicationId>,
     ) -> Result<Self, EpubError> {
-        let bytes = bytes.into();
-        ensure_limit(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= options.limits.archive_bytes,
-            "archive exceeds configured byte limit",
-        )?;
-        let archive = EpubArchive::new(bytes.clone(), options.limits)?;
+        let archive = EpubArchive::new(source, options.limits)?;
         validate_mimetype(&archive, options.strict_container)?;
 
         let container_url = PublicationUrl::parse("META-INF/container.xml")?;
@@ -207,9 +209,19 @@ impl EpubPublication {
         }
 
         let mut reading_order = build_reading_order(&package_model, &archive)?;
+        for item in &mut reading_order {
+            let fixed = item.properties.iter().find_map(|v| match v.as_str() {
+                "rendition:layout-pre-paginated" => Some(true),
+                "rendition:layout-reflowable" => Some(false),
+                _ => None,
+            }).unwrap_or(package_model.metadata.layout == RenditionLayout::PrePaginated);
+            if fixed {
+                item.properties.push(rebook_publication::FIXED_EPUB_PROPERTY.into());
+            }
+        }
         let (toc, toc_origin) = navigation::read(&archive, &package_model, &reading_order, &package_url);
         let navigation = navigation::auxiliary(&archive, &package_model, &package, &package_url);
-        let table_of_contents = promote_single_toc_root(toc);
+        let table_of_contents = crate::source::publication_toc(toc, &package_model.metadata.title);
         navigation::add_nonspine_targets(&table_of_contents, &package_model, &archive, &mut reading_order);
         let toc_heading_hints = collect_toc_heading_hints(&table_of_contents);
         let html_context =
@@ -224,10 +236,15 @@ impl EpubPublication {
         }
         let id = match id {
             Some(id) => id,
-            None => PublicationId::new(format!("{:x}", Sha256::digest(bytes.as_ref())))?,
+            None => {
+                let mut hash = Sha256::new();
+                archive.source.scan(|chunk| hash.update(chunk))?;
+                PublicationId::new(format!("{:x}", hash.finalize()))?
+            }
         };
 
         Ok(Self {
+            embedded: Default::default(),
             navigation,
             cover_candidates,
             font_decoders,
@@ -252,6 +269,29 @@ impl EpubPublication {
 use crate::html_context::collect_note_section_paths;
 
 impl BookSource for EpubPublication {
+    fn fixed_document(&self, index: usize) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
+        let Some(item) = self.book.sections.get(index).filter(|item| item.is_fixed_epub()) else {
+            return Ok(None);
+        };
+        if self.is_svg(&item.href) {
+            return Ok(Some(rebook_publication::FixedDocument::Svg(item.href.clone())));
+        }
+        let mut canvas = None;
+        self.section_with_canvas(index, false, Some(&mut canvas)).map_err(EpubError::into_publication_error)?;
+        Ok(canvas)
+    }
+
+    fn image_resource_dimensions(
+        &self,
+        href: &PublicationUrl,
+    ) -> Result<Option<[u32; 2]>, PublicationError> {
+        if let Some(resource) = self.embedded_resource(href) {
+            return Ok(crate::html_context::image_dimensions(&resource.bytes));
+        }
+        self.archive.image_dimensions(&href.resource_url())
+            .map_err(EpubError::into_publication_error)
+    }
+
     fn navigation_metadata(&self) -> Option<&rebook_publication::NavigationMetadata> { Some(&self.navigation) }
     fn raster_resource(&self, href: &PublicationUrl) -> Result<Option<rebook_publication::RasterResource>, PublicationError> {
         if self.is_svg(href) { crate::svg::raster(self, href) } else { Ok(None) }
@@ -319,6 +359,9 @@ impl BookSource for EpubPublication {
 
     fn resource(&self, href: &PublicationUrl) -> Result<Resource, PublicationError> {
         let href = href.resource_url();
+        if let Some(resource) = self.embedded_resource(&href) {
+            return Ok(resource);
+        }
         let bytes = self
             .resource_bytes(&href)
             .map_err(EpubError::into_publication_error)?;
@@ -337,6 +380,10 @@ impl BookSource for EpubPublication {
 
 impl EpubPublication {
     fn parse_section_ir(&self, index: usize, ignore_body_margins: bool) -> Result<Section, EpubError> {
+        self.section_with_canvas(index,ignore_body_margins,None)
+    }
+
+    fn section_with_canvas(&self,index:usize,ignore_body_margins:bool,canvas:Option<&mut Option<rebook_publication::FixedDocument>>)->Result<Section,EpubError>{
         let descriptor = self.book.sections.get(index).ok_or_else(|| {
             EpubError::InvalidArchive(format!("section index out of bounds: {index}"))
         })?;
@@ -351,21 +398,24 @@ impl EpubPublication {
                 .then(|| self.archive.read_content_xml(&href.resource_url()).ok())
                 .flatten()
         };
-        let mut section = parse_section_with_resource_metadata(
+        let mut section = rebook_html::parse_section_with_canvas(
             &xml,
             descriptor,
             |href| self.archive.read_stylesheet(href).ok(),
             |href| self.is_decorative_separator_image(href),
-            |href| crate::html_context::image_dimensions(&self.archive.read(href).ok()?),
+            |href| self.archive.image_dimensions(href).ok().flatten(),
             |href| self.font_traits(href),
             SectionParseHints {
+                embedded: Some(&self.image_resolver(index)),
                 ignore_body_margins,
                 linked_footnote_document: Some(&linked_document),
                 ..self.html_context.hints(descriptor)
-            },
+            },canvas,
         )?;
         self.html_context.mark_note_references(&mut section);
-        if let Some(hints) = self.toc_heading_hints.get(descriptor.href.path()) {
+        if !descriptor.is_fixed_epub()
+            && let Some(hints) = self.toc_heading_hints.get(descriptor.href.path())
+        {
             promote_toc_headings(&mut section, hints);
         }
         Ok(section)
@@ -373,7 +423,7 @@ impl EpubPublication {
 
     fn is_decorative_separator_image(&self, href: &PublicationUrl) -> bool {
         self.html_context
-            .is_separator_image(href, || self.archive.read(href).ok())
+            .is_separator_size(href, || self.archive.image_dimensions(href).ok().flatten())
     }
 
     fn font_traits(&self, href: &PublicationUrl) -> Option<rebook_html::FontTraits> {
@@ -395,25 +445,19 @@ impl EpubPublication {
 
 #[derive(Debug)]
 struct EpubArchive {
-    bytes: Arc<[u8]>,
+    source: Storage,
     entries: HashMap<String, ArchiveEntry>,
     limits: EpubLimits,
 }
 
 #[derive(Debug, Clone)]
 struct ArchiveEntry {
-    location: ArchiveLocation,
+    data_start: u64,
     size: u64,
     compressed_size: u64,
     stored: bool,
     crc32: u32,
     ordinal: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ArchiveLocation {
-    ZipIndex(usize),
-    LocalHeader { data_start: usize, method: u16 },
 }
 
 #[derive(Debug, Clone)]
@@ -454,16 +498,25 @@ struct LocalHeader<'a> {
 }
 
 impl EpubArchive {
-    fn new(bytes: Arc<[u8]>, limits: EpubLimits) -> Result<Self, EpubError> {
-        match Self::from_zip_archive(Arc::clone(&bytes), limits) {
-            Ok(archive) => Ok(archive),
-            Err(EpubError::Zip(_)) => Self::from_local_headers(bytes, limits),
-            Err(error) => Err(error),
-        }
+    fn new(source: Storage, limits: EpubLimits) -> Result<Self, EpubError> {
+        ensure_limit(source.len() <= limits.archive_bytes, "archive exceeds configured byte limit")?;
+        source.check()?;
+        let entries = match Self::from_zip_archive(&source, limits) {
+            Ok(entries) => entries,
+            Err(EpubError::Zip(_)) => {
+                Self::from_local_headers(&source.recovery_bytes()?, limits)?
+            }
+            Err(error) => return Err(error),
+        };
+        source.check()?;
+        Ok(Self { source, entries, limits })
     }
 
-    fn from_zip_archive(bytes: Arc<[u8]>, limits: EpubLimits) -> Result<Self, EpubError> {
-        let mut archive = ZipArchive::new(Cursor::new(bytes.clone()))?;
+    fn from_zip_archive(
+        source: &Storage,
+        limits: EpubLimits,
+    ) -> Result<HashMap<String, ArchiveEntry>, EpubError> {
+        let mut archive = ZipArchive::new(std::io::BufReader::new(source.reader(0)))?;
         ensure_limit(
             archive.len() <= limits.entries,
             format!(
@@ -526,8 +579,19 @@ impl EpubArchive {
                 ),
             )?;
 
+            // Keep the payload range only after validating the local header
+            // against the directory. Do not reopen the ZIP for every resource.
+            if !matches!(file.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+                return Err(EpubError::Unsupported(format!("unsupported compression for {href}")));
+            }
+            let data_start = file.data_start().ok_or_else(|| {
+                EpubError::InvalidArchive(format!("missing payload offset for {href}"))
+            })?;
+            if data_start.checked_add(file.compressed_size()).is_none_or(|end| end > source.len()) {
+                return Err(EpubError::InvalidArchive(format!("invalid payload range for {href}")));
+            }
             let entry = ArchiveEntry {
-                location: ArchiveLocation::ZipIndex(index),
+                data_start,
                 size: file.size(),
                 compressed_size: file.compressed_size(),
                 stored: file.compression() == CompressionMethod::Stored,
@@ -540,15 +604,14 @@ impl EpubArchive {
                 )));
             }
         }
-        Ok(Self {
-            bytes,
-            entries,
-            limits,
-        })
+        Ok(entries)
     }
 
-    fn from_local_headers(bytes: Arc<[u8]>, limits: EpubLimits) -> Result<Self, EpubError> {
-        let central_entries = parse_central_directory(&bytes)?;
+    fn from_local_headers(
+        bytes: &[u8],
+        limits: EpubLimits,
+    ) -> Result<HashMap<String, ArchiveEntry>, EpubError> {
+        let central_entries = parse_central_directory(bytes)?;
         let mut entries = HashMap::new();
         let mut total_uncompressed = 0_u64;
         let mut physical_entry_count = 0_usize;
@@ -575,7 +638,7 @@ impl EpubArchive {
             }
             scan_start = header_offset.saturating_add(ZIP_SIGNATURE_SIZE);
             let Some((path, recovered)) = recover_local_entry(
-                &bytes,
+                bytes,
                 header_offset,
                 &central_entries,
                 limits,
@@ -602,13 +665,9 @@ impl EpubArchive {
                     limits.entries
                 ),
             )?;
-            if let ArchiveLocation::LocalHeader { data_start, .. } = recovered.location {
-                // Do not mistake ZIP signatures inside an entry's payload for
-                // additional files while recovering a damaged directory.
-                scan_start = data_start
-                    + usize::try_from(recovered.compressed_size)
-                        .map_err(|_| EpubError::ResourceLimit("compressed size overflow".into()))?;
-            }
+            // The recovery parser already checked this range against the slice.
+            // Never interpret signatures inside its compressed payload as entries.
+            scan_start = (recovered.data_start + recovered.compressed_size) as usize;
             if entries.insert(path.clone(), recovered).is_some() {
                 return Err(EpubError::InvalidArchive(format!(
                     "duplicate canonical ZIP entry: {path}"
@@ -632,14 +691,13 @@ impl EpubArchive {
                 "central directory contains entries without matching local headers".into(),
             ));
         }
-        Ok(Self {
-            bytes,
-            entries,
-            limits,
-        })
+        Ok(entries)
     }
 
-    fn read(&self, href: &PublicationUrl) -> Result<Vec<u8>, EpubError> {
+    fn entry_reader<'a>(
+        &'a self,
+        href: &PublicationUrl,
+    ) -> Result<(&'a ArchiveEntry, Box<dyn Read + 'a>), EpubError> {
         let entry = self
             .entries
             .get(href.path())
@@ -650,48 +708,43 @@ impl EpubArchive {
         )?;
         ensure_compression_ratio(entry.size, entry.compressed_size, self.limits, href)?;
 
-        let bytes = match entry.location {
-            ArchiveLocation::ZipIndex(index) => {
-                let mut archive = ZipArchive::new(Cursor::new(self.bytes.clone()))?;
-                let mut file = archive.by_index_with_options(
-                    index,
-                    ZipReadOptions::new().enforce_header_consistency(true),
-                )?;
-                read_bounded(&mut file, entry.size, self.limits.entry_bytes, href)?
-            }
-            ArchiveLocation::LocalHeader { data_start, method } => {
-                let compressed_size = usize::try_from(entry.compressed_size).map_err(|_| {
-                    EpubError::ResourceLimit(format!(
-                        "compressed resource size cannot be represented: {href}"
-                    ))
-                })?;
-                let data_end = data_start.checked_add(compressed_size).ok_or_else(|| {
-                    EpubError::InvalidArchive(format!(
-                        "compressed resource range overflowed: {href}"
-                    ))
-                })?;
-                let compressed = self.bytes.get(data_start..data_end).ok_or_else(|| {
-                    EpubError::InvalidArchive(format!(
-                        "compressed resource range is outside archive: {href}"
-                    ))
-                })?;
-                if method == ZIP_METHOD_STORED {
-                    read_bounded(
-                        &mut Cursor::new(compressed),
-                        entry.size,
-                        self.limits.entry_bytes,
-                        href,
-                    )?
-                } else {
-                    read_bounded(
-                        &mut DeflateDecoder::new(compressed),
-                        entry.size,
-                        self.limits.entry_bytes,
-                        href,
-                    )?
-                }
-            }
+        self.source.check()?;
+        let compressed = self.source.reader(entry.data_start).take(entry.compressed_size);
+        let stream: Box<dyn Read + '_> = if entry.stored {
+            Box::new(compressed)
+        } else {
+            Box::new(DeflateDecoder::new(compressed))
         };
+        Ok((entry, stream))
+    }
+
+    fn image_dimensions(&self, href: &PublicationUrl) -> Result<Option<[u32; 2]>, EpubError> {
+        let (entry, mut reader) = self.entry_reader(href)?;
+        let mut prefix = Vec::new();
+        if let Some(size) = probe_image_header(&mut reader, entry.size, &mut prefix)? {
+            // This is a geometry hint only. Actual image reads still validate
+            // the entire entry and its CRC before any pixels are published.
+            return Ok(Some(size));
+        }
+        // Small files and unusual or very long headers follow the checked
+        // path. Continue the same inflater rather than reading the prefix twice.
+        let mut full = Cursor::new(prefix).chain(reader);
+        let bytes = self.read_checked(href, entry, &mut full)?;
+        Ok(crate::html_context::decode_dimensions(&bytes))
+    }
+
+    fn read(&self, href: &PublicationUrl) -> Result<Vec<u8>, EpubError> {
+        let (entry, mut reader) = self.entry_reader(href)?;
+        self.read_checked(href, entry, &mut reader)
+    }
+
+    fn read_checked(
+        &self,
+        href: &PublicationUrl,
+        entry: &ArchiveEntry,
+        reader: &mut impl Read,
+    ) -> Result<Vec<u8>, EpubError> {
+        let bytes = read_bounded(reader, entry.size, self.limits.entry_bytes, href)?;
         ensure_limit(
             u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= self.limits.entry_bytes,
             format!("resource expanded beyond size budget: {href}"),
@@ -856,10 +909,7 @@ fn recover_local_entry(
     Ok(Some((
         href.path().to_owned(),
         ArchiveEntry {
-            location: ArchiveLocation::LocalHeader {
-                data_start: header.data_start,
-                method,
-            },
+            data_start: header.data_start as u64,
             size,
             compressed_size,
             stored: method == ZIP_METHOD_STORED,
@@ -1071,6 +1121,27 @@ fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let value: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(value))
+}
+
+/// Some codecs expect a seekable file or buffer all of their input. Feed
+/// them a growing, bounded prefix rather than the full uncompressed resource.
+fn probe_image_header(
+    reader: &mut impl Read,
+    size: u64,
+    prefix: &mut Vec<u8>,
+) -> std::io::Result<Option<[u32; 2]>> {
+    for end in crate::html_context::HEADER_STEPS {
+        if size <= end as u64 {
+            break;
+        }
+        let start = prefix.len();
+        prefix.resize(end, 0);
+        reader.read_exact(&mut prefix[start..])?;
+        if let Some(dimensions) = crate::html_context::decode_dimensions(prefix) {
+            return Ok(Some(dimensions));
+        }
+    }
+    Ok(None)
 }
 
 fn read_bounded(
@@ -2893,7 +2964,7 @@ pub(crate) mod tests {
         writer.finish().expect("finish ZIP").into_inner()
     }
 
-    fn corrupt_central_offset(bytes: &mut [u8], target: &str) {
+    pub(crate) fn corrupt_central_offset(bytes: &mut [u8], target: &str) {
         for position in 0..bytes.len().saturating_sub(ZIP_CENTRAL_HEADER_SIZE) {
             if bytes[position..position + ZIP_SIGNATURE_SIZE] != ZIP_CENTRAL_HEADER_SIGNATURE {
                 continue;

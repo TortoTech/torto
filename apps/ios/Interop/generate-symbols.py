@@ -23,7 +23,9 @@ def add_children(source, parent):
             add_children(node, group)
         elif node.tag == "path":
             attrs = {"d": get(node, "pathData"),
-                     "fill": "none" if get(node, "fillColor") == "@android:color/transparent" else "#000"}
+                     "fill": "none" if get(node, "fillColor") in (None, "@android:color/transparent") else "#000"}
+            if get(node, "fillType") == "evenOdd":
+                attrs["fill-rule"] = "evenodd"
             if get(node, "strokeWidth"):
                 attrs.update({"stroke": "#000", "stroke-width": get(node, "strokeWidth"),
                               "stroke-linecap": get(node, "strokeLineCap", "butt"),
@@ -33,12 +35,12 @@ def add_children(source, parent):
             raise ValueError(f"Unsupported vector element: {node.tag}")
 
 
-for file in sorted(source.glob("ic_symbol_*.xml")):
+for file in sorted([*source.glob("ic_symbol_*.xml"), *source.glob("ic_shelf_*.xml")]):
     vector = ET.parse(file).getroot()
     image = ET.Element(f"{{{svg}}}svg", {"width": "24", "height": "24",
                        "viewBox": f"0 0 {get(vector, 'viewportWidth')} {get(vector, 'viewportHeight')}"})
     add_children(vector, image)
-    name = file.stem.removeprefix("ic_symbol_")
+    name = file.stem.removeprefix("ic_").removeprefix("symbol_")
     output = destination / f"symbol-{name}.imageset"
     output.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(image).write(output / "Symbol.svg", encoding="utf-8")

@@ -29,6 +29,7 @@ class AiPresentationTest {
         val originalAi=core.aiOptions();val originalReading=core.readingOptions()
         val preferences=context.getSharedPreferences("reading",0)
         val originalFocus=preferences.getBoolean("focus",false)
+        val originalUnified=preferences.getBoolean("unified",false)
         val existing=core.books().map {it.id}.toSet()
         val server=ServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))
         val entered=CountDownLatch(1);val release=CountDownLatch(1)
@@ -77,7 +78,7 @@ class AiPresentationTest {
         fun hasProgress(node:AccessibilityNodeInfo?):Boolean=node!=null&&(node.className=="android.widget.ProgressBar"||(0 until node.childCount).any {hasProgress(node.getChild(it))})
         fun hasStop(node:AccessibilityNodeInfo?):Boolean=node!=null&&(node.contentDescription?.toString() in setOf("停止处理","Stop processing")||(0 until node.childCount).any {hasStop(node.getChild(it))})
         try {
-            check(preferences.edit().putBoolean("focus",false).commit())
+            check(preferences.edit().putBoolean("focus",false).putBoolean("unified",true).commit())
             core.saveProvider(Provider("","custom","AI presentation loopback","http://127.0.0.1:${server.localPort}/v1",listOf("test-model"),false),"inert-test-key",false)
             val provider=core.providers().single {it.name=="AI presentation loopback"};providerId=provider.id
             core.saveReadingOptions(originalReading.copy(translated=false))
@@ -111,11 +112,38 @@ class AiPresentationTest {
             val generated=enhancements.get();language.set("English")
             instrumentation.runOnMainSync {model!!.saveAiOptions(model!!.state.value.aiOptions!!.copy(targetLanguage="English"))}
             await("Changing language must regenerate metadata for the same page"){enhancements.get()>generated&&model!!.state.value.frame?.info?.controls?.let {controls->controls.any {it.kind=="chart"&&!it.active}&&controls.any {it.kind=="formula"&&!it.active}}==true}
+            fun click(vararg labels: String) {
+                fun find(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                    if (node == null) return null
+                    if (node.isVisibleToUser && (node.text?.toString() in labels || node.contentDescription?.toString() in labels)) return node
+                    for (i in 0 until node.childCount) find(node.getChild(i))?.let { return it }
+                    return null
+                }
+                await("Click ${labels[0]}") {
+                    instrumentation.uiAutomation.clearCache()
+                    var target = find(instrumentation.uiAutomation.rootInActiveWindow)
+                    while (target != null && !target.isClickable) target = target.parent
+                    target?.let { it.isEnabled && it.performAction(AccessibilityNodeInfo.ACTION_CLICK) } == true
+                }
+                instrumentation.waitForIdleSync()
+            }
+            if (!model!!.state.value.chromeVisible) instrumentation.runOnMainSync { model!!.toggleChrome() }
+            click("字体排版", "Typography")
+            click("布局样式", "Layout style")
+            click("删除缓存", "Delete cache")
+            click("取消", "Cancel")
+            assertTrue(model!!.state.value.frame!!.info.controls.any { it.kind == "chart" })
+            click("删除缓存", "Delete cache")
+            click("删除", "Delete")
+            await("Confirmed deletion removes generated content") {
+                !model!!.state.value.busy && model!!.state.value.frame!!.info.controls.none { it.kind == "formula" || it.kind == "chart" }
+            }
+            assertTrue(model!!.state.value.autoLayout)
         }finally {
             release.countDown();stopped.set(true);server.close();worker.join(5000)
             instrumentation.runOnMainSync {model?.back();activity?.finish()};instrumentation.removeMonitor(monitor)
             core.saveAiOptions(originalAi);core.saveReadingOptions(originalReading)
-            check(preferences.edit().putBoolean("focus",originalFocus).commit())
+            check(preferences.edit().putBoolean("focus",originalFocus).putBoolean("unified",originalUnified).commit())
             providerId?.let {core.deleteProvider(it)}
             if(book.id !in existing)core.removeBook(book.id)
             file.delete()

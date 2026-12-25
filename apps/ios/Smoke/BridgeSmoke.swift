@@ -15,10 +15,61 @@ struct BridgeSmoke {
         if mode == "update" {
             try await verifyUpdateBridge(core, root: root)
         } else if mode == "write" {
-            let books = try await core.importBook(path: fixture)
+            let result = try await core.importBookOutcome(path: fixture)
+            let duplicate = try await core.importBookOutcome(path: fixture)
+            precondition(result.added && !duplicate.added)
+            let books = result.books
             precondition(books.count == 1)
+            let ids = [books[0].id]
+            let created = try await core.createBookGroup(name: "Test")
+            let group = created.groups[0].id
+            _ = try await core.renameBookGroup(id: group, name: "Renamed")
+            _ = try await core.setBooksGroup(bookIds: ids, groupId: group)
+            let shelf = try await core.setShelfToRead(ids: ids, enabled: true)
+            let matches = try await shelfResults(books: books, shelf: shelf, order: .recent,
+                filter: .toRead, group: group, query: books[0].title)
+            precondition(matches.map(\.id) == ids && shelf.groups[0].name == "Renamed")
+            let removed = try await core.deleteBookGroup(id: group)
+            precondition(removed.groups.isEmpty && removed.assignments[ids[0]] == nil)
+            _ = try await core.setShelfToRead(ids: ids, enabled: false)
+            let finished = try await core.setShelfFinished(ids: ids, finished: true)
+            precondition(finished.finishedIds.contains(ids[0]))
+            _ = try await core.setShelfFinished(ids: ids, finished: false)
             let reader = try await core.openBook(id: books[0].id, viewport: phone)
-            let initial = try await reader.focusMode(enabled: true).info()
+            let initialOptions = try await core.aiOptions()
+            let toggled = try await reader.setAiLayoutEnabled(enabled: !initialOptions.layoutEnabled)
+            let stored = try await core.aiOptions()
+            precondition(toggled.layoutEnabled != initialOptions.layoutEnabled && stored == toggled)
+            let emptyCache = try await reader.layoutCacheGeneration()
+            precondition(emptyCache == nil)
+            _ = try await reader.setAiLayoutEnabled(enabled: initialOptions.layoutEnabled)
+            let vertical = try await reader.pageTurnMode(mode: .vertical).info()
+            precondition(vertical.vertical && vertical.isScroll && vertical.focusBounds.isEmpty)
+            let moved = try await reader.scrollBy(delta: 30).info()
+            precondition(moved.vertical && moved.scrollContext == vertical.scrollContext)
+            _ = try await reader.scrollBy(delta: -30)
+            let horizontal = try await reader.pageTurnMode(mode: .horizontal).info()
+            precondition(!horizontal.vertical && !horizontal.isScroll)
+            let initial = try await reader.pageTurnMode(mode: .focus).info()
+            let feedback = try await core.openFeedback(reader: reader, environment: FeedbackEnvironment(
+                osVersion: "test", device: "test", arch: "arm64", width: phone.width, height: phone.height, scale: phone.scale))
+            let excluded = try await feedback.setIncludeSectionArchive(include: false)
+            precondition(excluded.hasSectionArchive && !excluded.includeSectionArchive)
+            let included = try await feedback.setIncludeSectionArchive(include: true)
+            precondition(included.includeSectionArchive)
+            _ = try await feedback.setIncludeSectionArchive(include: false)
+            let options = try await core.aiOptions()
+            var enabled = options
+            enabled.webSearchEnabled = true
+            enabled.webSearchMode = "external"
+            enabled.webSearchKind = "searxng"
+            enabled.webSearchEndpoint = "https://example.invalid/search"
+            _ = try await core.saveAiOptions(options: enabled)
+            let saved = try await core.aiOptions()
+            precondition(saved.webSearchEnabled && saved.webSearchKind == "searxng" &&
+                         saved.webSearchEndpoint == enabled.webSearchEndpoint)
+            _ = try await core.saveAiOptions(options: options)
+            print("Verified feedback attachment choice and web search settings without sending requests")
             precondition(initial.isScroll && !initial.regions.isEmpty && !initial.focusBounds.isEmpty)
             let next = try await reader.turnReadingUnit(forward: true)
             let info = next.info()
@@ -32,6 +83,23 @@ struct BridgeSmoke {
                 let notes = try await reader.saveAnnotation(note: "iOS smoke note")
                 precondition(notes.contains { $0.note == "iOS smoke note" })
             } else { throw SmokeError.selection }
+            let original = try await reader.focusThoughtIds()
+            precondition(original.count == 1)
+            _ = try await reader.setFocusHighlight(enabled: true)
+            let marked = try await reader.page().info()
+            precondition(!marked.marks.isEmpty && !marked.thoughtMarks.isEmpty)
+            _ = try await reader.setFocusHighlight(enabled: false)
+            guard let selected = try await reader.selectFocusUnit() else { throw SmokeError.selection }
+            precondition(!selected.text.isEmpty)
+            _ = try await reader.saveAnnotation(note: "Second thought")
+            let overlap = try await reader.focusThoughtIds()
+            precondition(overlap.count == 2)
+            let touch = try await reader.activate(x: x, y: y)
+            precondition(Set(touch.target.split(separator: ",").map(String.init)) == Set(overlap))
+            _ = try await reader.deleteAnnotations(ids: overlap.filter { !original.contains($0) })
+            let remaining = try await reader.focusThoughtIds()
+            precondition(remaining == original)
+            print("Verified duplicate import, groups, shelf status, highlights and overlapping thoughts")
             try Data(region.text.utf8).write(to: URL(fileURLWithPath: root + "/expected.txt"))
             // The image must still be readable after the Rust session and its
             // page wrapper release their own references.

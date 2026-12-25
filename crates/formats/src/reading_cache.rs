@@ -17,7 +17,8 @@ use rebook_publication::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::{BookFormat, FormatError, OpenedPublication, epub::EpubPublication};
+use crate::epub::{EpubPublication, Storage};
+use crate::{BookFormat, FormatError, OpenedPublication};
 
 #[path = "reading_cache_image_dimensions.rs"]
 mod image_dimensions;
@@ -25,7 +26,7 @@ use image_dimensions::ImageDimensions;
 
 // Bump when source parsing, structural heuristics, or the stored model changes.
 // Release versions additionally isolate caches from older executables.
-const REVISION: u32 = 27;
+const REVISION: u32 = 31;
 const MAGIC: &[u8; 8] = b"TRDIR\x02\0\0";
 const HEADER_BYTES: usize = 84;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
@@ -55,10 +56,16 @@ pub(super) fn open(
     if matches!(format, BookFormat::Pdf | BookFormat::Cbz | BookFormat::Chm) {
         return crate::open_file_for_reading(path, known_id);
     }
-    // Validate against the actual bytes, not just size/mtime or the shelf ID.
-    // The same allocation is shared with the original lazy resource source.
-    let bytes: Arc<[u8]> = fs::read(path)?.into();
-    let digest = *blake3::hash(&bytes).as_bytes();
+    // Hash the same open descriptor used for lazy reads. A cache hit still
+    // checks the complete file without retaining a full EPUB allocation.
+    let storage = if format == BookFormat::Epub {
+        Storage::open(path).map_err(|error| FormatError::Epub(error.to_string()))?
+    } else {
+        Storage::from(fs::read(path)?)
+    };
+    let mut hash = blake3::Hasher::new();
+    storage.scan(|chunk| { hash.update(chunk); })?;
+    let digest = *hash.finalize().as_bytes();
     let root = directory.join(version_directory());
     // Keep formats and names distinct: some parsers use the file name as a
     // fallback title, even when the source bytes and publication ID are equal.
@@ -84,20 +91,13 @@ pub(super) fn open(
         index
     } else {
         let (source, epub) = if format == BookFormat::Epub {
-            let source = EpubPublication::open_bytes_with_id(
-                Arc::clone(&bytes),
-                // Publication IDs remain SHA-256 for existing data and sync.
-                // Only a cache miss needs to derive this persistent identity.
-                rebook_publication::PublicationId::new(hex_digest(&Sha256::digest(&bytes).into()))?,
-            )
-            .map_err(|error| FormatError::Epub(error.to_string()))?;
+            let source = EpubPublication::open_storage(storage.clone())
+                .map_err(|error| FormatError::Epub(error.to_string()))?;
             let index = source.reading_index();
             (Arc::new(source) as Arc<dyn BookSource>, Some(index))
         } else {
-            (
-                crate::open_shared_source(Arc::clone(&bytes), name, format)?,
-                None,
-            )
+            let Storage::Bytes(bytes) = &storage else { unreachable!() };
+            (crate::open_shared_source(Arc::clone(bytes), name, format)?, None)
         };
         if source.book().metadata.layout != RenditionLayout::Reflowable {
             return Ok(crate::finish_open(format, source, false));
@@ -114,12 +114,12 @@ pub(super) fn open(
         let _ = original.set(Ok(source));
         index
     };
-    let lazy_bytes = original.get().is_none().then_some(bytes);
+    let pending = original.get().is_none().then_some(storage);
     let image_dimensions = ImageDimensions::open(&entry, directory, digest);
     let source = Arc::new(CachedSource {
         index,
         original,
-        bytes: Mutex::new(lazy_bytes),
+        pending: Mutex::new(pending),
         name: name.to_owned(),
         format,
         entry,
@@ -158,7 +158,7 @@ fn entry_key(digest: &[u8; 32], name: &str) -> String {
 struct CachedSource {
     index: Index,
     original: OnceLock<Result<Arc<dyn BookSource>, String>>,
-    bytes: Mutex<Option<Arc<[u8]>>>,
+    pending: Mutex<Option<Storage>>,
     name: String,
     format: BookFormat,
     entry: PathBuf,
@@ -172,17 +172,20 @@ impl CachedSource {
     fn original(&self) -> Result<&Arc<dyn BookSource>, PublicationError> {
         self.original
             .get_or_init(|| {
-                let bytes = self
-                    .bytes
+                let storage = self
+                    .pending
                     .lock()
                     .map_err(|_| "unavailable reading source")?
                     .take()
                     .ok_or("unavailable reading source")?;
                 if let Some(index) = &self.index.epub {
-                    EpubPublication::from_reading_index(bytes, index.clone())
+                    EpubPublication::from_reading_index(storage, index.clone())
                         .map(|source| Arc::new(source) as Arc<dyn BookSource>)
                         .map_err(|e| e.to_string())
                 } else {
+                    let Storage::Bytes(bytes) = storage else {
+                        return Err("missing EPUB index".into());
+                    };
                     crate::open_shared_source(bytes, &self.name, self.format)
                         .map_err(|e| e.to_string())
                 }
@@ -193,6 +196,14 @@ impl CachedSource {
 }
 
 impl BookSource for CachedSource {
+    fn fixed_document(&self, index: usize) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
+        if self.book().sections.get(index).is_some_and(|item| item.is_fixed_epub()) {
+            self.original()?.fixed_document(index)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn navigation_metadata(&self) -> Option<&rebook_publication::NavigationMetadata> {
         self.index.epub.as_ref().map(|e| &e.navigation)
     }
@@ -264,7 +275,11 @@ impl BookSource for CachedSource {
         if let Some(dimensions) = self.image_dimensions.get(href) {
             return Ok(dimensions);
         }
-        let resource = self.original()?.resource(href)?;
+        let original = self.original()?;
+        if let Some(size) = original.image_resource_dimensions(href)? {
+            return Ok(self.image_dimensions.record_size(href, Some(size)));
+        }
+        let resource = original.resource(href)?;
         Ok(self.image_dimensions.record(href, &resource.bytes))
     }
 }

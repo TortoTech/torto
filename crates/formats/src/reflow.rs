@@ -11,17 +11,56 @@ use rebook_publication::{
 pub const VERSION: u32 = 3;
 
 /// Directory validation shared with EPUB/CHM and native PDF outline recovery.
-pub struct HeadingHints(HashMap<String, Vec<crate::source::TocHeadingHint>>);
+pub struct HeadingHints {
+    entries: HashMap<String, Vec<crate::source::TocHeadingHint>>,
+    inherited: HashMap<String, u8>,
+}
 
 impl HeadingHints {
     pub fn new(entries: &[TocEntry]) -> Self {
-        Self(crate::source::collect_toc_heading_hints(entries))
+        Self {
+            entries: crate::source::collect_toc_heading_hints(entries),
+            inherited: HashMap::new(),
+        }
+    }
+
+    /// Carry the last active destination over spine boundaries without
+    /// opening adjacent chapters. This also works on a direct jump.
+    pub fn for_book(book: &rebook_publication::Book) -> Self {
+        let mut hints = Self::new(&book.table_of_contents);
+        let mut depth = None;
+        for item in book.sections.iter().filter(|s| s.linear) {
+            let path = item.href.path();
+            if let Some(last) = hints.entries.get(path).and_then(|v| v.last()) {
+                depth = Some(last.level);
+            } else if let Some(level) = depth {
+                hints.inherited.insert(path.to_owned(), level);
+            }
+        }
+        hints
+    }
+
+    pub(crate) fn rows(&self, section: &Section) -> &[crate::source::TocHeadingHint] {
+        self.entries
+            .get(section.href.path())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn normalize(&self, section: &mut Section, recover_paragraphs: bool) {
+        crate::typography::normalize_heading_levels(
+            section,
+            self.rows(section),
+            self.inherited.get(section.href.path()).copied(),
+            recover_paragraphs,
+        );
     }
 
     pub fn apply(&self, section: &mut Section) {
-        if let Some(hints) = self.0.get(section.href.path()) {
+        if let Some(hints) = self.entries.get(section.href.path()) {
             crate::source::promote_toc_headings(section, hints);
         }
+        self.normalize(section, false);
     }
 }
 
@@ -501,6 +540,40 @@ mod tests {
                 expected.chars().count() as u64
             );
         }
+    }
+
+    #[test]
+    fn nested_outline_keeps_local_titles_relative_and_preserves_authored_roles() {
+        let mut section = parse(
+            "<h1 id='c'>第一章</h1><h1 id='s'>1.1 设计</h1><h1>原理</h1><h2>示例</h2><h1>应用</h1><p id='next'>1.2 测试</p>",
+        );
+        let row = |label: &str, fragment: &str| TocEntry {
+            label: label.to_owned(),
+            href: Some(section.href.resolve(fragment).unwrap()),
+            children: vec![],
+        };
+        let mut parent = row("第一章", "#c");
+        parent.children = vec![row("1.1 设计", "#s"), row("1.2 测试", "#next")];
+        let original = section.clone();
+        let hints = HeadingHints::new(&[parent]);
+        hints.apply(&mut section);
+        let levels: Vec<_> = section
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text(t) => t.kind.heading_level(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(levels, [1, 2, 3, 4, 3, 2]);
+        for block in &mut section.blocks {
+            if let Block::Text(t) = block
+                && let Some(role) = t.style.authored_kind.take()
+            {
+                t.kind = role;
+            }
+        }
+        assert_eq!(section, original);
     }
 
     #[test]

@@ -817,8 +817,8 @@ pub(super) async fn recognize(
     let path = cache_path(&format!("enhancements-{key}"));
     let cached = path
         .as_ref()
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= 512 * 1024))
-        .and_then(|p| std::fs::read(p).ok())
+        .filter(|p| std::fs::metadata(crate::reading_cache::layout_read_path(p)).is_ok_and(|m| m.len() <= 512 * 1024))
+        .and_then(|p| std::fs::read(crate::reading_cache::layout_read_path(p)).ok())
         .and_then(|b| serde_json::from_slice::<Output>(&b).ok());
     let output = if let Some(output) = cached {
         output
@@ -857,7 +857,7 @@ pub(super) async fn recognize(
     let annotations = validate(output.clone(), &tables, &formulas, &language);
     let valid = annotations.len() == expected;
     if valid && let Some(path) = path {
-        let _ = crate::persistence::write_json_atomic(&path, &output);
+        let _ = crate::reading_cache::write_layout(&path, &output);
     }
     (annotations, valid)
 }

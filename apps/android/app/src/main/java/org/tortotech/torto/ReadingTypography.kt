@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.tortotech.torto.core.PageTurnMode
 import org.tortotech.torto.core.FontOption
 import org.tortotech.torto.core.ReaderFontCatalog
 import org.tortotech.torto.core.ReadingOptions
@@ -99,8 +100,8 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
         }
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
             TypographyEntry(tr("字体样式","Font styles"),!state.busy,Modifier.weight(1f)){open("font-style")}
-            TypographyEntry(tr("AI排版","AI layout"),!state.busy,Modifier.weight(1f)){open("layout-settings")}
-            if(state.focusAvailable||state.focus)TypographyEntry(if(state.focus)tr("专注模式","Focus mode")else tr("经典模式","Classic mode"),!state.busy,Modifier.weight(1f)){open("reading-mode")}
+            TypographyEntry(tr("布局样式","Layout style"),!state.busy,Modifier.weight(1f)){open("layout-settings")}
+            TypographyEntry(modeTitle(state.pageTurnMode),!state.busy,Modifier.weight(1f)){open("reading-mode")}
         }
     }
 }
@@ -109,7 +110,8 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     Box(modifier.height(48.dp).clickable(enabled=enabled,role=Role.Button,interactionSource=remember {androidx.compose.foundation.interaction.MutableInteractionSource()},indication=null,onClick=onClick),contentAlignment=Alignment.Center){
         Surface(Modifier.fillMaxWidth().height(36.dp),shape=CircleShape,color=if(MaterialTheme.colorScheme.background.luminance()<.5f)MaterialTheme.colorScheme.surfaceContainerHigh else Color(0xfff7f8f8)){
             Row(Modifier.fillMaxSize().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center){
-                Text(label,Modifier.weight(1f,fill=false),fontSize=14.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurface.copy(alpha=if(enabled)1f else .38f))
+                // The lock only prevents duplicate actions during reflow. Don't flash the label.
+                Text(label,Modifier.weight(1f,fill=false),fontSize=14.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurface)
                 Spacer(Modifier.width(2.dp))
                 AppIcon("next",size=12.dp,tint=defaultIconColor())
             }
@@ -123,13 +125,14 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     val increase=tr("增大字号","Increase font size")
     val sizes=readingSizeStops
     val index=remember(value){readingFontSizeIndex(value)}
+    val defaultIndex=remember { readingFontSizeIndex(DefaultReadingFontSize).toFloat() }
     fun sizeAt(position:Float)=sizes[position.roundToInt().coerceIn(sizes.indices)]
     ReadingCapsuleSlider(index.toFloat(),enabled,sizeLabel,0f..sizes.lastIndex.toFloat(),
-        steps=sizes.size-2,thumbText=sizes[index].toInt().toString(),
+        steps=sizes.size-2,marker=defaultIndex,thumbText=sizes[index].toInt().toString(),
         onChange={onChange(sizeAt(it))},onCommit={onCommit(sizeAt(it))},leading={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=decrease}.clickable(enabled=enabled&&index>0,role=Role.Button,onClickLabel=decrease){onCommit(sizes[index-1])},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
+            Box(Modifier.fillMaxSize().semantics {contentDescription=decrease}.clickable(enabled=enabled&&index>0,role=Role.Button,onClickLabel=decrease){onCommit(sizes[index-1])},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
         },trailing={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=increase}.clickable(enabled=enabled&&index<sizes.lastIndex,role=Role.Button,onClickLabel=increase){onCommit(sizes[index+1])},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
+            Box(Modifier.fillMaxSize().semantics {contentDescription=increase}.clickable(enabled=enabled&&index<sizes.lastIndex,role=Role.Button,onClickLabel=increase){onCommit(sizes[index+1])},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
         })
 }
 
@@ -329,14 +332,81 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     }
 }
 
-@Composable internal fun ReadingModePanel(state:ScreenState,model:ReaderModel,back:()->Unit){
-    ReadingPanelPage(tr("阅读模式","Reading mode"),back,fill=false){
-        Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            for(focus in listOf(true,false)){
-                val selected=state.focus==focus
-                ReadingChoiceCard(if(focus)tr("专注模式","Focus mode")else tr("经典模式","Classic mode"),selected,!state.busy&&(!focus||state.focusAvailable)){if(!selected)model.focus(focus)}
+private val ScreenState.pageTurnMode get() = when {
+    focus -> PageTurnMode.FOCUS
+    frame?.info?.vertical == true -> PageTurnMode.VERTICAL
+    else -> PageTurnMode.HORIZONTAL
+}
+
+@Composable private fun modeTitle(mode: PageTurnMode) = when(mode) {
+    PageTurnMode.FOCUS -> tr("专注模式","Focus mode")
+    PageTurnMode.HORIZONTAL -> tr("左右滑动","Swipe horizontally")
+    PageTurnMode.VERTICAL -> tr("上下滚动","Scroll vertically")
+}
+
+@Composable private fun LayoutHelp(title: String, message: String) {
+    var show by remember { mutableStateOf(false) }
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    IconButton(onClick = { show = true }, modifier = Modifier.size(36.dp).semantics { contentDescription = "$title?" }) {
+        Box(Modifier.size(17.dp).border(1.4.dp, color, CircleShape), contentAlignment = Alignment.Center) {
+            Text("?", color = color, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+    if (show) AlertDialog(
+        onDismissRequest = { show = false },
+        title = { Text(title) },
+        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = { TextButton(onClick = { show = false }) { Text(tr("知道了", "OK")) } }
+    )
+}
+
+@Composable internal fun ReadingLayoutPanel(state: ScreenState, model: ReaderModel, back: () -> Unit) {
+    var pending by remember(state.active?.id) { mutableStateOf<ULong?>(null) }
+    val book = tr("使用书籍排版", "Use book layout")
+    val ai = tr("使用 AI 排版", "Use AI layout")
+    val empty = tr("本书暂无可删除的 AI 排版缓存", "This book has no AI layout cache to delete.")
+    val success = tr("已删除本书的 AI 排版缓存、正文译文缓存和段落可视化", "Deleted the AI layout cache, body translations and passage charts for this book.")
+    ReadingPanelPage(tr("布局样式", "Layout style"), back, fill = false) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            SettingsGroup {
+                SettingsSwitch(book, !state.focusAvailable || (!state.focus && !state.unified),
+                    enabled = !state.busy && !state.focus && state.focusAvailable,
+                    help = { LayoutHelp(book, if (state.focusAvailable) tr("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting.") else tr("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.")) }
+                ) { model.configure(state.fontSize, !it, state.dark) }
+                SettingsSwitch(ai, state.autoLayout, enabled = !state.busy,
+                    help = { LayoutHelp(ai, tr("生效前提：\n1. 书籍为流式版式，如流式版式的epub和重排后的PDF\n2. 关闭「使用书籍排版」\n3. 在「设置 - AI排版」中，已配置排版模型\n\n功能说明：\n1. 补充未被识别的块（如脚注、引用、代码块等）\n2. 公式图片转latex、公式符号说明、可视化", "Requirements\n1. Reflowable text such as EPUB or reflowed PDF\n2. “Use book layout” is off\n3. A model in Settings → AI layout\n\nFeatures\n1. Identify missed footnotes, quotes and code blocks.\n2. Convert formula images to LaTeX, explain symbols and generate charts.")) },
+                    action = {
+                        TextButton(onClick = { model.checkLayoutCache(empty) { pending = it } }, enabled = !state.busy,
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                            Text(tr("删除缓存", "Delete cache"))
+                        }
+                    }, change = model::setAiLayoutEnabled)
             }
-            if(!state.focus)SettingsGroup {SettingToggle(tr("统一版式","Unified layout"),state.unified,!state.busy){model.configure(state.fontSize,it,state.dark)}}
+        }
+    }
+    pending?.let { generation ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            text = { Text(tr("删除本书的 AI 排版缓存后，正文译文缓存和手动生成的段落可视化也会被删除。目录译文和翻译术语表会保留。", "Deleting this book’s AI layout cache also deletes body translations and manually generated passage charts. The translated table of contents and glossary are kept.")) },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text(tr("取消", "Cancel")) } },
+            confirmButton = {
+                TextButton(onClick = { pending = null; model.deleteLayoutCache(generation, success) }, enabled = !state.busy) {
+                    Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error)
+                }
+            }
+        )
+    }
+}
+
+@Composable internal fun ReadingModePanel(state:ScreenState,model:ReaderModel,back:()->Unit){
+    ReadingPanelPage(tr("翻页模式","Page turning"),back,fill=false){
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            for(mode in PageTurnMode.entries){
+                val selected = state.pageTurnMode == mode
+                ReadingChoiceCard(modeTitle(mode), selected, !state.busy && (mode != PageTurnMode.FOCUS || state.focusAvailable)) {
+                    if(!selected) model.pageTurnMode(mode)
+                }
+            }
         }
     }
 }

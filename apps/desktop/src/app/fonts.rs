@@ -10,14 +10,14 @@ enum FontAction {
 
 impl DesktopApp {
     pub(super) fn font_notice(&mut self, ctx: &egui::Context) {
-        if self.settings.is_open()
-            || self.feedback.is_open()
+        if self.settings_visible()
+            || self.view.feedback.is_open()
             || self.shelf.opening_visible()
-            || self.font_notice_dismissed == Some(self.fonts.revision)
+            || self.view.font_notice_dismissed == Some(self.fonts.revision)
         {
             return;
         }
-        let Some(reader) = self.reader.as_ref() else {
+        let Some(reader) = self.view.reader.as_ref() else {
             return;
         };
         if reader.has_status_notice() {
@@ -38,12 +38,12 @@ impl DesktopApp {
             .any(|status| matches!(status, crate::fonts::Status::Failed(_)));
         match show_font_notice(ctx, self.settings.applied().language, ready, failed) {
             Some(FontAction::Apply) => {
-                if let Some(reader) = self.reader.as_mut() {
+                if let Some(reader) = self.view.reader.as_mut() {
                     reader.apply_downloaded_fonts();
                 }
             }
             Some(FontAction::Retry) => self.fonts.retry(),
-            Some(FontAction::Later) => self.font_notice_dismissed = Some(self.fonts.revision),
+            Some(FontAction::Later) => self.view.font_notice_dismissed = Some(self.fonts.revision),
             None => {}
         }
     }

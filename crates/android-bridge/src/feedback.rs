@@ -39,6 +39,7 @@ pub struct FeedbackState {
     pub valid: bool,
     pub locked: bool,
     pub has_section_archive: bool,
+    pub includes_pdf_page: bool,
     pub include_section_archive: bool,
     pub images: Vec<FeedbackImage>,
     pub context: String,
@@ -99,6 +100,7 @@ fn record(s: &State) -> FeedbackState {
         valid,
         locked: s.locked,
         has_section_archive: s.available_section_archive.is_some(),
+        includes_pdf_page: s.available_section_archive.as_ref().is_some_and(data::SectionArchive::includes_pdf_page),
         include_section_archive: s.include_section_archive,
         images: s
             .thumbnails
@@ -154,6 +156,7 @@ fn context(
         reader: None,
     };
     let mut section_archive = None;
+    let mut pdf_page = None;
     if let Some(reader) = reader {
         reader.with(|s| {
             let book = s.pipeline.rewrite.book();
@@ -193,7 +196,7 @@ fn context(
             });
             let anchor = s.focus_anchor.as_ref().or(locator.source.as_ref());
             let focus = s
-                .focus
+                .focus()
                 .then(|| {
                     anchor.and_then(|range| {
                         let ranges = s
@@ -214,7 +217,9 @@ fn context(
             let section = anchor
                 .and_then(|r| book.sections.iter().find(|p| p.id == r.start.spine))
                 .or_else(|| book.sections.get(snapshot.location.section_index));
-            if let Some(sec_item) = section
+            if s.format == rebook_formats::BookFormat::Pdf {
+                pdf_page = Some((Arc::clone(&s.source), snapshot.location.section_index));
+            } else if let Some(sec_item) = section
                 && let Ok(parsed) = s.source.parse_section(snapshot.location.section_index)
                 && let Ok(bytes) = serde_json::to_vec(&parsed.blocks)
             {
@@ -244,8 +249,8 @@ fn context(
             let settings =
                 rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
             context.reader = Some(data::Reader {
-                mode: if s.focus { "focus" } else { "classic" }.into(),
-                typesetting: if s.focus
+                mode: if s.focus() { "focus" } else if s.vertical() { "vertical" } else { "classic" }.into(),
+                typesetting: if s.focus()
                     || s.session.style().typesetting.mode == TypesettingMode::Unified
                 {
                     "unified"
@@ -266,6 +271,10 @@ fn context(
             });
             Ok(())
         })?;
+    }
+    // Page traversal and compression must not hold the mobile reader lock.
+    if let Some((source, index)) = pdf_page {
+        section_archive = data::pack_pdf_page(source.as_ref(), index);
     }
     Ok((context, section_archive))
 }
@@ -288,11 +297,12 @@ impl MobileCore {
                     .map_err(error)?
                     .unwrap_or(store::new_draft(context.clone()).map_err(error)?)
             };
-            let include_section_archive = if locked {
-                draft.payload.section_archive.is_some()
+            let available_section_archive = if locked {
+                draft.payload.section_archive.clone()
             } else {
-                available_section_archive.is_some()
+                available_section_archive
             };
+            let include_section_archive = available_section_archive.is_some();
             if !locked {
                 draft.payload.context = context;
                 draft.payload.section_archive =

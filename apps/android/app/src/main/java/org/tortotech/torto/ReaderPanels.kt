@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.dp
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp).navigationBarsPadding(),verticalArrangement=Arrangement.spacedBy(12.dp)) {
         if(state.active==null||state.focusAvailable||!state.focus)SettingsGroup {
             if(state.active==null||state.focusAvailable)SettingToggle(tr("专注模式","Focus mode"),state.focus,!state.busy){model.focus(it)}
-            if(!state.focus)SettingToggle(tr("统一版式","Unified layout"),state.unified,!state.busy){model.configure(size,it,state.dark)}
+            if(!state.focus)SettingToggle(tr("使用书籍排版","Use book layout"),!state.unified,!state.busy){model.configure(size,!it,state.dark)}
         }
         TypographyFontGroups(state,model) {
             Box(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp)){

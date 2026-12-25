@@ -59,15 +59,14 @@ impl DesktopReader {
         previous: Option<ScrollViewportState>,
         restoring: bool,
     ) {
-        let Some(store) = &self.progress_store else {
-            return;
-        };
         let now = Instant::now();
         if !restoring
             && previous
                 .zip(self.scroll_viewport)
                 .is_some_and(|(a, b)| a.size == b.size && (a.offset_y - b.offset_y).abs() > 0.1)
         {
+            self.observe_user_scroll();
+            let Some(store) = &self.progress_store else {return};
             store.wake().allow_progress(&self.book_id);
             self.scroll_save_due = Some(now + Duration::from_millis(300));
         }

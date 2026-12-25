@@ -104,22 +104,19 @@ import org.tortotech.torto.core.*
     val selectedModel=when{layout->draft.layoutModel;translation->draft.translationModel;else->draft.chatModel}
     val reasoning=when{layout->draft.layoutReasoning;translation->draft.translationReasoning;else->draft.chatReasoning}
     val selected=state.providers.firstOrNull {it.id==provider}
-    var layoutProtocol by remember(provider, selectedModel, selected?.baseUrl) { mutableStateOf("") }
-    val isDecision = layoutProtocol == "decision" || (selected != null &&
-        isLayoutDecisionModel(selected.baseUrl, selectedModel))
-    LaunchedEffect(layout, provider, selectedModel, selected?.baseUrl) {
-        if (layout && selectedModel.isNotBlank() && selected != null) {
-            layoutProtocol = try {
-                model.probeLayoutModel(provider, selectedModel)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                "unconfirmed"
-            }
-        }
+    val selection = if (layout && selected != null && selectedModel.isNotBlank()) {
+        LayoutSelection(provider, selected.baseUrl, selectedModel)
+    } else null
+    val probe by model.layoutProbe.collectAsState()
+    val protocol = if (selection == null) null else
+        probe?.takeIf { it.selection == selection }?.protocol ?: LayoutProtocol.Checking
+    LaunchedEffect(selection) {
+        if (selection != null) model.probeLayoutModel(selection)
     }
-    LaunchedEffect(layout, layoutProtocol, provider, selectedModel) {
-        if (layout && layoutProtocol == "chat" && draft.imageModel.isEmpty()) {
+    LaunchedEffect(selection, protocol) {
+        if (protocol == LayoutProtocol.Chat && draft.imageModel.isEmpty() &&
+            draft.layoutProvider == provider && draft.layoutModel == selectedModel
+        ) {
             changeOptions {
                 it.copy(imageProvider = provider, imageModel = selectedModel,
                     imageReasoning = it.layoutReasoning)
@@ -135,16 +132,34 @@ import org.tortotech.torto.core.*
             p.models.map {m->"${p.id}\n$m" to if(multi)"$m · ${p.name}" else m}
         }
         val selectedKey=if(selectedModel.isNotEmpty())"$provider\n$selectedModel" else ""
-        val modelDesc=if(layout)tr("具备视觉能力的决策/文本模型","Vision-capable decision or text model")else if(translation)null else tr("要求视觉能力","Requires vision")
+        val modelDesc = when (protocol) {
+            LayoutProtocol.Checking -> tr("正在检测模型类型…", "Checking model type…")
+            LayoutProtocol.Decision -> tr("决策模型", "Decision model")
+            LayoutProtocol.Chat -> tr("文本模型，需支持图片输入", "Chat model, vision required")
+            LayoutProtocol.Unconfirmed -> tr("未能确认模型类型", "Model type unconfirmed")
+            null -> if (layout) tr("具备视觉能力的决策/文本模型", "Vision-capable decision or text model")
+                else if (translation) null else tr("要求视觉能力", "Requires vision")
+        }
         val effortDesc=if(translation)tr("建议设为「低」或「不思考」","Recommended: Low or None")else null
         SettingsGroup {
         SettingChoice(if(layout)tr("排版分类模型","Layout classification model")else if(translation)tr("翻译模型","Translation model")else tr("对话模型","Chat model"),selectedKey,allModels,!state.busy,description=modelDesc,searchable=true){key->
             val idx=key.indexOf('\n'); if(idx>=0){
                 val pId=key.substring(0,idx); val mId=key.substring(idx+1)
+                if (layout) {
+                    state.providers.firstOrNull { it.id == pId }?.let {
+                        model.probeLayoutModel(LayoutSelection(pId, it.baseUrl, mId))
+                    }
+                }
                 changeOptions {value->when{layout->value.copy(layoutProvider=pId,layoutModel=mId);translation->value.copy(translationProvider=pId,translationModel=mId);else->value.copy(chatProvider=pId,chatModel=mId)}}
             }
         }
-        if (!layout || !isDecision) {
+        if (protocol == LayoutProtocol.Unconfirmed && selection != null) {
+            TextButton(onClick = { model.probeLayoutModel(selection, retry = true) },
+                enabled = !state.busy, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text(tr("重新检测", "Retry detection"))
+            }
+        }
+        if (!layout || protocol == LayoutProtocol.Chat || protocol == LayoutProtocol.Unconfirmed) {
             SettingChoice(tr("思考等级","Reasoning effort"),reasoning,levels.map {it to(levelNames[it] ?: it)},!state.busy,description=effortDesc){effort->changeOptions {value->when{layout->value.copy(layoutReasoning=effort);translation->value.copy(translationReasoning=effort);else->value.copy(chatReasoning=effort)}}}
         }
         }

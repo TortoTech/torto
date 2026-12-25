@@ -53,6 +53,11 @@ pub trait BookSource: Send + Sync {
     /// Lightweight descriptor available immediately after opening.
     fn book(&self) -> &Book;
 
+    /// Preserve the authored box hierarchy independently of semantic text.
+    fn fixed_document(&self, index: usize) -> Result<Option<crate::FixedDocument>, PublicationError> {
+        self.inner_source().map_or(Ok(None), |source| source.fixed_document(index))
+    }
+
     fn navigation_metadata(&self) -> Option<&crate::NavigationMetadata> {
         self.inner_source().and_then(BookSource::navigation_metadata)
     }
@@ -121,6 +126,12 @@ pub trait BookSource: Send + Sync {
     /// currently selected publication.
     fn navigation_section(&self, _index: usize) -> Result<Option<Section>, PublicationError> {
         Ok(None)
+    }
+
+    /// Worker-only, standalone PDF of one original page for a bug report.
+    /// Never substitute the full document when a page cannot be exported.
+    fn pdf_feedback_page(&self, index: usize) -> Option<Vec<u8>> {
+        self.inner_source()?.pdf_feedback_page(index)
     }
 
     /// Original fixed-page size in PDF points. Memory-only; no rasterization.

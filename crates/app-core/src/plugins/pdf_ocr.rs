@@ -1991,7 +1991,7 @@ impl OcrReflowBookSource {
                 toc_anchors: vec![Vec::new(); pages.len()],
             }
         };
-        let heading_hints = rebook_formats::reflow::HeadingHints::new(&book.table_of_contents);
+        let heading_hints = rebook_formats::reflow::HeadingHints::for_book(&book);
         let html_context = rebook_formats::HtmlContext::new(&book.table_of_contents, Vec::new());
         html_context.mark_note_sections(&mut book.sections);
         Ok(Self {
@@ -3959,6 +3959,7 @@ mod tests {
                     href: descriptor.href.clone(),
                     blocks: vec![rebook_publication::Block::Image(
                         rebook_publication::ImageBlock {
+                            decoration: None,
                             ocr_text: None,
                             formula_image: false,
                             formula: None,

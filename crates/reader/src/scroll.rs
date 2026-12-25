@@ -9,6 +9,27 @@ pub enum ScrollNeighbor {
 }
 
 impl ReaderSession {
+    /// Resolve one adjacent page on a blocking render worker. Unlike a turn,
+    /// extending a retained strip must not move the live reading position.
+    pub fn scroll_page_on_worker(
+        &mut self,
+        edge: ReaderPosition,
+        direction: PageDirection,
+    ) -> Result<Option<ReaderSectionPage>, ReaderError> {
+        let next = match direction {
+            PageDirection::Next => self.next_position(edge)?,
+            PageDirection::Previous => self.previous_position(edge)?,
+        };
+        let Some(position) = next else { return Ok(None) };
+        Ok(Some(ReaderSectionPage {
+            position,
+            page: self.page_at(position)?,
+            placeholder: false,
+            visible_top: None,
+            visible_bottom: None,
+        }))
+    }
+
     /// The active segment is always compiled. Unlike a semantic reading unit,
     /// a segment is bounded and never shares blocks with its neighbours.
     pub fn current_scroll_segment(&self) -> Vec<ReaderSectionPage> {

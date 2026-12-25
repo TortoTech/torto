@@ -1,5 +1,6 @@
 mod background;
 pub(crate) mod covers;
+mod import;
 mod opening;
 mod opening_view;
 #[cfg(test)]
@@ -20,9 +21,11 @@ use sync_schedule::SyncSchedule;
 
 pub(crate) use sync_button::SyncButtonState;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +44,7 @@ use crate::sync::{
 };
 use crate::ui::{
     Icon, ToastKind, dialog_action_button, dialog_danger_button, icon, icon_button, paint_icon,
-    palette, show_toast,
+    navigation_button, navigation_row, palette, show_toast,
 };
 
 const NOTICE_AUTO_DISMISS_DELAY: Duration = Duration::from_secs(3);
@@ -81,12 +84,22 @@ fn sync_progress_log(progress: &SyncProgress) -> Option<String> {
     }
 }
 
+/// These resources are tied to one opening task and one egui texture namespace.
+/// The library, sync engine and shelf navigation remain process-wide.
+#[derive(Default)]
+pub(crate) struct ReaderPane {
+    opening: opening::Opening,
+    pending_reader: Option<DesktopReader>,
+    covers: covers::CoverCache,
+}
+
 pub(crate) struct ShelfFeature {
+    launches: VecDeque<LibraryBook>,
+    open_books: BTreeSet<String>,
     statistics: crate::statistics::Page,
     shelf: ShelfState,
-    import_task: TaskSlot<()>,
-    pending_reader: Option<DesktopReader>,
-    opening: opening::Opening,
+    imports: import::ImportState,
+    pane: Box<ReaderPane>,
     sidebar_preferences: crate::reader::chrome::SidebarPreferences,
     /// Book most recently handed to the reader. Reading activity is refreshed
     /// asynchronously, so on return the shelf cannot yet re-derive the
@@ -104,8 +117,8 @@ pub(crate) struct ShelfFeature {
     open_feedback_shortcut: crate::preferences::ShortcutBindings,
     settings_requested: bool,
     feedback_requested: bool,
-    cover_textures: covers::CoverCache,
     read_activity: ReadingActivity,
+    view_cache: ShelfViewCache,
     refresh_generation: u64,
     refresh_requested: bool,
     refresh_job: BackgroundJob<(u64, Result<ShelfSnapshot, String>)>,
@@ -122,6 +135,59 @@ enum ShelfFilter {
     Finished,
     ToRead,
     Group(String),
+}
+
+// One result per shelf, never a history of previous searches. An active frame
+// can finish rendering its snapshot even when a card action changes the library.
+#[derive(Default)]
+struct ShelfViewCache {
+    list: Option<Arc<ShelfList>>,
+    counts: Option<Arc<ShelfCounts>>,
+}
+
+#[derive(Default)]
+struct ShelfCounts {
+    finished: usize,
+    to_read: usize,
+    groups: HashMap<String, usize>,
+}
+
+struct ShelfList {
+    query: String,
+    filter: ShelfFilter,
+    books: Vec<LibraryBook>,
+    positions: HashMap<String, usize>,
+}
+
+impl ShelfViewCache {
+    fn list(
+        &mut self,
+        query: &str,
+        filter: &ShelfFilter,
+        build: impl FnOnce(&str) -> Vec<LibraryBook>,
+    ) -> Arc<ShelfList> {
+        let query = query.trim();
+        if let Some(list) = &self.list
+            && list.query == query
+            && &list.filter == filter
+        {
+            return Arc::clone(list);
+        }
+        let books = build(&query.to_lowercase());
+        let positions = books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id.clone(), i))
+            .collect();
+        let list = Arc::new(ShelfList {
+            query: query.to_owned(),
+            filter: filter.clone(),
+            books,
+            positions,
+        });
+        self.list = Some(Arc::clone(&list));
+        list
+    }
 }
 
 impl ShelfFilter {
@@ -234,98 +300,29 @@ impl ShelfEdit {
     }
 }
 
-fn shelf_context_menu_frame() -> egui::Frame {
-    let p = palette();
-    egui::Frame::NONE
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(6))
-        .shadow(egui::Shadow {
-            offset: [0, 6],
-            blur: 20,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(28),
-        })
-}
-
-fn apply_shelf_context_menu_style(ui: &mut egui::Ui) {
-    let p = palette();
+fn prepare_shelf_menu(ui: &mut egui::Ui, width: f32) {
+    // egui builds nested menus from the parent style instead of its frame.
+    let frame = crate::ui::popup_frame(ui.style(), 1.0);
     let style = ui.style_mut();
-    style.visuals.window_fill = p.surface;
-    style.visuals.window_stroke = egui::Stroke::new(1.0, p.border);
-    style.visuals.menu_corner_radius = egui::CornerRadius::same(12);
-    style.visuals.popup_shadow = egui::Shadow {
-        offset: [0, 6],
-        blur: 20,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(28),
-    };
-    style.spacing.menu_margin = egui::Margin::same(6);
+    style.visuals.window_fill = frame.fill;
+    style.visuals.window_stroke = frame.stroke;
+    style.visuals.menu_corner_radius = frame.corner_radius;
+    style.visuals.popup_shadow = frame.shadow;
+    style.spacing.menu_margin = frame.inner_margin;
+    style.spacing.item_spacing.y = 2.0;
+    ui.set_width(width);
 }
 
-fn shelf_context_menu_item(
-    ui: &mut egui::Ui,
-    width: f32,
-    icon: Option<Icon>,
-    label: &str,
-    trailing_chevron: bool,
-    destructive: bool,
-    enabled: bool,
-) -> egui::Response {
-    let p = palette();
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, 30.0),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let hovered = enabled && response.hovered();
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(8),
-            p.surface_muted,
-        );
-    }
-    let fg = if !enabled {
-        p.muted.gamma_multiply(0.55)
-    } else if destructive {
-        egui::Color32::from_rgb(217, 45, 32)
-    } else {
-        p.text
-    };
-    let text_left = if let Some(icon) = icon {
-        let icon_rect =
-            egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(15.0));
-        paint_icon(ui, icon_rect, icon, fg);
-        rect.left() + 36.0
-    } else {
-        rect.left() + 12.0
-    };
-    ui.painter().text(
-        egui::pos2(text_left, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(crate::ui::scaled_font_size(13.5)),
-        fg,
-    );
-    if trailing_chevron {
-        let chevron_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - 14.0, rect.center().y),
-            Vec2::splat(13.0),
-        );
-        paint_icon(ui, chevron_rect, Icon::ChevronRight, p.muted);
-    }
-    response
+fn prepare_book_menu(ui: &mut egui::Ui, language: AppLanguage) {
+    let label = language.text("标记为仍在阅读", "Remove from To Read");
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.painter().layout_no_wrap(label.into(), font, palette().text).size().x;
+    prepare_shelf_menu(ui, (width + 54.0).max(180.0));
 }
 
-fn shelf_context_menu_separator(ui: &mut egui::Ui, width: f32) {
+fn shelf_context_menu_separator(ui: &mut egui::Ui) {
     let p = palette();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), egui::Sense::hover());
     let y = rect.center().y;
     ui.painter().line_segment(
         [
@@ -419,7 +416,7 @@ pub(crate) struct SyncProgressMessage {
     pub(crate) id: u64,
     pub(crate) progress: SyncProgress,
 }
-pub(crate) type ShelfImportTaskMessage = TaskResult<Option<Vec<PathBuf>>>;
+pub(crate) use import::ShelfImportTaskMessage;
 
 #[derive(Clone, Debug)]
 struct ShelfRemoveConfirmation {
@@ -434,14 +431,14 @@ impl ShelfFeature {
     }
 
     pub(crate) fn restore_open_locator(&mut self, locator: rebook_publication::LocatorV1) {
-        self.opening.restore_locator(locator);
+        self.pane.opening.restore_locator(locator);
     }
     pub(crate) fn reader_cover_cache(&mut self) -> &mut covers::CoverCache {
-        &mut self.cover_textures
+        &mut self.pane.covers
     }
 
     pub(crate) fn cover_cache_bytes(&self) -> usize {
-        self.cover_textures.bytes()
+        self.pane.covers.bytes()
     }
     pub(crate) fn startup_error(&self) -> Option<&str> {
         self.opening_error()
@@ -454,6 +451,12 @@ impl ShelfFeature {
         title: &str,
         authors: &[String],
     ) -> crate::library::LibraryResult<bool> {
+        if self.imports.writing() {
+            self.imports.deferred_metadata.push(LibraryMetadataUpdate {
+                id: book_id.to_owned(), title: title.to_owned(), authors: authors.to_vec(),
+            });
+            return Ok(false);
+        }
         let changed = self
             .shelf
             .library
@@ -541,9 +544,10 @@ impl ShelfFeature {
                 nav_history,
                 nav_cursor,
             },
-            import_task: TaskSlot::default(),
-            pending_reader: None,
-            opening,
+            imports: import::ImportState::new(shelf_ui_state.import_formats),
+            launches: VecDeque::new(),
+            open_books: BTreeSet::new(),
+            pane: Box::new(ReaderPane { opening, ..Default::default() }),
             sidebar_preferences,
             last_opened_book_id: None,
             reader_fonts,
@@ -569,8 +573,8 @@ impl ShelfFeature {
                 .open_feedback,
             settings_requested: false,
             feedback_requested: false,
-            cover_textures: covers::CoverCache::default(),
             read_activity: ReadingActivity::default(),
+            view_cache: ShelfViewCache::default(),
             refresh_generation: 0,
             refresh_requested: false,
             refresh_job: BackgroundJob::default(),
@@ -598,18 +602,14 @@ impl ShelfFeature {
     }
 
     pub(crate) fn open_book(&mut self, path: &Path) {
-        let started = std::time::Instant::now();
-        let Some(local_store) = self.local_store.clone() else {
-            self.show_error(
-                self.language
-                    .text(
-                        "本地阅读数据库不可用，无法打开书籍",
-                        "The local reading database is unavailable, so the book cannot be opened",
-                    )
-                    .into(),
-            );
+        if self.imports.writing() {
+            self.imports.deferred_opens.push(path.to_owned());
             return;
-        };
+        }
+        if self.local_store.is_none() {
+            self.show_error(self.language.text("本地阅读数据库不可用，无法打开书籍", "The local reading database is unavailable, so the book cannot be opened").into());
+            return;
+        }
         let (book, imported) = match self.shelf.library.import_for_open(path) {
             Ok(result) => result,
             Err(error) => {
@@ -623,56 +623,70 @@ impl ShelfFeature {
         if imported {
             self.register_local_membership();
             self.request_file_sync();
-            self.cover_textures.clear();
+            self.pane.covers.clear();
         }
         crate::statistics::register_book(&book);
-        self.opening.begin_at(book, local_store, started);
+        self.launches.push_back(book);
     }
 
-    fn import_books(&mut self, paths: &[PathBuf]) {
-        self.shelf.error = None;
-        match self.shelf.library.import_files(paths) {
-            Ok(summary) => {
-                if summary.imported > 0 {
-                    self.register_local_membership();
-                    self.request_file_sync();
-                }
-                self.cover_textures.clear();
-                let message = match (
-                    self.language.resolved(),
-                    summary.imported,
-                    summary.duplicates,
-                ) {
-                    (AppLanguage::SimplifiedChinese, 0, duplicate) => {
-                        format!("所选的 {duplicate} 本书已在书架中")
-                    }
-                    (AppLanguage::SimplifiedChinese, imported, 0) => {
-                        format!("已导入 {imported} 本书")
-                    }
-                    (AppLanguage::SimplifiedChinese, imported, duplicate) => {
-                        format!("已导入 {imported} 本书，跳过 {duplicate} 本重复书籍")
-                    }
-                    (AppLanguage::English, 0, duplicate) => {
-                        format!("All {duplicate} selected books are already on the shelf")
-                    }
-                    (AppLanguage::English, imported, 0) => format!("Imported {imported} books"),
-                    (AppLanguage::English, imported, duplicate) => {
-                        format!("Imported {imported} books and skipped {duplicate} duplicates")
-                    }
-                    (AppLanguage::System, _, _) => unreachable!(),
-                };
-                self.show_notice(message);
-            }
-            Err(error) => {
-                self.show_error(format!(
-                    "{}: {error}",
-                    self.language.text("导入失败", "Import failed")
-                ));
-            }
+    pub(crate) fn take_launch(&mut self) -> Option<LibraryBook> {
+        self.launches.pop_front()
+    }
+
+    pub(crate) fn swap_pane(&mut self, pane: &mut Box<ReaderPane>) {
+        std::mem::swap(&mut self.pane, pane);
+    }
+
+    pub(crate) fn start_reader(&mut self, book: LibraryBook, settings: &AppliedSettings) {
+        self.open_books.insert(book.id.clone());
+        self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
+        self.pane.opening.restart(settings, self.local_store.clone());
+        if let Some(store) = self.local_store.clone() {
+            self.pane.opening.begin_at(book, store, std::time::Instant::now());
         }
+    }
+
+    pub(crate) fn reopen_reader(&mut self, path: &Path) {
+        if let Some(book) = self.shelf.library.books().iter().find(|book| book.path == path)
+            && let Some(store) = self.local_store.clone()
+        {
+            self.pane.opening.begin_at(book.clone(), store, std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn reader_closed(&mut self, id: &str) {
+        self.open_books.remove(id);
+        if let Some(store) = &self.local_store {
+            let wake = store.wake();
+            if wake.snapshot().active.as_deref() == Some(id) { wake.active(None); }
+        }
+        self.refresh_read_activity();
+        self.sync.schedule.request(SyncMode::Reading);
+    }
+
+    pub(crate) fn focus_book(&self, id: Option<String>) {
+        if let Some(store) = &self.local_store { store.wake().active(id); }
+    }
+
+    pub(crate) fn open_error(&mut self, message: String) {
+        self.show_error(message);
+    }
+
+    pub(crate) fn spawn_reader_tasks(
+        &mut self, runtime: &tokio::runtime::Runtime, proxy: &crate::platform::WindowProxy,
+    ) {
+        self.pane.opening.spawn(Arc::clone(&self.reader_fonts), runtime, proxy);
+        let wake = proxy.clone();
+        self.pane.covers.spawn(runtime, move || {
+            let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
+        });
     }
 
     fn remove_book(&mut self, id: &str) {
+        if self.open_books.contains(id) {
+            self.show_error(self.language.text("请先关闭这本书的阅读窗口，再移除书籍。", "Close this book’s reader window before removing it.").into());
+            return;
+        }
         match self.shelf.library.remove(id) {
             Ok(true) => {
                 self.request_file_sync();
@@ -681,7 +695,7 @@ impl ShelfFeature {
                 {
                     tracing::warn!(%error, "failed to persist local book removal tombstone");
                 }
-                self.cover_textures.remove(id);
+                self.pane.covers.remove(id);
                 self.read_activity.remove(id);
                 self.show_notice(
                     self.language
@@ -710,7 +724,7 @@ impl ShelfFeature {
     }
 
     pub(crate) fn take_opened_reader(&mut self) -> Option<DesktopReader> {
-        self.pending_reader.take()
+        self.pane.pending_reader.take()
     }
 
     pub(crate) fn take_settings_request(&mut self) -> bool {
@@ -750,7 +764,7 @@ impl ShelfFeature {
         }
         // Changes to layout, credentials or account must supersede an opening
         // snapshot, even when its blocking preparation has already started.
-        self.opening.restart(settings, self.local_store.clone());
+        self.pane.opening.restart(settings, self.local_store.clone());
     }
 
     pub(crate) fn shutdown_sync(&mut self)->Option<SyncTask> {
@@ -781,6 +795,7 @@ impl ShelfFeature {
     }
 
     fn refresh_read_activity(&mut self) {
+        self.view_cache = ShelfViewCache::default();
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_requested = true;
     }
@@ -826,16 +841,23 @@ impl ShelfFeature {
         if self.read_activity.poll() {
             self.refresh_read_activity();
         }
-        if let Some(covers) = self.cover_job.poll()
-            && let Err(error) = self.shelf.library.update_missing_covers(&covers)
-        {
-            tracing::warn!(%error, "failed to persist generated covers");
+        // The batch owns the manifest until its completion event. Keep any
+        // ready results in their job slots and apply them to the merged list.
+        if self.imports.writing() {
+            return;
+        }
+        if let Some(covers) = self.cover_job.poll() && !covers.is_empty() {
+            self.view_cache.list = None;
+            if let Err(error) = self.shelf.library.update_missing_covers(&covers) {
+                tracing::warn!(%error, "failed to persist generated covers");
+            }
         }
         if let Some((generation, result)) = self.refresh_job.poll()
             && generation == self.refresh_generation
         {
             match result {
                 Ok(snapshot) => {
+                    self.view_cache = ShelfViewCache::default();
                     self.statistics.apply_shelf_snapshot(snapshot.statistics);
                     self.read_activity.apply_snapshot(snapshot.activity);
                     if let Some(to_read) = snapshot.to_read {
@@ -891,7 +913,7 @@ impl ShelfFeature {
                 .local_store
                 .as_ref()
                 .map(|store| store.path().to_owned()),
-            running: self.sync.task.is_pending(),
+            running: self.sync.task.is_pending() || self.imports.batch_pending(),
             schedule: self.sync.schedule.clone(),
         }
     }
@@ -915,7 +937,7 @@ impl ShelfFeature {
         if matches!(mode,SyncMode::Full {..}) && let Some(store)=&self.local_store {
             self.sync.schedule.attach_signal(&store.wake().snapshot());
         }
-        if self.sync.task.is_pending() {
+        if self.sync.task.is_pending() || self.imports.batch_pending() {
             self.sync.schedule.request(mode);
             return;
         }
@@ -965,10 +987,10 @@ impl ShelfFeature {
                         authors: book.authors.clone(),
                         file_name: book.file_name.clone(),
                         path: book.path.clone(),
-                        cover_bytes: if mode == SyncMode::Derived {
+                        cover_path: if mode == SyncMode::Derived {
                             None
                         } else {
-                            book.cover_bytes.clone()
+                            book.cover_path.clone()
                         },
                         added_at: book.added_at,
                     })
@@ -999,24 +1021,22 @@ impl ShelfFeature {
                 },
             );
         }
-        self.opening
-            .spawn(Arc::clone(&self.reader_fonts), runtime, proxy);
         let wake = proxy.clone();
         self.read_activity.spawn(runtime, move || {
             let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
         });
         let wake = proxy.clone();
-        self.cover_textures.spawn(runtime, move || {
+        self.pane.covers.spawn(runtime, move || {
             let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
         });
-        if !self.cover_job.is_running() {
+        if !self.imports.batch_pending() && !self.cover_job.is_running() {
             let books = self
                 .shelf
                 .library
                 .books()
                 .iter()
                 .filter(|book| {
-                    book.cover_bytes.is_none() && !self.cover_attempts.contains(&book.id)
+                    book.cover_path.is_none() && !self.cover_attempts.contains(&book.id)
                 })
                 .take(8)
                 .map(|book| (book.id.clone(), book.path.clone()))
@@ -1044,6 +1064,7 @@ impl ShelfFeature {
             }
         }
         if self.refresh_requested
+            && !self.imports.batch_pending()
             && !self.refresh_job.is_running()
             && !self.read_activity.is_pending()
         {
@@ -1061,7 +1082,7 @@ impl ShelfFeature {
                     authors: book.authors.clone(),
                     file_name: book.file_name.clone(),
                     path: book.path.clone(),
-                    cover_bytes: None,
+                    cover_path: None,
                     added_at: book.added_at,
                 })
                 .collect();
@@ -1091,32 +1112,7 @@ impl ShelfFeature {
             .update(runtime, self.local_store.clone(), key, move |message| {
                 let _ = wake.send_event(crate::platform::UserEvent::ShelfSyncCheck(message));
             });
-        if let Some(request) = self.import_task.take_pending() {
-            let proxy = proxy.clone();
-            runtime.spawn(async move {
-                let paths = rfd::AsyncFileDialog::new()
-                    .add_filter(
-                        "E-books",
-                        &[
-                            "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit", "txt", "pdf",
-                        ],
-                    )
-                    .pick_files()
-                    .await
-                    .map(|files| {
-                        files
-                            .into_iter()
-                            .map(|file| file.path().to_path_buf())
-                            .collect()
-                    });
-                let _ = proxy.send_event(crate::platform::UserEvent::ShelfImport(
-                    ShelfImportTaskMessage {
-                        id: request.id,
-                        result: Ok(paths),
-                    },
-                ));
-            });
-        }
+        self.spawn_import(runtime, proxy);
 
         if let Some(request) = self.sync.task.take_pending() {
             let proxy = proxy.clone();
@@ -1195,21 +1191,6 @@ impl ShelfFeature {
         }
     }
 
-    pub(crate) fn complete_import(&mut self, message: ShelfImportTaskMessage) {
-        if self.import_task.complete(message.id).is_none() {
-            return;
-        }
-        match message.result {
-            Ok(Some(paths)) => self.import_books(&paths),
-            Ok(None) => {}
-            Err(error) => self.show_error(format!(
-                "{}: {error}",
-                self.language
-                    .text("打开文件选择器失败", "Unable to open file picker")
-            )),
-        }
-    }
-
     fn sync_failed(&mut self, error: String) {
         self.sync.button = SyncButtonState::Failed {
             detail: error.clone(),
@@ -1284,7 +1265,8 @@ impl ShelfFeature {
                 match self.shelf.library.import_remote(*book) {
                     Ok(imported) => {
                         if imported {
-                            self.cover_textures.clear();
+                            self.view_cache = ShelfViewCache::default();
+                            self.pane.covers.clear();
                         }
                         fs::remove_file(&cache_path).ok();
                         self.sync.button.book_ready(books_total);
@@ -1299,10 +1281,11 @@ impl ShelfFeature {
                 }
             }
             SyncProgress::CoverDownloaded { book_id, bytes } => {
+                self.view_cache.list = None;
                 let result = self.shelf.library.update_missing_covers(&[(book_id.clone(), bytes)])
                     .and_then(|()| crate::sync::acknowledge_downloaded_cover(&self.sync.settings, &book_id));
                 match result {
-                    Ok(()) => self.cover_textures.remove(&book_id),
+                    Ok(()) => self.pane.covers.remove(&book_id),
                     Err(error) => self.sync.import_error = Some(error.to_string()),
                 }
             }
@@ -1310,9 +1293,11 @@ impl ShelfFeature {
     }
 
     pub(crate) fn ui(&mut self, root_ui: &mut egui::Ui, interaction_blocked: bool) {
-        self.cover_textures.begin_frame(root_ui.ctx());
+        self.pane.covers.begin_frame(root_ui.ctx());
         let ctx = root_ui.ctx().clone();
         self.dismiss_transient_messages_if_due(&ctx);
+        let external_overlay = interaction_blocked;
+        let interaction_blocked = interaction_blocked || self.imports.visible();
         self.handle_navigation_shortcuts(&ctx, interaction_blocked);
 
         let is_dark = palette().background.r() < 128;
@@ -1422,15 +1407,15 @@ impl ShelfFeature {
                         .books()
                         .iter()
                         .find(|book| book.id == id)?;
-                    self.cover_textures.texture_sized(
+                    self.pane.covers.texture_sized(
                         ui.ctx(),
                         id,
-                        book.cover_bytes.as_deref()?,
+                        book.cover_path.as_deref()?,
                         size,
                     )
                 },
             );
-            self.cover_textures.trim();
+            self.pane.covers.trim();
             return;
         }
 
@@ -1461,8 +1446,8 @@ impl ShelfFeature {
             && ctx.input_mut(|input| self.search_shortcut.consume(input));
         let import_books = !interaction_blocked
             && ctx.input_mut(|input| self.import_books_shortcut.consume(input));
-        if import_books && !self.import_task.is_pending() {
-            self.import_task.begin(());
+        if import_books {
+            self.imports.pick_files();
         }
 
         egui::CentralPanel::default()
@@ -1524,47 +1509,11 @@ impl ShelfFeature {
                 }
                 ui.add_space(10.0);
 
-                let query = self.shelf.query.trim().to_lowercase();
-                let active_filter = self.shelf.active_filter.clone();
-                let mut books: Vec<LibraryBook> = self
-                    .shelf
-                    .library
-                    .books()
-                    .iter()
-                    .filter(|book| shelf::matches_query(&book.title, &book.authors, &query))
-                    .filter(|book| {
-                        let (status, group) = match &active_filter {
-                            ShelfFilter::All => (Filter::All, None),
-                            ShelfFilter::Finished => (Filter::Finished, None),
-                            ShelfFilter::ToRead => (Filter::ToRead, None),
-                            ShelfFilter::Group(id) => (Filter::All, Some(id.as_str())),
-                        };
-                        status.matches(
-                            self.shelf.to_read_book_ids.contains(&book.id),
-                            self.statistics.status(&book.id) == crate::statistics::Status::Finished,
-                        ) && shelf::matches_group(
-                            self.shelf.book_groups.get(&book.id).map(String::as_str),
-                            group,
-                        )
-                    })
-                    // Covers remain in the library; copying their encoded
-                    // bytes on every animation frame dominates shelf CPU work.
-                    .map(|book| LibraryBook {
-                        cached_toc: None,
-                        id: book.id.clone(),
-                        title: book.title.clone(),
-                        authors: book.authors.clone(),
-                        file_name: book.file_name.clone(),
-                        path: book.path.clone(),
-                        cover_bytes: None,
-                        added_at: book.added_at,
-                    })
-                    .collect();
-                sort_shelf_books(&mut books, self.read_activity.times());
-                if !self.shelf.selected_book_ids.is_empty() {
-                    let visible: HashSet<_> = books.iter().map(|book| book.id.as_str()).collect();
-                    self.shelf.selected_book_ids.retain(|id| visible.contains(id.as_str()));
-                }
+                let list = self.shelf_list();
+                let books = &list.books;
+                self.shelf
+                    .selected_book_ids
+                    .retain(|id| list.positions.contains_key(id));
                 if search_response.changed() {
                     self.shelf.selected_book_id = books.first().map(|book| book.id.clone());
                     // Keep the editor active while the user continues typing. The first result
@@ -1572,15 +1521,19 @@ impl ShelfFeature {
                     self.shelf.focus_selected_book = false;
                 } else if update_shelf_selection(
                     &mut self.shelf.selected_book_id,
-                    &books,
+                    &list,
                     self.read_activity.is_ready(),
                 ) {
                     self.shelf.focus_selected_book = !search_response.has_focus();
                 }
                 if books.is_empty() {
-                    self.empty_shelf(ui, query.is_empty() && active_filter == ShelfFilter::All);
+                    self.empty_shelf(ui, list.query.is_empty() && list.filter == ShelfFilter::All);
                 } else {
-                    let bottom_reserve = if self.shelf.multi_select_mode { 56.0 } else { 0.0 };
+                    let bottom_reserve = if self.shelf.multi_select_mode {
+                        56.0
+                    } else {
+                        0.0
+                    };
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - bottom_reserve).max(120.0))
                         .show(ui, |ui| {
@@ -1589,7 +1542,7 @@ impl ShelfFeature {
                             );
                             self.book_grid(
                                 ui,
-                                &books,
+                                &list,
                                 search_response.has_focus(),
                                 interaction_blocked,
                             );
@@ -1597,7 +1550,7 @@ impl ShelfFeature {
                         });
                 }
                 if self.shelf.multi_select_mode {
-                    self.shelf_batch_bar(ui, &books, interaction_blocked);
+                    self.shelf_batch_bar(ui, books, interaction_blocked);
                 }
             });
         if let Some(drawer) = drawer {
@@ -1607,8 +1560,10 @@ impl ShelfFeature {
                 egui::Stroke::new(1.0, drawer_divider_color),
             );
         }
-        self.cover_textures.trim();
-        if !interaction_blocked {
+        self.pane.covers.trim();
+        if !external_overlay && self.imports.visible() {
+            self.imports.modal(&ctx, self.language);
+        } else if !interaction_blocked {
             self.dialogs(&ctx);
         }
     }
@@ -1674,7 +1629,11 @@ impl ShelfFeature {
                     let expanded_x = sidebar_right - nav_group_width - 10.0;
                     collapsed_x.max(expanded_x)
                 };
-                #[cfg(not(target_os = "macos"))]
+                // On Windows, mirror the toggle's inset on the far side of the fixed
+                // icon rail. Keep history controls stationary as the drawer slides.
+                #[cfg(target_os = "windows")]
+                let nav_left = toggle_rect.left() + SHELF_ICON_RAIL_WIDTH;
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 let nav_left = toggle_rect.right() + crate::ui::TOOLBAR_GAP;
                 let nav_rect = egui::Rect::from_min_size(
                     egui::pos2(nav_left, row.top()),
@@ -1797,23 +1756,58 @@ impl ShelfFeature {
         );
     }
 
+    fn shelf_list(&mut self) -> Arc<ShelfList> {
+        let shelf = &self.shelf;
+        self.view_cache
+            .list(&shelf.query, &shelf.active_filter, |query| {
+                let (status, group) = match &shelf.active_filter {
+                    ShelfFilter::All => (Filter::All, None),
+                    ShelfFilter::Finished => (Filter::Finished, None),
+                    ShelfFilter::ToRead => (Filter::ToRead, None),
+                    ShelfFilter::Group(id) => (Filter::All, Some(id.as_str())),
+                };
+                let mut books: Vec<_> = shelf
+                    .library
+                    .books()
+                    .iter()
+                    .filter(|book| shelf::matches_query(&book.title, &book.authors, query))
+                    .filter(|book| {
+                        status.matches(
+                            shelf.to_read_book_ids.contains(&book.id),
+                            self.statistics.status(&book.id) == crate::statistics::Status::Finished,
+                        ) && shelf::matches_group(
+                            shelf.book_groups.get(&book.id).map(String::as_str),
+                            group,
+                        )
+                    })
+                    .map(|book| LibraryBook {
+                        cached_toc: None,
+                        ..book.clone()
+                    })
+                    .collect();
+                sort_shelf_books(&mut books, self.read_activity.times());
+                books
+            })
+    }
+
     fn book_grid(
         &mut self,
         ui: &mut egui::Ui,
-        books: &[LibraryBook],
+        list: &ShelfList,
         search_has_focus: bool,
         interaction_blocked: bool,
     ) {
+        let books = &list.books;
         if ui.input(|input| input.pointer.primary_pressed() || !input.focused) {
             self.shelf.ignore_book_release = None;
         }
         let metrics = shelf_card_metrics(ui.available_width());
         let columns = metrics.columns;
-        let selected_index = self
+        let mut selected_index = self
             .shelf
             .selected_book_id
             .as_ref()
-            .and_then(|selected| books.iter().position(|book| &book.id == selected))
+            .and_then(|selected| list.positions.get(selected).copied())
             .unwrap_or(0);
         let keyboard_action = if !interaction_blocked && self.shelf.remove_confirmation.is_none() {
             shelf_keyboard_action(ui, search_has_focus)
@@ -1823,9 +1817,9 @@ impl ShelfFeature {
         let mut open_path = None;
         match keyboard_action {
             Some(ShelfKeyboardAction::Move(direction)) => {
-                let next_index =
+                selected_index =
                     move_shelf_selection(selected_index, books.len(), columns, direction);
-                self.shelf.selected_book_id = Some(books[next_index].id.clone());
+                self.shelf.selected_book_id = Some(books[selected_index].id.clone());
                 self.shelf.focus_selected_book = true;
             }
             Some(ShelfKeyboardAction::FocusSelection) => {
@@ -1837,10 +1831,6 @@ impl ShelfFeature {
             None => {}
         }
         let selected_id = self.shelf.selected_book_id.clone();
-        let selected_index = selected_id
-            .as_ref()
-            .and_then(|id| books.iter().position(|book| &book.id == id))
-            .unwrap_or(0);
         let request_selected_focus = std::mem::take(&mut self.shelf.focus_selected_book);
         let target_visible = show_virtual_shelf_grid(
             ui,
@@ -1996,37 +1986,27 @@ impl ShelfFeature {
             let is_finished = self.shelf.active_filter == ShelfFilter::Finished
                 || self.statistics.status(&book.id) == crate::statistics::Status::Finished;
             egui::Popup::context_menu(&response)
-                .frame(shelf_context_menu_frame())
+                .frame(crate::ui::popup_frame(ui.style(), 1.0))
                 .show(|ui| {
-                    const MENU_W: f32 = 160.0;
-                    const SUBMENU_W: f32 = 152.0;
-                    apply_shelf_context_menu_style(ui);
-                    ui.set_width(MENU_W);
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    prepare_book_menu(ui, self.language);
 
                     if in_to_read {
-                        if shelf_context_menu_item(
+                        if navigation_button(
                             ui,
-                            MENU_W,
-                            Some(Icon::X),
+                            Icon::X,
                             self.language.text("从待读移除", "Remove from To Read"),
                             false,
-                            false,
-                            true,
                         )
                         .clicked()
                         {
                             self.shelf_edits.push_back(ShelfEdit::ToRead(vec![book.id.clone()], false));
                             ui.close();
                         }
-                    } else if shelf_context_menu_item(
+                    } else if navigation_button(
                         ui,
-                        MENU_W,
-                        Some(Icon::CircleArrowRight),
+                        Icon::CircleArrowRight,
                         self.language.text("添加到待读", "Add to To Read"),
                         false,
-                        false,
-                        true,
                     )
                     .clicked()
                     {
@@ -2034,45 +2014,31 @@ impl ShelfFeature {
                         ui.close();
                     }
 
-                    let add_to_group_resp = shelf_context_menu_item(
+                    let add_to_group_resp = navigation_row(
                         ui,
-                        MENU_W,
                         Some(Icon::FolderMove),
                         self.language.text("分组至...", "Move to group…"),
-                        true,
                         false,
-                        true,
+                        Some(Icon::ChevronRight),
+                        palette().text,
                     );
                     egui::containers::menu::SubMenu::new().show(ui, &add_to_group_resp, |ui| {
-                        ui.set_width(SUBMENU_W);
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        prepare_shelf_menu(ui, crate::ui::interface_size(152.0).max(152.0));
                         if groups_snapshot.is_empty() {
-                            shelf_context_menu_item(
-                                ui,
-                                SUBMENU_W,
-                                None,
-                                self.language.text("暂无分组", "No groups"),
-                                false,
-                                false,
-                                false,
-                            );
+                            ui.add_enabled_ui(false, |ui| {
+                                navigation_row(ui, None, self.language.text("暂无分组", "No groups"), false, None, palette().muted)
+                            });
                         } else {
                             for group in &groups_snapshot {
                                 let is_current =
                                     current_group.as_deref() == Some(group.id.as_str());
-                                let label = if is_current {
-                                    format!("{} ✓", group.name)
-                                } else {
-                                    group.name.clone()
-                                };
-                                if shelf_context_menu_item(
+                                if navigation_row(
                                     ui,
-                                    SUBMENU_W,
                                     None,
-                                    &label,
+                                    &group.name,
                                     false,
-                                    false,
-                                    true,
+                                    is_current.then_some(Icon::Check),
+                                    palette().text,
                                 )
                                 .clicked()
                                 {
@@ -2087,28 +2053,22 @@ impl ShelfFeature {
                     });
 
                     if is_finished {
-                        if shelf_context_menu_item(
+                        if navigation_button(
                             ui,
-                            MENU_W,
-                            Some(Icon::BookOpen),
+                            Icon::BookOpen,
                             self.language.text("标记为仍在阅读", "Mark as reading"),
                             false,
-                            false,
-                            true,
                         )
                         .clicked()
                         {
                             self.shelf_edits.push_back(ShelfEdit::Finished(vec![book.id.clone()], false));
                             ui.close();
                         }
-                    } else if shelf_context_menu_item(
+                    } else if navigation_button(
                         ui,
-                        MENU_W,
-                        Some(Icon::CheckCircle),
+                        Icon::CheckCircle,
                         self.language.text("标记为读完", "Mark as finished"),
                         false,
-                        false,
-                        true,
                     )
                     .clicked()
                     {
@@ -2118,14 +2078,11 @@ impl ShelfFeature {
 
                     if matches!(self.shelf.active_filter, ShelfFilter::Group(_))
                         && current_group.is_some()
-                        && shelf_context_menu_item(
+                        && navigation_button(
                             ui,
-                            MENU_W,
-                            Some(Icon::X),
+                            Icon::X,
                             self.language.text("从分组移除", "Remove from group"),
                             false,
-                            false,
-                            true,
                         )
                         .clicked()
                     {
@@ -2133,16 +2090,15 @@ impl ShelfFeature {
                         ui.close();
                     }
 
-                    shelf_context_menu_separator(ui, MENU_W);
+                    shelf_context_menu_separator(ui);
 
-                    if shelf_context_menu_item(
+                    if navigation_row(
                         ui,
-                        MENU_W,
                         Some(Icon::Trash2),
                         self.language.text("移出书架", "Remove from shelf"),
                         false,
-                        true,
-                        true,
+                        None,
+                        egui::Color32::from_rgb(217, 45, 32),
                     )
                     .clicked()
                     {
@@ -2159,14 +2115,8 @@ impl ShelfFeature {
     }
 
     fn cover_texture(&mut self, ctx: &egui::Context, book: &LibraryBook) -> Option<TextureHandle> {
-        let original = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .find(|original| original.id == book.id)?;
-        self.cover_textures
-            .texture(ctx, &book.id, original.cover_bytes.as_deref()?)
+        self.pane.covers
+            .texture(ctx, &book.id, book.cover_path.as_deref()?)
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2347,6 +2297,7 @@ impl ShelfFeature {
             },
             active_filter: self.shelf.active_filter.to_stored(),
             to_read_book_ids: self.legacy_to_read.clone(),
+            import_formats: self.imports.saved_formats.clone(),
         };
         self.shelf_edits.retain(|edit| !matches!(edit, ShelfEdit::SavePreferences(_)));
         self.shelf_edits.push_back(ShelfEdit::SavePreferences(snapshot));
@@ -2502,20 +2453,23 @@ impl ShelfFeature {
 
     fn shelf_library_drawer(&mut self, ui: &mut egui::Ui, interaction_blocked: bool) {
         let total_count = self.shelf.library.books().len();
-        let finished_count = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .filter(|b| self.statistics.status(&b.id) == crate::statistics::Status::Finished)
-            .count();
-        let to_read_count = self
-            .shelf
-            .library
-            .books()
-            .iter()
-            .filter(|b| self.shelf.to_read_book_ids.contains(&b.id))
-            .count();
+        let counts = Arc::clone(self.view_cache.counts.get_or_insert_with(|| {
+            let mut counts = ShelfCounts::default();
+            for book in self.shelf.library.books() {
+                if self.statistics.status(&book.id) == crate::statistics::Status::Finished {
+                    counts.finished += 1;
+                }
+                if self.shelf.to_read_book_ids.contains(&book.id) {
+                    counts.to_read += 1;
+                }
+            }
+            for group in self.shelf.book_groups.values() {
+                *counts.groups.entry(group.clone()).or_default() += 1;
+            }
+            Arc::new(counts)
+        }));
+        let finished_count = counts.finished;
+        let to_read_count = counts.to_read;
 
         let active_filter = self.shelf.active_filter.clone();
         let mut next_filter: Option<ShelfFilter> = None;
@@ -2529,7 +2483,6 @@ impl ShelfFeature {
             ui.disable();
         }
         ui.spacing_mut().item_spacing.y = 4.0;
-        let mut trigger_import = false;
         let group_section_color = palette().muted;
         let empty_group_color = palette().muted;
         let drawer_title_color = palette().text;
@@ -2551,22 +2504,14 @@ impl ShelfFeature {
                 ui.painter()
                     .galley(title_rect.min, galley, drawer_title_color);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::ui::small_icon_button(ui, Icon::Plus)
-                        .action_tip(crate::ui::ActionTip::shortcut(
-                            self.language.text("导入书籍", "Import books"),
-                            &self.import_books_shortcut,
-                        ))
-                        .clicked()
-                        && !self.import_task.is_pending()
-                    {
-                        trigger_import = true;
+                    let button = crate::ui::small_icon_button(ui, Icon::Plus)
+                        .action_tip(self.language.text("导入书籍", "Import books"));
+                    if !interaction_blocked {
+                        self.imports.menu(&button, self.language, &self.import_books_shortcut);
                     }
                 });
             },
         );
-        if trigger_import {
-            self.import_task.begin(());
-        }
         ui.add_space(8.0);
 
         let nav_row = |ui: &mut egui::Ui,
@@ -2720,12 +2665,7 @@ impl ShelfFeature {
                         continue;
                     }
 
-                    let count = self
-                        .shelf
-                        .book_groups
-                        .values()
-                        .filter(|gid| gid.as_str() == group.id.as_str())
-                        .count();
+                    let count = counts.groups.get(&group.id).copied().unwrap_or_default();
                     let selected = active_filter == ShelfFilter::Group(group.id.clone());
                     let (rect, resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), 30.0),
@@ -2778,19 +2718,14 @@ impl ShelfFeature {
                             next_filter = Some(ShelfFilter::Group(group.id.clone()));
                         }
                         egui::Popup::context_menu(&resp)
-                            .frame(shelf_context_menu_frame())
+                            .frame(crate::ui::popup_frame(ui.style(), 1.0))
                             .show(|ui| {
-                                const MENU_W: f32 = 128.0;
-                                ui.set_width(MENU_W);
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                if shelf_context_menu_item(
+                                prepare_shelf_menu(ui, crate::ui::interface_size(128.0).max(128.0));
+                                if navigation_button(
                                     ui,
-                                    MENU_W,
-                                    Some(Icon::Pencil),
+                                    Icon::Pencil,
                                     self.language.text("重命名", "Rename"),
                                     false,
-                                    false,
-                                    true,
                                 )
                                 .clicked()
                                 {
@@ -2798,15 +2733,14 @@ impl ShelfFeature {
                                         Some((group.id.clone(), group.name.clone()));
                                     ui.close();
                                 }
-                                shelf_context_menu_separator(ui, MENU_W);
-                                if shelf_context_menu_item(
+                                shelf_context_menu_separator(ui);
+                                if navigation_row(
                                     ui,
-                                    MENU_W,
                                     Some(Icon::Trash2),
                                     self.language.text("删除", "Delete"),
                                     false,
-                                    true,
-                                    true,
+                                    None,
+                                    egui::Color32::from_rgb(217, 45, 32),
                                 )
                                 .clicked()
                                 {
@@ -2985,24 +2919,17 @@ impl ShelfFeature {
                                     true,
                                 );
                                 egui::Popup::menu(&action_btn)
-                                    .frame(shelf_context_menu_frame())
+                                    .frame(crate::ui::popup_frame(ui.style(), 1.0))
                                     .show(|ui| {
-                                        const MENU_W: f32 = 160.0;
-                                        const SUBMENU_W: f32 = 152.0;
-                                        apply_shelf_context_menu_style(ui);
-                                        ui.set_width(MENU_W);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        prepare_book_menu(ui, self.language);
 
                                         if in_to_read {
-                                            if shelf_context_menu_item(
+                                            if navigation_button(
                                                 ui,
-                                                MENU_W,
-                                                Some(Icon::X),
+                                                Icon::X,
                                                 self.language
                                                     .text("从待读移除", "Remove from To Read"),
                                                 false,
-                                                false,
-                                                true,
                                             )
                                             .clicked()
                                             {
@@ -3011,14 +2938,11 @@ impl ShelfFeature {
                                                 self.shelf.selected_book_ids.clear();
                                                 ui.close();
                                             }
-                                        } else if shelf_context_menu_item(
+                                        } else if navigation_button(
                                             ui,
-                                            MENU_W,
-                                            Some(Icon::CircleArrowRight),
+                                            Icon::CircleArrowRight,
                                             self.language.text("添加到待读", "Add to To Read"),
                                             false,
-                                            false,
-                                            true,
                                         )
                                         .clicked()
                                         {
@@ -3028,41 +2952,32 @@ impl ShelfFeature {
                                             ui.close();
                                         }
 
-                                        let add_to_group_resp = shelf_context_menu_item(
+                                        let add_to_group_resp = navigation_row(
                                             ui,
-                                            MENU_W,
                                             Some(Icon::FolderMove),
                                             self.language.text("分组至...", "Move to group…"),
-                                            true,
                                             false,
-                                            true,
+                                            Some(Icon::ChevronRight),
+                                            palette().text,
                                         );
                                         egui::containers::menu::SubMenu::new().show(
                                             ui,
                                             &add_to_group_resp,
                                             |ui| {
-                                                ui.set_width(SUBMENU_W);
-                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                prepare_shelf_menu(ui, crate::ui::interface_size(152.0).max(152.0));
                                                 if groups.is_empty() {
-                                                    shelf_context_menu_item(
-                                                        ui,
-                                                        SUBMENU_W,
-                                                        None,
-                                                        self.language.text("暂无分组", "No groups"),
-                                                        false,
-                                                        false,
-                                                        false,
-                                                    );
+                                                    ui.add_enabled_ui(false, |ui| {
+                                                        navigation_row(ui, None, self.language.text("暂无分组", "No groups"), false, None, palette().muted)
+                                                    });
                                                 } else {
                                                     for group in &groups {
-                                                        if shelf_context_menu_item(
+                                                        if navigation_row(
                                                             ui,
-                                                            SUBMENU_W,
                                                             None,
                                                             &group.name,
                                                             false,
-                                                            false,
-                                                            true,
+                                                            None,
+                                                            palette().text,
                                                         )
                                                         .clicked()
                                                         {
@@ -3080,15 +2995,12 @@ impl ShelfFeature {
                                         );
 
                                         if all_finished {
-                                            if shelf_context_menu_item(
+                                            if navigation_button(
                                                 ui,
-                                                MENU_W,
-                                                Some(Icon::BookOpen),
+                                                Icon::BookOpen,
                                                 self.language
                                                     .text("标记为仍在阅读", "Mark as reading"),
                                                 false,
-                                                false,
-                                                true,
                                             )
                                             .clicked()
                                             {
@@ -3097,14 +3009,11 @@ impl ShelfFeature {
                                                 self.shelf.selected_book_ids.clear();
                                                 ui.close();
                                             }
-                                        } else if shelf_context_menu_item(
+                                        } else if navigation_button(
                                             ui,
-                                            MENU_W,
-                                            Some(Icon::CheckCircle),
+                                            Icon::CheckCircle,
                                             self.language.text("标记为读完", "Mark as finished"),
                                             false,
-                                            false,
-                                            true,
                                         )
                                         .clicked()
                                         {
@@ -3115,15 +3024,12 @@ impl ShelfFeature {
                                         }
 
                                         if in_group_filter
-                                            && shelf_context_menu_item(
+                                            && navigation_button(
                                                 ui,
-                                                MENU_W,
-                                                Some(Icon::X),
+                                                Icon::X,
                                                 self.language
                                                     .text("从分组移除", "Remove from group"),
                                                 false,
-                                                false,
-                                                true,
                                             )
                                             .clicked()
                                         {
@@ -3133,16 +3039,15 @@ impl ShelfFeature {
                                             ui.close();
                                         }
 
-                                        shelf_context_menu_separator(ui, MENU_W);
+                                        shelf_context_menu_separator(ui);
 
-                                        if shelf_context_menu_item(
+                                        if navigation_row(
                                             ui,
-                                            MENU_W,
                                             Some(Icon::Trash2),
                                             self.language.text("移出书架", "Remove from shelf"),
                                             false,
-                                            true,
-                                            true,
+                                            None,
+                                            egui::Color32::from_rgb(217, 45, 32),
                                         )
                                         .clicked()
                                         {
@@ -3875,17 +3780,17 @@ fn selection_after_reader(last_opened: Option<&str>, books: &[LibraryBook]) -> O
 /// choice made during startup, including search or keyboard navigation, wins.
 fn update_shelf_selection(
     selected: &mut Option<String>,
-    books: &[LibraryBook],
+    list: &ShelfList,
     activity_ready: bool,
 ) -> bool {
     if !activity_ready
         || selected
             .as_ref()
-            .is_some_and(|id| books.iter().any(|book| &book.id == id))
+            .is_some_and(|id| list.positions.contains_key(id))
     {
         return false;
     }
-    let next = books.first().map(|book| book.id.clone());
+    let next = list.books.first().map(|book| book.id.clone());
     let changed = *selected != next;
     *selected = next;
     changed
@@ -4091,6 +3996,34 @@ mod tests {
         assert!(saw_target, "offscreen keyboard target must become visible");
     }
 
+    fn test_list(books: &[LibraryBook]) -> Arc<ShelfList> {
+        ShelfViewCache::default().list("", &ShelfFilter::All, |_| books.to_vec())
+    }
+
+    #[test]
+    fn shelf_list_reuses_only_the_current_query_filter_and_snapshot() {
+        let mut cache = ShelfViewCache::default();
+        let first = cache.list(" Author ", &ShelfFilter::All, |query| {
+            assert_eq!(query, "author");
+            vec![book("first", 1), book("second", 2)]
+        });
+        let again = cache.list("Author", &ShelfFilter::All, |_| {
+            panic!("rebuilt while scrolling")
+        });
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(again.positions["second"], 1);
+
+        let group = ShelfFilter::Group("group".into());
+        let filtered = cache.list("Author", &group, |_| vec![book("second", 2)]);
+        assert_eq!(filtered.positions["second"], 0);
+        let empty = cache.list("other", &group, |_| Vec::new());
+        assert!(empty.books.is_empty());
+        cache = ShelfViewCache::default();
+        let refreshed = cache.list("other", &group, |_| vec![book("added", 3)]);
+        assert_eq!(refreshed.positions["added"], 0);
+        assert_eq!(first.books.len(), 2);
+    }
+
     fn book(id: &str, added_at: u64) -> LibraryBook {
         LibraryBook {
             cached_toc: None,
@@ -4099,8 +4032,47 @@ mod tests {
             authors: Vec::new(),
             file_name: format!("{id}.epub"),
             path: PathBuf::from(format!("{id}.epub")),
-            cover_bytes: None,
+            cover_path: None,
             added_at,
+        }
+    }
+
+    #[test]
+    fn shelf_menus_follow_body_size_and_leave_room_for_trailing_icons() {
+        use egui::{FontId, Shape, TextStyle};
+        let ctx = egui::Context::default();
+        let names = ["Remove from To Read", "Move to group…", "A very long group name that must be truncated"];
+        for size in [12.0, 14.0, 24.0] {
+            let mut rows = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.style_mut().text_styles.insert(TextStyle::Body, FontId::proportional(size));
+                prepare_book_menu(ui, AppLanguage::English);
+                rows.push(navigation_button(ui, Icon::X, names[0], false).rect);
+                rows.push(navigation_row(
+                    ui, Some(Icon::FolderMove), names[1], false,
+                    Some(Icon::ChevronRight), palette().text,
+                ).rect);
+                prepare_shelf_menu(ui, 152.0);
+                rows.push(navigation_row(
+                    ui, None, names[2], false,
+                    Some(Icon::Check), palette().text,
+                ).rect);
+            });
+            output.textures_delta.clear();
+            let labels = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if names.contains(&t.galley.text()) => Some(t),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(labels.len(), 3);
+            for (i, (label, rect)) in labels.iter().zip(rows).enumerate() {
+                assert_eq!(rect.height(), 36.0);
+                assert_eq!(label.galley.job.sections[0].format.font_id.size, size);
+                assert_eq!(label.galley.elided, i == 2);
+                assert!((label.pos.y + label.galley.mesh_bounds.center().y - rect.center().y).abs() < 0.01);
+                if i != 0 {
+                    assert!(label.pos.x + label.galley.size().x <= rect.right() - 23.0);
+                }
+            }
         }
     }
 
@@ -4292,7 +4264,7 @@ mod tests {
         assert_eq!(books[0].id, "imported");
         assert!(!update_shelf_selection(
             &mut selected,
-            &books,
+            &test_list(&books),
             activity.is_ready()
         ));
         assert_eq!(selected, None, "loading must not select the newest import");
@@ -4303,7 +4275,7 @@ mod tests {
         assert_eq!(books[0].id, "read");
         assert!(update_shelf_selection(
             &mut selected,
-            &books,
+            &test_list(&books),
             activity.is_ready()
         ));
         assert_eq!(selected.as_deref(), Some("read"));
@@ -4317,9 +4289,9 @@ mod tests {
     fn startup_activity_does_not_replace_an_explicit_selection() {
         let mut books = vec![book("read", 100), book("imported", 300)];
         let mut selected = Some("imported".to_owned());
-        assert!(!update_shelf_selection(&mut selected, &books, false));
+        assert!(!update_shelf_selection(&mut selected, &test_list(&books), false));
         sort_shelf_books(&mut books, &HashMap::from([("read".into(), 400)]));
-        assert!(!update_shelf_selection(&mut selected, &books, true));
+        assert!(!update_shelf_selection(&mut selected, &test_list(&books), true));
         assert_eq!(selected.as_deref(), Some("imported"));
     }
 

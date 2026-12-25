@@ -8,12 +8,6 @@ mod history;
 pub use history::ChatSource;
 use history::{StreamState, append_turn, append_turn_into};
 
-pub(crate) struct PendingChanges {
-    pub response: plugins::ChatResponse,
-    pub rewrites: Vec<plugins::BlockRewrite>,
-    pub replace_rewrites: bool,
-}
-
 #[derive(Clone, Default, uniffi::Record)]
 pub struct ChatMessage {
     pub id: String,
@@ -222,12 +216,10 @@ impl MobileReader {
                     })
                     .collect();
                 let mut stream = StreamState::default();
-                let before = s.pipeline.rewrite.list_rewrites(None).map_err(error)?;
                 let result = runtime().block_on(plugins::chat_with_book(
                     s.source.clone(),
                     s.format,
                     plugins::ChatRequestKind::Normal,
-                    s.pipeline.rewrite.clone(),
                     s.book_id.clone(),
                     selection,
                     s.store.highlights_for_book(&s.book_id).map_err(error)?,
@@ -246,7 +238,7 @@ impl MobileReader {
                         );
                     },
                 ));
-                let mut response = match result {
+                let response = match result {
                     Ok(response) => response,
                     Err(e) if request.cancelled.load(Ordering::Acquire) || e.contains("已停止") =>
                     {
@@ -267,16 +259,6 @@ impl MobileReader {
                     }
                     Err(e) => return Err(error(e)),
                 };
-                let after = s.pipeline.rewrite.list_rewrites(None).map_err(error)?;
-                let replace_rewrites = before != after;
-                // Tools may temporarily stage rewrites to inspect their own output.
-                // Roll these back before returning; Android requires explicit review.
-                for transaction in std::mem::take(&mut response.rewrite_transactions)
-                    .into_iter()
-                    .rev()
-                {
-                    s.pipeline.rewrite.rollback(transaction).map_err(error)?;
-                }
                 if request.cancelled.load(Ordering::Acquire) {
                     append_turn(
                         s,
@@ -292,61 +274,41 @@ impl MobileReader {
                         changes: vec![],
                     });
                 }
-                let mut changes = after
+                let changes = response
+                    .annotation_actions
                     .iter()
-                    .filter(|r| !before.contains(r))
-                    .map(|r| ChatChange {
-                        kind: "改写正文".into(),
-                        text: r.text.clone(),
+                    .map(|a| match a {
+                        plugins::ChatAnnotationAction::Create(a) => ChatChange {
+                            kind: "新增批注".into(),
+                            text: format!("{}\n{}", a.quote, a.note.as_deref().unwrap_or("")),
+                        },
+                        plugins::ChatAnnotationAction::Update(a) => ChatChange {
+                            kind: "修改批注".into(),
+                            text: format!("{}\n{}", a.quote, a.note.as_deref().unwrap_or("")),
+                        },
+                        plugins::ChatAnnotationAction::Delete { annotation_id } => ChatChange {
+                            kind: "删除批注".into(),
+                            text: s
+                                .store
+                                .highlights_for_book(&s.book_id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .find(|a| a.id == *annotation_id)
+                                .map_or_else(|| annotation_id.clone(), |a| a.quote),
+                        },
                     })
-                    .chain(response.annotation_actions.iter().map(|a| {
-                        match a {
-                            plugins::ChatAnnotationAction::Create(a) => ChatChange {
-                                kind: "新增批注".into(),
-                                text: format!("{}\n{}", a.quote, a.note.as_deref().unwrap_or("")),
-                            },
-                            plugins::ChatAnnotationAction::Update(a) => ChatChange {
-                                kind: "修改批注".into(),
-                                text: format!("{}\n{}", a.quote, a.note.as_deref().unwrap_or("")),
-                            },
-                            plugins::ChatAnnotationAction::Delete { annotation_id } => ChatChange {
-                                kind: "删除批注".into(),
-                                text: s
-                                    .store
-                                    .highlights_for_book(&s.book_id)
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .find(|a| a.id == *annotation_id)
-                                    .map_or_else(|| annotation_id.clone(), |a| a.quote),
-                            },
-                        }
-                    }))
                     .collect::<Vec<_>>();
-                for removed in before.iter().filter(|old| {
-                    !after.iter().any(|new| {
-                        new.section_index == old.section_index && new.block_id == old.block_id
-                    })
-                }) {
-                    changes.push(ChatChange {
-                        kind: "还原正文".into(),
-                        text: format!("将以下临时改写还原为原文：\n{}", removed.text),
-                    });
-                }
                 append_turn(
                     s,
                     &request.id,
                     question,
                     attachments,
-                    response.content.clone(),
+                    response.content,
                     &stream,
                     false,
                 )?;
                 if !changes.is_empty() {
-                    s.pending = Some(PendingChanges {
-                        response,
-                        rewrites: after,
-                        replace_rewrites,
-                    });
+                    s.pending = Some(response.annotation_actions);
                 }
                 Ok(ChatReply {
                     messages: s.messages.clone(),
@@ -360,9 +322,8 @@ impl MobileReader {
         work(move || {
             self.with(|s| {
                 if let Some(pending) = s.pending.as_ref().filter(|_| accept) {
-                    let response = &pending.response;
                     // Keep the proposal on failure so it can be reviewed/retried.
-                    for action in &response.annotation_actions {
+                    for action in pending {
                         match action {
                             plugins::ChatAnnotationAction::Create(a) => {
                                 s.store.insert_highlight(a).map_err(error)?
@@ -375,26 +336,8 @@ impl MobileReader {
                             }
                         }
                     }
-                    if pending.replace_rewrites {
-                        let (rollback, _) =
-                            s.pipeline.rewrite.clear_rewrites(None).map_err(error)?;
-                        if let Err(err) = s.pipeline.rewrite.apply_rewrites(&pending.rewrites) {
-                            s.pipeline.rewrite.rollback(rollback).map_err(error)?;
-                            return Err(error(err));
-                        }
-                    }
                 }
                 s.pending = None;
-                s.session.refresh_source().map_err(error)?;
-                render(s)
-            })
-        })
-        .await
-    }
-    pub async fn undo_rewrites(self: Arc<Self>) -> Result<Arc<MobilePage>> {
-        work(move || {
-            self.with(|s| {
-                s.pipeline.rewrite.clear_rewrites(None).map_err(error)?;
                 s.session.refresh_source().map_err(error)?;
                 render(s)
             })
@@ -431,7 +374,6 @@ impl MobileReader {
             let (
                 source,
                 format,
-                rewrite,
                 book_id,
                 selection,
                 attachments,
@@ -516,7 +458,6 @@ impl MobileReader {
                 Ok((
                     s.source.clone(),
                     s.format,
-                    s.pipeline.rewrite.clone(),
                     s.book_id.clone(),
                     selection,
                     attachments,
@@ -533,7 +474,6 @@ impl MobileReader {
                 source,
                 format,
                 plugins::ChatRequestKind::Normal,
-                rewrite,
                 book_id,
                 selection,
                 highlights,
@@ -554,7 +494,7 @@ impl MobileReader {
             ));
             self.with(|s| {
                 s.active_focus_chats.remove(&focus_key);
-                let mut response = match result {
+                let response = match result {
                     Ok(response) => response,
                     Err(e) if request.cancelled.load(Ordering::Acquire) || e.contains("已停止") =>
                     {
@@ -577,12 +517,6 @@ impl MobileReader {
                     }
                     Err(e) => return Err(error(e)),
                 };
-                for transaction in std::mem::take(&mut response.rewrite_transactions)
-                    .into_iter()
-                    .rev()
-                {
-                    s.pipeline.rewrite.rollback(transaction).map_err(error)?;
-                }
                 let stopped = request.cancelled.load(Ordering::Acquire);
                 let entry = s.focus_chats.entry(focus_key.clone()).or_default();
                 append_turn_into(

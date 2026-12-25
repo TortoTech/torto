@@ -210,16 +210,26 @@ pub(super) fn configure(
         );
         ctx.set_fonts(bootstrap);
     }
-    let provider = SystemFonts::new(language);
+    // Fallback lookups depend on the locale, not the reader's code font.
+    // Keep resolved glyphs available while a theme's new faces load and
+    // when egui rebuilds its font atlas with the new definitions.
+    let provider = if let Some(previous) =
+        current.filter(|previous| previous.configuration.2 == configuration.2)
+    {
+        previous.provider.clone()
+    } else {
+        let provider = SystemFonts::new(language);
+        ctx.set_font_providers(vec![provider.clone()]);
+        provider
+    };
     let state = Arc::new(FontState {
         configuration,
         ready: Mutex::new(None),
-        provider: provider.clone(),
+        provider,
         #[cfg(test)]
         completed: std::sync::Condvar::new(),
     });
     ctx.data_mut(|data| data.insert_temp(state_id(), state.clone()));
-    ctx.set_font_providers(vec![provider]);
     let wake = ctx.clone();
     let typography = typography.clone();
     let monospace_family = monospace_family.to_owned();
@@ -475,6 +485,22 @@ mod system_tests {
             })
             .drop_without_applying_deltas();
             assert!(!resolve(&ctx, &[]));
+        }
+
+        // Switching reading themes can change only the code font. Neither the
+        // first frame nor the frame applying the new font may lose UI glyphs.
+        configure(&ctx, &typography, &typography.font_family, AppLanguage::English);
+        for apply in [false, true] {
+            if apply {
+                wait_for_monospace(&ctx);
+            }
+            ctx.run_ui(Default::default(), |ui| {
+                ui.label("English 中文 😀 🐢");
+            })
+            .drop_without_applying_deltas();
+            assert!(ctx.fonts_mut(|fonts| {
+                fonts.has_glyphs(&egui::FontId::proportional(14.0), "English 中文 😀 🐢")
+            }));
         }
     }
 

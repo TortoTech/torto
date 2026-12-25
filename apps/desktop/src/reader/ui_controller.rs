@@ -76,6 +76,9 @@ impl DesktopReader {
             self.ui.overlay,
             ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
         );
+        if overlay != ReaderOverlay::TextSettings {
+            self.panel.close();
+        }
         self.ui.overlay = overlay;
         let menu_changed = self
             .ui
@@ -339,7 +342,7 @@ mod tests {
             .install_sidebar(classic.for_mode(crate::preferences::ReadingMode::Focus));
         assert!(!reader.ui.sidebar_open && !reader.ui.sidebar_pinned);
         reader.reading_mode = crate::preferences::ReadingMode::Focus;
-        reader.leave_focus_mode_for_pdf();
+        reader.finish_mode_change(crate::preferences::ReadingMode::Classic);
         assert!(!reader.ui.sidebar_open && reader.ui.sidebar_pinned);
     }
 

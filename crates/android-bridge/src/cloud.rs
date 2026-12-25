@@ -248,7 +248,7 @@ impl MobileReader {
         work(move || {
             self.with(|s| {
                 let index = scroll::active(s);
-                let baseline = sync_locator(s, index, s.focus);
+                let baseline = sync_locator(s, index, s.focus());
                 let offer = s.store.resume_offer(&s.book_id, &baseline).map_err(error)?;
                 let settings = SyncSettings::load_default().map_err(error)?;
                 if !settings.enabled {
@@ -290,7 +290,7 @@ impl MobileReader {
                     return Ok(None);
                 }
                 let offer = token.offer;
-                let baseline = sync_locator(s, scroll::active(s), s.focus);
+                let baseline = sync_locator(s, scroll::active(s), s.focus());
                 if offer.book_id != s.book_id {
                     return Ok(None);
                 }
@@ -309,6 +309,9 @@ impl MobileReader {
                     .restore_locator(&offer.remote.locator)
                     .map_err(error)?;
                 s.focus_anchor = offer.remote.locator.source.clone();
+                if s.vertical() && !interactions::focus_mode_allowed(s) {
+                    s.fixed_offset = offer.remote.locator.progression.map(|v| (scroll::position(s).section_index, v as f32));
+                }
                 s.scroll_center = true;
                 scroll::invalidate(s);
                 let page = render(s)?;
@@ -560,10 +563,10 @@ fn execute(
                 authors: b.authors.clone(),
                 file_name: b.file_name.clone(),
                 path: b.path.clone(),
-                cover_bytes: if mode == SyncMode::Derived {
+                cover_path: if mode == SyncMode::Derived {
                     None
                 } else {
-                    b.cover_bytes.clone()
+                    b.cover_path.clone()
                 },
                 added_at: b.added_at,
             })

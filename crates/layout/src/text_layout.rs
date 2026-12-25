@@ -289,24 +289,29 @@ impl<B: Brush> Layout<B> {
             p.layout.break_all_lines(width);
         }
     }
-    pub(crate) fn break_side_float(&mut self, measure: f32, width: f32, depth: f32, right: bool) {
+    pub(crate) fn break_side_float(&mut self, measure: f32, sides: [(f32, f32); 2]) {
         debug_assert!(self.initial.is_none());
         self.side_float = true;
         self.paint.clear();
         self.spacing.clear();
-        let mut depth = f64::from(depth);
+        let mut offset = 0.0;
         for part in &mut self.parts {
             let mut breaker = part.layout.break_lines();
             breaker.state_mut().set_layout_max_advance(measure);
             loop {
-                let wraps = breaker.committed_y() < depth;
+                let y = breaker.committed_y() + offset;
+                let [left, right] = sides.map(
+                    |(width, depth)| {
+                        if y < f64::from(depth) { width } else { 0.0 }
+                    },
+                );
                 let state = breaker.state_mut();
-                state.set_line_max_advance(if wraps { measure - width } else { measure });
-                state.set_line_x(if wraps && !right { width } else { 0.0 });
+                state.set_line_max_advance(measure - left - right);
+                state.set_line_x(left);
                 if breaker.break_next().is_none() { break; }
             }
             breaker.finish();
-            depth -= f64::from(part.layout.height());
+            offset += f64::from(part.layout.height());
         }
     }
 

@@ -404,12 +404,12 @@ class MainActivity : ComponentActivity() {
                             ReadingPanelHost(state.active?.id,panel,::closePanel){name->
                                 when(name){
                                     "navigation"->ReadingNavigation(state,panel=="navigation",model,::closePanel)
-                                    "typography"->ReadingTypographyPanel(state,model){next->panel=next;if(next=="layout-settings")model.loadServices()}
+                                    "typography"->ReadingTypographyPanel(state,model){next->panel=next}
                                     "font-style"->ReadingFontStylePanel(state,model,{panel="typography"},onImportFont={fontPicker.launch(arrayOf("*/*"))})
                                     "reading-mode"->ReadingModePanel(state,model){panel="typography"}
                                     "selection"->ReadingSelectionPanel(state,model,::closePanel)
                                     "theme"->ReadingThemePanel(state,model)
-                                    "layout-settings"->ReadingPanelPage(tr("AI 排版设置","AI layout settings"),{panel="typography"},fill=false){ServiceSettingsPanel(state,model,"layout")}
+                                    "layout-settings"->ReadingLayoutPanel(state,model){panel="typography"}
                                     "translation-settings"->ReadingPanelPage(tr("翻译设置","Translation settings"),{panel="typography"}){ServiceSettingsPanel(state,model,"translation")}
                                     "marks"->AnnotationsPanel(state,model,{panel="marks-search"},::closePanel)
                                     "marks-search"->NotesSearchPanel(state,model,{panel="marks"},::closePanel)
@@ -613,6 +613,7 @@ class MainActivity : ComponentActivity() {
                 onHide = { hiddenUpdateVersion = pendingUpdate.version },
             )
         }
+        state.folderProgress?.let { FolderProgressDialog(it, model::cancelFolderImport) }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}
         }
     }

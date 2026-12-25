@@ -17,6 +17,8 @@ fn blank_lines_have_no_highlight_but_remain_in_copied_text() {
         let mut builder = context.ranged_builder(&mut fonts, &text, 1.0, false);
         builder.push_default(StyleProperty::FontSize(18.0));
         builder.push_default(StyleProperty::Brush(TextBrush {
+            ruby_inset: 0.0,
+            paint: None,
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
@@ -65,6 +67,7 @@ fn blank_lines_have_no_highlight_but_remain_in_copied_text() {
             0..blank_lines[1].0 + 1,
         ] {
             let page = PageLayout {
+                decorations: Vec::new(),
                 viewport: LayoutViewport::new(320, 800).unwrap(),
                 background: Rgba::BLACK,
                 leading_gap: 0.0,

@@ -45,6 +45,8 @@ static ALLOCATOR: rebook_windows_window_background::CountingAllocator =
     rebook_windows_window_background::CountingAllocator;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    platform::capture_activation_token();
     #[cfg(windows)]
     if startup_watch::dispatch() {
         return ExitCode::SUCCESS;
@@ -66,7 +68,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("torto failed: {error}");
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             if !smoke::enabled() {
                 show_startup_error(&error.to_string());
             }
@@ -103,6 +105,22 @@ fn show_startup_error(error_text: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn show_startup_error(error: &str) {
+    if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    let mut message = format!("Torto 无法启动 / Startup failed\n\n{error}");
+    if profile::configured() && let Some(paths) = rebook_app_core::environment::paths() {
+        message.push_str(&format!("\n\nLogs: {}", paths.data.join("logs").display()));
+    }
+    rfd::MessageDialog::new()
+        .set_title("Torto")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(message)
+        .show();
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (launch, bypass_update_lock) = parse_arguments()?;
     let ipc_request = match &launch {
@@ -113,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         profile::StartupOutcome::Ready(profile) => profile,
         profile::StartupOutcome::Forwarded => return Ok(()),
         profile::StartupOutcome::Updating => {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             if !smoke::enabled() {
                 rfd::MessageDialog::new()
                     .set_title("Torto")
@@ -124,7 +142,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         profile::StartupOutcome::Busy(message) => {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             if !smoke::enabled() {
                 rfd::MessageDialog::new()
                     .set_title("Torto")

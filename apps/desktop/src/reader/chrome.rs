@@ -6,6 +6,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::preferences::ReadingMode;
 
+pub(crate) const TOOLBAR_HEIGHT: f32 = 44.0;
+pub(super) const HEADER_EDGE_FADE_HEIGHT: f32 = 16.0;
+const HEADER_SHADOW_HEIGHT: f32 = 6.0;
+
+/// Only a scrolling canvas may pass under the header. Hovering must never
+/// change the viewport used for pagination, selection or page zoom.
+pub(super) fn content_top_inset(scroll: bool) -> f32 {
+    if scroll { TOOLBAR_HEIGHT - HEADER_EDGE_FADE_HEIGHT } else { TOOLBAR_HEIGHT }
+}
+
+pub(crate) fn paint_header_shadow(
+    painter: &egui::Painter,
+    header: egui::Rect,
+    paper: egui::Color32,
+    opacity: f32,
+) {
+    if opacity <= 0.0 || !header.is_positive() {
+        return;
+    }
+    let alpha = if paper.r() < 128 { 24.0 } else { 12.0 };
+    let color = egui::Color32::from_black_alpha((alpha * opacity).round() as u8);
+    if color.a() == 0 {
+        return;
+    }
+    let offset = egui::vec2(0.0, HEADER_SHADOW_HEIGHT);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(header.left_bottom(), color);
+    mesh.colored_vertex(header.right_bottom(), color);
+    mesh.colored_vertex(header.right_bottom() + offset, egui::Color32::TRANSPARENT);
+    mesh.colored_vertex(header.left_bottom() + offset, egui::Color32::TRANSPARENT);
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub(crate) const SIDEBAR_COVER_SIZE: [u32; 2] = [52, 74];
 pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 240.0;
 pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 420.0;

@@ -17,7 +17,7 @@ pub(crate) struct Staged {
     revision: u64,
     section: Arc<Section>,
     range: std::ops::Range<usize>,
-    result: plugins::semantic_layout::Recognition,
+    pub(crate) result: plugins::semantic_layout::Recognition,
     settings: PluginSettings,
 }
 pub(crate) fn target(s: &mut ReaderState) -> Result<Target> {
@@ -71,7 +71,7 @@ async fn snapshot(reader: Arc<MobileReader>, index: usize) -> Result<Snapshot> {
                 s.pipeline.semantic.clone(),
                 s.book_id.clone(),
                 s.session.toc_items().to_vec(),
-                s.staged_layout.clone(),
+                if s.allows_layout() { s.staged_layout.clone() } else { vec![] },
             ))
         })?;
         let revision = source.revision();
@@ -105,6 +105,7 @@ fn valid(s: &ReaderState, snapshot: &Snapshot, layout: bool) -> bool {
         return false;
     };
     if layout {
+        if !s.allows_layout() { return false; }
         settings.semantic_layout.enabled = true;
         plugins::semantic_layout::configuration_key(&snapshot.book, &settings)
             == plugins::semantic_layout::configuration_key(&snapshot.book, &snapshot.settings)
@@ -143,17 +144,9 @@ fn staged_for(snapshot: &Snapshot, target: &Target) -> Vec<Staged> {
         .cloned()
         .collect()
 }
-fn unify(s: &mut ReaderState) -> Result<()> {
-    if !s.focus {
-        s.classic_typesetting =
-            rebook_app_core::reading::typesetting(&s.classic_typesetting, TypesettingMode::Unified);
-    }
-    // Adopt style and source together in the next anchored presentation pass.
-    s.enhancements.dirty = true;
-    Ok(())
-}
 fn install_staged(s: &mut ReaderState, staged: &[Staged]) -> bool {
     let mut changed = false;
+    if !s.allows_layout() { return false; }
     for group in staged {
         if enhancements::queue(
             s,
@@ -313,7 +306,7 @@ pub(crate) async fn translate(
         let settings = snapshot.settings.clone();
         let ranges = target.ranges.clone();
         let prefetch = target.prefetch;
-        join_set.spawn(async move {
+        join_set.spawn(reading_cache::scoped(reading_cache::current(), async move {
             check(&request)?;
             let descriptor = Task {
                 key: reading_ai::translation_key(&book, index, &settings, &blocks),
@@ -339,7 +332,7 @@ pub(crate) async fn translate(
                 .await
                 .map_err(error)?;
             Ok(result)
-        });
+        }));
     };
     for _ in 0..max_concurrent {
         if let Some(blocks) = iter.next() {
@@ -444,9 +437,6 @@ pub(crate) async fn translate(
                     install_staged(s, &staged);
                     Ok::<(), CoreError>(())
                 })?;
-                if !target.prefetch && !staged.is_empty() {
-                    unify(s)?;
-                }
                 s.enhancements.dirty = true;
                 Ok(())
             })
@@ -463,6 +453,7 @@ pub(crate) async fn recognize(
     request: Arc<chat::ChatRequest>,
 ) -> Result<()> {
     check(&request)?;
+    if !reader.with(|s| Ok(s.allows_layout()))? { return Ok(()); }
     let mut snapshot = snapshot(reader.clone(), target.index).await?;
     snapshot.settings.semantic_layout.enabled = true;
     snapshot
@@ -526,7 +517,7 @@ pub(crate) async fn recognize(
                 if !valid(s, &snapshot, true) {
                     return Err(error("已停止处理：配置或原文已变化"));
                 }
-                s.pipeline.semantic.configure_presentation(
+                s.pipeline.semantic.configure_desktop(
                     &plugins::pdf_native::cache_identity(&snapshot.book, snapshot.source.as_ref()),
                     &snapshot.settings,
                     true,
@@ -563,9 +554,6 @@ pub(crate) async fn recognize(
                             result,
                         );
                     }
-                    if !target.prefetch {
-                        unify(s)?;
-                    }
                     s.enhancements.dirty = true;
                 }
                 Ok(())
@@ -596,9 +584,6 @@ pub(crate) async fn release_staged(
             }
             let source = snapshot.semantic.clone();
             source.commit_together(|| install_staged(s, &staged));
-            if !target.prefetch && !staged.is_empty() {
-                unify(s)?;
-            }
             s.enhancements.dirty = true;
             Ok(())
         })
@@ -681,7 +666,7 @@ pub(crate) async fn contents(
         let request = request.clone();
         let book = book.clone();
         let settings = settings.clone();
-        join_set.spawn(async move {
+        join_set.spawn(reading_cache::scoped(reading_cache::current(), async move {
             let descriptor = Task {
                 key: reading_ai::translation_key(&book, usize::MAX, &settings, &blocks),
                 kind: Kind::Contents,
@@ -706,7 +691,7 @@ pub(crate) async fn contents(
                 .await
                 .map_err(error)?;
             Ok(batch)
-        });
+        }));
     };
     for _ in 0..max_concurrent {
         if let Some(blocks) = iter.next() {

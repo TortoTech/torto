@@ -20,9 +20,14 @@ impl Backend {
     }
 
     pub(crate) fn configured() -> Result<Self, String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(value) = std::env::var_os("TORTO_GPU_BACKEND") {
-            return Self::parse(&value.to_string_lossy());
+            let backend = Self::parse(&value.to_string_lossy());
+            #[cfg(target_os = "linux")]
+            if !matches!(backend, Ok(Self::Auto | Self::Vulkan)) {
+                return Err("TORTO_GPU_BACKEND on Linux supports auto or vulkan".into());
+            }
+            return backend;
         }
         Self::parse("")
     }

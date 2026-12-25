@@ -33,7 +33,6 @@ struct Chapter {
 #[derive(Debug, Clone, Copy)]
 struct Heading {
     level: u8,
-    numbered: bool,
 }
 
 pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatError> {
@@ -66,14 +65,13 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
         ..Default::default()
     };
 
-    let sections = split_sections(&text, wrap_width.is_some() && !cjk);
+    let mut sections = split_sections(&text, wrap_width.is_some() && !cjk);
     let mut spine = Vec::with_capacity(sections.len());
     let mut toc: Vec<TocEntry> = Vec::new();
-    let mut inside_volume = false;
     for chapter in &sections {
         let id = SpineItemId::new(format!("txt-{}", chapter.bytes.start))?;
         let href = PublicationUrl::parse(&format!("Text/{}.txt", chapter.bytes.start))?;
-        if let Some(heading) = chapter.heading {
+        if chapter.heading.is_some() {
             let label = text[chapter.bytes.clone()]
                 .lines()
                 .next()
@@ -85,15 +83,7 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
                 href: Some(href.clone()),
                 children: Vec::new(),
             };
-            if heading.level == 2
-                && let Some(volume) = toc.last_mut()
-                && inside_volume
-            {
-                volume.children.push(entry);
-            } else {
-                inside_volume = heading.level == 1 && heading.numbered;
-                toc.push(entry);
-            }
+            toc.push(entry);
         }
         spine.push(SpineItem {
             id,
@@ -103,6 +93,26 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
             properties: Vec::new(),
         });
     }
+    // A TXT heading and its navigation row refer to the same source line.
+    // Assign levels in preorder, skipping the extra chunks of long chapters.
+    let mut toc = rebook_publication::resolve_toc(toc);
+    fn assign_levels<'a>(
+        rows: &[TocEntry],
+        depth: u8,
+        lines: &mut impl Iterator<Item = &'a mut Heading>,
+    ) {
+        for row in rows {
+            if let Some(line) = lines.next() {
+                line.level = depth.min(6);
+            }
+            assign_levels(&row.children, depth + 1, lines);
+        }
+    }
+    assign_levels(
+        &toc,
+        1,
+        &mut sections.iter_mut().filter_map(|c| c.heading.as_mut()),
+    );
     if toc.is_empty()
         && let Some(first) = spine.first()
     {
@@ -314,10 +324,7 @@ fn heading(line: &str) -> Option<Heading> {
         .iter()
         .any(|label| line.eq_ignore_ascii_case(label))
     {
-        return Some(Heading {
-            level: 1,
-            numbered: false,
-        });
+        return Some(Heading { level: 1 });
     }
     if let Some(rest) = line.strip_prefix('第') {
         let mut rest = rest.trim_start();
@@ -329,11 +336,7 @@ fn heading(line: &str) -> Option<Heading> {
         }
         rest = rest[ordinal_end..].trim_start();
         let unit = rest.chars().next()?;
-        let level = match unit {
-            '卷' | '部' | '篇' | '集' => 1,
-            '章' | '节' | '節' | '回' | '幕' | '话' | '話' => 2,
-            _ => return None,
-        };
+        let level = rebook_publication::numbered_heading_rank(line)?;
         let tail = &rest[unit.len_utf8()..];
         let separated = tail.starts_with(|ch: char| ch.is_whitespace() || "：:·—".contains(ch));
         if !separated
@@ -348,41 +351,23 @@ fn heading(line: &str) -> Option<Heading> {
         {
             return None;
         }
-        return Some(Heading {
-            level,
-            numbered: true,
-        });
+        return Some(Heading { level });
     }
-    let (label, tail) = line.split_once(char::is_whitespace)?;
-    let level = if label.eq_ignore_ascii_case("chapter") {
-        2
-    } else if label.eq_ignore_ascii_case("part") || label.eq_ignore_ascii_case("book") {
-        1
-    } else {
-        return None;
-    };
+    let level = rebook_publication::numbered_heading_rank(line)?;
+    if line.starts_with(|c: char| c.is_ascii_digit() || ('０'..='９').contains(&c)) {
+        return (!line.ends_with(['。', '.', '!', '！'])).then_some(Heading { level });
+    }
+    let (_, tail) = line.split_once(char::is_whitespace)?;
     let tail = tail.trim_start();
     let ordinal = tail
         .split(|ch: char| ch.is_whitespace() || ".:—-".contains(ch))
         .next()?;
-    let roman = ordinal
-        .bytes()
-        .all(|ch| b"IVXLCDM".contains(&ch.to_ascii_uppercase()));
-    if ordinal.is_empty()
-        || ordinal.len() > 8
-        || !(roman || ordinal.bytes().all(|ch| ch.is_ascii_digit()))
-    {
-        return None;
-    }
     let rest = &tail[ordinal.len()..];
     let trailing = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ".:—-".contains(ch));
     if rest.starts_with(char::is_whitespace) && trailing.starts_with(|ch: char| ch.is_lowercase()) {
         return None;
     }
-    Some(Heading {
-        level,
-        numbered: true,
-    })
+    Some(Heading { level })
 }
 
 fn split_sections(text: &str, hard_wrapped: bool) -> Vec<Chapter> {
@@ -604,6 +589,34 @@ mod tests {
             assert_eq!(range.start.spine, first.id);
             assert!(range.end.text_offset > 0);
         }
+    }
+
+    #[test]
+    fn multilingual_txt_outline_and_block_levels_agree() {
+        let input =
+            "第一部分 起点\n第一章 开始\n第一节 题目\n第二章 后续\n2.1 小节\n2.1.1 细节\n后记";
+        let source = open(input.as_bytes(), "book.txt").unwrap();
+        let root = &source.book().table_of_contents;
+        assert_eq!(root.len(), 2);
+        assert_eq!(
+            root[0].children[1].children[0].children[0].label,
+            "2.1.1 细节"
+        );
+        for (i, level) in [1, 2, 3, 2, 3, 4, 1].into_iter().enumerate() {
+            let section = source.parse_section(i).unwrap();
+            assert!(
+                matches!(&section.blocks[0], Block::Text(t) if t.kind == TextBlockKind::Heading(level))
+            );
+        }
+        let source = open(
+            b"Part I Start\nChapter One Opening\nSection 1 Topic",
+            "a.txt",
+        )
+        .unwrap();
+        assert_eq!(
+            source.book().table_of_contents[0].children[0].children[0].label,
+            "Section 1 Topic"
+        );
     }
 
     #[test]

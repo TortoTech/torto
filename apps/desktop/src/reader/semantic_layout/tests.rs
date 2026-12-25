@@ -59,7 +59,9 @@ fn local_book_open_performance() {
         ..Default::default()
     };
     let mut viewport = default_open_viewport();
-    let mut output = ctx.run_ui(input(), |ui| viewport = open_viewport(ui));
+    let prefs = crate::preferences::load_reader_preferences().unwrap_or_default();
+    let spread = ReadingLayout { mode: prefs.reading_mode, spread: prefs.spread }.effective_spread();
+    let mut output = ctx.run_ui(input(), |ui| viewport = open_viewport(ui, spread));
     output.textures_delta.clear();
     rebook_layout::clear_raster_cache();
     let started = Instant::now();
@@ -869,7 +871,7 @@ fn initial_viewport_matches_first_reader_canvas() {
             ..Default::default()
         },
         |ui| {
-            let opening = open_viewport(ui);
+            let opening = open_viewport(ui, reader.reader.style().spread);
             reader.ui(ui, None, false);
             assert_eq!(Some(opening), reader.semantic_layout.pending_viewport);
         },
@@ -1165,6 +1167,31 @@ fn disabling_ai_releases_completed_translation_without_a_barrier() {
         super::super::block_focus_text(&reader.semantic_source.parse_section(0).unwrap().blocks[1])
             .contains("Ready translation")
     );
+}
+
+#[test]
+fn ai_layout_preference_does_not_interrupt_original_layout_translation() {
+    let (mut reader, _, _) = fixture();
+    let mut style = reader.reader.style();
+    style.typesetting.mode = rebook_layout::TypesettingMode::Book;
+    reader.reader.set_style(style.clone()).unwrap();
+    reader.plugin_settings.semantic_layout.enabled = false;
+    reader.sync_content_config();
+    reader.stage_translation_batch(
+        0,
+        vec![BlockTranslation {
+            block_index: 1,
+            segment_index: None,
+            text: "Ready".into(),
+        }],
+    );
+    reader.plugin_settings.semantic_layout.enabled = true;
+    assert!(!reader.semantic_enabled());
+    assert!(!reader.sync_content_config());
+    assert_eq!(reader.semantic_layout.translations.len(), 1);
+    style.typesetting.mode = rebook_layout::TypesettingMode::Unified;
+    reader.reader.set_style(style).unwrap();
+    assert!(reader.semantic_enabled());
 }
 
 #[test]
@@ -1505,7 +1532,7 @@ fn fixture_with_optional_blocks(
     let mut section=Section {id:spine.clone(),href:href.clone(),anchors:vec![],blocks:vec![
         text("earlier","Earlier paragraphs change height when recognized as a quotation. ".repeat(25)),
         text("current","Current paragraph stays next to its illustration after the preceding content is reflowed. ".repeat(6)),
-        Block::Image(ImageBlock {ocr_text: None, formula_image: false,
+        Block::Image(ImageBlock { decoration: None,ocr_text: None, formula_image: false,
 formula: None,
 href:PublicationUrl::parse("image.png").unwrap(),alt:String::new(),style:Default::default(),source:Some(SourceRange {start:image_anchor.clone(),end:image_anchor}),text_layer:None}),
     ]};
@@ -1589,6 +1616,8 @@ href:PublicationUrl::parse("image.png").unwrap(),alt:String::new(),style:Default
             plugin_settings: settings,
             language: AppLanguage::English,
             reading_mode: ReadingMode::Focus,
+
+            configured_typesetting: Default::default(),
             focus_style: crate::preferences::FocusStyle::default(),
             hide_cursor_in_focus_mode: false,
             selection_granularity: SelectionGranularity::Paragraph,

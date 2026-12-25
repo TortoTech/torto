@@ -542,7 +542,7 @@ impl MobileCore {
                 (
                     &options.layout_provider,
                     &options.layout_model,
-                    options.layout_enabled,
+                    options.layout_enabled && !options.layout_model.is_empty(),
                 ),
                 (
                     &options.image_provider,
@@ -625,6 +625,7 @@ impl MobileReader {
                     &s.book_id,
                     enabled,
                 );
+                if enabled { s.auto_paused = false; }
                 if s.options.translated == enabled {
                     return Ok(false);
                 }
@@ -652,12 +653,13 @@ impl MobileReader {
                 apply_typography(&mut style, &options);
                 s.pipeline
                     .structure
-                    .set_enabled(s.focus).map_err(error)?;
+                    .set_enabled(s.focus()).map_err(error)?;
                 s.pipeline
                     .translation
                     .set_enabled(options.translated)
                     .map_err(error)?;
-                style.spread = if s.focus {
+                let anchor = vertical::Anchor::capture(s);
+                style.spread = if s.scrolling() {
                     SpreadMode::Scroll
                 } else {
                     SpreadMode::Single
@@ -678,8 +680,8 @@ impl MobileReader {
                     s.pipeline.semantic.set_chart_fonts(reader_fonts.clone());
                 }
                 let active_fonts = reader_fonts.len();
-                let session = ReaderSession::open_with_fonts_at_locator(
-                    s.source.clone(), s.session.viewport(), style, reader_fonts, &locator,
+                let session = ReaderSession::open_deferred_with_fonts(
+                    s.source.clone(), s.session.viewport(), style, reader_fonts, Some(&locator),
                 );
                 s.session = match session {
                     Ok(session) => session,
@@ -692,25 +694,43 @@ impl MobileReader {
                     }
                 };
                 s.options = options;
+                s.failed_images.get_mut().clear();
                 if replace_fonts {
                     s.document = None;
-                    rebook_layout::retire_publication_rasters(s.source.book().id.as_str(), false);
+                    rebook_layout::retire_publication_rasters(
+                        s.source.book().id.as_str(),
+                        s.source.book().metadata.layout == rebook_publication::RenditionLayout::PrePaginated,
+                    );
                 }
                 drop(old_fonts);
                 log_font_memory(active_fonts);
                 s.session
                     .set_cache_policy(rebook_reader::ReaderCachePolicy {
                         layout_bytes: 24 * 1024 * 1024,
-                        raster_bytes: 48 * 1024 * 1024,
+                        raster_bytes: MOBILE_RASTER_BUDGET,
                         prefetch_distance: 1,
                     });
                 s.scroll_offset = 0.0;
                 s.scroll_center = true;
                 scroll::invalidate(s);
+                if let Some(anchor) = anchor { anchor.restore(s); }
                 render(s)
             })
         })
         .await
+    }
+    pub async fn set_ai_layout_enabled(self: Arc<Self>, enabled: bool) -> Result<AiOptions> {
+        work(move || {
+            let options = self.with(|s| {
+                let mut settings = PluginSettings::load_default().map_err(error)?;
+                settings.semantic_layout.enabled = enabled;
+                settings.save_default().map_err(error)?;
+                if enabled && s.allows_layout() { s.auto_paused = false; }
+                Ok(dto(&settings))
+            })?;
+            self.retry_ai();
+            Ok(options)
+        }).await
     }
     pub async fn reload_ai_options(self: Arc<Self>) -> Result<Arc<MobilePage>> {
         self.retry_ai();
@@ -729,7 +749,7 @@ impl MobileReader {
                     .translation
                     .set_mode(settings.translation_mode)
                     .map_err(error)?;
-                s.pipeline.semantic.configure_presentation(
+                s.pipeline.semantic.configure_desktop(
                     &plugins::pdf_native::cache_identity(&s.book_id, s.pipeline.rewrite.as_ref()),
                     &settings,s.session.style().typesetting.mode==TypesettingMode::Unified,
                 );

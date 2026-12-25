@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 mod batching;
+mod deletion;
 mod enhancements;
 mod preparation;
 mod passage_chart;
@@ -80,6 +81,7 @@ pub(super) struct ChatSelectionReflow {
 
 #[derive(Default)]
 pub(super) struct SemanticLayoutState {
+    deletion: deletion::State,
     pub(super) scheduler: rebook_app_core::reading_ai::Scheduler,
     pub(super) pending_viewport: Option<rebook_layout::LayoutViewport>,
     pub(super) viewport_reflow_at: Option<Instant>,
@@ -323,14 +325,18 @@ impl DesktopReader {
         true
     }
     pub(super) fn invalidate_semantic_plan(&mut self, reason: &str) {
+        self.cancel_content_plan(reason);
+        self.translation.canonical_titles.clear();
+        self.translation.toc_labels.clear();
+        self.queue_toc_translation();
+    }
+
+    fn cancel_content_plan(&mut self, reason:&str) {
         self.semantic_layout.scheduler.invalidate();
         self.cancel_semantic_request(reason);
         self.semantic_layout.enhancements = Default::default();
         self.cancel_translation_request(reason);
         self.translation.toc_task.cancel();
-        self.translation.canonical_titles.clear();
-        self.translation.toc_labels.clear();
-        self.queue_toc_translation();
         self.semantic_layout.reflow_version += 1;
         self.semantic_layout.done.clear();
         self.semantic_layout.originals.clear();
@@ -382,13 +388,14 @@ impl DesktopReader {
     }
     fn semantic_enabled(&self) -> bool {
         self.plugin_settings.semantic_layout.enabled
+            && self.reader.style().typesetting.mode == rebook_layout::TypesettingMode::Unified
             && self.source.book().metadata.layout != RenditionLayout::PrePaginated
     }
     fn sync_content_config(&mut self) -> bool {
         let mut refreshed = false;
         if self.semantic_layout.expert_translation != self.plugin_settings.expert_translation {
             // Preserve completed prose and in-flight request snapshots. Only retry
-            // previously failed inputs with the new mode; there is no disk prose cache.
+            // previously failed inputs with the new mode. Disk lookups are configuration-specific.
             self.semantic_layout.expert_translation = self.plugin_settings.expert_translation;
             self.semantic_layout.failed.clear();
         }
@@ -398,8 +405,12 @@ impl DesktopReader {
                 .iter()
                 .find(|provider| provider.id == id)
         };
+        // A preference change in an original or fixed layout must not discard
+        // staged translations or restart the reader's content pipeline.
+        let mut layout = self.plugin_settings.semantic_layout.clone();
+        layout.enabled = self.semantic_enabled();
         let semantic = (
-            self.plugin_settings.semantic_layout.clone(),
+            layout,
             provider(&self.plugin_settings.semantic_layout.provider).cloned(),
             provider(&self.plugin_settings.semantic_layout.image_provider).cloned(),
             self.plugin_settings.semantic_layout_endpoint().map_or(
@@ -430,7 +441,7 @@ impl DesktopReader {
             self.semantic_layout.groups.clear();
             self.semantic_layout.semantic_config = Some(semantic);
             if had_config {
-                self.semantic_source.configure_presentation(
+                self.semantic_source.configure_desktop(
                     &crate::plugins::pdf_native::cache_identity(
                         &self.book_id,
                         self.rewrite_source.as_ref(),
@@ -462,8 +473,10 @@ impl DesktopReader {
     pub(super) fn tick_semantic_layout(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) -> Option<Instant> {
+        self.poll_cache_delete();
+        if self.semantic_layout.deletion.result.is_some(){return None}
         if let Some(source) = &self.media_preview.links {
             source.start(runtime, proxy);
             let ready = source.media_reference_revision();
@@ -485,6 +498,9 @@ impl DesktopReader {
         }
         self.tick_passage_chart(runtime, proxy);
         self.poll_semantic_reflow(runtime, proxy);
+        if self.auto_content_paused(){
+            return None;
+        }
         let semantic = self.semantic_enabled();
         if !self.translation.enabled {
             self.cancel_translation_request("translation_disabled");
@@ -769,7 +785,7 @@ impl DesktopReader {
                     prefetch: !batch.visible,
                 };
                 self.semantic_layout.worker = Some(runtime.spawn(
-                    crate::plugins::semantic_layout::with_job(job_id, async move {
+                    rebook_app_core::reading_cache::scoped(self.semantic_source.ticket(),crate::plugins::semantic_layout::with_job(job_id, async move {
                         let result = scheduler
                             .run(
                                 task,
@@ -789,7 +805,7 @@ impl DesktopReader {
                         );
                         let _ = tx.send((job, result));
                         let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
-                    }),
+                    })),
                 ));
                 break;
             }
@@ -1466,9 +1482,9 @@ impl DesktopReader {
     fn poll_semantic_reflow(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
-        if self.content_interacting() || self.semantic_layout.viewport_reflow_at
+        if (self.content_interacting() && !self.semantic_layout.deletion.refreshing) || self.semantic_layout.viewport_reflow_at
             .is_some_and(|at| at > Instant::now())
         {
             return;
@@ -1541,6 +1557,9 @@ impl DesktopReader {
                     && scroll_source
                         .as_ref()
                         .is_some_and(|range| !prepared.restore_cached_anchor(&range.start))
+                    // AI-only text can disappear. Accept the prepared source location
+                    // instead of continuously paginating an anchor that no longer exists.
+                    && !self.semantic_layout.deletion.refreshing
                 {
                     runtime.spawn_blocking(move || drop(prepared));
                     self.semantic_layout.reflow_dirty = true;
@@ -1582,6 +1601,7 @@ impl DesktopReader {
                     if self.is_scroll_mode() && !self.is_focus_mode() {
                         self.scroll_target_source = scroll_source;
                     }
+                    self.cache_reflow_finished(true);
                     return true;
                 }
             }
@@ -1590,6 +1610,7 @@ impl DesktopReader {
                 self.semantic_layout.reflow_dirty = true;
             }
             Err(error) => {
+                if version==self.semantic_layout.reflow_version {self.cache_reflow_finished(false);}
                 tracing::warn!(%error, "background semantic reflow failed");
                 if version != self.semantic_layout.reflow_version {
                     self.semantic_layout.reflow_dirty = true;

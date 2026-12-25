@@ -35,3 +35,4 @@ pub mod provider_models;
 pub mod updates;
 
 pub mod feedback;
+pub mod reading_cache;

@@ -81,14 +81,14 @@ class TypographyEntryTest {
                 await("the settings-page font size restores"){!model!!.state.value.busy&&model!!.state.value.fontSize==savedSize}
                 assertNotNull("Global typesetting exposes the saved focus preference",label("Focus mode"))
                 val focus=model!!.state.value.focus
-                assertEquals("Only classic mode exposes the unified-layout preference",!focus,label("Unified layout")!=null)
+                assertEquals("Only classic mode exposes the unified-layout preference",!focus,label("Use book layout")!=null)
                 click("Focus mode")
                 await("focus preference saves without an open book"){model!!.state.value.focus!=focus&&!model!!.state.value.busy}
-                await("layout switch follows the focus mode"){(label("Unified layout")!=null)==focus}
+                await("layout switch follows the focus mode"){(label("Use book layout")!=null)==focus}
                 assertEquals(!focus,instrumentation.targetContext.getSharedPreferences("reading",0).getBoolean("focus",focus))
                 click("Focus mode")
                 await("focus preference restores"){model!!.state.value.focus==focus&&!model!!.state.value.busy}
-                await("restored mode shows the matching controls"){(label("Unified layout")!=null)==!focus}
+                await("restored mode shows the matching controls"){(label("Use book layout")!=null)==!focus}
                 click("Latin font");await("font selector opens"){label("Search")!=null}
                 click("Back");await("typesetting remains present"){label("General")!=null}
             }

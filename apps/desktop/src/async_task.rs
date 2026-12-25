@@ -13,7 +13,6 @@ pub(crate) struct TaskResult<T> {
 pub(crate) struct TaskSlot<T> {
     pub pending: Option<PendingTask<T>>,
     in_flight: Option<PendingTask<T>>,
-    next_id: u64,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -22,7 +21,6 @@ impl<T> Default for TaskSlot<T> {
         Self {
             pending: None,
             in_flight: None,
-            next_id: 1,
             worker: None,
         }
     }
@@ -52,8 +50,10 @@ impl<T> TaskSlot<T> {
         if self.worker.is_some() {
             self.cancel();
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        // A font or PDF-mode change can replace a reader inside the same
+        // window. Never recycle a previous reader's task ID in its successor.
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pending = Some(PendingTask { id, payload });
         id
     }
@@ -139,6 +139,19 @@ mod tests {
             assert!(slot.complete(id).is_none());
             assert!(!slot.is_pending());
         });
+    }
+
+    #[test]
+    fn replacing_a_reader_does_not_reuse_its_task_ids() {
+        let mut previous = TaskSlot::default();
+        let obsolete = previous.begin("old search");
+        previous.take_pending();
+        drop(previous);
+        let mut current = TaskSlot::default();
+        let active = current.begin("new search");
+        current.take_pending();
+        assert!(current.complete(obsolete).is_none());
+        assert_eq!(current.complete(active), Some("new search"));
     }
 
     #[test]

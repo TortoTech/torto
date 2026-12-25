@@ -234,6 +234,7 @@ fn chinese_title_brackets_suppress_only_automatic_emphasis_bold() {
 fn unified_heading_removes_only_a_thin_presentation_rule() {
     let image = Inline::Image(Box::new(rebook_publication::InlineImageRun {
         image: ImageBlock {
+            decoration: None,
             href: PublicationUrl::parse("rule.jpg").unwrap(),
             alt: String::new(),
             style: ImageStyle {

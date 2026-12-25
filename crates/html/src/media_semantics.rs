@@ -39,6 +39,7 @@ fn resolve_caption_scope(blocks: &mut Vec<Block>, headings: &HashSet<String>, in
                     .as_ref()
                     .is_some_and(|r| !headings.contains(&r.start.node))
                 && strong_caption_label(
+                    in_figure,
                     &text
                         .content
                         .iter()
@@ -101,7 +102,20 @@ fn resolve_caption_scope(blocks: &mut Vec<Block>, headings: &HashSet<String>, in
     }
 }
 
-fn strong_caption_label(text: &str) -> bool {
+fn strong_caption_label(in_figure: bool, text: &str) -> bool {
+    use rebook_publication::media_references::{self, MediaKind};
+
+    // A period is ambiguous in prose. Within an existing figure consume the
+    // entire number first, so the dot in "Figure 2.3 shows…" cannot delimit it.
+    if in_figure
+        && let Some(label) = media_references::caption_label(text)
+        && label.key.kind == MediaKind::Figure
+        && let Some(rest) = text[label.range.end..].strip_prefix('.')
+        && rest.starts_with(char::is_whitespace)
+        && !rest.trim().is_empty()
+    {
+        return true;
+    }
     let Some((identifier, description)) =
         caption_label_rest(text).and_then(|rest| rest.split_once([':', '：']))
     else {

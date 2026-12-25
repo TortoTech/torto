@@ -1,0 +1,4 @@
+<!-- Generated from apps/desktop/assets/icons/file.svg by scripts/sync-selection-icons.py. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:pathData="M6 2.5h8l5 5v14H5v-19ZM14 2.5v5h5M8.5 12h7m-7 4h7" android:fillColor="@android:color/transparent" android:strokeColor="@android:color/white" android:strokeWidth="1.75" android:strokeLineCap="round" android:strokeLineJoin="round" />
+</vector>

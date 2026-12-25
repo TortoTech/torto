@@ -86,7 +86,10 @@ impl StoredBlockTranslation {
                 || self.whole.as_deref(),
                 |segment| self.segments.get(&segment).map(String::as_str),
             )
-            .is_some_and(|text| validate_translation_image_placeholders(&input.text, text).is_ok())
+            .is_some_and(|text| {
+                validate_translation_image_placeholders(&input.text, text).is_ok()
+                    && validate_translation_footnotes(&input.text, text).is_ok()
+            })
     }
 }
 
@@ -402,6 +405,27 @@ fn translatable_blocks(section: &Section, is_pdf: bool) -> Vec<TranslationBlockI
     for (block_index, block) in section.blocks.iter().enumerate() {
         match block {
             Block::Text(block) => {
+                // Fixed XHTML already owns its geometry. Sending publisher
+                // scale factors per word needlessly inflates the model input.
+                let mut normalized;
+                let block = if is_pdf
+                    && block
+                        .content
+                        .iter()
+                        .flat_map(Inline::text_runs)
+                        .any(|run| translation_size_scale(run.style).is_some())
+                {
+                    normalized = block.clone();
+                    for inline in &mut normalized.content {
+                        if let Inline::Text(run) = inline {
+                            run.style.inline_size_scale = None;
+                            run.style.keyword_size_scale = None;
+                        }
+                    }
+                    &normalized
+                } else {
+                    block
+                };
                 if let Some(text) = translatable_text(block) {
                     blocks.push(TranslationBlockInput {
                         block_index,
@@ -730,9 +754,47 @@ impl BookSource for TranslationBookSource {
         self.inner.book()
     }
 
+    fn fixed_document(
+        &self,
+        index: usize,
+    ) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
+        let mut document = self.inner.fixed_document(index)?;
+        if let Some(rebook_publication::FixedDocument::Xhtml { paragraphs, .. }) = &mut document {
+            let active = self
+                .state
+                .read()
+                .is_ok_and(|s| active_translations(&s, index).is_some());
+            if active {
+                // Use the same validated and decoded translations as the semantic view.
+                // Do not hold the state lock across source parsing.
+                let section = self.parse_section(index)?;
+                let by_source = section
+                    .blocks
+                    .iter()
+                    .flat_map(Block::text_blocks)
+                    .filter_map(|b| Some((b.source.as_ref()?.start.node.as_str(), b)))
+                    .collect::<HashMap<_, _>>();
+                for paragraph in paragraphs {
+                    if let Some(block) = by_source.get(paragraph.source.start.node.as_str()) {
+                        let text = crate::search::text_block_text(block);
+                        if !text.trim().is_empty() && text != paragraph.text.as_ref() {
+                            paragraph.translation = Some(text.into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(document)
+    }
+
     fn parse_section(&self, index: usize) -> Result<Section, PublicationError> {
         let mut section = self.inner.parse_section(index)?;
-        let is_pdf = self.fixed_page_replacement_only();
+        let is_pdf = self.fixed_page_replacement_only()
+            || self
+                .book()
+                .sections
+                .get(index)
+                .is_some_and(|s| s.is_fixed_epub());
         let state = self
             .state
             .read()
@@ -2899,6 +2961,7 @@ mod tests {
                 id: spine.clone(),
                 href,
                 blocks: vec![Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -3054,6 +3117,7 @@ mod tests {
     fn replacement_preserves_inline_heading_images_at_their_relative_position() {
         let image = rebook_publication::InlineImageRun {
             image: ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -3532,6 +3596,22 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn stale_translation_without_newly_detected_notes_needs_refresh() {
+        let cached = StoredBlockTranslation {
+            whole: Some("正文*".into()),
+            ..Default::default()
+        };
+        let mut input = TranslationBlockInput {
+            block_index: 0,
+            segment_index: None,
+            text: "Text*".into(),
+        };
+        assert!(cached.matches_input(&input));
+        input.text = "Text<t-note-1/>".into();
+        assert!(!cached.matches_input(&input));
     }
 
     #[test]

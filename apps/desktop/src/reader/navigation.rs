@@ -267,6 +267,9 @@ impl DesktopReader {
             self.semantic_layout.viewport_anchor = None;
             self.semantic_layout.paginated_anchor = None;
         }
+        if snapshot_reanchors_focus(effects) && self.snapshot.location != snapshot.location {
+            self.resume_content_after_navigation();
+        }
         let previous_section = self.snapshot.location.section_index;
         let target_position = rebook_reader::ReaderPosition {
             section_index: snapshot.location.section_index,
@@ -321,10 +324,6 @@ impl DesktopReader {
         match effects.marks {
             MarkRetention::Keep => {}
             MarkRetention::ClearSelectedHighlight => self.selected_highlight_id = None,
-            MarkRetention::ClearAll => {
-                self.selected_highlight_id = None;
-                self.focused_mark = None;
-            }
         }
         match effects.scene {
             SceneChange::Overlays => self.bump_scene_revision(),

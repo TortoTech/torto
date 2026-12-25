@@ -14,6 +14,7 @@ use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
 use super::gpu_startup::{Backend, Stage, Startup};
+use super::reader_cleanup::{Cleanup, ReaderCleanup};
 use super::reader_layers::LayerRenderer;
 use crate::app::DesktopApp;
 use crate::reader::{ReaderFramePlan, ReaderPageTexture, ReaderScene};
@@ -37,6 +38,7 @@ struct ReaderGpuResidency {
     current_scene_bytes: usize,
     rendered_at: Option<Instant>,
     trimmed_at: Option<Instant>,
+    cleanup: ReaderCleanup,
 }
 
 impl ReaderGpuResidency {
@@ -105,9 +107,18 @@ fn new_reader_renderer(device: &wgpu::Device) -> Result<VelloRenderer, String> {
     .map_err(|error| error.to_string())
 }
 
+#[derive(Clone)]
+pub(super) struct SharedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
 pub(super) struct GpuState {
+    shared: SharedGpu,
     startup: Option<Startup>,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
@@ -196,8 +207,33 @@ impl GpuState {
                     })?
             }
         };
+        Self::configure(surface, size, SharedGpu { instance, adapter, device, queue }, startup)
+    }
+
+    pub(super) fn shared(&self) -> SharedGpu {
+        self.shared.clone()
+    }
+
+    pub(super) fn for_reader(window: Arc<Window>, shared: SharedGpu) -> Result<Self, String> {
+        let size = window.inner_size();
+        let surface = shared.instance.create_surface(window).map_err(|e| e.to_string())?;
+        if !shared.adapter.is_surface_supported(&surface) {
+            return Err("Reader surface requires another adapter".into());
+        }
+        Self::configure(surface, size, shared, &mut Startup::new())
+    }
+
+    fn configure(
+        surface: wgpu::Surface<'static>,
+        size: winit::dpi::PhysicalSize<u32>,
+        shared: SharedGpu,
+        startup: &mut Startup,
+    ) -> Result<Self, String> {
+        let device = shared.device.clone();
+        let queue = shared.queue.clone();
+        let adapter = &shared.adapter;
         startup.record(Stage::Configure, String::new());
-        let capabilities = surface.get_capabilities(&adapter);
+        let capabilities = surface.get_capabilities(adapter);
         let info = adapter.get_info();
         crate::diagnostics::log(
             "memory.gpu_device",
@@ -222,7 +258,7 @@ impl GpuState {
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| "当前 GPU 不支持窗口 Surface 格式".to_owned())?;
         let mut surface_config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .get_default_config(adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| "当前 GPU 不支持窗口 Surface".to_owned())?;
         surface_config.format = format;
         surface_config.usage = TextureUsages::RENDER_ATTACHMENT;
@@ -241,7 +277,8 @@ impl GpuState {
         let layer_renderer = Some(LayerRenderer::new(&device));
         Ok(Self {
             startup: None,
-            surface,
+            shared,
+            surface: Some(surface),
             device,
             queue,
             surface_config,
@@ -271,7 +308,7 @@ impl GpuState {
         &mut self,
         app: &DesktopApp,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<super::UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if !app.opening_drawn() || self.vello_renderer.is_some() || self.prewarm_id.is_some() {
             return;
@@ -323,6 +360,31 @@ impl GpuState {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn detach_surface(&mut self) {
+        self.surface = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attach_surface(&mut self, window: Arc<Window>) -> Result<(), String> {
+        let size = window.inner_size();
+        let surface = self.shared.instance.create_surface(window).map_err(|e| e.to_string())?;
+        if !surface.get_capabilities(&self.shared.adapter).formats.contains(&self.surface_config.format) {
+            return Err("Restored shelf surface is incompatible with the current adapter".into());
+        }
+        self.surface_config.width = size.width.max(1);
+        self.surface_config.height = size.height.max(1);
+        surface.configure(&self.device, &self.surface_config);
+        self.surface = Some(surface);
+        Ok(())
+    }
+
+    fn configure_surface(&self) {
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.surface_config);
+        }
+    }
+
     pub(super) fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0
             || size.height == 0
@@ -333,7 +395,7 @@ impl GpuState {
         }
         self.surface_config.width = size.width;
         self.surface_config.height = size.height;
-        self.surface.configure(&self.device, &self.surface_config);
+        self.configure_surface();
     }
 
     pub(super) fn set_clear_color(&mut self, color: wgpu::Color) {
@@ -355,6 +417,7 @@ impl GpuState {
         &mut self,
         window: &Window,
     ) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        let Some(surface) = &self.surface else { return Ok(None) };
         let mut recovery_attempted = false;
         loop {
             // Viewport commands can minimize the window in the middle of this
@@ -362,7 +425,7 @@ impl GpuState {
             if !window_can_render(window) {
                 return Ok(None);
             }
-            match self.surface.get_current_texture() {
+            match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame) => return Ok(Some(frame)),
                 wgpu::CurrentSurfaceTexture::Suboptimal(frame) if !recovery_attempted => {
                     crate::diagnostics::log(
@@ -378,7 +441,7 @@ impl GpuState {
                     // `resize` sees the desired dimensions in `surface_config`
                     // and skips an otherwise-identical configure call forever.
                     drop(frame);
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.configure_surface();
                     recovery_attempted = true;
                 }
                 wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -405,7 +468,7 @@ impl GpuState {
                     // A fullscreen/IME compositor transition can invalidate the
                     // swapchain between redraw events. Recover and acquire again
                     // now so the current redraw still presents a complete frame.
-                    self.surface.configure(&self.device, &self.surface_config);
+                    self.configure_surface();
                     recovery_attempted = true;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -518,10 +581,26 @@ impl GpuState {
             );
             let recreated = !hold && self.ensure_page_target(plan, pixels_per_point);
             page_target_recreated = recreated;
-            let trim = self
-                .reader_residency
-                .trim_delay(Instant::now())
-                .is_some_and(|delay| delay.is_zero());
+            let (pressed, scrolled) = egui_ctx.input(|i| {
+                (
+                    i.pointer.any_down(),
+                    i.smooth_scroll_delta != egui::Vec2::ZERO,
+                )
+            });
+            let busy = pressed
+                || app.reader_animating()
+                || plan.reflow_pending
+                || self.prewarm_id.is_some();
+            let trim = !busy
+                && !scrolled
+                && !self
+                    .layer_renderer
+                    .as_ref()
+                    .is_some_and(LayerRenderer::pending)
+                && self
+                    .reader_residency
+                    .trim_delay(Instant::now())
+                    .is_some_and(|delay| delay.is_zero());
             if trim {
                 // wgpu retains submitted resources until the GPU is done with
                 // them. The page target remains intact while Vello recreates its
@@ -556,14 +635,15 @@ impl GpuState {
                     .page_target
                     .as_ref()
                     .is_some_and(|target| reader_scene_needs_render(target.rendered_scene, plan));
+            let mut rendered = false;
             if needs_render && !hold && self.prewarm_id.is_none() {
                 let capture_timings = self
                     .page_target
                     .as_ref()
                     .is_some_and(|target| target.rendered_scene.is_none());
                 let encoding_started = Instant::now();
-                let layered = self.render_reader_layers(app, plan, pixels_per_point)?;
-                if !layered && let Some(scene) = app.reader_scene() {
+                rendered = self.render_reader_layers(app, plan, pixels_per_point)?;
+                if !rendered && let Some(scene) = app.reader_scene() {
                     let encoding_ms = encoding_started.elapsed().as_secs_f32() * 1000.0;
                     if cfg!(debug_assertions) && capture_timings {
                         crate::diagnostics::log(
@@ -576,17 +656,26 @@ impl GpuState {
                     }
                     self.render_reader_scene(&scene, plan, pixels_per_point)?;
                     self.reader_residency.observe(&scene, Instant::now());
+                    rendered = true;
                 }
             }
-            if window.has_focus()
-                && self
-                    .layer_renderer
-                    .as_ref()
-                    .is_some_and(LayerRenderer::pending)
-            {
+            let pending = self
+                .layer_renderer
+                .as_ref()
+                .is_some_and(LayerRenderer::pending);
+            self.reader_residency.cleanup.frame(
+                Instant::now(),
+                rendered,
+                busy || pending,
+                scrolled,
+            );
+            if window.has_focus() && pending {
                 egui_ctx.request_repaint_after(Duration::from_millis(16));
             }
-            if let Some(delay) = self.reader_residency.trim_delay(Instant::now()) {
+            if !busy
+                && !pending
+                && let Some(delay) = self.reader_residency.trim_delay(Instant::now())
+            {
                 egui_ctx.request_repaint_after(delay.max(Duration::from_millis(1)));
             }
         } else {
@@ -662,7 +751,7 @@ impl GpuState {
             } else if extent.width != frame_state.size.width
                 || extent.height != frame_state.size.height
             {
-                self.surface.configure(&self.device, &self.surface_config);
+                self.configure_surface();
             }
             self.free_egui_textures(&mut output.textures_delta);
             window.request_redraw();
@@ -712,9 +801,20 @@ impl GpuState {
         self.queue
             .submit(callback_commands.into_iter().chain([encoder.finish()]));
         let submission_finished = frame_started.elapsed();
+        // X11 can change the native extent while the GPU submission is in flight,
+        // before winit delivers Resized. Never present the previous-sized image.
+        let present_size = window.inner_size();
+        #[cfg(target_os = "linux")]
+        if present_size != frame_state.size {
+            drop(view);
+            drop(frame);
+            self.free_egui_textures(&mut output.textures_delta);
+            window.request_redraw();
+            return Ok(());
+        }
         window.pre_present_notify();
         crate::smoke::validate_presentation(
-            [window.inner_size().width, window.inner_size().height],
+            [present_size.width, present_size.height],
             screen.size_in_pixels,
             [extent.width, extent.height],
         )?;
@@ -764,7 +864,9 @@ impl GpuState {
                     timeout: Some(std::time::Duration::from_secs(10)),
                 })
                 .map_err(|error| error.to_string())?;
-            crate::smoke::presented(reader_ready, app.startup_error())?;
+            if app.is_reader_window() == crate::smoke::expects_book() || app.startup_error().is_some() {
+                crate::smoke::presented(reader_ready, app.startup_error())?;
+            }
         }
         self.free_egui_textures(&mut output.textures_delta);
         // Process completed submissions and dropped resource handles without
@@ -880,6 +982,72 @@ impl GpuState {
                 self.egui_renderer
                     .update_texture(&self.device, &self.queue, id, &image_delta);
             }
+        }
+    }
+
+    pub(super) fn reader_visibility(&mut self, hidden: bool) {
+        if self.page_target.is_some() {
+            self.reader_residency
+                .cleanup
+                .set_hidden(Instant::now(), hidden);
+        }
+    }
+
+    pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
+        self.reader_residency.cleanup.deadline()
+    }
+
+    pub(super) fn cleanup_if_due(&mut self) {
+        if let Some(action) = self.reader_residency.cleanup.take_due(Instant::now()) {
+            self.cleanup_reader(action);
+        }
+    }
+
+    pub(super) fn reader_memory_warning(&mut self) {
+        let action = self.reader_residency.cleanup.pressure(Instant::now());
+        self.cleanup_reader(action);
+    }
+
+    fn cleanup_reader(&mut self, action: Cleanup) {
+        let buffers = self
+            .vello_renderer
+            .as_mut()
+            .map_or(0, |renderer| match action {
+                Cleanup::Trim => renderer.trim_buffer_pool(),
+                Cleanup::Clear | Cleanup::ClearAndEvictOffscreen => renderer.clear_buffer_pool(),
+            });
+        let tiles = if action == Cleanup::ClearAndEvictOffscreen {
+            self.layer_renderer
+                .as_mut()
+                .map_or(0, LayerRenderer::release_offscreen)
+        } else {
+            0
+        };
+        if buffers != 0 || tiles != 0 {
+            // No redraw or blocking wait. The current page stays compositable.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            crate::diagnostics::log(
+                "memory.reader_cleanup",
+                &[
+                    crate::diagnostics::Field::U64("buffer_bytes", buffers),
+                    crate::diagnostics::Field::Usize("tile_bytes", tiles),
+                ],
+            );
+        }
+    }
+
+    pub(super) fn release_offscreen_covers(&mut self, app: &mut DesktopApp, ctx: &egui::Context) {
+        // A minimized window won't drain egui's pending frees. free_texture
+        // removes by ID and tolerates the same free on the next painted frame.
+        let ids = app.release_offscreen_covers(ctx);
+        for id in &ids {
+            self.egui_renderer.free_texture(id);
+        }
+        if !ids.is_empty() {
+            crate::diagnostics::log(
+                "covers.released",
+                &[crate::diagnostics::Field::Usize("textures", ids.len())],
+            );
         }
     }
 
@@ -1028,32 +1196,6 @@ impl GpuState {
         }
         let init_finished = started.elapsed();
         let renderer = self.vello_renderer.as_mut().unwrap();
-        // Vello 0.10 can still omit a previously resolved ImageData on subsequent
-        // render_to_texture calls (linebender/vello#1809). Explicitly marking
-        // every image referenced by this scene dirty makes the persistent atlas
-        // re-upload those pixels before the scene is replayed.
-        if scene.refresh_image_atlas {
-            #[cfg(debug_assertions)]
-            if !scene.images.is_empty() && {
-                // Keep the atlas workaround, but avoid opening a log file for
-                // every animation frame containing an image.
-                static SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 60 == 0
-            } {
-                crate::diagnostics::log(
-                    "render.reader_images",
-                    &[
-                        crate::diagnostics::Field::Text("action", "refresh_atlas"),
-                        crate::diagnostics::Field::Usize("count", scene.images.len()),
-                        crate::diagnostics::Field::Bool("sampled", true),
-                    ],
-                );
-            }
-            for image in scene.images.iter() {
-                renderer.mark_override_image_dirty(image);
-            }
-        }
-        let atlas_finished = started.elapsed();
         let Some(target) = self.page_target.as_mut() else {
             return Ok(());
         };
@@ -1086,8 +1228,7 @@ impl GpuState {
                 "render.reader_breakdown",
                 &[
                     Field::F32("renderer_init_ms", ms(init_finished)),
-                    Field::F32("atlas_prepare_ms", ms(atlas_finished - init_finished)),
-                    Field::F32("scene_append_ms", ms(append_finished - atlas_finished)),
+                    Field::F32("scene_append_ms", ms(append_finished - init_finished)),
                     Field::F32("render_submit_ms", ms(submit_finished - append_finished)),
                 ],
             );
@@ -1101,7 +1242,6 @@ impl GpuState {
                         started.elapsed().as_secs_f32() * 1000.0,
                     ),
                     crate::diagnostics::Field::Usize("images", scene.images.len()),
-                    crate::diagnostics::Field::Bool("refresh_atlas", scene.refresh_image_atlas),
                 ],
             );
         }

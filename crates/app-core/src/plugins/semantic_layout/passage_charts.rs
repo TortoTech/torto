@@ -207,6 +207,13 @@ impl SemanticLayoutSource {
         true
     }
 
+    /// Called on the deletion worker under the source transaction.
+    pub fn remove_all_passage_charts(&self) {
+        self.passage_charts.write().unwrap_or_else(|e|e.into_inner()).entries.clear();
+    }
+    pub fn has_passage_charts(&self) -> bool {
+        self.passage_charts.try_read().is_ok_and(|charts| !charts.entries.is_empty())
+    }
     pub fn clear_passage_charts(&self) {
         if let Ok(mut charts) = self.passage_charts.try_write() {
             charts.entries.clear();
@@ -240,6 +247,7 @@ impl SemanticLayoutSource {
                     &chart.light_svg
                 };
                 Some(Block::Image(rebook_publication::ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -1415,6 +1423,11 @@ mod tests {
             derived.parse_section(0).unwrap().blocks[0],
             Block::Image(_)
         ));
+        assert!(derived.has_passage_charts());
+        derived.remove_all_passage_charts();
+        assert!(!derived.has_passage_charts());
+        assert!(!derived.toggle_passage_chart(&source_range));
+        assert_eq!(derived.parse_section(0).unwrap().blocks,original.blocks);
     }
 
     #[test]

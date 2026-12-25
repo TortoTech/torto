@@ -1,0 +1,33 @@
+pkgname=torto-bin
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc='Native e-book reader with notes and highlights'
+arch=('x86_64' 'aarch64')
+url='https://github.com/TortoTech/torto'
+license=('AGPL-3.0-only')
+provides=("torto=$pkgver")
+conflicts=('torto')
+depends=('glibc>=2.35' 'gcc-libs' 'dbus' 'fontconfig' 'libx11' 'libxcb' 'libxcursor'
+         'libxi' 'libxrandr' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+         'shared-mime-info' 'vulkan-icd-loader' 'vulkan-driver')
+optdepends=('xdg-desktop-portal: desktop file picker'
+            'zenity: native dialogs' 'xdg-utils: open external links'
+            'noto-fonts-cjk: Chinese, Japanese and Korean fonts'
+            'noto-fonts-emoji: color emoji')
+options=('!strip' '!debug')
+_version=@VERSION@
+_release="$url/releases/download/v$_version"
+source_x86_64=("$_release/Torto-$_version-linux-amd64.tar.gz")
+source_aarch64=("$_release/Torto-$_version-linux-arm64.tar.gz")
+sha256sums_x86_64=('@AMD64@')
+sha256sums_aarch64=('@ARM64@')
+
+package() {
+    case "$CARCH" in
+        x86_64) local cpu=amd64 ;;
+        aarch64) local cpu=arm64 ;;
+        *) return 1 ;;
+    esac
+    install -d "$pkgdir/usr"
+    cp -a --no-preserve=ownership "$srcdir/Torto-$_version-linux-$cpu/." "$pkgdir/usr/"
+}

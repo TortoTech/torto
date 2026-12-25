@@ -344,12 +344,24 @@ declare_class!(
             }
         }
 
+        // AppKit can miniaturize without changing the reported occlusion
+        // state or window size. Forward both ends of the Dock transition.
+        #[method(windowDidMiniaturize:)]
+        fn window_did_miniaturize(&self, _: Option<&AnyObject>) {
+            self.queue_event(WindowEvent::Occluded(true));
+        }
+
+        #[method(windowDidDeminiaturize:)]
+        fn window_did_deminiaturize(&self, _: Option<&AnyObject>) {
+            self.queue_event(WindowEvent::Occluded(false));
+        }
+
         // Invoked when the occlusion state of the window changes
         #[method(windowDidChangeOcclusionState:)]
         fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidChangeOcclusionState:");
             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
-            self.queue_event(WindowEvent::Occluded(!visible));
+            self.queue_event(WindowEvent::Occluded(!visible || self.window().isMiniaturized()));
         }
 
         #[method(windowDidChangeScreen:)]

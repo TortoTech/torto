@@ -103,6 +103,7 @@ private val symbolResources=mapOf(
     "close" to R.drawable.ic_symbol_close,
     "book" to R.drawable.ic_symbol_book,
     "library" to R.drawable.ic_symbol_library,
+    "file" to R.drawable.ic_symbol_file,
     "folder" to R.drawable.ic_symbol_folder,
     "ungroup" to R.drawable.ic_symbol_ungroup,
     "person" to R.drawable.ic_symbol_person,

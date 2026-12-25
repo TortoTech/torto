@@ -26,22 +26,23 @@ struct ReadingCompletionSummary: View {
                     })
                     VStack(alignment: .leading, spacing: 8) {
                         label(mobileText("阅读明细", "Reading history"))
-                        let recent = Array((statistics?.distribution ?? []).suffix(3).reversed())
-                        let longest = recent.map(\.milliseconds).max() ?? 0
-                        if longest > 0 {
+                        let recent = (statistics?.distribution ?? []).filter { $0.milliseconds > 0 }
+                            .sorted { $0.day > $1.day }.prefix(2)
+                        if let longest = recent.map(\.milliseconds).max() {
                             ForEach(recent, id: \.day) { day in
-                                GeometryReader { geometry in
-                                    let fraction = CGFloat(Double(day.milliseconds) / Double(longest))
-                                    RoundedRectangle(cornerRadius: 4).fill(palette.selection)
-                                        .overlay(alignment: .leading) {
-                                            RoundedRectangle(cornerRadius: 4).fill(palette.active.opacity(0.28))
-                                                .frame(width: geometry.size.width * fraction)
-                                        }.overlay(alignment: .leading) {
-                                            Text(day.day).font(.system(size: 11)).lineLimit(1).padding(.horizontal, 5)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(day.day).font(.system(size: 10)).foregroundStyle(palette.secondary)
+                                    GeometryReader { geometry in
+                                        let fraction = CGFloat(Double(day.milliseconds) / Double(longest))
+                                        Capsule().fill(palette.selection).overlay(alignment: .leading) {
+                                            Capsule().fill(palette.accent).frame(width: geometry.size.width * fraction)
                                         }
-                                }.frame(height: 18)
-                                    .accessibilityLabel(day.day).accessibilityValue(mobileDuration(day.milliseconds))
+                                    }.frame(height: 5)
+                                }.accessibilityElement(children: .combine)
+                                    .accessibilityValue(mobileDuration(day.milliseconds))
                             }
+                        } else if statistics != nil {
+                            Text(mobileText("暂无阅读明细", "No reading history yet")).font(.caption).foregroundStyle(palette.secondary)
                         } else { value(nil) }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }

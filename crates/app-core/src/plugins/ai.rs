@@ -21,7 +21,6 @@ use super::pdf_vision::{
     PAGE_IMAGE_MAX_DIMENSION, parse_json_value, render_page_data_url,
     render_page_data_url_with_quality, request_vision_json,
 };
-use super::rewrite::{BlockRewrite, RewriteBookSource, RewriteTransaction};
 use super::search::{search_book, search_section, section_title, text_block_kind, text_block_text};
 use super::translation::{validate_translation_citations, validate_translation_math_placeholders};
 use super::{
@@ -152,8 +151,6 @@ pub struct ChatTurn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatResponse {
     pub content: String,
-    pub rewrites: Vec<BlockRewrite>,
-    pub rewrite_transactions: Vec<RewriteTransaction>,
     pub annotation_actions: Vec<ChatAnnotationAction>,
 }
 
@@ -195,7 +192,6 @@ pub async fn chat_with_book(
     source: Arc<dyn BookSource>,
     format: BookFormat,
     kind: ChatRequestKind,
-    rewrite_source: Arc<RewriteBookSource>,
     book_id: String,
     selection: Option<ChatSelection>,
     mut annotations: Vec<StoredHighlight>,
@@ -207,6 +203,9 @@ pub async fn chat_with_book(
     cancel: Arc<tokio::sync::Notify>,
     mut on_stream: impl FnMut(ChatStreamEvent) + Send,
 ) -> Result<ChatResponse, String> {
+    if super::commands::disabled_command(&question) {
+        return Err("已停用正文改写技能。".into());
+    }
     let direct_pdf_summary = format == BookFormat::Pdf
         && source.book().metadata.layout == RenditionLayout::PrePaginated
         && kind == ChatRequestKind::ChapterSummary;
@@ -284,8 +283,6 @@ pub async fn chat_with_book(
             .ok_or_else(|| "AI 返回了空内容".to_owned())?;
         return Ok(ChatResponse {
             content,
-            rewrites: Vec::new(),
-            rewrite_transactions: Vec::new(),
             annotation_actions: Vec::new(),
         });
     }
@@ -329,8 +326,6 @@ pub async fn chat_with_book(
         let prompt = messages[0]["content"].as_str().unwrap_or_default();
         messages[0]["content"] = json!(format!("{prompt}{}", super::web_search::PROMPT));
     }
-    let mut rewrites = Vec::new();
-    let mut rewrite_transactions = Vec::new();
     let mut annotation_actions = Vec::new();
     for _ in 0..max_tool_steps {
         let completion = cancellable(
@@ -365,7 +360,6 @@ pub async fn chat_with_book(
                         ],
                     );
                     if settings.web_search.selected().is_none() {
-                        rollback_rewrite_transactions(&rewrite_source, rewrite_transactions);
                         return Err(super::web_search::OFFICIAL_UNAVAILABLE.into());
                     }
                     native_search = None;
@@ -376,7 +370,6 @@ pub async fn chat_with_book(
                     on_stream(ChatStreamEvent::Content(String::new()));
                     continue;
                 }
-                rollback_rewrite_transactions(&rewrite_source, rewrite_transactions);
                 return Err(if has_images && error != "已停止生成" {
                     format!("图文聊天请求失败，请确认当前对话模型支持图片输入。\n{error}")
                 } else {
@@ -406,13 +399,10 @@ pub async fn chat_with_book(
             let Some(content) =
                 message_content(&message).filter(|content| !content.trim().is_empty())
             else {
-                rollback_rewrite_transactions(&rewrite_source, rewrite_transactions);
                 return Err("AI 返回了空内容".to_owned());
             };
             return Ok(ChatResponse {
                 content: super::web_search::append_sources(content, &search.sources),
-                rewrites,
-                rewrite_transactions,
                 annotation_actions,
             });
         }
@@ -463,10 +453,6 @@ pub async fn chat_with_book(
                                 Ok(result) => result,
                                 Err(error) => {
                                     if error == "已停止生成" {
-                                        rollback_rewrite_transactions(
-                                            &rewrite_source,
-                                            rewrite_transactions,
-                                        );
                                         return Err(error);
                                     }
                                     if official_search.is_some()
@@ -484,10 +470,6 @@ pub async fn chat_with_book(
                                             Ok(result) => result,
                                             Err(error) => {
                                                 if error == "已停止生成" {
-                                                    rollback_rewrite_transactions(
-                                                        &rewrite_source,
-                                                        rewrite_transactions,
-                                                    );
                                                     return Err(error);
                                                 }
                                                 json!({"error":error})
@@ -518,7 +500,6 @@ pub async fn chat_with_book(
                 }
                 Ok(arguments) if arguments.is_object() => execute_book_tool(
                     source.as_ref(),
-                    rewrite_source.as_ref(),
                     &book_id,
                     selection.as_ref(),
                     &mut annotations,
@@ -526,8 +507,6 @@ pub async fn chat_with_book(
                     &current,
                     name,
                     &arguments,
-                    &mut rewrites,
-                    &mut rewrite_transactions,
                     format == BookFormat::Pdf,
                 ),
                 Ok(_) => json!({ "error": "工具参数必须是 JSON 对象。" }),
@@ -554,7 +533,6 @@ pub async fn chat_with_book(
             }));
         }
     }
-    rollback_rewrite_transactions(&rewrite_source, rewrite_transactions);
     Err("AI 工具调用次数过多，请缩小问题范围后重试".into())
 }
 
@@ -688,17 +666,6 @@ fn direct_pdf_summary_error(error: &str, has_images: bool) -> String {
         )
     } else {
         error.to_owned()
-    }
-}
-
-fn rollback_rewrite_transactions(
-    source: &RewriteBookSource,
-    transactions: Vec<RewriteTransaction>,
-) {
-    for transaction in transactions.into_iter().rev() {
-        if let Err(error) = source.rollback(transaction) {
-            tracing::error!(%error, "failed to roll back AI rewrite transaction");
-        }
     }
 }
 
@@ -1117,6 +1084,7 @@ pub(super) async fn request_completion(
     reasoning_effort: ReasoningEffort,
     extra_body: Option<&Value>,
 ) -> Result<Value, String> {
+    crate::reading_cache::check()?;
     let _ = client; // Kept at the book-task boundary during migration.
     super::llm::complete(
         provider,
@@ -1429,7 +1397,6 @@ fn visual_evidence_schema(page_count: usize) -> Value {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_book_tool(
     source: &dyn BookSource,
-    rewrite_source: &RewriteBookSource,
     book_id: &str,
     selection: Option<&ChatSelection>,
     annotations: &mut Vec<StoredHighlight>,
@@ -1437,8 +1404,6 @@ fn execute_book_tool(
     current: &ChatReadingContext,
     name: &str,
     arguments: &Value,
-    rewrites: &mut Vec<BlockRewrite>,
-    rewrite_transactions: &mut Vec<RewriteTransaction>,
     is_pdf: bool,
 ) -> Value {
     let current_section = current.unit_index;
@@ -1671,51 +1636,6 @@ fn execute_book_tool(
                 Err(error) => json!({ "error": error }),
             }
         }
-        "rewriteBlocks" => {
-            let mut requested = Vec::new();
-            let result = collect_block_rewrites(source, current_section, arguments, &mut requested);
-            if requested.is_empty() {
-                return result;
-            }
-            match rewrite_source.apply_rewrites(&requested) {
-                Ok(transaction) => {
-                    rewrite_transactions.push(transaction);
-                    merge_rewrites(rewrites, requested);
-                    result
-                }
-                Err(error) => json!({ "error": error }),
-            }
-        }
-        "listRewrites" => {
-            let section_index = arguments
-                .get("unit")
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok());
-            match rewrite_source.list_rewrites(section_index) {
-                Ok(items) => json!({
-                    "rewrites": items.into_iter().map(|rewrite| json!({
-                        "unit": rewrite.section_index,
-                        "id": rewrite.block_id,
-                        "chars": rewrite.text.chars().count(),
-                    })).collect::<Vec<_>>(),
-                }),
-                Err(error) => json!({ "error": error }),
-            }
-        }
-        "clearRewrites" => {
-            let section_index = arguments
-                .get("unit")
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok());
-            match rewrite_source.clear_rewrites(section_index) {
-                Ok((transaction, cleared)) => {
-                    let cleared_count = cleared.len();
-                    rewrite_transactions.push(transaction);
-                    json!({ "cleared": cleared_count })
-                }
-                Err(error) => json!({ "error": error }),
-            }
-        }
         _ => json!({ "error": format!("未知书籍工具：{name}") }),
     }
 }
@@ -1772,7 +1692,7 @@ fn build_system_prompt_for_task(
          - PDF 的 kind 为 page；本章用 scope=chapter，当前页用 scope=unit。\n\
          - 若正文工具返回 visual=true，调用 getVisualContent 读取页面图像。\n\
          - 批注操作使用 annotation 工具。创建批注只基于当前选区。所有批注写入须用户确认；pending_confirmation 表示尚未写入。\n\
-         - 用户明确要求改写时，先读取块 id，再调用 rewriteBlocks。改写非持久，只修改正文文字。"
+         - 书籍正文只读。用户需要改写或润色时，仅在对话中提供建议文本，不要声称已修改原书。"
     };
     format!(
         "# 角色\n你是 Torto（小龟阅读）的书籍问答助手。除非用户另有要求，使用{response_language}。\n\n\
@@ -1971,61 +1891,6 @@ fn book_tools() -> Value {
                         "maxResults": { "type": "integer", "minimum": 1, "maximum": 20, "default": 20 }
                     },
                     "required": ["query"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "rewriteBlocks",
-                "description": "非持久改写正文文字块。仅在用户明确要求时调用，id 必须来自正文工具。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "unit": { "type": "integer", "minimum": 0, "description": "内容单元；不填使用当前单元。" },
-                        "rewrites": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": { "type": "string" },
-                                    "text": { "type": "string" }
-                                },
-                                "required": ["id", "text"],
-                                "additionalProperties": false
-                            }
-                        }
-                    },
-                    "required": ["rewrites"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "clearRewrites",
-                "description": "清除 AI 对当前渲染文本做过的非持久改写。用户要求恢复原文、撤销改写或清空改写时使用。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "unit": { "type": "integer", "minimum": 0, "description": "内容单元；不填清除全部。" }
-                    },
-                    "additionalProperties": false
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "listRewrites",
-                "description": "列出当前已有的非持久文本改写。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "unit": { "type": "integer", "minimum": 0, "description": "内容单元；不填列出全部。" }
-                    },
                     "additionalProperties": false
                 }
             }
@@ -2353,91 +2218,6 @@ fn clip_content_text(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-fn collect_block_rewrites(
-    source: &dyn BookSource,
-    current_section: usize,
-    arguments: &Value,
-    output: &mut Vec<BlockRewrite>,
-) -> Value {
-    let section_index = read_unit(arguments, current_section);
-    if section_index >= source.book().sections.len() {
-        return json!({ "error": format!("章节索引超出范围：{section_index}") });
-    }
-    let section = match source.parse_section(section_index) {
-        Ok(section) => section,
-        Err(error) => {
-            return json!({ "error": format!("解析第 {} 节失败：{error}", section_index + 1) });
-        }
-    };
-    let valid_blocks = section
-        .blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Text(block) => block
-                .source
-                .as_ref()
-                .map(|source| source.start.node.clone()),
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let requested = arguments
-        .get("rewrites")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if requested.is_empty() {
-        return json!({ "error": "rewrites 不能为空" });
-    }
-    let mut accepted = Vec::new();
-    let mut rejected = Vec::new();
-    for item in requested {
-        let block_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        let text = item
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if block_id.is_empty() || text.is_empty() || !valid_blocks.contains(block_id) {
-            rejected.push(block_id.to_owned());
-            continue;
-        }
-        let text = clip_text(text, 20_000);
-        let rewrite = BlockRewrite {
-            section_index,
-            block_id: block_id.to_owned(),
-            text,
-        };
-        if let Some(existing) = output.iter_mut().find(|existing| {
-            existing.section_index == section_index && existing.block_id == block_id
-        }) {
-            *existing = rewrite;
-        } else {
-            output.push(rewrite);
-        }
-        accepted.push(block_id.to_owned());
-    }
-    json!({
-        "applied": accepted,
-        "rejected": rejected,
-    })
-}
-
-fn merge_rewrites(output: &mut Vec<BlockRewrite>, incoming: Vec<BlockRewrite>) {
-    for rewrite in incoming {
-        if let Some(existing) = output.iter_mut().find(|existing| {
-            existing.section_index == rewrite.section_index && existing.block_id == rewrite.block_id
-        }) {
-            *existing = rewrite;
-        } else {
-            output.push(rewrite);
-        }
-    }
-}
-
 fn flatten_toc(
     entries: &[TocEntry],
     sections: &[SpineItem],
@@ -2557,7 +2337,6 @@ mod tests {
             }
             let (url, server) = super::super::llm::tests::server(responses);
             let source: Arc<dyn BookSource> = Arc::new(fixed_page_test_source());
-            let rewrite = Arc::new(RewriteBookSource::new(source.clone()));
             let mut settings = PluginSettings::default().with_test_model();
             settings.providers[0].base_url = url;
             settings.providers[0].api_key = "fixture-provider-key".into();
@@ -2590,7 +2369,6 @@ mod tests {
                     source,
                     BookFormat::Pdf,
                     ChatRequestKind::Normal,
-                    rewrite,
                     "test".into(),
                     None,
                     Vec::new(),
@@ -2795,10 +2573,8 @@ mod tests {
 
     fn execute_fixed_page_tool(name: &str, arguments: &Value) -> Value {
         let source: Arc<dyn BookSource> = Arc::new(fixed_page_test_source());
-        let rewrite_source = RewriteBookSource::new(Arc::clone(&source));
         execute_book_tool(
             source.as_ref(),
-            &rewrite_source,
             "fixed-page-test",
             None,
             &mut Vec::new(),
@@ -2806,8 +2582,6 @@ mod tests {
             &fixed_page_context(),
             name,
             arguments,
-            &mut Vec::new(),
-            &mut Vec::new(),
             true,
         )
     }
@@ -3012,7 +2786,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_tools_include_controlled_content_rewrites_without_story_memory() {
+    fn chat_tools_keep_annotations_and_exclude_rewrites_and_story_memory() {
         let tools = book_tools();
         let tools = tools.as_array().unwrap();
         let names = tools
@@ -3020,9 +2794,10 @@ mod tests {
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect::<Vec<_>>();
         assert!(names.contains(&"getContent"));
-        assert!(names.contains(&"rewriteBlocks"));
-        assert!(names.contains(&"clearRewrites"));
-        assert!(names.contains(&"listRewrites"));
+        assert!(names.contains(&"searchBook"));
+        for retired in ["rewriteBlocks", "clearRewrites", "listRewrites"] {
+            assert!(!names.contains(&retired));
+        }
         for annotation_tool in [
             "getCurrentSelection",
             "listAnnotations",
@@ -3098,22 +2873,21 @@ mod tests {
                 .pointer("/function/parameters/properties/unitIndex")
                 .is_none()
         );
-        let rewrite = tools
-            .iter()
-            .find(|tool| {
-                tool.pointer("/function/name").and_then(Value::as_str) == Some("rewriteBlocks")
-            })
-            .unwrap();
-        assert!(
-            rewrite
-                .pointer("/function/parameters/properties/rewrites/items/properties/id")
-                .is_some()
-        );
-        assert!(
-            rewrite
-                .pointer("/function/parameters/properties/rewrites/items/properties/blockId")
-                .is_none()
-        );
+    }
+
+    #[test]
+    fn unsolicited_rewrite_tool_calls_are_rejected() {
+        let prompt =
+            build_system_prompt(&fixed_page_test_source(), &fixed_page_context(), "English");
+        assert!(prompt.contains("书籍正文只读"));
+        for retired in ["rewriteBlocks", "clearRewrites", "listRewrites"] {
+            assert!(!prompt.contains(retired));
+            let result = execute_fixed_page_tool(
+                retired,
+                &json!({"unit": 1, "rewrites": [{"id": "p1", "text": "replacement"}]}),
+            );
+            assert_eq!(result["error"], format!("未知书籍工具：{retired}"));
+        }
     }
 
     #[test]
@@ -3246,6 +3020,7 @@ mod tests {
     fn scanned_pdf_page_requests_visual_evidence_without_exposing_placeholder_alt_text() {
         let mut source = fixed_page_test_source();
         source.sections[0].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -3268,6 +3043,7 @@ mod tests {
     fn direct_pdf_summary_combines_text_pages_and_original_page_images() {
         let mut source = fixed_page_test_source();
         source.sections[1].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -3341,6 +3117,7 @@ mod tests {
         let source: Arc<dyn BookSource> = Arc::new({
             let mut source = fixed_page_test_source();
             source.sections[1].blocks = vec![Block::Image(ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: false,
                 formula: None,
@@ -3352,7 +3129,6 @@ mod tests {
             })];
             source
         });
-        let rewrite_source = Arc::new(RewriteBookSource::new(Arc::clone(&source)));
         let mut settings = PluginSettings::default().with_test_model();
         settings.providers[0].base_url = format!("http://{address}/v1");
         settings.providers[0].api_key = "secret-key".into();
@@ -3362,7 +3138,6 @@ mod tests {
                 source,
                 BookFormat::Pdf,
                 ChatRequestKind::ChapterSummary,
-                rewrite_source,
                 "fixed-page-test".into(),
                 None,
                 Vec::new(),
@@ -3383,6 +3158,7 @@ mod tests {
     fn pdf_context_keeps_visual_markers_after_the_text_budget_is_exhausted() {
         let mut source = fixed_page_test_source();
         source.sections[1].blocks = vec![Block::Image(ImageBlock {
+            decoration: None,
             ocr_text: None,
             formula_image: false,
             formula: None,
@@ -3452,7 +3228,6 @@ mod tests {
         let opened = rebook_formats::open_file(std::path::PathBuf::from(path))
             .expect("test PDF should open");
         let source = opened.source();
-        let rewrite_source = Arc::new(RewriteBookSource::new(Arc::clone(&source)));
         let mut settings = PluginSettings::load_default().expect("AI settings should load");
         settings.chat_provider.clone_from(&settings.ocr_provider);
         settings.chat_model = "qwen/base".into();
@@ -3466,7 +3241,6 @@ mod tests {
                 source,
                 BookFormat::Pdf,
                 ChatRequestKind::ChapterSummary,
-                rewrite_source,
                 "live-scanned-pdf".into(),
                 None,
                 Vec::new(),

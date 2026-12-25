@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+data-url = "0.3"
 anyrender.workspace = true
 arc-swap = "1.9.2"
 anyrender_vello_cpu = { version = "0.18.0", default-features = false }
@@ -20,6 +21,7 @@ skrifa = "0.48.0"
 hayro.workspace = true
 image.workspace = true
 kurbo.workspace = true
+pdf-writer = "0.16"
 libchm.workspace = true
 quick-xml.workspace = true
 read-fonts.workspace = true

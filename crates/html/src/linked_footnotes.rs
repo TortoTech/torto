@@ -49,6 +49,8 @@ pub(super) fn classify(
     base: &PublicationUrl,
     load: &dyn Fn(&PublicationUrl) -> Option<String>,
     roles: &mut HashMap<usize, LinkRole>,
+    mut pending: one_way_notes::Pending,
+    notes: Option<&HashSet<String>>,
 ) {
     // Do not walk the spine: read only the targets of plausible links in the
     // current document, once each, within a fixed per-section budget.
@@ -68,9 +70,18 @@ pub(super) fn classify(
                 continue;
             }
             let mut backlinks = HashMap::<String, Vec<Link>>::new();
+            let one_way = pending.remove(&path);
             if let Some(xml) = load(&path)
                 && let Ok(doc) = Document::parse(&xml)
             {
+                if let Some(refs) = one_way {
+                    one_way_notes::classify_linked(
+                        &doc,
+                        &refs,
+                        notes.is_some_and(|set| set.contains(path.path())),
+                        roles,
+                    );
+                }
                 for reverse in doc.descendants().filter_map(|node| candidate(node, &path)) {
                     if reverse.target.path() == base.path() {
                         backlinks
@@ -106,6 +117,24 @@ pub(super) fn classify(
                 } else {
                     LinkRole::FootnoteBacklink
                 },
+            );
+        }
+    }
+    // Preserve the original budget and priority for reciprocal note links.
+    let mut remaining: Vec<_> = pending.into_iter().collect();
+    remaining.sort_by(|(a, _), (b, _)| {
+        let known = |url: &PublicationUrl| notes.is_some_and(|set| set.contains(url.path()));
+        known(b).cmp(&known(a)).then_with(|| a.path().cmp(b.path()))
+    });
+    for (path, refs) in remaining.into_iter().take(MAX_DOCUMENTS - linked.len()) {
+        if let Some(xml) = load(&path)
+            && let Ok(doc) = Document::parse(&xml)
+        {
+            one_way_notes::classify_linked(
+                &doc,
+                &refs,
+                notes.is_some_and(|set| set.contains(path.path())),
+                roles,
             );
         }
     }

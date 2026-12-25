@@ -21,6 +21,7 @@ fn slice_bounds(page: &PageLayout) -> (f32, f32) {
         PageItem::FigureBody(body) => Some(body.y),
         PageItem::Image(image) => Some(image.visible_rect().y),
         PageItem::Table(table) => Some(table.y),
+        PageItem::Fixed(c) => Some(c.bounds.y0 as f32),
         PageItem::Separator(line) => Some(line.y),
     }).reduce(f32::min).unwrap_or(0.0);
     let bottom = page.items.iter().filter_map(|item| match item {
@@ -568,6 +569,7 @@ fn natural_right(item: &PageItem) -> f32 {
             let right = table.cells.iter().map(|c| c.x + c.width).fold(0.0, f32::max);
             (right - left).max(0.0)
         }
+        PageItem::Fixed(c) => c.bounds.x1 as f32,
         PageItem::Separator(line) => line.x + line.width,
     }
 }
@@ -582,7 +584,7 @@ fn body_sources(page: &PageLayout) -> Vec<SourceRange> {
             PageItem::FigureBody(body) => sources.extend(body.sources.iter().cloned()),
             PageItem::Quote(quote) => sources.extend(quote.sources.iter().cloned()),
             PageItem::Image(image) => sources.extend(image.source.iter().cloned()),
-            PageItem::Separator(_) => {}
+            PageItem::Fixed(_) | PageItem::Separator(_) => {}
         }
     }
     sources
@@ -599,6 +601,7 @@ fn page_item_bottom(item: &PageItem) -> f32 {
         PageItem::Quote(quote) => quote.y + quote.height,
         PageItem::Image(image) => image.visible_rect().y + image.visible_rect().height,
         PageItem::Table(table) => table.y + table.height,
+        PageItem::Fixed(c) => c.bounds.y1 as f32,
         PageItem::Separator(line) => line.y + 1.0,
     }
 }
@@ -640,6 +643,7 @@ fn translate(item: &mut PageItem, x: f32, y: f32) {
                 }
             }
         }
+        PageItem::Fixed(_) => {}
         PageItem::Separator(line) => {
             line.x += x;
             line.y += y;

@@ -554,6 +554,16 @@ impl SectionRepository {
                 self.source.parse_section(index).and_then(|mut section| {
                     let navigation = toc_navigation::prepare(self.source.as_ref(), index, &self.navigation[index], &mut section)?;
                     let mut prepared = prepare_section(section, &navigation.layout, &navigation.reading);
+                    if self.source.book().sections[index].is_fixed_epub() {
+                        // Named anchors are destinations on the same physical page.
+                        prepared.reading_units.truncate(1);
+                        if let Some(unit) = prepared.reading_units.first_mut() {
+                            unit.fragment_range = 0..prepared.fragments.len();
+                        }
+                        prepared.segments.truncate(1);
+                        prepared.segments[0].fragment_range = 0..prepared.fragments.len();
+                        for segment in prepared.anchor_segments.values_mut() { *segment = 0; }
+                    }
                     prepared.estimated_bytes += navigation.targets.iter().map(|(id,t)| id.len() + t.href.to_string().len() + std::mem::size_of::<toc_navigation::Target>()).sum::<usize>();
                     prepared.toc_targets = navigation.targets;
                     Ok(prepared)
@@ -1052,6 +1062,9 @@ impl ReaderSession {
     ) -> Result<Self, ReaderError> {
         if source.book().sections.is_empty() {
             return Err(ReaderError::EmptyBook);
+        }
+        if source.book().is_fixed_epub() {
+            style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = source.book().metadata.writing_system();
         let mut section_indices_by_path = HashMap::with_capacity(source.book().sections.len());
@@ -2459,7 +2472,18 @@ impl ReaderSession {
                     .map(|hit| reader_text_hit(*position, hit))
             }));
         }
-        let page_index = usize::from(pages.len() > 1 && x >= pages[1].2);
+        // An authored page can be much narrower than its slot. Its offset
+        // translates local coordinates and does not mark the inner paper edge.
+        let page_index = usize::from(pages.get(1).is_some_and(|(_, right, offset)| {
+            let split = match (pages[0].1.authored_paper(), right.authored_paper()) {
+                (Some((left, _)), Some((right, _))) => f32::midpoint(
+                    logical_coordinate(left.x1) + pages[0].2,
+                    logical_coordinate(right.x0) + offset,
+                ),
+                _ => *offset,
+            };
+            x >= split
+        }));
         let (position, page, offset_x) = &pages[page_index];
         Ok(page
             .hit_test_text(x - *offset_x, y, false)
@@ -2924,6 +2948,9 @@ impl ReaderSession {
     }
 
     pub fn set_style(&mut self, mut style: ReaderStyle) -> Result<ReaderSnapshot, ReaderError> {
+        if self.source.book().is_fixed_epub() {
+            style.typesetting.mode = rebook_layout::TypesettingMode::Book;
+        }
         style.writing_system = self.source.book().metadata.writing_system();
         if self.style == style {
             return Ok(self.snapshot());
@@ -2980,6 +3007,9 @@ impl ReaderSession {
         mut style: ReaderStyle,
         target: Option<&PublicationUrl>,
     ) -> Result<ReaderSnapshot, ReaderError> {
+        if self.source.book().is_fixed_epub() {
+            style.typesetting.mode = rebook_layout::TypesettingMode::Book;
+        }
         style.writing_system = self.source.book().metadata.writing_system();
         let fraction = page_fraction(self.current_page, self.current_page_count());
         let visible_source_anchor = target
@@ -3129,7 +3159,8 @@ impl ReaderSession {
         self.cache.len()
     }
 
-    fn current_spread_pages(
+    /// Logical pages, in reading order, and their horizontal offsets in the spread.
+    pub fn current_spread_pages(
         &mut self,
     ) -> Result<Vec<(ReaderPosition, Arc<PageDisplayList>, f32)>, ReaderError> {
         let position = self.current_position();
@@ -4330,7 +4361,10 @@ fn compile_segment_layout(
         .iter()
         .map(|fragment| fragment.blocks.as_slice())
         .collect::<Vec<_>>();
-    let layout = layout_engine.layout_fragments(source, &fragments, viewport, style)?;
+    let layout = match layout_engine.layout_fixed_document(source, key.section_index, viewport, style)? {
+        Some(fixed) => fixed,
+        None => layout_engine.layout_fragments(source, &fragments, viewport, style)?,
+    };
     let visible_pages = layout.visible_pages;
     let continuation_offset_x = layout.continuation_offset_x;
     let anchor_pages = section.fragments[segment.fragment_range.clone()]
@@ -4342,6 +4376,7 @@ fn compile_segment_layout(
                 .iter()
                 .position(|page| {
                     page.items.iter().any(|item| match item {
+                        PageItem::Fixed(_) => true,
                         PageItem::Text(placement) => placement
                             .sources()
                             .any(|range| source_range_contains(range, &anchor.source)),
@@ -4781,7 +4816,7 @@ fn split_text_block(block: TextBlock) -> Vec<TextBlock> {
         .into_iter()
         .enumerate()
         .map(|(index, (content, length))| {
-            let mut part_style = style;
+            let mut part_style = style.clone();
             let part_kind = if index > 0
                 && matches!(kind, rebook_publication::TextBlockKind::ListItem { .. })
             {
@@ -5694,8 +5729,12 @@ fn resolve_spread_offsets(
     let Some(secondary) = secondary.filter(|_| compact_images) else {
         return (0.0, default_secondary_offset_x);
     };
-    let (Some(primary_bounds), Some(secondary_bounds)) =
-        (primary.image_bounds(), secondary.image_bounds())
+    let bounds = |page: &PageDisplayList| {
+        page.authored_paper()
+            .map(|p| p.0)
+            .or_else(|| page.image_bounds())
+    };
+    let (Some(primary_bounds), Some(secondary_bounds)) = (bounds(primary), bounds(secondary))
     else {
         return (0.0, default_secondary_offset_x);
     };
@@ -5937,6 +5976,7 @@ mod tests {
                 id: descriptor.id.clone(),
                 href: descriptor.href.clone(),
                 blocks: vec![Block::Image(ImageBlock {
+                    decoration: None,
                     ocr_text: None,
                     formula_image: false,
                     formula: None,
@@ -6133,6 +6173,7 @@ mod tests {
 
     fn image_page(image_x: f32) -> PageDisplayList {
         DisplayListCompiler.compile(&rebook_layout::PageLayout {
+            decorations: Vec::new(),
             viewport: viewport(1_200, 700),
             background: rebook_publication::Rgba::BLACK,
             leading_gap: 0.0,
@@ -7430,7 +7471,7 @@ mod tests {
             .filter_map(|item| match item {
                 PageItem::Text(placement) => placement.source.as_ref(),
                 PageItem::Image(placement) => placement.source.as_ref(),
-                PageItem::Quote(_) | PageItem::Table(_) | PageItem::Separator(_) | PageItem::FigureBody(_) => None,
+                PageItem::Fixed(_) | PageItem::Quote(_) | PageItem::Table(_) | PageItem::Separator(_) | PageItem::FigureBody(_) => None,
             })
             .collect::<Vec<_>>();
         assert!(

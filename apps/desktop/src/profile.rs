@@ -1,6 +1,8 @@
 //! Select the deployment before any settings, credentials, fonts or workers.
 use rebook_app_core::environment;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
+use std::io::Write;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 use rebook_app_core::environment::AppPaths;
 #[cfg(any(target_os = "windows", test))]
 use serde::Deserialize;
@@ -8,10 +10,10 @@ use std::{
     fs::File,
     sync::atomic::{AtomicBool, Ordering},
 };
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     path::Path,
 };
 
@@ -126,7 +128,7 @@ pub(crate) fn initialize(
             }));
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let _ = (&request, bypass_update_lock);
     if crate::smoke::portable() {
         return Err("Portable fixture data directory is missing".into());
@@ -144,7 +146,7 @@ pub(crate) fn initialize(
     };
     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     let paths = environment::paths().ok_or("Application profile unavailable")?;
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let (lock, server) = {
         fs::create_dir_all(&paths.data)?;
         match acquire_or_forward_desktop(&paths.data, &request, bypass_update_lock)? {
@@ -154,7 +156,7 @@ pub(crate) fn initialize(
             DesktopAcquire::Busy(msg) => return Ok(StartupOutcome::Busy(msg)),
         }
     };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let (lock, server) = (None, None);
     environment::initialize(paths)?;
     CONFIGURED.store(true, Ordering::Relaxed);
@@ -198,7 +200,7 @@ fn machine_scope() -> io::Result<String> {
     ))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 enum DesktopAcquire {
     Owned(File, crate::instance::InstanceServer),
     Forwarded,
@@ -206,7 +208,7 @@ enum DesktopAcquire {
     Busy(String),
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn acquire_or_forward_desktop(
     data: &Path,
     request: &crate::instance::InstanceRequest,
@@ -227,7 +229,7 @@ fn acquire_or_forward_desktop(
         };
         match try_lock_data_raw(data)? {
             Ok(lock) => {
-                let server = crate::instance::InstanceServer::start(data);
+                let server = crate::instance::InstanceServer::start(data)?;
                 Ok(Some((lock, server)))
             }
             Err(()) => Ok(None),
@@ -269,7 +271,7 @@ fn acquire_or_forward_desktop(
     ))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn try_lock_data_raw(data: &Path) -> io::Result<Result<File, ()>> {
     let lock = OpenOptions::new()
         .create(true)

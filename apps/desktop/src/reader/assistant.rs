@@ -286,7 +286,7 @@ impl DesktopReader {
     pub(crate) fn spawn_pending_tasks(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) -> Option<std::time::Instant> {
         self.save_settled_scroll(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
@@ -385,7 +385,6 @@ impl DesktopReader {
                     payload.source,
                     payload.format,
                     payload.kind,
-                    payload.rewrite_source,
                     payload.book_id,
                     payload.selection,
                     payload.annotations,
@@ -413,7 +412,7 @@ impl DesktopReader {
                 }));
             });
         }
-        if let Some(request) = self.translation.task.take_pending() {
+        if !self.auto_content_paused() && let Some(request) = self.translation.task.take_pending() {
             let book_id = self.book_id.clone();
             let scheduler = self.semantic_layout.scheduler.clone();
             let sources = self
@@ -452,7 +451,7 @@ impl DesktopReader {
                 .translation_cache_inputs(request.payload.section_index)
                 .unwrap_or_else(|| request.payload.blocks.clone());
             let proxy = proxy.clone();
-            let worker = runtime.spawn(async move {
+            let worker = runtime.spawn(rebook_app_core::reading_cache::scoped(self.semantic_source.ticket(), async move {
                 let id = request.id;
                 let payload = request.payload;
                 let batch_proxy = proxy.clone();
@@ -529,10 +528,10 @@ impl DesktopReader {
                 let _ = proxy.send_event(UserEvent::ReaderTranslation(
                     TranslationTaskMessage::Complete(crate::async_task::TaskResult { id, result }),
                 ));
-            });
+            }));
             self.translation.task.attach_worker(worker);
         }
-        if let Some(request) = self.translation.toc_task.take_pending() {
+        if !self.auto_content_paused() && let Some(request) = self.translation.toc_task.take_pending() {
             let book_id = self.book_id.clone();
             let scheduler = self.semantic_layout.scheduler.clone();
             let task = rebook_app_core::reading_ai::Task {
@@ -560,7 +559,7 @@ impl DesktopReader {
                 .collect();
             let proxy = proxy.clone();
             let worker =
-                runtime.spawn(async move {
+                runtime.spawn(rebook_app_core::reading_cache::scoped(self.semantic_source.ticket(), async move {
                     let id = request.id;
                     let payload = request.payload;
                     let cache_inputs = if all_toc_inputs.is_empty() {
@@ -635,7 +634,7 @@ impl DesktopReader {
                     let _ = proxy.send_event(UserEvent::ReaderTocTranslation(
                         TocTranslationTaskMessage { id, result },
                     ));
-                });
+                }));
             self.translation.toc_task.attach_worker(worker);
         }
         self.spawn_pending_pdf_toc(runtime, proxy);
@@ -793,7 +792,7 @@ impl DesktopReader {
     fn spawn_pending_pdf_ocr(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if let Some(request) = self.pdf_ocr.task.take_pending() {
             let proxy = proxy.clone();
@@ -830,7 +829,7 @@ impl DesktopReader {
     fn spawn_pending_pdf_toc(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if let Some(request) = self.pdf_toc.task.take_pending() {
             let proxy = proxy.clone();
@@ -1173,24 +1172,22 @@ impl DesktopReader {
                 let _ = self
                     .translation_source
                     .set_mode(self.plugin_settings.translation_mode);
-                let mut style = self.reader.style().clone();
+                let previous_style = self.reader.style();
+                let mut style = previous_style.clone();
                 style.column_gap = if fixed_page {
                     0.0
                 } else {
                     rebook_layout::ReaderStyle::default().column_gap
                 };
-                let leave_focus_mode = fixed_page && self.is_focus_mode();
-                if leave_focus_mode {
-                    let preferences = crate::preferences::load_reader_preferences()
-                        .unwrap_or_else(|_| crate::preferences::ReaderPreferences::default());
-                    style.spread = preferences.spread;
-                    style.typesetting = super::effective_typesetting(
-                        crate::preferences::ReadingMode::Classic,
-                        &preferences.typesetting,
-                    );
-                    style.minimum_paragraph_gap = 0.0;
-                }
-                self.semantic_source.set_unified_citations(
+                let configured = self.configured_layout;
+                let layout = super::ReadingLayout::resolve(fixed_page, configured.mode, configured.spread);
+                layout.apply(&mut style, &self.configured_typesetting);
+                style.focus_footnote_icons = !fixed_page;
+                if fixed_page {style.typesetting.mode=rebook_layout::TypesettingMode::Book;}
+                self.discard_prepared_layout();
+                let _=self.translation_source.clear();
+                self.semantic_source.configure_desktop(
+                    &crate::plugins::pdf_native::cache_identity(&self.book_id,self.rewrite_source.as_ref()),&self.plugin_settings,
                     !fixed_page
                         && style.typesetting.mode == rebook_layout::TypesettingMode::Unified,
                 );
@@ -1201,9 +1198,8 @@ impl DesktopReader {
                     Ok(snapshot) => {
                         self.pdf_ocr.mode = mode;
                         self.invalidate_semantic_plan("pdf_ocr_mode_changed");
-                        if leave_focus_mode {
-                            self.leave_focus_mode_for_pdf();
-                        }
+                        self.reset_layout_anchors();
+                        self.finish_mode_change(layout.mode);
                         self.apply_snapshot(snapshot, SnapshotEffects::static_content_change());
                         self.pdf_ocr
                             .retired_sources
@@ -1216,6 +1212,11 @@ impl DesktopReader {
                     }
                     Err(error) => {
                         controller.set_mode(previous_mode);
+                        self.semantic_source.configure_desktop(
+                            &crate::plugins::pdf_native::cache_identity(&self.book_id,self.rewrite_source.as_ref()),&self.plugin_settings,
+                            previous_style.focus_footnote_icons
+                                && previous_style.typesetting.mode == rebook_layout::TypesettingMode::Unified,
+                        );
                         self.rewrite_source.clear_parsed_cache();
                         let previous_fixed_page = previous_mode == PdfOcrViewMode::Original;
                         self.translation_source
@@ -1661,7 +1662,7 @@ impl DesktopReader {
     pub(crate) fn paste_chat_images(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if self.chat.paste_task.is_pending() {
             return;
@@ -1818,6 +1819,13 @@ impl DesktopReader {
             return;
         }
         match resolve_chat_command(&raw) {
+            ChatCommandResolution::Disabled => {
+                self.chat.error = Some(
+                    self.language
+                        .text("已停用正文改写技能。", "The rewrite command is disabled.")
+                        .into(),
+                );
+            }
             ChatCommandResolution::MissingArguments {
                 message,
                 insert_text,
@@ -2314,7 +2322,6 @@ impl DesktopReader {
             source: Arc::clone(&self.source),
             format: self.format,
             kind,
-            rewrite_source: Arc::clone(&self.rewrite_source),
             book_id: self.book_id.clone(),
             selection,
             annotations: self.highlights.clone(),
@@ -2446,58 +2453,6 @@ impl DesktopReader {
         match message.result {
             Ok(response) => {
                 log_completed_chat(message.id, &response);
-                if !response.rewrite_transactions.is_empty() {
-                    self.invalidate_semantic_plan("chat_rewrite_completed");
-                    match self.reader.refresh_source() {
-                        Ok(snapshot) => {
-                            self.apply_snapshot(
-                                snapshot,
-                                SnapshotEffects {
-                                    marks: MarkRetention::ClearAll,
-                                    ..SnapshotEffects::static_content_change()
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            let rollback_error = response
-                                .rewrite_transactions
-                                .clone()
-                                .into_iter()
-                                .rev()
-                                .find_map(|transaction| {
-                                    self.rewrite_source.rollback(transaction).err()
-                                });
-                            let language = self.language;
-                            let message = match (language.resolved(), rollback_error) {
-                                (
-                                    crate::preferences::AppLanguage::SimplifiedChinese,
-                                    Some(rollback_error),
-                                ) => format!(
-                                    "应用正文改写失败：{error}；回滚也失败：{rollback_error}"
-                                ),
-                                (
-                                    crate::preferences::AppLanguage::English,
-                                    Some(rollback_error),
-                                ) => {
-                                    format!(
-                                        "Failed to apply the content rewrite: {error}; rollback also failed: {rollback_error}"
-                                    )
-                                }
-                                (crate::preferences::AppLanguage::SimplifiedChinese, None) => {
-                                    format!("应用正文改写失败：{error}")
-                                }
-                                (crate::preferences::AppLanguage::English, None) => {
-                                    format!("Failed to apply the content rewrite: {error}")
-                                }
-                                (crate::preferences::AppLanguage::System, _) => unreachable!(),
-                            };
-                            if let Some(chat) = self.chat_state_mut_by_session(session_id) {
-                                chat.error = Some(message);
-                            }
-                            return;
-                        }
-                    }
-                }
                 if let Some(chat) = self.chat_state_mut_by_session(session_id) {
                     chat.messages.push(ChatTurn {
                         thinking_seconds,
@@ -2658,8 +2613,9 @@ impl DesktopReader {
             return;
         }
         self.translation_source.set_fixed_page_replacement_only(
-            self.format == rebook_formats::BookFormat::Pdf
-                && self.pdf_ocr.mode == PdfOcrViewMode::Original,
+            self.fixed_epub()
+                || (self.format == rebook_formats::BookFormat::Pdf
+                    && self.pdf_ocr.mode == PdfOcrViewMode::Original),
         );
         if let Err(error) = self
             .translation_source
@@ -2676,6 +2632,7 @@ impl DesktopReader {
             return;
         }
         self.translation.enabled = true;
+        self.resume_content_after_navigation();
         if let Some(paths) = rebook_app_core::environment::paths() {
             let _ = rebook_app_core::reading::save_book_translation_enabled(
                 paths.data_dir(),
@@ -2710,7 +2667,7 @@ impl DesktopReader {
     }
 
     pub(super) fn queue_toc_translation(&mut self) {
-        if !self.translation.enabled || self.translation.toc_task.is_pending() {
+        if self.auto_content_paused() || !self.translation.enabled || self.translation.toc_task.is_pending() {
             return;
         }
         let mut toc_ids = Vec::new();
@@ -2920,8 +2877,19 @@ impl DesktopReader {
     pub(super) fn current_translation_ranges(
         &mut self,
     ) -> Result<Vec<(usize, Vec<SourceRange>)>, rebook_reader::ReaderError> {
-        // Preserve translation's original page-level lookahead, including focus
-        // mode. Image sources let AI inspect formulas inside the same envelope.
+        // Translate in page-local coordinates, including a zoomed right page
+        // or the two parts of a spread visible across a scroll boundary.
+        let visible_sources = |page: &rebook_renderer::PageDisplayList, view: kurbo::Rect| {
+            page.content_sources()
+                .into_iter()
+                .filter(|range| {
+                    page.source_rects(std::slice::from_ref(range))
+                        .iter()
+                        .any(|r| !r.intersect(view).is_zero_area())
+                })
+                .collect::<Vec<_>>()
+        };
+        let view = self.pdf_zoom.visible_rect();
         if self.is_scroll_mode()
             && let Some((layout, viewport)) = self.scroll_section.as_ref().zip(self.scroll_viewport)
         {
@@ -2933,8 +2901,35 @@ impl DesktopReader {
             return Ok(layout
                 .pages
                 .iter()
-                .filter(|entry| positions.contains(&entry.position))
-                .map(|entry| (entry.position.section_index, entry.page.content_sources()))
+                .enumerate()
+                .filter(|(_, entry)| positions.contains(&entry.position))
+                .map(|(i, entry)| {
+                    let ranges = if let Some(view) =
+                        view.filter(|_| entry.page.authored_paper().is_some())
+                    {
+                        let y = layout.page_tops[i] + padding
+                            - viewport.offset_y
+                            - layout.page_origins[i];
+                        visible_sources(&entry.page, view - kurbo::Vec2::new(0., f64::from(y)))
+                    } else {
+                        entry.page.content_sources()
+                    };
+                    (entry.position.section_index, ranges)
+                })
+                .filter(|(_, ranges)| !ranges.is_empty())
+                .collect());
+        }
+        if self.reader.current_page().authored_paper().is_some()
+            && let Some(view) = view
+        {
+            return Ok(self
+                .reader
+                .current_spread_pages()?
+                .into_iter()
+                .map(|(position, page, x)| {
+                    let local = view - kurbo::Vec2::new(f64::from(x), 0.);
+                    (position.section_index, visible_sources(&page, local))
+                })
                 .filter(|(_, ranges)| !ranges.is_empty())
                 .collect());
         }
@@ -2994,7 +2989,6 @@ fn log_completed_chat(id: u64, response: &ChatResponse) {
             crate::diagnostics::Field::U64("id", id),
             crate::diagnostics::Field::Usize("response_chars", response.content.chars().count()),
             crate::diagnostics::Field::Usize("response_lines", response.content.lines().count()),
-            crate::diagnostics::Field::Usize("rewrites", response.rewrites.len()),
             crate::diagnostics::Field::Usize("render_blocks", summary.render_blocks),
             crate::diagnostics::Field::Usize("plain_fences", summary.plain_fenced_code),
             crate::diagnostics::Field::Usize("tables", summary.tables),
@@ -3162,6 +3156,22 @@ mod tests {
 
     fn pasted_image() -> crate::plugins::chat_media::PendingChatImage {
         crate::plugins::chat_media::PendingChatImage::from_clipboard(1, 1, 1, vec![7; 4]).unwrap()
+    }
+
+    #[test]
+    fn retired_rewrite_command_keeps_the_draft_and_never_queues_chat() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        reader.chat.input = "/REWRITE simplify".into();
+        reader.chat.pending_images.push(pasted_image());
+        reader.send_chat();
+        assert!(!reader.chat.task.is_pending());
+        assert!(reader.chat.messages.is_empty());
+        assert_eq!(
+            reader.chat.error.as_deref(),
+            Some("The rewrite command is disabled.")
+        );
+        assert_eq!(reader.chat.input, "/REWRITE simplify");
+        assert_eq!(reader.chat.pending_images.len(), 1);
     }
 
     #[test]

@@ -180,6 +180,18 @@ impl LayerRenderer {
         self.scene = None;
     }
 
+    pub(super) fn release_offscreen(&mut self) -> usize {
+        let before = self.bytes;
+        self.tiles.retain(|_, tile| {
+            if tile.used == self.epoch {
+                return true;
+            }
+            self.bytes -= texture_bytes(tile.pixels.size);
+            false
+        });
+        before - self.bytes
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.pending
     }
@@ -428,7 +440,6 @@ impl LayerRenderer {
                 scene.pop_layer();
                 for image in &slot.images {
                     if seen_images.insert(image.data.id()) {
-                        renderer.mark_override_image_dirty(image);
                         stats.image_bytes += image.data.len();
                         stats.images.push(image.clone());
                     }

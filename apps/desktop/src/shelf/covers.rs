@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{ColorImage, Context, TextureHandle};
@@ -12,6 +14,26 @@ const READER_BUDGET: usize = 4 * 1024 * 1024;
 type Key = (String, u32, [u32; 2]);
 const SHELF_SIZE: [u32; 2] = [160, 228];
 
+/// Keep file I/O and hashing off the UI thread. Books without a persisted
+/// cover can still supply an embedded image from the active publication.
+#[derive(Clone)]
+pub(crate) enum CoverSource {
+    File(PathBuf),
+    Embedded(Arc<[u8]>),
+}
+
+impl From<&Path> for CoverSource {
+    fn from(path: &Path) -> Self {
+        Self::File(path.to_owned())
+    }
+}
+
+impl From<&CoverSource> for CoverSource {
+    fn from(source: &CoverSource) -> Self {
+        source.clone()
+    }
+}
+
 struct Entry {
     texture: TextureHandle,
     bytes: usize,
@@ -21,7 +43,7 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct CoverCache {
     entries: HashMap<Key, Entry>,
-    wanted: Vec<(Key, Arc<[u8]>)>,
+    wanted: Vec<(Key, CoverSource)>,
     failed: HashSet<Key>,
     in_flight: HashSet<Key>,
     job: BackgroundJob<(u64, Vec<(Key, Option<ColorImage>)>)>,
@@ -56,7 +78,8 @@ impl CoverCache {
                         Entry {
                             texture,
                             bytes,
-                            touched: self.frame,
+                            // Only a lookup during layout pins a completed decode.
+                            touched: self.frame.wrapping_sub(1),
                         },
                     );
                 } else {
@@ -67,15 +90,15 @@ impl CoverCache {
         self.wanted.clear();
     }
 
-    pub fn texture(&mut self, ctx: &Context, id: &str, bytes: &[u8]) -> Option<TextureHandle> {
-        self.texture_sized(ctx, id, bytes, SHELF_SIZE)
+    pub fn texture(&mut self, ctx: &Context, id: &str, path: &Path) -> Option<TextureHandle> {
+        self.texture_sized(ctx, id, path, SHELF_SIZE)
     }
 
     pub fn texture_sized(
         &mut self,
         ctx: &Context,
         id: &str,
-        bytes: &[u8],
+        source: impl Into<CoverSource>,
         size: [u32; 2],
     ) -> Option<TextureHandle> {
         // Quantized DPI avoids generating a new texture for each small scale change.
@@ -98,11 +121,12 @@ impl CoverCache {
             entry.touched = self.frame;
             return Some(entry.texture.clone());
         }
-        if !self.failed.contains(&key)
+        if self.wanted.len() < 2
+            && !self.failed.contains(&key)
             && !self.in_flight.contains(&key)
             && !self.wanted.iter().any(|(pending, _)| pending == &key)
         {
-            self.wanted.push((key, Arc::from(bytes)));
+            self.wanted.push((key, source.into()));
         }
         None
     }
@@ -115,19 +139,21 @@ impl CoverCache {
         if self.job.is_running() || self.wanted.is_empty() {
             return;
         }
-        let requests = self.wanted.iter().take(2).cloned().collect::<Vec<_>>();
+        let requests = std::mem::take(&mut self.wanted);
         self.in_flight
             .extend(requests.iter().map(|(key, _)| key.clone()));
         let generation = self.generation;
         self.job.start(
             runtime,
             move || {
+                let cache = crate::smoke::project_dirs()
+                    .map(|dirs| dirs.cache_dir().join("cover-thumbnails-v2"));
                 (
                     generation,
                     requests
                         .into_iter()
-                        .map(|(key, bytes)| {
-                            let image = thumbnail(&bytes, key.1, key.2).ok();
+                        .map(|(key, source)| {
+                            let image = thumbnail(&source, key.1, key.2, cache.as_deref()).ok();
                             (key, image)
                         })
                         .collect(),
@@ -164,20 +190,40 @@ impl CoverCache {
         }
     }
 
-    pub fn suspend(&mut self) {
+    /// Hidden windows may not paint again for a long time. Return only IDs
+    /// whose last handle was dropped so the renderer can free them immediately.
+    pub(crate) fn release_offscreen(&mut self, ctx: &Context) -> Vec<egui::TextureId> {
+        self.cancel_pending();
+        let mut removed = Vec::new();
+        self.entries.retain(|_, entry| {
+            if entry.touched == self.frame {
+                return true;
+            }
+            removed.push(entry.texture.id());
+            false
+        });
+        let manager = ctx.tex_manager();
+        let manager = manager.read();
+        removed.retain(|id| manager.meta(*id).is_none());
+        removed
+    }
+
+    fn cancel_pending(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.frame = self.frame.wrapping_add(1);
         self.wanted.clear();
         self.in_flight.clear();
+    }
+
+    pub fn suspend(&mut self) {
+        self.cancel_pending();
+        self.frame = self.frame.wrapping_add(1);
         self.trim_to(READER_BUDGET);
     }
 
     pub fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.cancel_pending();
         self.entries.clear();
-        self.wanted.clear();
         self.failed.clear();
-        self.in_flight.clear();
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -194,30 +240,100 @@ impl CoverCache {
     }
 }
 
-fn thumbnail(bytes: &[u8], scale: u32, size: [u32; 2]) -> Result<ColorImage, image::ImageError> {
-    let width = size[0] * scale;
-    let height = size[1] * scale;
-    let digest = format!("{:x}", Sha256::digest(bytes));
-    let path = crate::smoke::project_dirs().map(|p| {
-        p.cache_dir()
-            .join("cover-thumbnails-v2")
-            .join(if size == SHELF_SIZE {
-                format!("{digest}-{scale}.png")
-            } else {
-                format!("{digest}-{scale}-{}x{}.png", size[0], size[1])
-            })
-    });
-    let cached = path
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|bytes| image::load_from_memory(&bytes).ok())
-        .filter(|im| im.width() <= width && im.height() <= height);
-    let image = if let Some(image) = cached {
-        image
+// One small record per source, shared by all thumbnail dimensions. The PNGs
+// remain content-addressed, so existing v2 thumbnails work on the first run.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        })
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CoverIndex {
+    stamp: FileStamp,
+    digest: [u8; 32],
+}
+
+fn index_path(cache: &Path, file: &Path) -> PathBuf {
+    let key = Sha256::digest(file.as_os_str().as_encoded_bytes());
+    cache.join("index-v1").join(format!("{key:x}.json"))
+}
+
+fn thumbnail_path(cache: &Path, digest: &[u8; 32], scale: u32, size: [u32; 2]) -> PathBuf {
+    let digest = sha2::digest::Output::<Sha256>::from(*digest);
+    cache.join(if size == SHELF_SIZE {
+        format!("{digest:x}-{scale}.png")
+    } else {
+        format!("{digest:x}-{scale}-{}x{}.png", size[0], size[1])
+    })
+}
+
+fn cached_image(path: &Path, bounds: [u32; 2]) -> Option<image::DynamicImage> {
+    let bytes = fs::read(path).ok()?;
+    image::load_from_memory(&bytes)
+        .ok()
+        .filter(|im| im.width() <= bounds[0] && im.height() <= bounds[1])
+}
+
+fn thumbnail(
+    source: &CoverSource,
+    scale: u32,
+    size: [u32; 2],
+    cache: Option<&Path>,
+) -> Result<ColorImage, image::ImageError> {
+    let bounds = size.map(|d| d * scale);
+    let mut pending_index = None;
+    let file_bytes;
+    let bytes: &[u8] = match source {
+        CoverSource::Embedded(bytes) => bytes,
+        CoverSource::File(file) => {
+            if let Some(cache) = cache
+                && let Some(stamp) = FileStamp::read(file)
+            {
+                let index = index_path(cache, file);
+                if let Ok(record) = fs::read(&index)
+                    && let Ok(record) = serde_json::from_slice::<CoverIndex>(&record)
+                    && record.stamp == stamp
+                    && let Some(image) =
+                        cached_image(&thumbnail_path(cache, &record.digest, scale, size), bounds)
+                {
+                    return Ok(color_image(image));
+                }
+                pending_index = Some((index, file, stamp));
+            }
+            file_bytes = fs::read(file)?;
+            &file_bytes
+        }
+    };
+
+    let digest = Sha256::digest(bytes).into();
+    let path = cache.map(|dir| thumbnail_path(dir, &digest, scale, size));
+    let image = if let Some(cached) = path.as_deref().and_then(|p| cached_image(p, bounds)) {
+        cached
     } else {
         let image = rebook_layout::image_processing::resize(
             image::load_from_memory(bytes)?,
-            [width, height],
+            bounds,
             image::imageops::FilterType::Lanczos3,
         );
         if let Some(path) = path {
@@ -226,24 +342,98 @@ fn thumbnail(bytes: &[u8], scale: u32, size: [u32; 2]) -> Result<ColorImage, ima
                 .write_to(&mut encoded, image::ImageFormat::Png)
                 .is_ok()
             {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).ok();
-                }
-                crate::persistence::write_bytes_atomic(&path, encoded.get_ref()).ok();
+                let _ = crate::persistence::write_bytes_atomic(&path, encoded.get_ref());
             }
         }
         image
     };
+    // Never associate an old digest with a file replaced during this job.
+    if let Some((index, file, stamp)) = pending_index
+        && FileStamp::read(file).as_ref() == Some(&stamp)
+    {
+        let _ = crate::persistence::write_json_atomic(&index, &CoverIndex { stamp, digest });
+    }
+    Ok(color_image(image))
+}
+
+fn color_image(image: image::DynamicImage) -> ColorImage {
     let rgba = image.into_rgba8();
-    Ok(ColorImage::from_rgba_unmultiplied(
+    ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
-    ))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_thumbnail_skips_original_and_invalidates_after_replacement() {
+        let dir = std::env::temp_dir().join(format!("torto-cover-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("book.cover");
+        let source = CoverSource::File(file.clone());
+        let cache = dir.join("cache");
+        let index = index_path(&cache, &file);
+        let load = || thumbnail(&source, 1, SHELF_SIZE, Some(&cache)).unwrap();
+
+        // An intentionally undecodable source proves that a warm index hit
+        // does not need to hash or decode the original.
+        fs::write(&file, b"not an image").unwrap();
+        let digest = [7; 32];
+        let record = CoverIndex {
+            stamp: FileStamp::read(&file).unwrap(),
+            digest,
+        };
+        crate::persistence::write_json_atomic(&index, &record).unwrap();
+        let png = thumbnail_path(&cache, &digest, 1, SHELF_SIZE);
+        image::DynamicImage::new_rgb8(2, 3).save(&png).unwrap();
+        assert_eq!(load().size, [2, 3]);
+
+        let original = image::DynamicImage::new_rgb8(320, 456);
+        original
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(load().size, [160, 228]);
+        let digest = Sha256::digest(fs::read(&file).unwrap());
+        let thumbnail_file = cache.join(format!("{digest:x}-1.png"));
+        assert!(thumbnail_file.is_file());
+        fs::write(&index, b"corrupt index").unwrap();
+        assert_eq!(load().size, [160, 228]);
+        let restored: CoverIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        assert_eq!(&restored.digest[..], &digest[..]);
+        fs::write(&thumbnail_file, b"corrupt thumbnail").unwrap();
+        assert_eq!(load().size, [160, 228]);
+        assert!(cached_image(&thumbnail_file, SHELF_SIZE).is_some());
+        assert_eq!(
+            thumbnail(&source, 2, SHELF_SIZE, Some(&cache))
+                .unwrap()
+                .size,
+            [320, 456]
+        );
+        assert_eq!(
+            thumbnail(&source, 1, [48, 72], Some(&cache)).unwrap().size[0],
+            48
+        );
+        fs::remove_file(&file).unwrap();
+        assert!(thumbnail(&source, 1, SHELF_SIZE, Some(&cache)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_batch_of_paths_is_queued_per_frame() {
+        let mut cache = CoverCache::default();
+        let ctx = Context::default();
+        for _ in 0..3 {
+            cache.begin_frame(&ctx);
+            for i in 0..40 {
+                cache.texture(&ctx, &i.to_string(), Path::new("not-read-on-ui-thread"));
+            }
+            assert_eq!(cache.pending_decode_count(), 2);
+            assert!(cache.failed.is_empty());
+        }
+    }
 
     #[test]
     fn suspended_cover_worker_cannot_restore_stale_textures() {
@@ -306,15 +496,62 @@ mod tests {
         assert_eq!(cache.bytes(), 8);
     }
     #[test]
+    fn pressure_releases_only_unshared_offscreen_textures_and_cancels_pending_work() {
+        let ctx = Context::default();
+        let mut cache = CoverCache::default();
+        cache.begin_frame(&ctx);
+        let mut shared = None;
+        let mut released = None;
+        for name in ["offscreen", "visible", "shared"] {
+            let texture = ctx.load_texture(
+                name,
+                ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                egui::TextureOptions::LINEAR,
+            );
+            match name {
+                "shared" => shared = Some(texture.clone()),
+                "offscreen" => released = Some(texture.id()),
+                _ => {}
+            }
+            cache.entries.insert(
+                (name.into(), 1, SHELF_SIZE),
+                Entry {
+                    texture,
+                    bytes: 4,
+                    touched: if name == "visible" { cache.frame } else { 0 },
+                },
+            );
+        }
+        let generation = cache.generation;
+        cache.in_flight.insert(("pending".into(), 1, SHELF_SIZE));
+        cache.texture(&ctx, "next", Path::new("next.png"));
+        assert_eq!(cache.release_offscreen(&ctx), vec![released.unwrap()]);
+        assert_ne!(cache.generation, generation);
+        assert!(cache.in_flight.is_empty() && cache.wanted.is_empty());
+        assert_eq!(cache.bytes(), 4);
+        assert!(cache.release_offscreen(&ctx).is_empty());
+        let shared = shared.unwrap();
+        assert!(ctx.tex_manager().read().meta(shared.id()).is_some());
+        cache.begin_frame(&ctx);
+        assert!(
+            cache
+                .texture(&ctx, "visible", Path::new("visible.png"))
+                .is_some()
+        );
+        assert_eq!(cache.pending_decode_count(), 0);
+    }
+
+    #[test]
     fn large_cover_is_reduced_to_the_physical_card_size() {
         let image = image::DynamicImage::new_rgba8(2007, 2719);
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let result = thumbnail(png.get_ref(), 2, SHELF_SIZE).unwrap();
+        let source = CoverSource::Embedded(png.into_inner().into());
+        let result = thumbnail(&source, 2, SHELF_SIZE, None).unwrap();
         assert!(result.size[0] <= 320 && result.size[1] <= 456);
         assert!(result.pixels.len() * 4 < 600_000);
         for size in [[48, 72], [100, 150], [52, 74]] {
-            let result = thumbnail(png.get_ref(), 2, size).unwrap();
+            let result = thumbnail(&source, 2, size, None).unwrap();
             assert!(result.size[0] <= size[0] as usize * 2);
             assert!(result.size[1] <= size[1] as usize * 2);
         }
@@ -342,7 +579,7 @@ mod tests {
         for size in [[48, 72], [100, 150], [52, 74]] {
             assert_eq!(
                 cache
-                    .texture_sized(&ctx, "book", &[1, 2, 3], size)
+                    .texture_sized(&ctx, "book", Path::new("unused.cover"), size)
                     .unwrap()
                     .id(),
                 expected
@@ -361,11 +598,12 @@ mod tests {
         let image = image::DynamicImage::new_rgb8(400, 600);
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let source = CoverSource::Embedded(png.into_inner().into());
         let (sender, receiver) = std::sync::mpsc::channel();
         cache.begin_frame(&ctx);
         assert!(
             cache
-                .texture_sized(&ctx, "reader", png.get_ref(), [52, 74])
+                .texture_sized(&ctx, "reader", &source, [52, 74])
                 .is_none()
         );
         assert_eq!(cache.wanted.len(), 1);
@@ -378,13 +616,13 @@ mod tests {
             .unwrap();
         cache.begin_frame(&ctx);
         let texture = cache
-            .texture_sized(&ctx, "reader", png.get_ref(), [52, 74])
+            .texture_sized(&ctx, "reader", &source, [52, 74])
             .unwrap();
         assert!(texture.size()[0] <= 52 && texture.size()[1] <= 74);
         assert!(cache.wanted.is_empty());
         cache.remove("reader");
         let (sender, receiver) = std::sync::mpsc::channel();
-        cache.texture_sized(&ctx, "reader", png.get_ref(), [52, 74]);
+        cache.texture_sized(&ctx, "reader", &source, [52, 74]);
         cache.spawn(&runtime, move || {
             sender.send(()).unwrap();
         });
@@ -404,10 +642,11 @@ mod tests {
         let image = image::DynamicImage::new_rgba8(100, 150);
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let source = CoverSource::Embedded(png.into_inner().into());
         let (sender, receiver) = std::sync::mpsc::channel();
         assert!(
             cache
-                .texture_sized(&ctx, "book", png.get_ref(), [48, 72])
+                .texture_sized(&ctx, "book", &source, [48, 72])
                 .is_none()
         );
         cache.spawn(&runtime, move || {
@@ -415,7 +654,7 @@ mod tests {
         });
         for _ in 0..5 {
             cache.begin_frame(&ctx);
-            cache.texture_sized(&ctx, "book", png.get_ref(), [48, 72]);
+            cache.texture_sized(&ctx, "book", &source, [48, 72]);
             assert!(cache.wanted.is_empty());
         }
         receiver
@@ -424,7 +663,7 @@ mod tests {
         cache.begin_frame(&ctx);
         assert!(
             cache
-                .texture_sized(&ctx, "book", png.get_ref(), [48, 72])
+                .texture_sized(&ctx, "book", &source, [48, 72])
                 .is_some()
         );
         assert!(cache.in_flight.is_empty());

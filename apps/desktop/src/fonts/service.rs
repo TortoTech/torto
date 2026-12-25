@@ -390,20 +390,67 @@ pub(crate) fn family_status(ctx: &egui::Context, family: &str) -> Option<Status>
         return None;
     }
     let labels = ctx.data(|data| data.get_temp::<Labels>(egui::Id::unique("downloaded-font-labels")))?;
-    let mut worst = Status::Ready;
+    let mut downloading = false;
+    let mut failed = None;
+    let mut total = 0u64;
+    let mut completed = 0u64;
+    let mut ready = true;
     for index in indices {
-        match labels.statuses.get(index) {
-            Some(Status::Downloading(p)) => return Some(Status::Downloading(*p)),
-            Some(Status::Failed(err)) => worst = Status::Failed(err.clone()),
-            Some(Status::Pending) => {
-                if worst == Status::Ready {
-                    worst = Status::Pending;
-                }
+        let size = catalog().fonts[index].size.max(1) as u64;
+        total += size;
+        let percent = match labels.statuses.get(index) {
+            Some(Status::Ready) => 100,
+            Some(Status::Downloading(p)) => {
+                downloading = true;
+                ready = false;
+                u64::from(*p)
             }
-            _ => {}
-        }
+            Some(Status::Failed(err)) => {
+                failed = Some(err);
+                ready = false;
+                0
+            }
+            _ => {
+                ready = false;
+                0
+            }
+        };
+        completed += size * percent;
     }
-    Some(worst)
+    // A family may consist of several files downloaded in sequence. Only
+    // announce completion after every file passes verification.
+    Some(if downloading {
+        Status::Downloading((completed / total).min(99) as u8)
+    } else if let Some(err) = failed {
+        Status::Failed(err.clone())
+    } else if ready {
+        Status::Ready
+    } else {
+        Status::Pending
+    })
+}
+
+#[test]
+fn family_progress_includes_ready_files_and_waits_for_verification() {
+    let ctx = egui::Context::default();
+    let indices = catalog::indices_for_family("Literata");
+    assert_eq!(indices.len(), 2);
+    let mut statuses = vec![Status::Pending; catalog().fonts.len()];
+    let mut read = |a, b| {
+        statuses[indices[0]] = a;
+        statuses[indices[1]] = b;
+        publish_labels(&ctx, &statuses, &[], AppLanguage::English);
+        family_status(&ctx, "Literata").unwrap()
+    };
+    use Status::*;
+    let size = |i: usize| catalog().fonts[indices[i]].size;
+    let half = (100 * size(0) / (size(0) + size(1))) as u8;
+    assert_eq!(read(Downloading(100), Downloading(0)), Downloading(half));
+    assert_eq!(read(Ready, Downloading(0)), Downloading(half));
+    assert_eq!(read(Ready, Downloading(100)), Downloading(99));
+    assert_eq!(read(Ready, Failed("error".into())), Failed("error".into()));
+    assert_eq!(read(Ready, Ready), Ready);
+    assert_eq!(family_status(&ctx, "serif"), None);
 }
 
 pub(crate) fn family_label(ctx: &egui::Context, family: &str) -> String {

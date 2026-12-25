@@ -197,16 +197,39 @@ pub fn focus_footnote_text_in_section(
     target: &PublicationUrl,
     marker: &str,
 ) -> Option<String> {
-    let block = resolved_footnote_block(section, target)?;
-    normalize_resolved_footnote_text(&block_focus_text(block), marker)
+    let blocks = resolved_footnote_blocks(section, target)?;
+    let text = blocks.iter().map(block_focus_text).collect::<Vec<_>>().join("\n");
+    normalize_resolved_footnote_text(&text, marker)
 }
 
-fn resolved_footnote_block<'a>(section: &'a Section, target: &PublicationUrl) -> Option<&'a Block> {
+// Explicit note groups own their boundaries. For an ordinary notes appendix
+// preserve its readable layout and resolve just the requested span on demand.
+fn resolved_footnote_blocks<'a>(section: &'a Section, target: &PublicationUrl) -> Option<&'a [Block]> {
     let fragment = target.fragment()?;
     let anchor = &section.anchors.iter().find(|a| a.fragment == fragment)?.source;
-    section.blocks.iter()
+    if let Some(note) = section.blocks.iter()
         .find_map(|block| note_definition_containing_anchor(block, anchor))
-        .or_else(|| section.blocks.iter().find_map(|block| find_block_containing_anchor(block, anchor)))
+    {
+        return Some(std::slice::from_ref(note));
+    }
+    let start = section.blocks.iter().position(|b| find_block_containing_anchor(b, anchor).is_some())?;
+    let tail = &section.blocks[start..];
+    if anchor.text_offset != 0 || !matches!(tail[0], Block::Text(_))
+        || !section.blocks.iter().find_map(|block| match block {
+            Block::Text(t) if t.kind.is_heading() => Some(rebook_html::is_notes_title(&text_block_focus_text(t))),
+            _ => None,
+        }).unwrap_or(false)
+    {
+        return Some(&tail[..1]);
+    }
+    // A new entry may start inside a list. Never absorb it or the next heading.
+    let continuation = tail[1..].iter().take_while(|block| {
+        matches!(block, Block::Quote(_) | Block::Text(_))
+            && !matches!(block, Block::Text(t) if t.kind.is_heading())
+            && block_source_range(block).is_some_and(|range| !section.anchors.iter()
+                .any(|a| a.source.node == range.start.node && a.source.text_offset == 0))
+    }).count();
+    Some(&tail[..=continuation])
 }
 
 pub fn find_block_containing_anchor<'a>(
@@ -274,6 +297,12 @@ fn after_note_marker(text: &str) -> &str {
 }
 
 fn strip_note_marker<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    if let Some((source, "")) = rebook_publication::split_note_number(marker)
+        && let Some((target, body)) = rebook_publication::split_note_number(text)
+        && source == target
+    {
+        return Some(after_note_marker(body));
+    }
     let value = note_marker_value(marker);
     if value.is_empty() {
         return None;
@@ -532,10 +561,10 @@ pub fn focus_footnote_markdown_in_section(
     marker: &str,
     unified: bool,
 ) -> Option<String> {
-    let block = resolved_footnote_block(section, target)?;
+    let blocks = resolved_footnote_blocks(section, target)?;
     let mut paragraphs = Vec::new();
     let mut removed_marker = false;
-    for text in block.text_blocks() {
+    for text in blocks.iter().flat_map(Block::text_blocks) {
         let mut content = text.content.clone();
         if paragraphs.is_empty() {
             // Remove the leading backlink before escaping Markdown or introducing
@@ -600,6 +629,56 @@ pub fn focus_footnote_markdown_in_section(
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    #[test]
+    fn appendix_note_boundaries_are_shared_by_popup_and_translation() {
+        let href = PublicationUrl::parse("notes.xhtml").unwrap();
+        let item = rebook_publication::SpineItem {
+            id: rebook_publication::SpineItemId::new("notes").unwrap(),
+            href: href.clone(),
+            media_type: "application/xhtml+xml".into(),
+            linear: true,
+            properties: vec![],
+        };
+        let section = rebook_html::parse_section(
+            "<html><body><h2>Appendix C. NOTES</h2><h3>Chapter 1</h3>
+             <p><a id='one'/>Intro</p><blockquote><p>Quoted text.</p></blockquote>
+             <ul><li><p><a id='two'/>List note</p></li><li><p>More</p></li></ul>
+             <p>After list.</p><p><a id='three'/>Following entry.</p></body></html>",
+            &item, |_| None,
+        ).unwrap();
+        let one = href.resolve("#one").unwrap();
+        let two = href.resolve("#two").unwrap();
+        let text = focus_footnote_text_in_section(&section, &one, "*").unwrap();
+        assert!(text.contains("Quoted text") && !text.contains("List note"));
+        let popup = focus_footnote_markdown_in_section(&section, &two, "*", true).unwrap();
+        assert!(popup.contains("More") && popup.contains("After list"));
+        assert!(!popup.contains("Following entry"));
+        assert_eq!(focus_footnote_translation_ranges_in_section(&section, &one).len(), 2);
+        assert_eq!(focus_footnote_translation_ranges_in_section(&section, &two).len(), 3);
+    }
+
+    #[test]
+    fn unstyled_note_gets_a_translation_placeholder_and_resolves_without_the_label() {
+        let href = PublicationUrl::parse("chapter.xhtml").unwrap();
+        let item = rebook_publication::SpineItem {
+            id: rebook_publication::SpineItemId::new("chapter").unwrap(),
+            href: href.clone(),
+            media_type: "application/xhtml+xml".into(),
+            linear: true,
+            properties: vec![],
+        };
+        let section = rebook_html::parse_section(
+            "<html><body><p>Claim<a href='#n'>①</a>.</p>
+             <p><span>1.</span> <a id='n'/>Explanation.</p></body></html>",
+            &item, |_| None,
+        ).unwrap();
+        let target = href.resolve("#n").unwrap();
+        assert_eq!(focus_footnote_text_in_section(&section, &target, "①").as_deref(), Some("Explanation."));
+        assert_eq!(focus_footnote_markdown_in_section(&section, &target, "①", true).as_deref(), Some("Explanation."));
+        let inputs = crate::plugins::prepare_translation_inputs(&section, false);
+        assert!(inputs[0].0.text.contains("<t-note-"));
+    }
+
     #[test]
     fn popup_keeps_emphasis_links_math_and_literal_punctuation() {
         let inline = vec![
@@ -743,11 +822,13 @@ pub fn focus_footnote_translation_ranges_in_section(
     section: &Section,
     target: &PublicationUrl,
 ) -> Vec<SourceRange> {
-    let Some(target_block) = resolved_footnote_block(section, target) else {
+    let Some(target_blocks) = resolved_footnote_blocks(section, target) else {
         return Vec::new();
     };
     let mut ranges = Vec::new();
-    collect_focus_footnote_translation_ranges(target_block, &mut ranges);
+    for block in target_blocks {
+        collect_focus_footnote_translation_ranges(block, &mut ranges);
+    }
     ranges
 }
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.tortotech.torto</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>Torto</name>
+  <summary>Read and annotate e-books and PDF files</summary>
+  <summary xml:lang="zh-CN">阅读和批注电子书与 PDF</summary>
+  <description>
+    <p>Torto is a native reader for EPUB, PDF, MOBI, AZW3, FB2, CBZ and CHM books. Organize a local library, open books in separate windows and keep highlights and notes alongside the text.</p>
+    <p xml:lang="zh-CN">Torto 支持 EPUB、PDF、MOBI、AZW3、FB2、CBZ 和 CHM。你可以管理本地书库，在独立窗口中阅读多本书，并为原文添加高亮和笔记。</p>
+  </description>
+  <launchable type="desktop-id">org.tortotech.torto.desktop</launchable>
+  <url type="homepage">https://github.com/TortoTech/torto</url>
+  <url type="bugtracker">https://github.com/TortoTech/torto/issues</url>
+  <provides><binary>torto</binary></provides>
+</component>

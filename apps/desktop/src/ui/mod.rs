@@ -2,7 +2,8 @@ mod action_tip;
 pub(crate) use action_tip::{ActionTip, ActionTipExt};
 mod dialog_button;
 pub(crate) use dialog_button::{
-    dialog_action_button, dialog_danger_button, dialog_submit_button, wide_primary_button,
+    dialog_action_button, dialog_actions, dialog_danger_button, dialog_submit_button, settings_action_button,
+    wide_primary_button,
 };
 mod http_loader;
 pub(crate) mod formula_notes;
@@ -272,6 +273,11 @@ pub(crate) fn footnote_link_color() -> Color32 {
     Color32::from_rgba_unmultiplied(r,g,b,a)
 }
 
+pub(crate) fn background_runtime(ctx: &egui::Context) -> tokio::runtime::Handle {
+    ctx.data(|data| data.get_temp(egui::Id::unique("desktop-runtime")))
+        .expect("desktop UI configured before dispatch")
+}
+
 pub(crate) fn configure(
     ctx: &egui::Context,
     interface_typography: &InterfaceTypography,
@@ -279,6 +285,7 @@ pub(crate) fn configure(
     language: AppLanguage,
     runtime: &tokio::runtime::Handle,
 ) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("desktop-runtime"), runtime.clone()));
     egui_extras::install_image_loaders(ctx);
     http_loader::install(ctx, runtime);
     svg_loader::install(ctx);
@@ -631,8 +638,51 @@ fn navigation_overlay(dark: bool, selected: bool, hovered: bool, pressed: bool) 
     }
 }
 
+pub(crate) fn singleline_field(ui: &mut Ui, width: f32, edit: egui::TextEdit<'_>) -> Response {
+    ui.add_sized(
+        [width, 36.0],
+        edit.align(Align2::LEFT_CENTER)
+            .margin(egui::Margin::symmetric(10, 0)),
+    )
+}
+
 pub(crate) fn icon_button(ui: &mut Ui, glyph: Icon) -> Response {
     selectable_icon_button(ui, glyph, false)
+}
+
+/// A floating remove control that never reserves space in its parent.
+pub(crate) fn corner_remove_button(
+    ui: &mut Ui,
+    owner: Rect,
+    id: egui::Id,
+    label: &str,
+) -> Option<Response> {
+    let center = owner.right_top() + Vec2::new(-1.0, 1.0);
+    let rect = Rect::from_center_size(center, Vec2::splat(16.0));
+    if !ui.rect_contains_pointer(owner) && !ui.rect_contains_pointer(rect) {
+        return None;
+    }
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    let response = response.action_tip(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let colors = palette();
+    ui.painter().circle(
+        center,
+        7.5,
+        colors.surface.blend(action_fill(&response, false)),
+        Stroke::new(1.0, colors.border),
+    );
+    paint_icon(
+        ui,
+        Rect::from_center_size(center, Vec2::splat(11.0)),
+        Icon::X,
+        if response.hovered() { colors.text } else { colors.muted },
+    );
+    Some(response)
+}
+
+pub(crate) fn danger_icon_button(ui: &mut Ui, glyph: Icon) -> Response {
+    painted_icon_button(ui, glyph, IconState::Danger, ICON_BUTTON_SIZE, 16.0)
 }
 
 pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> Response {
@@ -679,7 +729,13 @@ pub(crate) fn small_icon_button(ui: &mut Ui, glyph: Icon) -> Response {
 /// A help or status glyph uses the same hover surface as a small action,
 /// while leaving clicks and keyboard focus to actual buttons.
 pub(crate) fn hint_icon(ui: &mut Ui, glyph: Icon, color: Color32, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(SMALL_ICON_BUTTON_SIZE), Sense::hover());
+    hint_icon_internal(ui,glyph,color,label,false)
+}
+pub(crate) fn reading_help(ui:&mut Ui,label:&str)->Response{
+    hint_icon_internal(ui,Icon::CircleHelp,palette().muted,label,true)
+}
+fn hint_icon_internal(ui:&mut Ui,glyph:Icon,color:Color32,label:&str,interactive:bool)->Response{
+    let (rect,response)=ui.allocate_exact_size(Vec2::splat(SMALL_ICON_BUTTON_SIZE),if interactive{Sense::click()}else{Sense::hover()});
     if ui.is_rect_visible(rect) {
         let fill = action_fill(&response, false);
         if fill != Color32::TRANSPARENT {
@@ -687,13 +743,15 @@ pub(crate) fn hint_icon(ui: &mut Ui, glyph: Icon, color: Color32, label: &str) -
         }
         paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), glyph, color);
     }
-    response.on_hover_cursor(egui::CursorIcon::Help).action_tip(label)
+    let response=response.on_hover_cursor(egui::CursorIcon::Help);
+    if interactive {response.help_tip(label)}else{response.action_tip(label)}
 }
 
 pub(crate) const ICON_BUTTON_SIZE: f32 = 32.0;
 
 enum IconState {
     Action(bool),
+    Danger,
     Navigation(bool),
 }
 
@@ -718,9 +776,11 @@ fn painted_icon_button(
     let palette = palette();
     let fill = match state {
         IconState::Action(selected) => action_fill(&response, selected),
+        IconState::Danger => action_fill(&response, false),
         IconState::Navigation(selected) => navigation_fill(&response, selected),
     };
     let foreground = match state {
+        IconState::Danger => palette.error_text,
         IconState::Action(true) => palette.accent_text,
         IconState::Navigation(true) => palette.text,
         _ if response.hovered() || response.is_pointer_button_down_on() => palette.text,
@@ -788,35 +848,67 @@ pub(crate) fn visually_centered_text_y(center: f32, galley: &egui::Galley) -> f3
     center - galley.mesh_bounds.center().y
 }
 
-/// Full-width navigation/menu row with left-aligned icon and label.
+pub(crate) fn popup_frame(style: &egui::Style, progress: f32) -> egui::Frame {
+    egui::Frame::popup(style)
+        .fill(palette().surface.gamma_multiply(progress))
+        .stroke(egui::Stroke::new(
+            1.0,
+            palette().border.gamma_multiply(progress),
+        ))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: egui::Color32::from_black_alpha((32.0 * progress) as u8),
+        })
+        .corner_radius(9)
+        .inner_margin(6)
+}
+
+/// Shared by settings, the reader and shelf menus.
 pub(crate) fn navigation_button(ui: &mut Ui, glyph: Icon, label: &str, selected: bool) -> Response {
+    navigation_row(ui, Some(glyph), label, selected, None, palette().text)
+}
+
+pub(crate) fn navigation_row(
+    ui: &mut Ui,
+    glyph: Option<Icon>,
+    label: &str,
+    selected: bool,
+    trailing: Option<Icon>,
+    foreground: Color32,
+) -> Response {
     let desired_size = Vec2::new(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
-    let fill = navigation_fill(&response, selected);
-    let foreground = palette().text;
-
+    let mut elided = false;
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 8.0, fill);
-        paint_icon(
-            ui,
-            Rect::from_min_size(
-                egui::pos2(rect.left() + 10.0, rect.center().y - 8.5),
-                Vec2::splat(17.0),
-            ),
-            glyph,
-            foreground,
-        );
-        let galley = ui.painter().layout_no_wrap(
-            label.into(),
-            TextStyle::Body.resolve(ui.style()),
-            foreground,
-        );
-        let text_y = visually_centered_text_y(rect.center().y, &galley);
-        ui.painter()
-            .galley(egui::pos2(rect.left() + 38.0, text_y), galley, foreground);
+        ui.painter().rect_filled(rect, 8.0, navigation_fill(&response, selected));
+        let mut content = rect.shrink2(Vec2::new(10.0, 0.0));
+        if let Some(glyph) = glyph {
+            let icon = Rect::from_center_size(rect.left_center() + Vec2::new(18.5, 0.0), Vec2::splat(17.0));
+            paint_icon(ui, icon, glyph, foreground);
+            content.min.x = rect.left() + 38.0;
+        }
+        if let Some(glyph) = trailing {
+            let icon = Rect::from_center_size(rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(14.0));
+            paint_icon(ui, icon, glyph, palette().muted);
+            content.max.x = icon.left() - 6.0;
+        }
+        if content.is_positive() {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                label.to_owned(), TextStyle::Body.resolve(ui.style()), foreground,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(content.width());
+            let painter = ui.painter_at(content);
+            let galley = painter.layout_job(job);
+            elided = galley.elided;
+            let y = visually_centered_text_y(rect.center().y, &galley);
+            painter.galley(egui::pos2(content.left(), y), galley, foreground);
+        }
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided { response.action_tip(label) } else { response }
 }
 
 /// Full-width navigation/menu row with a left-aligned, single-line label.
@@ -859,30 +951,52 @@ pub(crate) fn theme_option(language: AppLanguage, theme: AppTheme) -> (Icon, &'s
 }
 
 pub(crate) fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    choice(ui, None, label, selected)
+    sized_choice(ui, None, label, selected, None, false)
 }
 
 pub(crate) fn choice_icon_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
-    choice(ui, Some(icon), label, selected)
+    sized_choice(ui, Some(icon), label, selected, None, false)
 }
 
-fn choice(ui: &mut Ui, icon: Option<Icon>, label: &str, selected: bool) -> Response {
-    const ICON_SIZE: f32 = 14.0;
-    const ICON_GAP: f32 = 6.0;
+pub(crate) const THEME_ICON_SIZE: f32 = 18.0;
+const CHOICE_ICON_GAP: f32 = 6.0;
+
+// egui snaps the text origin and SVG edges independently. Center the SVG on
+// the snapped glyphs, choosing the nearest square with matching pixel parity.
+pub(crate) fn choice_icon_rect(ui: &Ui, slot: Rect, text: &egui::Galley) -> Rect {
+    let scale = ui.pixels_per_point();
+    let y = visually_centered_text_y(slot.center().y, text).round_to_pixels(scale);
+    let center_y = y + text.mesh_bounds.center().y;
+    let parity = (text.mesh_bounds.height() * scale).round().rem_euclid(2.0);
+    let side_px = ((slot.height() * scale - parity) * 0.5).round() * 2.0 + parity;
+    let center = egui::pos2(slot.center().x, center_y);
+    Rect::from_center_size(center, Vec2::splat(side_px / scale)).round_to_pixels(scale)
+}
+
+pub(crate) fn sized_choice(ui: &mut Ui, icon: Option<Icon>, label: &str, selected: bool, cell:Option<f32>,align_left:bool) -> Response {
     const PADDING: f32 = 10.0;
+    let icon_size = match icon {
+        Some(Icon::StandardTheme | Icon::UserTheme) => THEME_ICON_SIZE,
+        _ => 14.0,
+    };
     let p = palette();
     let color = if selected { p.text } else { p.muted };
-    let text =
-        ui.painter()
-            .layout_no_wrap(label.into(), TextStyle::Button.resolve(ui.style()), color);
-    let advance = if icon.is_some() {
-        ICON_SIZE + ICON_GAP
+    let advance = if icon.is_some() { icon_size + CHOICE_ICON_GAP } else { 0.0 };
+    let font = TextStyle::Button.resolve(ui.style());
+    let text = if let Some(cell) = cell {
+        let padding = if align_left { PADDING } else { 2.0 };
+        let mut job = egui::text::LayoutJob::simple(
+            label.to_owned(), font, color, (cell - advance - 2.0 * padding).max(1.0),
+        );
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        ui.painter().layout_job(job)
     } else {
-        0.0
+        ui.painter().layout_no_wrap(label.into(), font, color)
     };
     let width = advance + text.mesh_bounds.width();
     let size = Vec2::new(
-        width + 2.0 * PADDING,
+        cell.unwrap_or(width + 2.0 * PADDING),
         32.0_f32.max(text.mesh_bounds.height() + 8.0),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -891,15 +1005,16 @@ fn choice(ui: &mut Ui, icon: Option<Icon>, label: &str, selected: bool) -> Respo
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, 8.0, navigation_fill(&response, selected));
-        let left = rect.center().x - width * 0.5;
+        let left = if align_left || width>rect.width(){rect.left()+PADDING.min((rect.width()-width).max(0.)*0.5)}else{rect.center().x - width * 0.5};
         if let Some(icon) = icon {
-            let center = egui::pos2(left + ICON_SIZE * 0.5, rect.center().y);
-            paint_icon(
-                ui,
-                Rect::from_center_size(center, Vec2::splat(ICON_SIZE)),
-                icon,
-                color,
-            );
+            let center = egui::pos2(left + icon_size * 0.5, rect.center().y);
+            let slot = Rect::from_center_size(center, Vec2::splat(icon_size));
+            let bounds = if cell.is_some() {
+                choice_icon_rect(ui, slot, &text)
+            } else {
+                slot
+            };
+            paint_icon(ui, bounds, icon, color);
         }
         let x = left + advance;
         let origin = egui::pos2(
@@ -914,13 +1029,19 @@ fn choice(ui: &mut Ui, icon: Option<Icon>, label: &str, selected: bool) -> Respo
                 Stroke::new(1.0, color),
             );
         }
-        ui.painter().galley(origin, text, color);
+        if align_left && text.elided {
+            response.clone().action_tip(label);
+        }
+        ui.painter().with_clip_rect(rect).galley(origin, text, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(crate) fn quiet_action_button(ui: &mut Ui, label: &str) -> Response {
-    let color = palette().text;
+    colored_quiet_action_button(ui, label, palette().text)
+}
+
+pub(crate) fn colored_quiet_action_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
     let text =
         ui.painter()
             .layout_no_wrap(label.into(), TextStyle::Button.resolve(ui.style()), color);
@@ -946,6 +1067,29 @@ pub(crate) fn decode_color_image(bytes: &[u8]) -> Result<ColorImage, image::Imag
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colored_quiet_action_has_hover_feedback_without_moving() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let draw = |events| {
+            let mut bounds = Rect::NOTHING;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                bounds = colored_quiet_action_button(ui, "Delete cache", palette().error_text).rect;
+            });
+            output.textures_delta.clear();
+            let fill = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == bounds => Some(r.fill),
+                _ => None,
+            }).unwrap_or(Color32::TRANSPARENT);
+            (bounds, fill)
+        };
+        let (bounds, idle) = draw(vec![]);
+        let (hovered, hover) = draw(vec![egui::Event::PointerMoved(bounds.center())]);
+        assert_eq!(idle, Color32::TRANSPARENT);
+        assert_ne!(hover, idle);
+        assert_eq!(hovered, bounds);
+    }
+
     #[test]
     fn navigation_selection_and_hover_share_one_neutral_layer() {
         use super::*;

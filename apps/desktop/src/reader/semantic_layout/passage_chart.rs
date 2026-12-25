@@ -21,7 +21,7 @@ impl Drop for PendingPassageChart {
 
 impl DesktopReader {
     pub(in crate::reader) fn queue_passage_chart(&mut self, index: usize, source: SourceRange) {
-        if self.semantic_layout.passage_chart.is_some()
+        if self.deleting_cache() || self.semantic_layout.passage_chart.is_some()
             || self.plugin_settings.semantic_layout_image_endpoint().is_none()
         {
             return;
@@ -47,7 +47,7 @@ impl DesktopReader {
     pub(super) fn tick_passage_chart(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        proxy: &crate::platform::WindowProxy,
     ) {
         if self.semantic_layout.passage_chart_translated != self.translation.enabled {
             self.semantic_layout.passage_chart_translated = self.translation.enabled;
@@ -137,7 +137,7 @@ impl DesktopReader {
         let proxy = proxy.clone();
         let (tx, rx) = mpsc::channel();
         job.receiver = Some(rx);
-        job.worker = Some(runtime.spawn(async move {
+        job.worker = Some(runtime.spawn(rebook_app_core::reading_cache::scoped(self.semantic_source.ticket(),async move {
             let result = scheduler
                 .run(
                     task,
@@ -147,7 +147,7 @@ impl DesktopReader {
                 .await;
             let _ = tx.send(result);
             let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
-        }));
+        })));
     }
 }
 

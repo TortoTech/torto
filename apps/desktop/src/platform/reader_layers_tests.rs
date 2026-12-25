@@ -78,9 +78,6 @@ impl LayerAudit {
         let started = Instant::now();
         let mut physical = Scene::new();
         physical.append(&scene.scene, Some(Affine::scale(f64::from(scale))));
-        for image in scene.images.iter() {
-            self.renderer.mark_override_image_dirty(image);
-        }
         self.renderer
             .render_to_texture(
                 &self.device,
@@ -212,6 +209,51 @@ fn composition_crops_keep_document_texture_coordinates() {
 }
 
 #[test]
+#[ignore = "requires a native GPU; reads back Vello atlas pixels"]
+fn replaying_an_image_after_a_solid_frame_preserves_pixels() {
+    let mut audit = LayerAudit::new([64, 64]);
+    let image = ImageData {
+        data: peniko::Blob::new(Arc::new([255u8, 0, 0, 255].repeat(64 * 64))),
+        format: peniko::ImageFormat::Rgba8,
+        alpha_type: peniko::ImageAlphaType::Alpha,
+        width: 64,
+        height: 64,
+    };
+    let mut scene = Scene::new();
+    scene.draw_image(&peniko::ImageBrush::new(image.clone()), Affine::IDENTITY);
+    let page = crate::reader::ReaderScene {
+        scene: Arc::new(scene),
+        images: Arc::from([image]),
+    };
+    let blank = crate::reader::ReaderScene {
+        scene: Arc::new(Scene::new()),
+        images: Arc::from([]),
+    };
+    let plan = ReaderFramePlan {
+        rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0)),
+        scene_id: 1,
+        scene_revision: 1,
+        background: Color::WHITE,
+        content_left: 0.0,
+        preview_left: 0.0,
+        reflow_pending: false,
+        live_resize_preview: false,
+    };
+    // A resolve with no patches used to release the atlas without invalidating
+    // the resident image. Replay the same image ID without forcing a re-upload.
+    for shown in [true, false, true, false, true] {
+        audit.direct(if shown { &page } else { &blank }, plan, 1.0);
+        let expected = if shown { [255, 0, 0, 255] } else { [255; 4] };
+        assert!(
+            audit
+                .pixels()
+                .chunks_exact(4)
+                .all(|pixel| pixel == expected)
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires a native GPU; compares actual Vello pixels and retained cache behavior"]
 fn retained_layers_preserve_masks_alpha_order_and_strip_seams() {
     let mut audit = LayerAudit::new([320, 640]);
@@ -286,7 +328,6 @@ fn retained_layers_preserve_masks_alpha_order_and_strip_seams() {
         let scene = crate::reader::ReaderScene {
             scene: Arc::new(layers.flatten()),
             images: Arc::from([]),
-            refresh_image_atlas: false,
         };
         audit.direct(&scene, plan, scale);
         let baseline = audit.pixels();
@@ -306,6 +347,25 @@ fn retained_layers_preserve_masks_alpha_order_and_strip_seams() {
         assert!(!stats.pending);
         assert!(stats.hits >= 4);
         assert!(audit.retained.cache_bytes() <= CACHE_BUDGET);
+
+        // A hidden reader can relinquish all scratch and old strips without
+        // disturbing the submitted page or invalidating its visible tiles.
+        let before = audit.retained.cache_bytes();
+        let released = audit.retained.release_offscreen();
+        assert_eq!(before - released, audit.retained.cache_bytes());
+        assert_eq!(audit.retained.release_offscreen(), 0);
+        if label == "fractional" {
+            assert!(released > 0);
+        }
+        audit.renderer.trim_buffer_pool();
+        assert_eq!(audit.renderer.trim_buffer_pool(), 0);
+        assert!(audit.renderer.clear_buffer_pool() > 0);
+        assert_eq!(audit.renderer.clear_buffer_pool(), 0);
+        audit.parity(&baseline, &format!("{label}-retained"));
+        let (restored, _) = audit.layered(&layers, plan, scale);
+        assert_eq!(restored.hits, stats.hits);
+        assert_eq!(restored.tiles, 0);
+        audit.parity(&baseline, &format!("{label}-restored"));
     }
     audit.retained.clear();
     assert_eq!(audit.retained.cache_bytes(), 0);

@@ -330,7 +330,7 @@ fn render(job: &Job, target: Target, needed: &impl Fn() -> bool) -> Result<Ready
                     images: Vec::new(),
                     captions: Vec::new(),
                     caption_position: figure.caption_position,
-                    style: figure.style,
+                    style: figure.style.clone(),
                     source: figure.source.clone(),
                 })],
                 )

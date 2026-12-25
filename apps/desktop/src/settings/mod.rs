@@ -4,6 +4,7 @@ use rebook_layout::{ReaderTypesetting, ReaderTypography, SpreadMode};
 use rebook_reader::SelectionGranularity;
 
 use crate::plugins::PluginSettings;
+use crate::preferences::{layout::ModeChoice,themes::{self,Themes}};
 use crate::preferences::{
     self, AppLanguage, AppTheme, FocusStyle, InterfaceTypography, ReaderPreferences, ReadingMode,
     ShortcutPreferences,
@@ -12,10 +13,9 @@ use crate::sync::SyncSettings;
 use crate::{async_task::TaskSlot, platform::UserEvent};
 
 mod egui_view;
-mod font_downloads;
 mod provider_models;
 
-pub(crate) use egui_view::{settings_overlay, smooth_numeric_slider};
+pub(crate) use egui_view::{settings_overlay, toggle_switch};
 pub(crate) use provider_models::ProviderModelsMessage;
 use provider_models::{ProviderModelsRequest, fetch_provider_models};
 
@@ -45,8 +45,8 @@ pub(crate) struct AppliedSettings {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReaderSettingsChange {
-    Spread(SpreadMode),
-    ReadingMode(ReadingMode),
+    Layout(ModeChoice),
+    Profiles(std::sync::Arc<Themes>),
     Theme(crate::preferences::ReaderTheme),
     SelectionGranularity(SelectionGranularity),
     FontSize(f32),
@@ -65,15 +65,16 @@ impl ReaderSettingsChange {
 }
 
 pub(crate) struct SettingsFeature {
-    pub(crate) font_statuses: Vec<crate::fonts::Status>,
-    pub(crate) font_retry_requested: bool,
+    profiles: std::sync::Arc<Themes>,
+    theme_writer: Option<themes::Writer>,
+    save_themes: bool,
     settings_tab: SettingsTab,
     credential_error: Option<String>,
     credentials_task: TaskSlot<SyncSettings>,
     draft_spread: SpreadMode,
     draft_reading_mode: ReadingMode,
     draft_focus_style: FocusStyle,
-    draft_hide_cursor_in_focus_mode: bool,
+    draft_auto_hide_cursor: bool,
     draft_interface_typography: InterfaceTypography,
     draft_typography: ReaderTypography,
     draft_typesetting: ReaderTypesetting,
@@ -122,7 +123,7 @@ impl SettingsFeature {
             ReaderPreferences::default()
         });
         let mut credential_error = None;
-        let plugin_settings = PluginSettings::load_default().unwrap_or_else(|error| {
+        let mut plugin_settings = PluginSettings::load_default().unwrap_or_else(|error| {
             credential_error = Some(format!("无法读取安全凭据：{error}"));
             PluginSettings::load_config().unwrap_or_default()
         });
@@ -135,6 +136,10 @@ impl SettingsFeature {
             String::new()
         });
         preferences.typography.normalize();
+        let profiles=std::sync::Arc::new(Themes::load(&preferences,plugin_settings.semantic_layout.enabled));
+        profiles.draft.apply(&mut preferences);
+        plugin_settings.semantic_layout.enabled=profiles.draft.ai;
+        themes::publish(profiles.clone());
         let applied = AppliedSettings {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
@@ -153,6 +158,7 @@ impl SettingsFeature {
             sync_password,
         };
         let mut feature = Self::from_applied(applied);
+        feature.profiles=profiles;
         feature.credential_error = credential_error;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -167,15 +173,14 @@ impl SettingsFeature {
 
     fn from_applied(applied: AppliedSettings) -> Self {
         Self {
-            font_statuses: Default::default(),
-            font_retry_requested: false,
             settings_tab: SettingsTab::System,
             credential_error: None,
             credentials_task: TaskSlot::default(),
             draft_spread: applied.spread,
+            profiles: Default::default(),theme_writer:None,save_themes:false,
             draft_reading_mode: applied.reading_mode,
             draft_focus_style: applied.focus_style,
-            draft_hide_cursor_in_focus_mode: applied.hide_cursor_in_focus_mode,
+            draft_auto_hide_cursor: applied.hide_cursor_in_focus_mode,
             draft_interface_typography: applied.interface_typography.clone(),
             draft_typography: applied.typography.clone(),
             draft_typesetting: applied.typesetting.clone(),
@@ -218,7 +223,7 @@ impl SettingsFeature {
         self.draft_spread = self.applied.spread;
         self.draft_reading_mode = self.applied.reading_mode;
         self.draft_focus_style = self.applied.focus_style;
-        self.draft_hide_cursor_in_focus_mode = self.applied.hide_cursor_in_focus_mode;
+        self.draft_auto_hide_cursor = self.applied.hide_cursor_in_focus_mode;
         self.draft_interface_typography
             .clone_from(&self.applied.interface_typography);
         self.draft_typography.clone_from(&self.applied.typography);
@@ -248,7 +253,7 @@ impl SettingsFeature {
     fn schedule_layout_probe(&mut self) {
         let config = &self.draft_plugin_settings;
         let selection =
-            if config.semantic_layout.enabled && !config.semantic_layout.model.is_empty() {
+            if !config.semantic_layout.model.is_empty() {
                 config
                     .providers
                     .iter()
@@ -352,7 +357,8 @@ impl SettingsFeature {
             return;
         }
         match message.result {
-            Ok((plugins, password)) => {
+            Ok((mut plugins, password)) => {
+                plugins.semantic_layout.enabled=self.profiles.draft.ai;
                 self.applied.plugin_settings = plugins.clone();
                 self.applied.sync_password = password.clone();
                 self.draft_plugin_settings = plugins;
@@ -503,6 +509,8 @@ impl SettingsFeature {
         }
         if changed {
             self.draft_typography = self.applied.typography.clone();
+            std::sync::Arc::make_mut(&mut self.profiles).draft.typography=self.applied.typography.clone();
+            themes::publish(self.profiles.clone());self.save_themes=true;
             let preferences = ReaderPreferences {
                 interface_typography: self.applied.interface_typography.clone(),
                 typography: self.applied.typography.clone(),
@@ -522,6 +530,20 @@ impl SettingsFeature {
             }
         }
         changed
+    }
+
+    pub(crate) fn flush_themes(&mut self,ctx:&egui::Context)->Result<(),String>{
+        if self.save_themes {
+            if self.theme_writer.is_none(){self.theme_writer=Some(themes::Writer::new(ctx.clone()).map_err(|e|e.to_string())?)}
+            self.theme_writer.as_ref().unwrap().save(self.profiles.clone())?;
+            self.save_themes=false;
+        }
+        if let Some(w)=&self.theme_writer {
+            for (value,error) in w.errors.try_iter(){
+                if std::sync::Arc::ptr_eq(&value,&self.profiles){return Err(error)}
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_reader_change(
@@ -544,8 +566,8 @@ impl SettingsFeature {
         };
         let layout_changed = matches!(
             change,
-            ReaderSettingsChange::Spread(_)
-                | ReaderSettingsChange::ReadingMode(_)
+            ReaderSettingsChange::Profiles(_) |
+            ReaderSettingsChange::Layout(_)
                 | ReaderSettingsChange::Theme(_)
                 | ReaderSettingsChange::FontSize(_)
                 | ReaderSettingsChange::CjkFont(_)
@@ -554,9 +576,18 @@ impl SettingsFeature {
                 | ReaderSettingsChange::LatinCjkFont(_)
                 | ReaderSettingsChange::MonospaceFont(_)
         );
+        let mut profiles=self.profiles.clone();
         match change {
-            ReaderSettingsChange::Spread(spread) => preferences.spread = spread,
-            ReaderSettingsChange::ReadingMode(mode) => preferences.reading_mode = mode,
+            ReaderSettingsChange::Profiles(next)=>{
+                if next==self.profiles {return Ok(())}
+                profiles=next;
+                profiles.draft.apply(&mut preferences);
+            }
+            ReaderSettingsChange::Layout(choice) => {
+                let layout = choice.layout(preferences.spread);
+                preferences.reading_mode = layout.mode;
+                preferences.spread = layout.spread;
+            }
             ReaderSettingsChange::Theme(theme) => preferences.reader_theme = Some(theme),
             ReaderSettingsChange::SelectionGranularity(granularity) => {
                 preferences.selection_granularity = granularity;
@@ -594,7 +625,15 @@ impl SettingsFeature {
                 preferences.typography.normalize();
             }
         }
-        let values_unchanged = preferences.spread == self.applied.spread
+        if layout_changed {
+            let v=&mut std::sync::Arc::make_mut(&mut profiles).draft;
+            v.set_spread(preferences.spread);
+            v.mode=preferences.reading_mode;
+            v.typography.clone_from(&preferences.typography);
+            v.focus=preferences.focus_style;
+            v.paper=preferences.reader_theme.unwrap_or(crate::preferences::ReaderTheme::Light);
+        }
+        let values_unchanged = profiles==self.profiles && preferences.spread == self.applied.spread
             && preferences.reading_mode == self.applied.reading_mode
             && preferences.hide_cursor_in_focus_mode == self.applied.hide_cursor_in_focus_mode
             && preferences.theme == self.applied.theme
@@ -604,7 +643,7 @@ impl SettingsFeature {
         if !reader_change_needs_apply(values_unchanged, layout_changed) {
             return Ok(());
         }
-        if !values_unchanged {
+        if !values_unchanged && !layout_changed {
             preferences::save_reader_preferences(&preferences).map_err(|error| {
                 format!(
                     "{}: {error}",
@@ -613,6 +652,15 @@ impl SettingsFeature {
                         .text("保存阅读设置失败", "Failed to save reader settings")
                 )
             })?;
+        }
+        if profiles!=self.profiles{
+            self.applied.typesetting.clone_from(&profiles.draft.typesetting);
+            self.draft_typesetting.clone_from(&profiles.draft.typesetting);
+            self.applied.plugin_settings.semantic_layout.enabled=profiles.draft.ai;
+            self.draft_plugin_settings.semantic_layout.enabled=profiles.draft.ai;
+            self.profiles=profiles;
+            themes::publish(self.profiles.clone());
+            self.save_themes=true;
         }
         self.applied.spread = preferences.spread;
         self.applied.reading_mode = preferences.reading_mode;
@@ -625,8 +673,7 @@ impl SettingsFeature {
         self.draft_spread = preferences.spread;
         self.draft_reading_mode = preferences.reading_mode;
         self.draft_focus_style = preferences.focus_style;
-        self.draft_hide_cursor_in_focus_mode = preferences.hide_cursor_in_focus_mode;
-        self.draft_theme = preferences.theme;
+
         self.draft_typography = preferences.typography;
         if layout_changed {
             self.revision = self.revision.wrapping_add(1);
@@ -652,7 +699,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
-            hide_cursor_in_focus_mode: self.draft_hide_cursor_in_focus_mode,
+            hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             interface_typography: self.draft_interface_typography.clone(),
             typography: self.draft_typography.clone(),
             typesetting: self.draft_typesetting.clone(),
@@ -729,7 +776,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
-            hide_cursor_in_focus_mode: self.draft_hide_cursor_in_focus_mode,
+            hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             selection_granularity: self.applied.selection_granularity,
             shortcuts: self.draft_shortcuts.clone(),
         };
@@ -751,7 +798,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
-            hide_cursor_in_focus_mode: self.draft_hide_cursor_in_focus_mode,
+            hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             interface_typography,
             typography,
             typesetting,
@@ -908,11 +955,11 @@ impl ShortcutAction {
         Self::PreviousPageOrParagraph,
         Self::NextPageOrParagraph,
         Self::FocusActions,
-        Self::FocusChat,
         Self::FocusHighlight,
         Self::FocusNote,
         Self::FocusStructure,
         Self::FocusTableChart,
+        Self::FocusChat,
         Self::FocusFootnotes,
         Self::FocusImagePreview,
         Self::FocusExtendSelectionPrevious,

@@ -121,7 +121,7 @@ fn restores_index_and_chapters_without_initializing_original_and_keeps_resources
     let cached = CachedSource {
         index,
         original: OnceLock::new(),
-        bytes: Mutex::new(Some(bytes.clone().into())),
+        pending: Mutex::new(Some(Storage::open(&path).unwrap())),
         name: "book.epub".into(),
         format: BookFormat::Epub,
         image_dimensions: ImageDimensions::open(&directory, &root, digest),
@@ -149,7 +149,7 @@ fn restores_index_and_chapters_without_initializing_original_and_keeps_resources
         fresh.source().resource(cover).unwrap().bytes
     );
     assert!(cached.original.get().is_some());
-    assert!(cached.bytes.lock().unwrap().is_none());
+    assert!(cached.pending.lock().unwrap().is_none());
     // Removing one entry regenerates only that chapter using the cached descriptor.
     fs::remove_file(cached.entry.join("section-0.bin")).unwrap();
     assert_eq!(cached.parse_section(0).unwrap(), section);
@@ -383,7 +383,7 @@ fn intrinsic_dimensions_survive_reopen_without_reopening_the_resource_source() {
     let cached = CachedSource {
         index,
         original: OnceLock::new(),
-        bytes: Mutex::new(Some(bytes.into())),
+        pending: Mutex::new(Some(Storage::open(&path).unwrap())),
         name: "book.epub".into(),
         format: BookFormat::Epub,
         entry: directory,
@@ -531,4 +531,99 @@ fn local_book_structure_cache_fidelity() {
         "max_queue_weight": max_weight, "oversized_sections": skipped,
         })
     );
+}
+
+#[test]
+fn file_epub_pins_the_open_book_and_allows_parallel_resource_reads() {
+    let _guard = SERIAL.lock().unwrap();
+    let temp = Temp::new();
+    let path = temp.0.join("book.epub");
+    let root = temp.0.join("cache");
+    let mut entries = minimal_entries();
+    // Cross more than one hash buffer. Use both stored and deflated entries.
+    let data: Vec<_> = (0..310_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).rotate_left(i % 32) as u8)
+        .collect();
+    entries.push(("OPS/payload.bin", &data, zip::CompressionMethod::Stored));
+    let bytes = zip_entries(&entries);
+    fs::write(&path, &bytes).unwrap();
+    let memory = EpubPublication::open_bytes(bytes.clone()).unwrap();
+    let direct = crate::open_file_for_reading(&path, None).unwrap();
+    let cold = open(&path, None, &root).unwrap();
+    assert_eq!(cold.book(), memory.book());
+    assert_eq!(direct.book(), memory.book());
+    let section = memory.parse_section(0).unwrap();
+    assert_eq!(cold.source().parse_section(0).unwrap(), section);
+    drain();
+    let warm = open(&path, None, &root).unwrap();
+    assert_eq!(warm.source().parse_section(0).unwrap(), section);
+    // Delay the warm source's first uncached resource until after replacement.
+    fs::rename(&path, temp.0.join("old.epub")).unwrap();
+    fs::write(&path, minimal_epub()).unwrap();
+    let payload = PublicationUrl::parse("OPS/payload.bin").unwrap();
+    let chapter = PublicationUrl::parse("OPS/Text/chapter.xhtml").unwrap();
+    let expected = memory.resource(&chapter).unwrap().bytes;
+    for book in [&direct, &cold, &warm] {
+        let source = book.source();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..8 {
+                    assert_eq!(source.resource(&payload).unwrap().bytes.as_ref(), data);
+                }
+            });
+            for _ in 0..8 {
+                assert_eq!(source.resource(&chapter).unwrap().bytes, expected);
+            }
+        });
+    }
+    let next = open(&path, None, &root).unwrap();
+    assert_ne!(next.book().id, memory.book().id);
+    assert!(next.source().resource(&payload).is_err());
+    drain();
+}
+
+#[test]
+fn file_epub_detects_in_place_truncation_before_decoding_entries() {
+    let temp = Temp::new();
+    let path = temp.0.join("book.epub");
+    fs::write(&path, minimal_epub()).unwrap();
+    let publication = crate::open_file_for_reading(&path, None).unwrap();
+    fs::write(&path, b"short").unwrap();
+    let error = publication
+        .source()
+        .resource(publication.book().cover.as_ref().unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("changed while open"), "{error}");
+}
+
+#[test]
+fn file_epub_recovery_keeps_only_offsets_and_checks_entry_crc() {
+    let temp = Temp::new();
+    let path = temp.0.join("broken.epub");
+    let mut bytes = minimal_epub();
+    crate::epub::tests::corrupt_central_offset(&mut bytes, "OPS/Text/chapter.xhtml");
+    fs::write(&path, &bytes).unwrap();
+    let opened = crate::open_file_for_reading(&path, None).unwrap();
+    assert_eq!(
+        opened.source().parse_section(0).unwrap(),
+        EpubPublication::open_bytes(minimal_epub())
+            .unwrap()
+            .parse_section(0)
+            .unwrap()
+    );
+
+    let mut entries = minimal_entries();
+    let marker = b"crc-checked-lazy-payload";
+    entries.push(("OPS/data.bin", marker, zip::CompressionMethod::Stored));
+    let mut bad = zip_entries(&entries);
+    let offset = bad.windows(marker.len()).position(|w| w == marker).unwrap();
+    bad[offset] ^= 1;
+    let damaged = temp.0.join("damaged.epub");
+    fs::write(&damaged, bad).unwrap();
+    let book = crate::open_file_for_reading(&damaged, None).unwrap();
+    let err = book
+        .source()
+        .resource(&PublicationUrl::parse("OPS/data.bin").unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("CRC32"), "{err}");
 }

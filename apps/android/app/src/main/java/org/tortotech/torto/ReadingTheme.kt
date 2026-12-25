@@ -42,8 +42,8 @@ import kotlinx.coroutines.withContext
     val label=tr("亮度","Brightness")
     Column(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=20.dp),verticalArrangement=Arrangement.spacedBy(20.dp)){
         ReadingCapsuleSlider(brightness,true,label,.01f..1f,onChange={model.setReadingBrightness(it,persist=false)},onCommit={model.setReadingBrightness(it)},leading={
-                Box(Modifier.width(40.dp),contentAlignment=Alignment.Center){AppIcon("sun",size=20.dp,tint=defaultIconColor())}
-            },trailing={Spacer(Modifier.width(4.dp))})
+                AppIcon("sun",size=20.dp,tint=defaultIconColor())
+            })
         Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
             Text(tr("颜色","Color"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){

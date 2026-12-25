@@ -27,6 +27,10 @@ fn local_four_thousand_weeks_keeps_previous_chapter_tail_before_new_heading() {
         .book
         .table_of_contents
         .iter()
+        .find(|entry| entry.label.starts_with("第一部分"))
+        .unwrap()
+        .children
+        .iter()
         .find(|entry| entry.label == "永恒之终结")
         .unwrap();
     let target = entry.href.as_ref().unwrap();
@@ -38,7 +42,7 @@ fn local_four_thousand_weeks_keeps_previous_chapter_tail_before_new_heading() {
         .unwrap();
     let section = source.parse_section(index).unwrap();
     assert_eq!(text(&section.blocks[0]), "永恒之终结");
-    assert!(matches!(&section.blocks[0], Block::Text(t) if t.kind.is_heading()));
+    assert!(matches!(&section.blocks[0], Block::Text(t) if t.kind.heading_level() == Some(2)));
     let anchor = section
         .anchors
         .iter()

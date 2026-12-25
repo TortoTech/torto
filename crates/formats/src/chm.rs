@@ -384,6 +384,14 @@ impl ChmPublication {
 }
 
 impl BookSource for ChmPublication {
+    fn image_resource_dimensions(
+        &self,
+        href: &PublicationUrl,
+    ) -> Result<Option<[u32; 2]>, PublicationError> {
+        Ok(resource_bytes(&self.resources, href)
+            .and_then(crate::html_context::image_dimensions))
+    }
+
     fn book(&self) -> &Book {
         &self.book
     }

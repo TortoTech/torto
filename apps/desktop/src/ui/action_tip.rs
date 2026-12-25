@@ -1,6 +1,6 @@
 //! Compact tooltips for actions and help icons. Document titles and rich previews keep
 //! their own wrapping/interactive tooltips.
-use crate::preferences::{ShortcutBindings, format_shortcut_label};
+use crate::preferences::{ShortcutBindings, format_shortcut_label, shortcut_badge_label};
 use egui::{Color32, FontId, Frame, KeyboardShortcut, Response, Tooltip, Ui, emath::RectAlign};
 
 const BASE: Color32 = Color32::from_rgb(26, 28, 31);
@@ -10,6 +10,7 @@ enum TipKind {
     Action,
     Rail,
     Disabled,
+    Help,
 }
 
 pub(crate) struct ActionTip<'a> {
@@ -55,7 +56,12 @@ impl<'a> ActionTip<'a> {
                 );
             }
         });
-        let mut tip = if disabled {
+        let help=matches!(kind,TipKind::Help);
+        if help && response.clicked() {
+            response.request_focus();
+        }
+        let force = help && (response.clicked() || response.has_focus());
+        let mut tip = if force {Tooltip::for_widget(&response)} else if disabled {
             Tooltip::for_disabled(&response)
         } else {
             Tooltip::for_enabled(&response)
@@ -91,57 +97,53 @@ impl<'a> ActionTip<'a> {
     fn paint(&self, ui: &mut Ui, dark: bool, radius: u8) {
         let scale = super::interface_size(1.0);
         let max_width = (ui.ctx().content_rect().width() - 16.0).max(80.0);
+        let font = FontId::proportional(13.0 * scale);
         let label = ui.painter().layout(
             self.label.into(),
-            FontId::proportional(13.0 * scale),
+            font.clone(),
             Color32::WHITE,
             (max_width - 26.0).min(320.0 * scale),
         );
-        let mut height = (18.0 * scale).max(label.size().y);
+        let mut row_height = (18.0 * scale).max(label.size().y);
         let mut width = 13.0 + label.size().x;
-        let mut badges = Vec::new();
-        // Keep each binding intact, including keys such as "/" and "+".
+        let mut badges = Vec::with_capacity(self.keys.len());
+        // Measure each badge once. Wrapping never splits a shortcut or changes
+        // its font, including bindings that contain a literal plus key.
         for key in self.keys {
             let text = ui.painter().layout_no_wrap(
-                format_shortcut_label(*key),
-                FontId::proportional(12.0 * scale),
+                shortcut_badge_label(*key),
+                font.clone(),
                 Color32::WHITE,
             );
             let size = egui::vec2(
                 (text.size().x + 12.0).max(18.0),
-                text.size().y.max(18.0 * scale),
+                (text.size().y + 2.0).max(18.0 * scale),
             );
-            let left = width + if badges.is_empty() { 8.0 } else { 4.0 };
-            if left + size.x + 6.0 > max_width {
-                // Keep all bindings readable even in a narrow window.
-                ui.set_max_width(max_width - 26.0);
-                Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(13, 6))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(self.label).color(Color32::WHITE));
-                        ui.horizontal_wrapped(|ui| {
-                            for k in self.keys {
-                                Frame::NONE
-                                    .fill(BADGE)
-                                    .corner_radius(12)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format_shortcut_label(*k))
-                                                .color(Color32::WHITE)
-                                                .size(12.0 * scale),
-                                        );
-                                    });
-                            }
-                        });
-                    });
-                return;
-            }
-            height = height.max(size.y);
-            width = left + size.x;
-            badges.push((left, size, text));
+            row_height = row_height.max(size.y);
+            width += if badges.is_empty() { 8.0 } else { 4.0 };
+            badges.push((egui::vec2(width, 0.0), size, text));
+            width += size.x;
         }
         width += if badges.is_empty() { 13.0 } else { 6.0 };
+        let mut height = row_height;
+        if width > max_width && !badges.is_empty() {
+            width = label.size().x + 26.0;
+            let mut left = 13.0;
+            let mut top = row_height + 4.0;
+            let mut line_height = 0.0_f32;
+            for (offset, size, _) in &mut badges {
+                if line_height > 0.0 && left + size.x + 13.0 > max_width {
+                    top += line_height + 4.0;
+                    line_height = 0.0;
+                    left = 13.0;
+                }
+                *offset = egui::vec2(left, top);
+                line_height = line_height.max(size.y);
+                width = width.max(left + size.x + 13.0);
+                left += size.x + 4.0;
+            }
+            height = top + line_height;
+        }
         let (_, rect) = ui.allocate_space(egui::vec2(width, height + 12.0));
         if dark {
             ui.painter().rect_stroke(
@@ -151,11 +153,17 @@ impl<'a> ActionTip<'a> {
                 egui::StrokeKind::Inside,
             );
         }
-        let y = super::visually_centered_text_y(rect.center().y, &label);
+        let label_y = rect.top() + 6.0 + row_height / 2.0;
+        let y = super::visually_centered_text_y(label_y, &label);
         ui.painter()
             .galley(egui::pos2(rect.left() + 13.0, y), label, Color32::WHITE);
-        for (left, size, text) in badges {
-            let center = egui::pos2(rect.left() + left + size.x / 2.0, rect.center().y);
+        for (offset, size, text) in badges {
+            let y = if offset.y == 0.0 {
+                label_y
+            } else {
+                rect.top() + 6.0 + offset.y + size.y / 2.0
+            };
+            let center = egui::pos2(rect.left() + offset.x + size.x / 2.0, y);
             ui.painter().rect_filled(
                 egui::Rect::from_center_size(center, size),
                 size.y / 2.0,
@@ -172,12 +180,14 @@ impl<'a> ActionTip<'a> {
 }
 
 pub(crate) trait ActionTipExt {
+    fn help_tip(self,label:&str)->Response;
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response;
     fn rail_tip(self, tip: ActionTip<'_>) -> Response;
     fn disabled_action_tip(self, label: &str) -> Response;
 }
 
 impl ActionTipExt for Response {
+    fn help_tip(self,label:&str)->Response{ActionTip::from(label).show(self,TipKind::Help)}
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response {
         tip.into().show(self, TipKind::Action)
     }
@@ -195,6 +205,49 @@ impl ActionTipExt for Response {
 mod tests {
     use super::*;
     use egui::{Context, Event, Key, Modifiers, RawInput, Rect, Shape, pos2, vec2};
+
+    #[test]
+    fn shortcut_badges_wrap_without_shrinking_the_key_text() {
+        let keys = ShortcutBindings::new(vec![
+            KeyboardShortcut::new(Modifiers::CTRL, Key::Plus),
+            KeyboardShortcut::new(Modifiers::SHIFT, Key::Slash),
+        ]);
+        for width in [165.0, 520.0] {
+            let ctx = Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 220.0));
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| ActionTip::shortcut("Search in book", &keys).paint(ui, false, 14),
+            );
+            output.textures_delta.clear();
+            let mut badges = Vec::new();
+            let mut text = Vec::new();
+            for clipped in output.shapes {
+                match clipped.shape {
+                    Shape::Rect(r) if r.fill == BADGE => badges.push(r.rect),
+                    Shape::Text(t) => text.push(t),
+                    _ => {}
+                }
+            }
+            assert_eq!(badges.len(), 2);
+            assert_eq!(text.len(), 3);
+            for (badge, key) in badges.iter().zip(&text[1..]) {
+                assert!(screen.contains_rect(*badge));
+                assert!(key.galley.size().x < badge.width());
+                assert_eq!(
+                    key.galley.job.sections[0].format.font_id.size,
+                    text[0].galley.job.sections[0].format.font_id.size
+                );
+            }
+            assert_eq!(
+                badges[0].top() > text[0].pos.y + text[0].galley.size().y,
+                width < 200.0
+            );
+        }
+    }
 
     #[test]
     fn long_help_and_disabled_actions_share_a_wrapped_tip() {

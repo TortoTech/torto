@@ -140,53 +140,24 @@ fn normalize_entries(mut entries: Vec<GeneratedTocEntry>) -> Vec<GeneratedTocEnt
         entry.printed_page = entry.printed_page.trim().to_owned();
         entry.confidence = entry.confidence.clamp(0.0, 1.0);
     }
-    entries.sort_by(|left, right| {
-        left.physical_page
-            .cmp(&right.physical_page)
-            .then_with(|| left.depth.cmp(&right.depth))
-            .then_with(|| {
-                toc_title_starts_with_number(&left.title)
-                    .cmp(&toc_title_starts_with_number(&right.title))
-            })
-    });
-    let mut previous_depth = 0;
-    let mut previous_page = 0;
-    let mut previous_title_was_numbered = false;
-    for (index, entry) in entries.iter_mut().enumerate() {
-        let title_is_numbered = toc_title_starts_with_number(&entry.title);
-        entry.depth = if index == 0 {
-            0
-        } else if entry.depth == 0
-            && previous_depth == 0
-            && entry.physical_page == previous_page
-            && !previous_title_was_numbered
-            && title_is_numbered
-        {
-            1
-        } else {
-            entry.depth.min(previous_depth + 1)
-        };
-        previous_depth = entry.depth;
-        previous_page = entry.physical_page;
-        previous_title_was_numbered = title_is_numbered;
+    // Stable order for destinations on the same page. A page number alone
+    // provides no evidence that one title is a child of another.
+    entries.sort_by_key(|row| row.physical_page);
+    let mut limit = 0;
+    for entry in &mut entries {
+        entry.depth = entry.depth.min(limit);
+        limit = entry.depth + 1;
     }
     entries
 }
 
-fn toc_title_starts_with_number(title: &str) -> bool {
-    title
-        .trim_start()
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_digit() || ('０'..='９').contains(&character))
-}
-
 fn nested_toc(
     entries: &[GeneratedTocEntry],
-    sections: &[rebook_publication::SpineItem],
+    sections: &mut [rebook_publication::SpineItem],
 ) -> Vec<TocEntry> {
     let mut cursor = 0;
-    build_level(entries, sections, &mut cursor, 0)
+    let rows = build_level(entries, sections, &mut cursor, 0);
+    rebook_formats::pdf_reflow::resolve_outline(rows, sections)
 }
 
 fn build_level(
@@ -235,7 +206,7 @@ struct GeneratedTocBookSource {
 impl GeneratedTocBookSource {
     fn new(inner: Arc<dyn BookSource>, entries: &[GeneratedTocEntry]) -> Self {
         let mut book = inner.book().clone();
-        book.table_of_contents = nested_toc(entries, &book.sections);
+        book.table_of_contents = nested_toc(entries, &mut book.sections);
         Self { inner, book }
     }
 }
@@ -266,6 +237,37 @@ mod tests {
     use super::{GeneratedTocEntry, normalize_entries};
 
     #[test]
+    fn generated_pdf_uses_both_bounds_and_preserves_same_page_targets() {
+        use rebook_publication::{PublicationUrl, SpineItem, SpineItemId};
+        let mut pages = [SpineItem {
+            id: SpineItemId::new("pdf-1").unwrap(),
+            href: PublicationUrl::parse("page-1.xhtml").unwrap(),
+            media_type: "application/xhtml+xml".into(),
+            linear: true,
+            properties: vec![],
+        }];
+        let entries =
+            ["Chapter 1", "A subtitle", "Chapter 2", "Extra"].map(|s| GeneratedTocEntry {
+                title: s.into(),
+                depth: 0,
+                physical_page: 1,
+                printed_page: "1".into(),
+                confidence: 1.0,
+            });
+        let rows = super::nested_toc(&normalize_entries(entries.to_vec()), &mut pages);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].children[0].label, "A subtitle");
+        assert_eq!(rows[0].children[0].href, rows[0].href);
+        assert_eq!(rows[2].label, "Extra");
+        let mut explicit = entries;
+        explicit[3].depth = 1;
+        let rows = super::nested_toc(&normalize_entries(explicit.to_vec()), &mut pages);
+        assert_eq!(rows[1].label, "A subtitle");
+        assert_eq!(rows[2].children[0].label, "Extra");
+        assert!(pages[0].properties.is_empty());
+    }
+
+    #[test]
     fn generated_depth_never_skips_a_level() {
         let entries = normalize_entries(vec![
             GeneratedTocEntry {
@@ -290,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_entries_are_sorted_by_page_with_parent_before_same_page_chapter() {
+    fn generated_entries_keep_same_page_order_and_explicit_depths() {
         let entry = |depth, title: &str, printed_page: &str, physical_page| GeneratedTocEntry {
             depth,
             title: title.into(),
@@ -312,8 +314,8 @@ mod tests {
                 .map(|entry| (entry.depth, entry.title.as_str(), entry.physical_page))
                 .collect::<Vec<_>>(),
             vec![
+                (0, "1 书籍的过去、现在和未来", 10),
                 (0, "书是什么？", 10),
-                (1, "1 书籍的过去、现在和未来", 10),
                 (1, "2 一本书的诞生", 17),
                 (0, "书籍设计师的画板", 34),
                 (1, "致谢", 257),

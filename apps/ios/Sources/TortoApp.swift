@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 import UIKit
 
 @main
@@ -22,12 +21,16 @@ struct TortoApp: App {
 
 private struct HomeView: View {
     @ObservedObject var library: LibraryModel
-    let updates: AppUpdates
+    @ObservedObject var updates: AppUpdates
+    #if !APP_STORE
+    @State private var promptedVersion: String?
+    @State private var updatePrompt = false
+    #endif
     let language: String
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var scheme
     @State private var selected: BookSummary?
-    @State private var remove: BookSummary?
+    @State private var shelfImmersive = false
     @State private var importing = false
     @State private var profile = false
     @State private var settings = false
@@ -38,26 +41,26 @@ private struct HomeView: View {
     @State private var totals: ReadingStatistics?
     private var palette: MobilePalette { MobilePalette(scheme) }
 
+    #if !APP_STORE
+    private var shelfUpdate: String? {
+        guard !profile, selected == nil, !settings, !feedback, !statistics, details == nil,
+              !importing, !shelfImmersive, !library.working, library.error == nil, phase == .active else { return nil }
+        return updates.availableVersion
+    }
+    #endif
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                if profile {
+            if profile {
+                HStack {
                     MobileIconButton(icon: "feedback", label: mobileText("反馈问题", "Report an issue")) { feedback = true }
                         .disabled(library.core == nil)
-                } else {
-                    Text(mobileText("书架", "Library")).font(.system(size: 20, weight: .semibold))
-                        .padding(.leading, 14).accessibilityAddTraits(.isHeader)
-                }
-                Spacer()
-                if profile {
+                    Spacer()
                     MobileIconButton(icon: "settings", label: mobileText("设置", "Settings")) { settings = true }
                         .disabled(library.core == nil)
-                } else {
-                    MobileIconButton(icon: "add", label: mobileText("导入书籍", "Import books")) { importing = true }
-                        .disabled(library.working)
                 }
+                .padding(.horizontal, 4).frame(height: 64)
             }
-            .padding(.horizontal, 4).frame(height: 64)
 
             Group {
                 if profile {
@@ -87,16 +90,22 @@ private struct HomeView: View {
                     .task(id: library.syncRevision) {
                         if let core = library.core { totals = try? await core.statistics() }
                     }
-                } else { shelf }
+                } else {
+                    LibraryShelf(library: library, immersive: $shelfImmersive, selected: $selected, details: $details) {
+                        importing = true
+                    }
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack(spacing: 0) {
-                tab(mobileText("书架", "Library"), icon: "library", selected: !profile) { profile = false }
-                tab(mobileText("我", "Me"), icon: "person", selected: profile) { profile = true }
+            if profile || !shelfImmersive {
+                HStack(spacing: 0) {
+                    tab(mobileText("书架", "Library"), icon: "library", selected: !profile) { profile = false }
+                    tab(mobileText("我", "Me"), icon: "person", selected: profile) { profile = true }
+                }
+                .frame(height: 56)
+                .background(palette.surface.ignoresSafeArea(edges: .bottom))
+                .overlay(alignment: .top) { Rectangle().fill(palette.outline).frame(height: 0.5) }
             }
-            .frame(height: 56)
-            .background(palette.surface.ignoresSafeArea(edges: .bottom))
-            .overlay(alignment: .top) { Rectangle().fill(palette.outline).frame(height: 0.5) }
         }
         .foregroundStyle(palette.ink)
         .background(palette.background.ignoresSafeArea())
@@ -106,13 +115,29 @@ private struct HomeView: View {
             await library.downloadFonts()
         }
         .onChange(of: phase, initial: true) { _, phase in library.cloud.setScene(phase) }
-        .fileImporter(isPresented: $importing,
-                      allowedContentTypes: LibraryModel.extensions.sorted().compactMap { UTType(filenameExtension: $0) },
-                      allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls): Task { await library.importBooks(urls) }
-            case .failure(let error): library.error = message(error)
+        #if !APP_STORE
+        .onChange(of: shelfUpdate, initial: true) { _, version in
+            guard let version, version != promptedVersion else { return }
+            promptedVersion = version
+            updatePrompt = true
+        }
+        .sheet(isPresented: $updatePrompt) {
+            if let core = library.core {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 14) { AboutUpdates(updates: updates, core: core) }.padding()
+                    }
+                    .navigationTitle(mobileText("应用更新", "App update"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button(mobileText("关闭", "Close")) { updatePrompt = false } }
+                }.presentationDetents([.medium, .large])
             }
+        }
+        #endif
+        .accessibilityHidden(importing || library.folderProgress != nil)
+        .overlayPreferenceValue(ImportAnchor.self) { anchor in
+            ShelfImport(library: library, presented: $importing, anchor: anchor)
+                .foregroundStyle(palette.ink)
         }
         .fullScreenCover(item: $selected, onDismiss: { Task { await library.refresh() } }) { book in
             if let core = library.core { ReaderScreen(core: core, book: book, library: library) }
@@ -136,13 +161,6 @@ private struct HomeView: View {
                 }
             }
         }
-        .alert(mobileText("删除书籍？", "Delete book?"), isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } })) {
-            Button(mobileText("删除", "Delete"), role: .destructive) {
-                if let book = remove { Task { await library.removeBook(book) } }
-                remove = nil
-            }
-            Button(mobileText("取消", "Cancel"), role: .cancel) { remove = nil }
-        } message: { Text(remove?.title ?? "") }
         .alert("Torto", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK", role: .cancel) { library.error = nil }
         } message: { Text(library.error ?? "") }
@@ -150,37 +168,6 @@ private struct HomeView: View {
 
     private func openDeferredBook() {
         if let openAfterDetails { selected = openAfterDetails; self.openAfterDetails = nil }
-    }
-
-    @ViewBuilder private var shelf: some View {
-        if library.books.isEmpty {
-            if library.working || library.core == nil && library.error == nil {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Text(mobileText("书架还是空的。\n点击 + 导入 EPUB、PDF、TXT、LIT 等电子书。", "No books yet.\nTap + to import EPUB, PDF, TXT, LIT, and other e-books."))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, 24)
-            }
-        } else {
-            GeometryReader { geometry in
-                let columns = geometry.size.width >= 660 ? max(4, Int(geometry.size.width / 150)) : 3
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: columns), spacing: 22) {
-                        ForEach(library.books) { book in
-                            Button { selected = book } label: {
-                                BookTile(book: book, core: library.core, revision: library.coverRevision)
-                            }
-                            .buttonStyle(.plain).accessibilityIdentifier("book-\(book.id)")
-                            .contextMenu {
-                                Button(mobileText("阅读详情", "Reading details")) { details = book }
-                                Button(mobileText("删除书籍", "Delete book"), role: .destructive) { remove = book }
-                            }
-                        }
-                    }.padding(.horizontal, 18).padding(.top, 20).padding(.bottom, 32)
-                }
-            }
-        }
     }
 
     private func tab(_ label: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -201,6 +188,7 @@ struct BookCover: View {
     let core: MobileCore?
     var revision = 0
     var placeholderSize: CGFloat = 40
+    var shelfStyle = false
     @State private var cover: UIImage?
     private let covers = CoverCache.shared
     @Environment(\.colorScheme) private var scheme
@@ -215,8 +203,8 @@ struct BookCover: View {
                     }
                 } else { MobileIcon("book", size: placeholderSize) }
             }
-            .clipShape(.rect(cornerRadius: 6))
-            .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+            .clipShape(.rect(cornerRadius: shelfStyle ? 0 : 6))
+            .shadow(color: .black.opacity(shelfStyle ? 0 : 0.12), radius: 3, y: 1)
             .accessibilityHidden(true)
             .task(id: "\(id):\(revision)") {
                 guard let core else { return }
@@ -235,19 +223,6 @@ struct BookCover: View {
             }
     }
 }
-
-private struct BookTile: View {
-    let book: BookSummary
-    let core: MobileCore?
-    let revision: Int
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            BookCover(id: book.id, core: core, revision: revision)
-            Text(book.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 
 @MainActor
 private final class CoverCache {

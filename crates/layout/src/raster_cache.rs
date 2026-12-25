@@ -58,7 +58,12 @@ pub fn retire_publication_rasters(publication_id: &str, fixed_page: bool) {
     cache.retire_view(publication_id, fixed_page);
 }
 
-fn raster(width: u32, height: u32, pixels: Arc<[u8]>, origin: Option<RasterOrigin>) -> RasterImage {
+pub(super) fn raster(
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+    origin: Option<RasterOrigin>,
+) -> RasterImage {
     RasterImage {
         deferred: None,
         origin,
@@ -168,6 +173,54 @@ impl DeferredRaster {
         true
     }
 
+    /// Build an interest for a zoomed XHTML image without touching the archive.
+    /// Generated images and source-owned (PDF/SVG) pixels have their own policy.
+    pub fn zoomed(&self, source: &dyn BookSource, scale: f32) -> Self {
+        if !self.immutable_encoded || scale <= 1.0 || !scale.is_finite() {
+            return self.clone();
+        }
+        let mut request = self.clone();
+        let bucket = (scale * 2.).ceil() / 2.;
+        let mut target = self
+            .target
+            .map(|n| (n as f32 * bucket).ceil().min(8192.) as u32);
+        let cost = f64::from(target[0]) * f64::from(target[1]);
+        if cost > 8_000_000. {
+            let shrink = (8_000_000. / cost).sqrt();
+            target = target.map(|n| (f64::from(n) * shrink).max(1.) as u32);
+        }
+        if target[0] > self.target[0] && target[1] > self.target[1] {
+            request.target = target;
+            (request.resource_key, request.key) =
+                immutable_encoded_keys(source, &self.block, self.dimensions, target);
+        }
+        request
+    }
+
+    /// Keep the existing frame usable during a zoom while the higher-resolution
+    /// variant is decoded in the normal, budgeted image queue.
+    pub fn best_ready(&self) -> Option<RasterImage> {
+        if !self.immutable_encoded {
+            return self.ready();
+        }
+        let mut cache = CACHE.try_lock().ok()?;
+        if !self.valid(&cache) {
+            return None;
+        }
+        let key = cache
+            .variants
+            .iter()
+            .filter(|(_, resource)| **resource == self.resource_key)
+            .filter_map(|(key, _)| Some((*key, cache.entries.get(key)?.0.pixels.len())))
+            .max_by_key(|(_, bytes)| *bytes)?
+            .0;
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        let (image, touched) = cache.entries.get_mut(&key)?;
+        *touched = clock;
+        Some(image.clone())
+    }
+
     pub fn can_prefetch(&self) -> bool {
         let Ok(cache) = CACHE.try_lock() else {
             return false;
@@ -255,17 +308,36 @@ impl DeferredRaster {
         source: &dyn BookSource,
         needed: impl Fn() -> bool,
     ) -> Result<(), LayoutError> {
+        self.resolve(source, needed, BUDGET).map(|_| ())
+    }
+
+    /// Blocking, single-pass bitmap renderers need the actual pixels even
+    /// when this image exceeds their cache budget or is immediately evicted.
+    pub fn load_for_paint(
+        &self,
+        source: &dyn BookSource,
+        budget: usize,
+    ) -> Result<Option<RasterImage>, LayoutError> {
+        self.resolve(source, || true, budget)
+    }
+
+    fn resolve(
+        &self,
+        source: &dyn BookSource,
+        needed: impl Fn() -> bool,
+        budget: usize,
+    ) -> Result<Option<RasterImage>, LayoutError> {
         if !needed() {
-            return Ok(());
-        }
-        if self.ready().is_some() {
-            return Ok(());
+            return Ok(None);
         }
         // Capture the view epoch at dispatch, not at metadata preparation. A
         // rapid PDF mode round-trip can retire a view after its next layout has
         // already been prepared; that active layout must remain loadable.
         let mode_generation = {
-            let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(image) = self.ready_in_cache(&mut cache) {
+                return Ok(Some(image));
+            }
             if !self.valid(&cache) {
                 return Err(PublicationError::InvalidPublication(
                     "Image cache lease expired".into(),
@@ -293,7 +365,7 @@ impl DeferredRaster {
                 .into());
             }
             if !needed() {
-                return Ok(());
+                return Ok(None);
             }
             let image = source
                 .raster_resource(&self.block.href)?
@@ -323,7 +395,7 @@ impl DeferredRaster {
                 encoded_keys(source, &self.block, &resource.bytes, self.target)
             };
             if !needed() {
-                return Ok(());
+                return Ok(None);
             }
             if key != self.key || resource_key != self.resource_key {
                 return Err(PublicationError::InvalidPublication(
@@ -342,13 +414,13 @@ impl DeferredRaster {
                 .into());
             }
             if !needed() {
-                return Ok(());
+                return Ok(None);
             }
             display_raster(decoded, &self.block.href, self.target)
         };
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if !needed() {
-            return Ok(());
+            return Ok(None);
         }
         if !self.valid(&cache) {
             return Err(
@@ -364,18 +436,18 @@ impl DeferredRaster {
         {
             // Reject this in-flight result; a still-visible image can retry
             // under the new epoch without caching a permanent decode failure.
-            return Ok(());
+            return Ok(None);
         }
         cache.clock = cache.clock.wrapping_add(1);
         cache.stats.misses += 1;
         cache.owners.insert(self.key, self.owner.clone());
         cache.variants.insert(self.key, self.resource_key);
-        cache.insert(self.key, image, BUDGET);
+        let result = cache.insert(self.key, image, budget.min(BUDGET));
         if !cache.entries.contains_key(&self.key) {
             cache.owners.remove(&self.key);
             cache.variants.remove(&self.key);
         }
-        Ok(())
+        Ok(Some(result))
     }
 }
 
@@ -466,7 +538,10 @@ pub(super) fn prepare(
         let (resource_key, key) = encoded_keys(source, block, &resource.bytes, target);
         (width, height, resource_key, key)
     };
-    let owner = (source.book().id.to_string(), false);
+    let owner = (
+        source.book().id.to_string(),
+        source.book().metadata.layout == RenditionLayout::PrePaginated,
+    );
     Ok(RasterImage {
         origin: Some(RasterOrigin {
             href: block.href.clone(),
@@ -521,6 +596,7 @@ pub(super) fn prepare_generated(
             ),
             generation,
             block: ImageBlock {
+                decoration: None,
                 href: PublicationUrl::parse(&format!("Generated/{key:016x}.svg"))
                     .expect("generated resource URL"),
                 alt: String::new(),
@@ -848,7 +924,7 @@ mod tests {
             }
         }
         let source = Owned { book: Book { id: PublicationId::new("owned-compat-cache").unwrap(), metadata:Metadata::default(), cover:None,sections:vec![],table_of_contents:vec![] }, calls:AtomicUsize::new(0) };
-        let image = ImageBlock { href:PublicationUrl::parse("cover.svg").unwrap(),alt:String::new(),style:ImageStyle::default(),source:None,text_layer:None,ocr_text:None,formula_image:false,formula:None };
+        let image = ImageBlock { decoration: None, href:PublicationUrl::parse("cover.svg").unwrap(),alt:String::new(),style:ImageStyle::default(),source:None,text_layer:None,ocr_text:None,formula_image:false,formula:None };
         let a = load(&source, &image, [400,600], generation()).unwrap();
         let b = load(&source, &image, [400,600], generation()).unwrap();
         assert_eq!(source.calls.load(Ordering::Relaxed),1);
@@ -866,6 +942,7 @@ mod tests {
             owner: owner.clone(),
             generation: cache.generation,
             block: ImageBlock {
+                decoration: None,
                 href: PublicationUrl::parse("contention.png").unwrap(),
                 alt: String::new(),
                 style: ImageStyle::default(),
@@ -988,6 +1065,7 @@ mod tests {
             bytes: png.into_inner().into(),
         };
         let block = ImageBlock {
+            decoration: None,
             href: PublicationUrl::parse("large.png").unwrap(),
             alt: String::new(),
             style: ImageStyle::default(),
@@ -1027,6 +1105,7 @@ mod tests {
         let exact = load(
             &source,
             &ImageBlock {
+                decoration: None,
                 ocr_text: None,
                 formula_image: true,
                 ..block.clone()

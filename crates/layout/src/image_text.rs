@@ -9,6 +9,7 @@ mod tests {
         let image = |text: &str| {
             Inline::Image(Box::new(rebook_publication::InlineImageRun {
                 image: ImageBlock {
+                    decoration: None,
                     ocr_text: Some(rebook_publication::ImageText {
                         text: text.into(),
                         literal: true,

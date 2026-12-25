@@ -1,3 +1,6 @@
+pub(crate) mod layout;
+pub(crate) mod themes;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +35,8 @@ pub(crate) struct ShelfUiState {
     pub(crate) active_filter: String,
     #[serde(default)]
     pub(crate) to_read_book_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) import_formats: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -51,6 +56,7 @@ impl Default for ShelfUiState {
             last_page: default_shelf_page(),
             active_filter: default_shelf_filter(),
             to_read_book_ids: Vec::new(),
+            import_formats: Vec::new(),
         }
     }
 }
@@ -195,7 +201,7 @@ impl Default for ReaderPreferences {
             typography: ReaderTypography::default(),
             typesetting: ReaderTypesetting::unified(),
             language: AppLanguage::default(),
-            spread: SpreadMode::Single,
+            spread: SpreadMode::Double,
             reading_mode: ReadingMode::Focus,
             focus_style: FocusStyle::default(),
             hide_cursor_in_focus_mode: false,
@@ -207,7 +213,7 @@ impl Default for ReaderPreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ReadingMode {
     Classic,
     #[default]
@@ -401,6 +407,32 @@ pub(crate) fn format_shortcut_label(shortcut: egui::KeyboardShortcut) -> String 
     } else {
         format!("{mods}+{key}")
     }
+}
+
+/// Only space modifier separators. The primary key can itself be "+".
+pub(crate) fn shortcut_badge_label(shortcut: egui::KeyboardShortcut) -> String {
+    let modifiers = format_modifiers_label(shortcut.modifiers);
+    if cfg!(target_os = "macos") || modifiers.is_empty() {
+        return format_shortcut_label(shortcut);
+    }
+    spaced_shortcut(&modifiers, shortcut.logical_key)
+}
+
+fn spaced_shortcut(modifiers: &str, key: egui::Key) -> String {
+    format!(
+        "{} + {}",
+        modifiers.replace('+', " + "),
+        shortcut_key_display(key)
+    )
+}
+
+#[test]
+fn shortcut_badge_preserves_a_literal_plus_key() {
+    assert_eq!(spaced_shortcut("Ctrl", egui::Key::Plus), "Ctrl + +");
+    assert_eq!(
+        spaced_shortcut("Ctrl+Shift", egui::Key::P),
+        "Ctrl + Shift + P"
+    );
 }
 
 fn shortcut_key_display(key: egui::Key) -> &'static str {
@@ -1010,7 +1042,7 @@ struct StoredReaderPreferences {
     theme: StoredAppTheme,
     #[serde(default)]
     reader_theme: Option<ReaderTheme>,
-    #[serde(default = "default_spread")]
+    #[serde(default)]
     spread: StoredSpreadMode,
     #[serde(default)]
     reading_mode: StoredReadingMode,
@@ -1057,8 +1089,8 @@ impl From<ReadingMode> for StoredReadingMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum StoredSpreadMode {
-    #[default]
     Single,
+    #[default]
     Double,
     Scroll,
 }
@@ -1145,10 +1177,6 @@ impl From<SpreadMode> for StoredSpreadMode {
     }
 }
 
-const fn default_spread() -> StoredSpreadMode {
-    StoredSpreadMode::Single
-}
-
 fn normalize_reading_typography(typography: &mut ReaderTypography) {
     use rebook_app_core::reading::{FONT_SIZES, font_size_index};
 
@@ -1157,7 +1185,11 @@ fn normalize_reading_typography(typography: &mut ReaderTypography) {
 }
 
 pub(crate) fn load_reader_preferences() -> PreferencesResult<ReaderPreferences> {
-    load_from(settings_path()?)
+    let mut p=load_from(settings_path()?)?;
+    if let Some(t) = themes::live() {
+        t.draft.apply(&mut p);
+    }
+    Ok(p)
 }
 
 pub(crate) fn save_reader_preferences(preferences: &ReaderPreferences) -> PreferencesResult<()> {
@@ -1407,7 +1439,7 @@ mod tests {
         assert_eq!(stored.language, AppLanguage::System);
         assert_eq!(stored.interface_typography, InterfaceTypography::default());
         assert_eq!(stored.typesetting.mode, TypesettingMode::Unified);
-        assert!(matches!(stored.spread, StoredSpreadMode::Single));
+        assert!(matches!(stored.spread, StoredSpreadMode::Double));
         assert!(matches!(stored.reading_mode, StoredReadingMode::Focus));
         assert!(!stored.hide_cursor_in_focus_mode);
         assert_eq!(stored.focus_style, FocusStyle::SurroundingDim);

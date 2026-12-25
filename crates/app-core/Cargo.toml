@@ -31,8 +31,8 @@ resvg.workspace = true
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 jsonrepair-rs.workspace = true
 jsonschema = { version = "0.46", default-features = false }
-rig-core = { version = "=0.44.0", default-features = false }
-rig-reqwest = { version = "=0.44.0", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false }
+rig-reqwest = { version = "=0.47.2", default-features = false }
 percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 quick-xml.workspace = true

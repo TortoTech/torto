@@ -19,6 +19,7 @@ struct FeedbackScreen: View {
     @State private var error: String?
     @State private var saveTask: Task<Void, Never>?
     @State private var waiting = false
+    @State private var confirmPublication = false
     @State private var previewIndex: UInt32?
     @State private var preview: CGImage?
 
@@ -52,6 +53,13 @@ struct FeedbackScreen: View {
                                 .font(.system(size: 12)).foregroundStyle(validation.count > 5000 ? .red : palette.secondary)
                                 .padding(.horizontal, 16)
                         }
+                        if kind == "bug", report.hasSectionArchive || report.includeSectionArchive {
+                            MobileToggle(title: report.includesPdfPage ? mobileText("附上当前 PDF 页", "Include current PDF page") : mobileText("附上当前小节内容", "Include current section"),
+                                         description: report.includesPdfPage ? mobileText("此页和可见批注会随反馈公开，请确认可以分享。", "This page and visible annotations will be public. Only include content you can share.") : mobileText("小节正文会随反馈提交，请确认可以分享。", "The section text will be sent with your report. Only include content you can share."),
+                                         value: Binding(get: { report.includeSectionArchive }, set: { include in
+                                perform { try await $0.setIncludeSectionArchive(include: include) }
+                            })).disabled(report.locked || busy)
+                        }
                         screenshots(report)
                     }
                 }
@@ -59,7 +67,7 @@ struct FeedbackScreen: View {
                     if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                     if waiting { Text(mobileText("请稍后重试", "Please retry later")).font(.footnote) }
                     Button {
-                        if report?.status == "submitted" { dismiss() } else { submit() }
+                        if report?.status == "submitted" { dismiss() } else { confirmPublication = true }
                     } label: {
                         Text(report?.status == "submitted" ? mobileText("完成", "Done") :
                              busy ? mobileText("处理中…", "Working…") : report?.locked == true ? mobileText("重试", "Retry") : mobileText("提交", "Submit"))
@@ -78,7 +86,10 @@ struct FeedbackScreen: View {
                         osVersion: "iOS " + device.systemVersion, device: device.model, arch: "arm64",
                         width: UInt32(max(1, geometry.size.width * scale)),
                         height: UInt32(max(1, geometry.size.height * scale)), scale: Float(scale)))
-                    let state = try await session.snapshot()
+                    var state = try await session.snapshot()
+                    if state.includeSectionArchive && !state.locked {
+                        state = try await session.setIncludeSectionArchive(include: false)
+                    }
                     guard !Task.isCancelled else { return }
                     kind = state.kind; draft = state.description; report = state; self.session = session
                     focused = !state.locked && state.status != "submitted"
@@ -90,6 +101,12 @@ struct FeedbackScreen: View {
         }
         .animation(.easeInOut(duration: 0.16), value: preview != nil)
         .statusBarHidden(preview != nil)
+        .alert(mobileText("公开发布到 GitHub？", "Post publicly on GitHub?"), isPresented: $confirmPublication) {
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("公开提交", "Post publicly")) { submit() }
+        } message: {
+            Text(publicationNotice)
+        }
         .task(id: previewIndex) {
             guard let index = previewIndex, let session else { return }
             do {
@@ -197,9 +214,36 @@ struct FeedbackScreen: View {
                 if report?.locked == false { report = try await session.edit(kind: kind, description: draft) }
                 report = try await work(session)
                 if report?.status == "submitted" { focused = false }
-                if let code = report?.error { self.error = mobileText("反馈暂未提交", "Feedback not submitted") + " · " + code }
+                if let code = report?.error { self.error = feedbackError(code) }
                 if close { dismiss() }
             } catch { self.error = message(error) }
+        }
+    }
+
+    private var publicationNotice: String {
+        let details = mobileText(
+            "Torto 会公开发布反馈、所选截图、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
+            "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
+        )
+        guard report?.includeSectionArchive == true, kind == "bug" else { return details }
+        if report?.includesPdfPage == true {
+            return details + "\n\n" + mobileText("此次提交还包含当前 PDF 页和可见批注。", "This report also includes the current PDF page and visible annotations.")
+        }
+        return details + "\n\n" + mobileText("此次提交还包含书籍小节正文。", "This report also includes the text of a book section.")
+    }
+
+    private func feedbackError(_ code: String) -> String {
+        switch code {
+        case "network": mobileText("无法连接反馈服务，内容已保留，请检查网络后重试", "Cannot connect. Your report was saved. Check your connection and try again.")
+        case "rate_limited": mobileText("提交过于频繁，请稍后重试", "Too many submissions. Please try again later.")
+        case "invalid": mobileText("请修改反馈内容后重新提交", "Please check your report and submit it again.")
+        case "image": mobileText("请选择不超过 20 MiB 的有效图片", "Choose a valid image up to 20 MiB.")
+        case "limit": mobileText("最多添加三张截图", "Attach up to three screenshots.")
+        case "storage": mobileText("无法保存或读取反馈草稿", "Could not save or restore the draft.")
+        case "configuration": mobileText("反馈服务地址配置无效", "The feedback service address is invalid.")
+        case "conflict": mobileText("反馈编号冲突，请联系维护者", "Submission ID conflict. Contact the maintainer.")
+        case "protocol": mobileText("暂时无法确认提交结果，内容已保留", "The result could not be verified. Your report was saved.")
+        default: mobileText("反馈服务暂时不可用，请稍后重试", "Feedback is unavailable. Try again later.")
         }
     }
 

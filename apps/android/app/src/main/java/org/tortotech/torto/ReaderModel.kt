@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import org.tortotech.torto.core.*
 import org.tortotech.torto.core.Annotation
 
+internal const val DefaultReadingFontSize = 20f
 internal val readingSizeStops by lazy { readingFontSizes() }
 internal fun readingFontSize(value:Float) = readingSizeStops[readingFontSizeIndex(value)]
 
@@ -46,6 +47,7 @@ data class ScreenState(
     val previousPage:ReaderFrame?=null,val nextPage:ReaderFrame?=null,
     val completionPage:Boolean=false,val completion:ReadingCompletion?=null,val completionLoading:Boolean=false,val completionError:String?=null,
     val hits: List<SearchHit> = emptyList(), val selected: SelectedText? = null,
+    val folderProgress: FolderProgress? = null,
     val busy: Boolean = false, val error: String? = null, val notice: String? = null,
     val services: ServiceSettings? = null,
     val cloud:CloudOptions?=null,val cloudPresets:List<CloudPreset> = emptyList(),val cloudStatus:CloudStatus=CloudStatus(),
@@ -74,13 +76,20 @@ data class ScreenState(
     val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
     val processing:Boolean=false,val enhancing:Boolean=false,val autoLayout:Boolean=false,
     val appTheme: String = "system", val language: String = "system",
-    val fontSize: Float = 20f, val unified: Boolean = false, val dark: Boolean = false,
+    val fontSize: Float = DefaultReadingFontSize, val unified: Boolean = false, val dark: Boolean = false,
     val readingBrightness:Float=-1f,
 )
 object NativePixels {
     init { System.loadLibrary("torto_android") }
     @JvmStatic external fun copyPage(id: Long, bitmap: Bitmap): Boolean
 }
+internal data class LayoutSelection(val provider: String, val baseUrl: String, val model: String) {
+    fun appliesTo(options: AiOptions) =
+        options.layoutEnabled && options.layoutProvider == provider && options.layoutModel == model
+}
+internal enum class LayoutProtocol { Checking, Decision, Chat, Unconfirmed }
+internal data class LayoutProbe(val selection: LayoutSelection, val protocol: LayoutProtocol)
+
 class ReaderModel(application: Application) : AndroidViewModel(application) {
     private val core = NativeRuntime.core(application)
     private val mutable = MutableStateFlow(ScreenState())
@@ -99,7 +108,8 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var reader: MobileReader? = null
     private var readerBook: String? = null
     // A book that cannot focus (for example a native PDF) must not replace the preference.
-    private var preferredFocus=true
+    private var preferredMode = PageTurnMode.FOCUS
+    private val preferredFocus get() = preferredMode == PageTurnMode.FOCUS
     @Volatile private var previewOnboardingRequested=false
     private var classicSelection="free"
     private var focusedSelection="paragraph"
@@ -190,7 +200,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }
         runOperation {
         val preferences=withContext(Dispatchers.IO) { application.getSharedPreferences("reading",0).let {
-            val savedSize=it.getFloat("size",20f);val size=readingFontSize(savedSize)
+            val savedSize=it.getFloat("size",DefaultReadingFontSize);val size=readingFontSize(savedSize)
             if(savedSize!=size)check(it.edit().putFloat("size",size).commit())
             Triple(size,it.getBoolean("unified",false),it.getBoolean("dark",false))
         } }
@@ -198,9 +208,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(appTheme=system.first,language=system.second) }
         val brightness=withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).getFloat("brightness",-1f)}
         mutable.update {it.copy(readingBrightness=if(brightness.isFinite()&&brightness>=0f)brightness.coerceIn(.01f,1f)else -1f)}
-        val automatic=withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).let {Triple(it.getBoolean("autoLayout",false), it.getBoolean("focus",true), !it.getBoolean("gestureOnboardingShown",false))}}
-        preferredFocus=automatic.second
-        mutable.update {it.copy(autoLayout=automatic.first,focus=automatic.second,gestureOnboardingPending=automatic.third)}
+        val automatic=withContext(Dispatchers.IO){application.getSharedPreferences("reading",0).let {Triple(it.getBoolean("autoLayout",false), when {
+            it.getBoolean("focus",true) -> PageTurnMode.FOCUS
+            it.getBoolean("vertical",false) -> PageTurnMode.VERTICAL
+            else -> PageTurnMode.HORIZONTAL
+        }, !it.getBoolean("gestureOnboardingShown",false))}}
+        preferredMode=automatic.second
+        mutable.update {it.copy(autoLayout=automatic.first,focus=preferredFocus,gestureOnboardingPending=automatic.third)}
         val (version, acceptBetaUpdates) = withContext(Dispatchers.IO) {
             val preferences = application.getSharedPreferences("interface", 0)
             preferences.edit().remove("updateSource").apply()
@@ -237,7 +251,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }
         if (previewOnboardingRequested) {
             previewOnboardingRequested = false
-            preferredFocus = true
+            preferredMode = PageTurnMode.FOCUS
             mutable.update { it.copy(gestureOnboardingPending = true, focus = true) }
             if (state.value.active == null && books.isNotEmpty()) {
                 withContext(Dispatchers.Main) { open(books.first()) }
@@ -268,7 +282,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun requestGestureOnboardingPreview() {
-        preferredFocus = true
+        preferredMode = PageTurnMode.FOCUS
         mutable.update { it.copy(gestureOnboardingPending = true) }
         val current = state.value
         if (!current.loaded) {
@@ -380,8 +394,49 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }}
     fun saveProvider(provider:Provider,key:String,clearKey:Boolean,done:()->Unit={}) {cancelAi();runOperation {core.saveProvider(provider,key.takeIf {it.isNotBlank()},clearKey);reloadSettings();reader?.let {publish(it.reloadAiOptions())};mutable.update {it.copy(settingsRevision=it.settingsRevision+1)};done()}}
     fun deleteProvider(id:String){cancelAi();runOperation {core.deleteProvider(id);reloadSettings();reader?.let {publish(it.reloadAiOptions())};mutable.update {it.copy(settingsRevision=it.settingsRevision+1)}}}
-    suspend fun probeLayoutModel(provider: String, model: String): String =
-        core.probeLayoutModel(provider, model)
+    private val probe = MutableStateFlow<LayoutProbe?>(null)
+    internal val layoutProbe = probe.asStateFlow()
+    private var probeJob: Job? = null
+
+    // Selection and the initial composition may request the same probe. Own it
+    // here so returning from the role sheet doesn't cancel an in-flight lookup.
+    internal fun probeLayoutModel(selection: LayoutSelection, retry: Boolean = false) {
+        if (!retry && probe.value?.selection == selection) return
+        probeJob?.cancel()
+        val pending = LayoutProbe(selection, LayoutProtocol.Checking)
+        probe.value = pending
+        val applied = state.value.aiOptions?.takeIf { retry && selection.appliesTo(it) }
+        val token = generation
+        val session = reader
+        probeJob = viewModelScope.launch {
+            val result = try {
+                core.probeLayoutModel(selection.provider, selection.model)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                "unconfirmed"
+            }
+            if (probe.value !== pending) return@launch
+            val protocol = when {
+                result == "decision" -> LayoutProtocol.Decision
+                result == "chat" -> LayoutProtocol.Chat
+                isLayoutDecisionModel(selection.baseUrl, selection.model) -> LayoutProtocol.Decision
+                else -> LayoutProtocol.Unconfirmed
+            }
+            probe.value = LayoutProbe(selection, protocol)
+            // Retrying a previously saved model may not change any draft field.
+            if (applied != null && session != null && protocol != LayoutProtocol.Unconfirmed) {
+                reloadAfterProbe(session, token, applied)
+            }
+        }
+    }
+
+    private fun reloadAfterProbe(session: MobileReader, token: Long, saved: AiOptions) {
+        fun current() = token == generation && reader === session && state.value.aiOptions === saved
+        if (current()) runOperation(quietUpdate = true) {
+            if (current()) publish(session.reloadAiOptions(), token)
+        }
+    }
 
     fun loadCachedModels(providerId:String,cacheKey:String){
         if(providerId.isBlank()||state.value.modelChoices.containsKey(cacheKey))return
@@ -411,7 +466,21 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     private suspend fun persistAiOptions(options:AiOptions,token:Long){
         val saved=core.saveAiOptions(options);mutable.update {it.copy(aiOptions=saved,autoLayout=saved.layoutEnabled,aiError=null)}
-        if(token==generation)reader?.let {publish(it.reloadAiOptions(),token)}
+        val session = reader ?: return
+        if (token != generation) return
+        val pending = probe.value
+        val job = probeJob
+        if (pending?.protocol == LayoutProtocol.Checking && pending.selection.appliesTo(saved) &&
+            job != null
+        ) {
+            // Never wait for the network inside the serialized reader operations.
+            viewModelScope.launch {
+                job.join()
+                reloadAfterProbe(session, token, saved)
+            }
+        } else {
+            publish(session.reloadAiOptions(), token)
+        }
     }
     fun saveAiOptions(options:AiOptions){cancelAi();val token=generation;runOperation {persistAiOptions(options,token)}}
     /** Merge edits when the serialized operation runs, so rapid changes never
@@ -539,6 +608,38 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+    fun setAiLayoutEnabled(enabled: Boolean) {
+        val session = reader ?: return
+        runOperation(quietUpdate = true) {
+            if (reader !== session) return@runOperation
+            cancelAi()
+            manualLayout = false
+            val options = session.setAiLayoutEnabled(enabled)
+            mutable.update { it.copy(aiOptions = options, autoLayout = options.layoutEnabled,
+                aiError = null, processing = false, enhancing = false) }
+        }
+    }
+
+    fun checkLayoutCache(empty: String, confirm: (ULong) -> Unit) {
+        val session = reader ?: return
+        runOperation(quietUpdate = true) {
+            if (reader !== session) return@runOperation
+            val version = session.layoutCacheGeneration()
+            if (version == null) mutable.update { it.copy(notice = empty) } else confirm(version)
+        }
+    }
+
+    fun deleteLayoutCache(version: ULong, success: String) {
+        val session = reader ?: return
+        runOperation(quietUpdate = true) {
+            if (reader !== session) return@runOperation
+            cancelAi()
+            manualLayout = false
+            publish(session.deleteLayoutCache(version))
+            mutable.update { it.copy(processing = false, enhancing = false, aiError = null, notice = success) }
+        }
+    }
+
     fun recognize(){cancelAi();manualLayout=true;reader?.retryAi();mutable.update {it.copy(aiError=null)};processVisible()}
     fun cancelAi(){
         aiUiEpoch++;aiDemandJob?.cancel();aiDemandJob=null
@@ -550,6 +651,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         aiUiBlocked=blocked
         val snapshot=state.value;val session=reader ?: return
         if(snapshot.active==null||snapshot.frame==null)return
+        if(snapshot.readerMoving && snapshot.frame.info.vertical) return
         val token=generation;val epoch=aiUiEpoch
         val activity=ReaderAiActivity(CloudRuntime.foreground,
             blocked||snapshot.busy||snapshot.readerMoving||snapshot.chatWorking||snapshot.selected!=null||documentMoving||documentSelected||snapshot.interaction?.kind?.let {it !in listOf("note","reference")}==true,manualLayout,epoch)
@@ -576,10 +678,6 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                                     consumed.set(true)
                                     try {
                                         publish(page,token)
-                                        if(!state.value.focus&&(state.value.autoLayout||manualLayout)&&!state.value.unified){
-                                            withContext(Dispatchers.IO){getApplication<Application>().getSharedPreferences("reading",0).edit().putBoolean("unified",true).commit()}
-                                            mutable.update {it.copy(unified=true)}
-                                        }
                                         manualLayout=false
                                     }catch(e:CancellationException){throw e}catch(e:Exception){mutable.update {it.copy(error=e.message)}}
                                 }
@@ -600,17 +698,53 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     // Caller runs on the I/O dispatcher; provider metadata is never queried by painting.
     private fun documentName(uri:Uri,fallback:String):String = getApplication<Application>().contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {cursor->if(cursor.moveToFirst())cursor.getString(0) else null}?.takeIf {it.isNotBlank()} ?: fallback
     fun importBook(uri: Uri) = importBooks(listOf(uri))
-    fun importBooks(uris: List<Uri>) = runOperation {
-        if (uris.isEmpty()) return@runOperation
+    private val stopImport = java.util.concurrent.atomic.AtomicBoolean()
+    fun cancelFolderImport() {
+        stopImport.set(true)
+        mutable.update { it.copy(folderProgress = it.folderProgress?.copy(stopping = true)) }
+    }
+
+    fun importFolder(tree: Uri, groups: List<String>) = runOperation {
+        if (groups.isEmpty()) return@runOperation
         val app = getApplication<Application>()
+        stopImport.set(false)
+        mutable.update { it.copy(folderProgress = FolderProgress()) }
+        try {
+            val scan = withContext(Dispatchers.IO) {
+                app.getSharedPreferences("shelf", 0).edit().putStringSet("importFormats", groups.toSet()).apply()
+                app.contentResolver.scanBooks(tree, groups, stopImport::get)
+            }
+            importDocuments(scan.books.size, scan.unreadable) { index ->
+                val book = scan.books[index]
+                android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id) to book.name
+            }
+        } finally {
+            mutable.update { it.copy(folderProgress = null) }
+        }
+    }
+
+    fun importBooks(uris: List<Uri>) = runOperation {
+        if (uris.isNotEmpty()) importDocuments(uris.size, null) { uris[it] to null }
+    }
+
+    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Pair<Uri, String?>) {
+        val app = getApplication<Application>()
+        val folder = unreadable != null
+        val language = state.value.language
+        val zh = language == "zh-CN" || (language == "system" && app.resources.configuration.locales[0].language == "zh")
         var addedCount = 0
         var skippedCount = 0
         var lastError: String? = null
         var latestBooks: List<BookSummary>? = null
-        for (uri in uris) {
+        var attempted = 0
+        for (index in 0 until count) {
+            if (folder && stopImport.get()) break
+            val (uri, displayName) = document(index)
+            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, displayName.orEmpty())) }
+            attempted++
             val imported = try {
                 withContext(Dispatchers.IO) {
-                    val name = documentName(uri, "book.epub")
+                    val name = displayName ?: documentName(uri, "book.epub")
                     val dir = File(app.cacheDir, "imports").apply { mkdirs() }
                     val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
                     try {
@@ -647,9 +781,22 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 CloudRuntime.libraryChanged()
             }
         }
+        if (folder) {
+            val failed = attempted - addedCount - skippedCount
+            val summary = buildList {
+                if (stopImport.get()) add(if (zh) "已取消" else "Cancelled")
+                else if (count == 0) add(if (zh) "未找到匹配的书籍" else "No matching books found")
+                if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Added $addedCount")
+                if (skippedCount > 0) add(if (zh) "跳过 $skippedCount 本重复书籍" else "Skipped $skippedCount duplicates")
+                if (failed > 0) add(if (zh) "$failed 本导入失败" else "Failed $failed")
+                if (unreadable > 0) add(if (zh) "$unreadable 个文件夹无法读取" else "$unreadable unreadable folders")
+            }.joinToString(if (zh) "，" else ", ")
+            mutable.update { it.copy(notice = summary) }
+            return
+        }
         if (lastError != null) {
-            val failed = uris.size - addedCount - skippedCount
-            if (uris.size == 1) throw IllegalStateException(lastError)
+            val failed = count - addedCount - skippedCount
+            if (count == 1) throw IllegalStateException(lastError)
             val parts = buildList {
                 if (addedCount > 0) add("已导入 $addedCount 本")
                 if (skippedCount > 0) add("$skippedCount 本已在书架")
@@ -699,7 +846,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun open(book: BookSummary) {
         completionJob?.cancel();completionJob=null
         clearTurnPreviews()
-        cancelChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
         generation++
         mutable.update {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
@@ -732,8 +879,9 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                             if (token != generation) { opened.shutdown(); opened.close(); return@withContext }
                             reader = opened; readerBook = book.id
                             val focusAvailable=opened.focusModeAvailable()
-                            val focus=focusAvailable&&preferredFocus
-                            opened.focusMode(focus).close()
+                            val mode = if (!focusAvailable && preferredFocus) PageTurnMode.VERTICAL else preferredMode
+                            val focus = mode == PageTurnMode.FOCUS
+                            opened.pageTurnMode(mode).close()
                             if(token!=generation){opened.shutdown();opened.close();if(reader===opened){reader=null;readerBook=null};return@withContext}
                             val downloadedDuringOpen=ReadingFonts.state.value.let {it.revision!=fontRevision&&it.downloaded>0u}
                             mutable.update {it.copy(focusAvailable=focusAvailable,focus=focus,fontApplyAvailable=downloadedDuringOpen)}
@@ -776,7 +924,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             val sameUnit=old?.info?.isScroll==true&&frame.info.isScroll&&old.info.scrollContext==frame.info.scrollContext
             if(!sameUnit)clearTurnPreviews()
             mutable.update {it.copy(frame=frame,selected=null)}
-            if(!sameUnit)prepareTurnPreviews(frame,token)
+            if(!sameUnit&&!frame.info.vertical)prepareTurnPreviews(frame,token)
         }
     }
     private fun prepareTurnPreviews(frame:ReaderFrame,token:Long){
@@ -922,26 +1070,35 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }}
     }
 
-    fun focus(enabled:Boolean){
-        if(state.value.active==null){
+    fun focus(enabled:Boolean) = pageTurnMode(if(enabled) PageTurnMode.FOCUS else PageTurnMode.HORIZONTAL)
+
+    fun pageTurnMode(mode: PageTurnMode) {
+        val enabled = mode == PageTurnMode.FOCUS
+        if (state.value.active != null && enabled && !state.value.focusAvailable) return
+        val token = generation
+        suspend fun save() {
+            withContext(Dispatchers.IO) {
+                check(getApplication<Application>().getSharedPreferences("reading",0).edit()
+                    .putBoolean("focus",enabled).putBoolean("vertical",mode == PageTurnMode.VERTICAL).commit())
+            }
+            preferredMode = mode
+        }
+        if (state.value.active == null) {
             runOperation {
-                withContext(Dispatchers.IO){check(getApplication<Application>().getSharedPreferences("reading",0).edit().putBoolean("focus",enabled).commit())}
-                preferredFocus=enabled
-                if(state.value.active==null)mutable.update {it.copy(focus=enabled,selectionMode=selectionFor(enabled,true))}
+                save()
+                if (state.value.active == null) mutable.update { it.copy(focus=enabled,selectionMode=selectionFor(enabled,true)) }
             }
             return
         }
-        if(!state.value.focusAvailable)return
-        val token=generation
-        readerOperation { session->session.focusMode(enabled).also {
-            withContext(Dispatchers.IO){check(getApplication<Application>().getSharedPreferences("reading",0).edit().putBoolean("focus",enabled).commit())}
-            preferredFocus=enabled
-            if(token==generation){
-                val selection=selectionFor(enabled)
-                session.selectionMode(if(state.value.translated)"paragraph"else selection)
-                mutable.update {it.copy(focus=enabled,selectionMode=selection)}
-            }
-        } }
+        scrollPending = 0f
+        readerOperation { session ->
+            val page = session.pageTurnMode(mode)
+            val selection = selectionFor(enabled)
+            session.selectionMode(if(state.value.translated) "paragraph" else selection)
+            save()
+            if (token == generation) mutable.update { it.copy(focus=enabled,selectionMode=selection) }
+            page
+        }
     }
     fun followLink(target:String)=readerOperation(hideControls=true) {it.followLink(target)}
     fun returnLocation()=readerOperation(hideControls=true) {it.goBack()}
@@ -958,7 +1115,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 "focus"->if(frame!=null)mutable.update {it.copy(frame=frame,selected=null)}
                 "page"->{hideChrome();if(frame!=null)mutable.update {it.copy(frame=frame,selected=null)}}
                 "none"->{val width=viewport?.width?.toFloat() ?: 360f
-                    if(!(state.value.focus&&(state.value.frame?.info?.focusCount ?:0u)>0u)&&(x<width*.2f||x>width*.8f)){hideChrome();publish(session.turn(x>width*.8f),token)}
+                    if(state.value.frame?.info?.vertical!=true&&!(state.value.focus&&(state.value.frame?.info?.focusCount ?:0u)>0u)&&(x<width*.2f||x>width*.8f)){hideChrome();publish(session.turn(x>width*.8f),token)}
                     else toggleChrome()
                 }
                 else->{
@@ -1038,7 +1195,10 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
     fun scroll(delta:Float){
         if(state.value.chatWorking)return
-        cancelAi();scrollPending+=delta
+        val info = state.value.frame?.info ?: return
+        if (!info.isScroll) return
+        if (!state.value.readerMoving) cancelAi()
+        scrollPending += delta
         if(scrollJob?.isActive==true)return
         val token=generation
         scrollJob=viewModelScope.launch {
@@ -1046,8 +1206,9 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 val amount=scrollPending;scrollPending=0f
                 operations.withLock {withContext(NonCancellable){reader?.let {session->
                     try {
+                        if(token!=generation || state.value.frame?.info?.scrollContext != info.scrollContext) return@let
                         val frame=nativeFrame(session.scrollBy(amount))
-                        val selected=session.selection()
+                        val selected=if(state.value.selected != null) session.selection() else null
                         if(token==generation){
                             val movedAway=state.value.focusChatKey!=null&&frame.info.focusChatKey!=state.value.focusChatKey
                             if(movedAway)focusChatRequest?.cancel()
@@ -1123,7 +1284,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun back() {
         completionJob?.cancel();completionJob=null
         clearTurnPreviews()
-        cancelChat();cancelFocusChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelFocusChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
         generation++
         resizeJob?.cancel(); viewport = null
         mutable.update {
@@ -1336,7 +1497,6 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val token=generation
         readerOperation { session -> session.resolveChatChanges(accept).also { if(token==generation)mutable.update { it.copy(changes=emptyList()) } } }
     }
-    fun undoRewrites() = readerOperation { it.undoRewrites() }
     fun clearChat() {
         val token=generation
         runOperation { if(token==generation) { reader?.clearChat();if(token==generation)mutable.update { it.copy(messages=emptyList(),changes=emptyList(),draftImages=emptyList(),sendingImages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet()) } } }
@@ -1491,7 +1651,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         clearTurnPreviews()
         // ViewModel survives rotation; closing the owning activity releases the
         // native session on a worker, not in the UI lifecycle callback.
-        cancelChat();cancelFocusChat();cancelAi();cancelUpdate();scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelFocusChat();cancelAi();cancelUpdate();scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
         generation++
         CoroutineScope(Dispatchers.IO).launch {
             operations.withLock { reader?.shutdown(); reader?.close(); reader = null }

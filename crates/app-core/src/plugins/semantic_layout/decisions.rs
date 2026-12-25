@@ -426,6 +426,7 @@ async fn request_result<T: serde::de::DeserializeOwned>(
     }
     let mut failure = DecisionError::Failed;
     let result = crate::plugins::llm::budgeted(async {
+        crate::reading_cache::check()?;
         let mut response = request.send().await.map_err(|error| error.to_string())?;
         let status = response.status();
         if !status.is_success() {
@@ -493,7 +494,7 @@ pub(super) async fn resolve(
     let path = cache_path(&key);
     let cached = path
         .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|path| std::fs::read(crate::reading_cache::layout_read_path(path)).ok())
         .and_then(|data| serde_json::from_slice(&data).ok())
         .filter(|answers| valid(answers, &pending));
     let answers = if let Some(answers) = cached {
@@ -512,7 +513,7 @@ pub(super) async fn resolve(
         );
         let answers = answers?;
         if let Some(path) = &path {
-            let _ = crate::persistence::write_json_atomic(path, &answers);
+            let _ = crate::reading_cache::write_layout(path, &answers);
         }
         answers
     };
@@ -1507,6 +1508,19 @@ mod tests {
         );
         assert!(selected_endpoint(&provider, "my-custom-alias").is_some());
         assert!(selected_endpoint(&provider, "another-model").is_none());
+    }
+
+    #[test]
+    fn undecided_layout_model_does_not_populate_the_generation_model() {
+        let mut settings = PluginSettings::default().with_test_model();
+        settings.semantic_layout.provider = settings.providers[0].id.clone();
+        settings.semantic_layout.model = "unprobed-alias".into();
+        settings.semantic_layout.image_model.clear();
+        settings.fill_layout_image_model();
+        assert!(settings.semantic_layout.image_model.is_empty());
+        settings.semantic_layout.model = "aliyun/decision".into();
+        settings.fill_layout_image_model();
+        assert!(settings.semantic_layout.image_model.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 核心依赖已知问题
 
-- 最近更新：2026-12-11
+- 最近更新：2026-12-25
 - 范围：当前工作区仍需跟踪的依赖问题、兼容措施和待验证事项；版本以 `Cargo.lock` 为准。
 - 维护方式：直接更新各条目的当前结论，不追加按日期排列的排查日志、旧版本快照和已完成的升级过程。已解决且无需兼容措施的问题删除。
 
@@ -14,9 +14,10 @@
 
 | 依赖版本 | 引入方 |
 | --- | --- |
-| Skrifa 0.44.0 | egui_system_font_provider / epaint 0.37.0、glifo 0.4.0、parley_engine 0.12.0、usvg 0.48.1、Vello / vello_encoding 0.11.0 |
-| Skrifa 0.46.2 | hayro-interpret 0.8.0 |
+| Skrifa 0.44.0 | egui_system_font_provider / epaint 0.37.0、glifo 0.4.0、parley_engine 0.12.0、usvg 0.48.1 |
 | Skrifa 0.48.0 | Torto 桌面端、formats、layout 的直接依赖 |
+| Skrifa 0.49.0 | vello_cpu 0.4.0 的可选依赖 glifo 0.5.0，仅锁文件中存在，默认工作区未启用 |
+| Skrifa 0.50.0 | Vello / vello_encoding 0.12.1、hayro-font 0.6.0 |
 | fontdb 0.23.0 | mermaid-rs-renderer 0.3.1 |
 | fontdb 0.24.0 | Torto 桌面端、formats 的直接依赖，以及 usvg 0.48.1 |
 
@@ -24,39 +25,29 @@ Fontique 已统一为 0.12.0；系统字体提供器的本地改动仅调整依�
 
 ### Skrifa 的上游升级进展
 
-统一候选目标为 Skrifa 0.49 / read-fonts 0.46，需要多个组件同步适配。
+Vello 和 Hayro 现已共用 Skrifa 0.50。egui、Parley 和 usvg 等仍依赖较早版本。
 
-| 组件 | 当前可用进展 |
+| 组件 | 正式版与迁移条件 |
 | --- | --- |
-| Parley / Engine | [#898](https://github.com/linebender/parley/pull/898) 已于 2026-10-28 合并，升级到 Skrifa 0.49、read-fonts 0.46、HarfRust 0.15；尚未发布，正式版仍为 0.12.0。 |
-| Vello / glifo | [#1996](https://github.com/linebender/vello/pull/1996) 尚未合并；已发布版本仍使用 Skrifa 0.44。 |
-| resvg / usvg | [#1156](https://github.com/linebender/resvg/pull/1156) 尚未合并；已发布的 [0.49.0](https://github.com/linebender/resvg/blob/v0.49.0/crates/usvg/Cargo.toml) 仍使用 Skrifa 0.44，升级至该版不能减少重复。 |
-| Hayro | [#1606](https://github.com/LaurenzV/hayro/pull/1606) 尚未合并；hayro-interpret 0.8.0 仍使用 Skrifa 0.46。 |
-| egui / epaint / 系统字体提供器 | 已发布的 0.37.0 仍使用 Skrifa 0.44；[主分支依赖说明](https://github.com/emilk/egui/blob/main/Cargo.toml) 仍受 glifo 版本约束。 |
+| Parley / Engine | [0.14.0](https://docs.rs/crate/parley/0.14.0) 使用 Fontique 0.14、HarfRust 0.16，支持断行后重塑。需要迁移行内对象、对齐接口及字体提供器。 |
+| Vello / glifo | [Vello 0.12.1](https://github.com/linebender/vello/releases/tag/v0.12.1) 和 glifo 0.6 已采用 Skrifa 0.50。Vello 上游仍用 wgpu 30，项目保留 wgpu 31 适配和空闲缓冲池回收。 |
+| resvg / usvg | [usvg 0.51.0](https://docs.rs/crate/usvg/0.51.0) 使用 Skrifa 0.50 和 fontdb 0.24。试编译发现 `Options::fontdb` 已移除，需调整字体传入方式并验证 SVG 中的中文和回退字体。 |
+| Hayro | [0.10.0](https://docs.rs/crate/hayro/0.10.0) 通过 hayro-font 0.6 使用 Skrifa 0.50。保留非隔离透明组背景混合、独立图像导出和限制跨页缓存的本地补丁。 |
+| egui / epaint / 系统字体提供器 | [0.38.1](https://docs.rs/crate/egui_system_font_provider/0.38.1) 使用 Skrifa 0.49 和 Fontique 0.13，egui-wgpu 仍依赖 wgpu 30。暂时保留 0.37 系列及其本地补丁。 |
 
-后续等待这一轮上游升级发布，再协调 Torto 的直接依赖及现有本地补丁。提前采用未发布改动需要维护多份补丁，当前不实施。升级后须回归正文排版、PDF、SVG、中文和 Emoji，并实测 Release 体积；上游已提示新版字体依赖可能增大体积，不能根据版本数量推算收益。
+升级后须回归正文排版、PDF、SVG、中文和 Emoji，并实测 Release 体积。不能仅按依赖版本数量推算体积变化。
 
 ### fontdb 的统一条件
 
 [Mermaid](https://github.com/1jehuang/mermaid-rs-renderer/blob/master/Cargo.toml) 仍使用 fontdb 0.23。升级该依赖后应回归 Mermaid 文字测量。
 
-## MathRax 0.1.0 兼容缺口
+## MathRax 的 MathML 兼容范围
 
-当前版本的解析、属性和渲染缺口见 [复现清单](mathrax-0.1.0-gaps.md)。
+[0.2.0](https://github.com/TortoTech/mathrax/releases/tag/v0.2.0) 已能渲染伸缩箭头。通过 Torto 的公式渲染入口验证，`maction`、只有 `annotation` 的 `semantics` 和 Content MathML 的 `apply` 仍会返回不支持的诊断。保留 Presentation MathML 优先、失败后尝试已有 TeX 注解的路径，避免输出不完整的公式。回归见 `native_math_wins_and_unsupported_math_tries_tex_annotation` 和 `unsupported_tex_never_returns_partial_math`。
 
-## Vello：缓存场景重放时图片缺失
+## Vello：仅含点阵的正文字体
 
-- 当前状态：Vello 0.11.0 仍保留本地处理；上游 [#1809](https://github.com/linebender/vello/issues/1809) 开放。
-- 现象：往返翻页或切换专注段落后，图片占位、图注和预览正常，但正文图片可能消失。
-- 当前处理：`ReaderScene::new` 按场景是否含图片设置刷新标记；`apps/desktop/src/platform/gpu.rs::render_reader_scene` 在重放前调用 `mark_override_image_dirty`，覆盖全部阅读模式。
-- 撤销条件：上游修复进入使用版本后，移除刷新路径，验证经典翻页、滚动、专注模式的图片往返显示及 GPU 内存。保留回归 `every_scene_with_images_refreshes_the_vello_atlas`。
-
-## Vello/Skrifa：Windows 宋体等点阵字体字形空白
-
-- 当前状态：Vello 0.11.0 仍有 `Unpacked mask data in font not yet supported` 分支；[Fontations #1639](https://github.com/googlefonts/fontations/issues/1639) 开放。单独升级 Skrifa 或修复 sbix 定位不能证明该路径已解决。
-- 现象：宋体等含嵌入点阵表的字体可完成排版，但中文在绘制时消失。
-- 当前处理：`crates/layout/src/lib.rs::has_embedded_bitmap_glyphs` 保守过滤 EBDT/EBLC、CBDT/CBLC、bdat/bloc 字体，并修复不可用的已保存正文字体配置；界面字体管线独立。
-- 撤销条件：Vello 接通相应 mask 解码或可靠 outline 回退，并在 Windows 对宋体/新宋体、12–28 px、粗斜体、两种主题和阅读模式验证通过，再删除过滤及对应配置修复。
+[Vello 0.12.1](https://github.com/linebender/vello/pull/2122) 遇到不支持的单色和灰度点阵时可回退到轮廓。宋体和新宋体等带轮廓的字体可参与正文选择。`crates/layout/src/lib.rs::has_only_bitmap_glyphs` 仍过滤带点阵表且没有有效长度的 glyf、CFF 或 CFF2 轮廓表的字体。跟踪 [Fontations #1639](https://github.com/googlefonts/fontations/issues/1639)，待点阵解码可用后再验证纯点阵字体。
 
 ## macOS 空闲时复制事件代理反复唤醒主线程
 
@@ -82,7 +73,7 @@ winit 按原生标题栏和边框计算初始外框。[Torto 的自定义窗口�
 
 ## Windows：全屏、输入法和窗口缩放时的黑帧
 
-- 当前状态：winit 0.30.13 / wgpu 30.0.1 继续保留本地措施。[winit #3730](https://github.com/rust-windowing/winit/issues/3730)、[wgpu #5374](https://github.com/gfx-rs/wgpu/issues/5374) 开放，属于相关窗口/呈现问题，未证实是 Torto 全屏 + IME 场景的完全相同根因。
+- 当前状态：winit 0.30.13 / wgpu 31.0.1 继续保留本地措施。[winit #3730](https://github.com/rust-windowing/winit/issues/3730)、[wgpu #5374](https://github.com/gfx-rs/wgpu/issues/5374) 开放，属于相关窗口/呈现问题，未证实是 Torto 全屏 + IME 场景的完全相同根因。
 - 当前处理：`apps/desktop/src/platform/application.rs` 在 Windows 使用普通无装饰窗口模拟全屏，保存并恢复原窗口状态；尺寸/DPI 事件内提交完整 UI 帧。`platform/gpu.rs` 同帧重试失效 surface；`crates/windows-window-background` 让原生后备背景跟随主题。
 - 撤销条件：对应上游路径修复后，分别验证 F11、批注/聊天中的中英文输入法、拖动缩放、最大化/还原、多显示器与不同 DPI；无黑帧、旧帧拉伸或窗口恢复异常后，才移除对应措施。不能用 macOS 启动检查替代 Windows 验证。
 
@@ -93,12 +84,12 @@ winit 按原生标题栏和边框计算初始外框。[Torto 的自定义窗口�
 - 当前处理：`crates/renderer/src/lib.rs::ShapedTextRegion::selection_rects` 对完整行按换行原因修正宽度，部分选择仍使用上游几何。
 - 撤销条件：移除修正后通过 `selection_covers_the_visual_width_of_justified_middle_lines`、`wrapped_mixed_text_uses_line_width_while_the_last_line_stays_content_sized`，并验证真实 EPUB 的跨行选择。
 
-## Parley：缺少断行后局部重塑（Reshaping）API
+## Parley：迁移断行后局部重塑（Reshaping）API
 
-- 当前状态：Parley / Engine 0.12.0 尚未发布断行后重塑能力。上游 `parley_engine` 已合入 `is_safe_to_concat_before` 基础标志（[#876](https://github.com/linebender/parley/pull/876)），断行后重塑（[#908](https://github.com/linebender/parley/pull/908)、[#930](https://github.com/linebender/parley/pull/930)）与软连字符断行渲染（[#827](https://github.com/linebender/parley/pull/827)）仍处于 Open PR 阶段。
+- 当前状态：项目仍使用 Parley / Engine 0.12.0。上游 [#908](https://github.com/linebender/parley/pull/908) 和 [#930](https://github.com/linebender/parley/pull/930) 已合入 0.14.0。可用 `Reshaper::measure_start`、`measure_end` 评估候选断点的宽度变化。软连字符的断行渲染 [#827](https://github.com/linebender/parley/pull/827) 仍未合并，保留现有连字符逻辑。
 - 现象：Knuth-Plass 在连字符候选点断行时，若断点切开连字（ligature）或字距（kerning），无法像 Typst/TeX 那样在 DP 阶段按需局部重塑词级 `pre`/`post` 切片，只能通过外层 `shaping_breaks` 重塑循环逼近收敛；在长段落与特定字号/边距组合下，外层迭代可能出现 2-cycle 震荡并回退到无连字符断行（对应 [Torto #152](https://github.com/TortoTech/torto/issues/152)）。
 - 当前处理：`crates/layout/src/lib.rs::shape_text_with_sources` 将 shaping-fence 迭代上限放宽至 8 轮，并记录 `seen_breaks`；检测到重复断行集合时对 shaping fences 取单调并集以打破震荡，且新选断行点已被现有 fences 覆盖时直接收敛。
-- 撤销条件：上游正式发布 `parley` / `parley_engine` 断行后重塑 API 后，评估迁移为一次性 DP + 断点局部重塑并移除外层不动点迭代，同时确保 `rebook-layout` 连字符回归（含 `converged_hyphen_plan_reuse_matches_full_replanning_geometry`、`sentence_hyphens_survive_ligature_reshaping_and_replanning`）及长段落多宽度实测全部通过。
+- 撤销条件：迁移到新版行内对象和对齐接口后，评估改为一次性 DP + 断点局部重塑并移除外层不动点迭代，同时确保 `rebook-layout` 连字符回归（含 `converged_hyphen_plan_reuse_matches_full_replanning_geometry`、`sentence_hyphens_survive_ligature_reshaping_and_replanning`）及长段落多宽度实测全部通过。
 
 ## egui/epaint：紧凑圆角控件的羽化角线
 
@@ -124,9 +115,13 @@ winit 按原生标题栏和边框计算初始外框。[Torto 的自定义窗口�
 - 当前处理：`apps/desktop/src/ui/mod.rs::configure` 仅在 debug 构建关闭 `warn_if_rect_changes_id`，因此该项诊断不能用于发现其他 ID 不稳定问题。
 - 撤销条件：上游覆盖剩余误报后重新开启诊断，验证右到左布局、虚拟列表、侧栏动画，以及相邻行/帧的控件状态稳定性。
 
+## Gemini 自定义网关兼容性
+
+Rig 0.47.2 在普通和流式 Gemini 请求中使用 [`x-goog-api-key` 请求头](https://github.com/0xPlaygrounds/rig/pull/3111)，并[标记敏感头](https://github.com/0xPlaygrounds/rig/pull/3112)。自定义网关须支持该请求头。模型请求仅跟随同源重定向，协议、主机或端口变化时都应直接配置最终地址。回归测试使用本地模拟网关，第三方代理仍需按实际配置验证。
+
 ## AI 网关：连接失败与完整目录识别仍待验证
 
-- 当前状态：Rig / rig-reqwest 0.44.0 已负责宽容解码、原始条目和签名回传；旧 SDK 签名解析问题已解决，不再保留旧版清洗/恢复方案。Torto 仍在 `plugins/llm/history.rs` 校验端点、凭据、模型和消息内容，HTTP 层保留完整 JSON 转流式桥接。
+- 当前状态：Rig / rig-reqwest 0.47.2 已负责宽容解码、原始条目和签名回传；旧 SDK 签名解析问题已解决，不再保留旧版清洗/恢复方案。Torto 仍在 `plugins/llm/history.rs` 校验端点、凭据、模型和消息内容，HTTP 层保留完整 JSON 转流式桥接。
 - 当前处理：`plugins/pdf_toc/agent.rs` 只对明确的 502/503/504 `provider_connection_failed` 最多重试两次，等待 1 秒、2 秒，计入总截止时间；成功前不执行工具。认证、限流、解析及普通 5xx 不走此策略。
 - 待验证：在实际 Bifrost 端点完成《The psychology of reading》整本目录识别，检查选页、工具参数和停滞保护；SDK 解码回归通过不等于整本工作流完成。网关提前断连仍需上游连接日志，不能据 SDK 升级删除有限重试。
 - 回归重点：签名多轮回传、真正 SSE、端点/凭据/模型切换、结构化结果校验，以及 `connection_retry_*` 的分类、同轮重发和有界失败。
@@ -139,4 +134,4 @@ winit 按原生标题栏和边框计算初始外框。[Torto 的自定义窗口�
 
 ## 本地补丁维护入口
 
-当前仍生效的依赖补丁以根目录 `[patch.crates-io]` 为准，具体维护和撤销条件见 [egui](../third_party/egui/PATCH.md)、[epaint](../third_party/epaint/PATCH.md)、[Markdown backend](../third_party/egui_commonmark_backend/PATCH.md)、[字体提供器](../third_party/egui_system_font_provider/PATCH.md) 和 [Hayro](../third_party/hayro/TORTO_PATCHES.md)。不在本文重复保存补丁升级历史。
+当前仍生效的依赖补丁以根目录 `[patch.crates-io]` 为准，具体维护和撤销条件见 [egui](../third_party/egui/PATCH.md)、[epaint](../third_party/epaint/PATCH.md)、[Markdown backend](../third_party/egui_commonmark_backend/PATCH.md)、[字体提供器](../third_party/egui_system_font_provider/PATCH.md)、[Vello](../third_party/vello-0.12.1/PATCH.md)、[Hayro](../third_party/hayro/TORTO_PATCHES.md) 和 [hayro-interpret](../third_party/hayro-interpret/TORTO_PATCHES.md)。不在本文重复保存补丁升级历史。

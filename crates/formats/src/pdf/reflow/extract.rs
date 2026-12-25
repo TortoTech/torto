@@ -232,9 +232,12 @@ impl Device<'_> for Extractor {
         opacity: f32,
         mask: Option<SoftMask<'_>>,
         mode: BlendMode,
+        _isolated: bool,
+        knockout: bool,
     ) {
         self.opaque_groups.push(
             self.opaque_groups.last().copied().unwrap_or(true)
+                && !knockout
                 && opacity == 1.0
                 && mask.is_none()
                 && mode == BlendMode::Normal,
@@ -261,7 +264,8 @@ impl Device<'_> for Extractor {
             self.rectangular_clips.pop();
         }
     }
-    fn begin_marked_content(&mut self, tag: &[u8], mcid: Option<i32>) {
+    fn begin_marked_content(&mut self, tag: &[u8], props: Option<&Dict<'_>>) {
+        let mcid = props.and_then(|dict| dict.get::<i32>(b"MCID"));
         self.tags
             .push((String::from_utf8_lossy(tag).into_owned(), mcid));
     }
@@ -446,7 +450,7 @@ fn simple_image(stream: &Stream<'_>, width: u32, height: u32) -> Option<EncodedI
     let id = dict.obj_id()?;
     // Isolated raster pixels still use the PDF decoder for their color space,
     // decode array and interpolation. Masks/compositing require page rendering.
-    if id.obj_number <= 0
+    if id.obj_number == 0
         || width == 0
         || height == 0
         || width.max(height) > 2048
@@ -457,7 +461,7 @@ fn simple_image(stream: &Stream<'_>, width: u32, height: u32) -> Option<EncodedI
         return None;
     }
     Some(EncodedImage {
-        object: [id.obj_number, id.gen_number],
+        object: (id.obj_number, id.gen_number),
         width,
         height,
     })
@@ -509,7 +513,7 @@ impl Extractor {
             return;
         }
         let (bold, italic) = if let Glyph::Outline(g) = glyph {
-            *self.fonts.entry(g.font_cache_key()).or_insert_with(|| {
+            *self.fonts.entry(g.identifier().font_key()).or_insert_with(|| {
                 g.font_data().map_or((false, false), |data| {
                     (
                         data.weight.is_some_and(|w| w >= 600)
