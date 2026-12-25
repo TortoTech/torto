@@ -10,6 +10,7 @@ enum TipKind {
     Action,
     Rail,
     Disabled,
+    Help,
 }
 
 pub(crate) struct ActionTip<'a> {
@@ -55,7 +56,12 @@ impl<'a> ActionTip<'a> {
                 );
             }
         });
-        let mut tip = if disabled {
+        let help=matches!(kind,TipKind::Help);
+        if help && response.clicked() {
+            response.request_focus();
+        }
+        let force = help && (response.clicked() || response.has_focus());
+        let mut tip = if force {Tooltip::for_widget(&response)} else if disabled {
             Tooltip::for_disabled(&response)
         } else {
             Tooltip::for_enabled(&response)
@@ -174,12 +180,14 @@ impl<'a> ActionTip<'a> {
 }
 
 pub(crate) trait ActionTipExt {
+    fn help_tip(self,label:&str)->Response;
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response;
     fn rail_tip(self, tip: ActionTip<'_>) -> Response;
     fn disabled_action_tip(self, label: &str) -> Response;
 }
 
 impl ActionTipExt for Response {
+    fn help_tip(self,label:&str)->Response{ActionTip::from(label).show(self,TipKind::Help)}
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response {
         tip.into().show(self, TipKind::Action)
     }

@@ -18,6 +18,12 @@ pub(crate) enum Icon {
     AlertCircle,
     AtSign,
     BookOpen,
+    StandardTheme,
+    UserTheme,
+    SingleColumn,
+    DoubleColumn,
+    ScrollPage,
+    Check,
     BookText,
     Bot,
     BrainCircuit,
@@ -81,7 +87,7 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 65] = [
+    const ALL: [Self; 71] = [
         Self::Chart,
         Self::ReadingStats,
         Self::ReadingStatsFilled,
@@ -89,6 +95,12 @@ impl Icon {
         Self::AlertCircle,
         Self::AtSign,
         Self::BookOpen,
+        Self::StandardTheme,
+        Self::UserTheme,
+        Self::SingleColumn,
+        Self::DoubleColumn,
+        Self::ScrollPage,
+        Self::Check,
         Self::BookText,
         Self::Bot,
         Self::BrainCircuit,
@@ -161,6 +173,12 @@ impl Icon {
             Self::AlertCircle => asset!("alert-circle"),
             Self::AtSign => asset!("at-sign"),
             Self::BookOpen => asset!("book-open"),
+            Self::StandardTheme => asset!("standard-theme"),
+            Self::UserTheme => asset!("user-theme"),
+            Self::SingleColumn => asset!("single-column"),
+            Self::DoubleColumn => asset!("double-column"),
+            Self::ScrollPage => asset!("scroll-page"),
+            Self::Check => asset!("check"),
             Self::BookText => asset!("book-text"),
             Self::Bot => asset!("bot"),
             Self::BrainCircuit => asset!("brain-circuit"),

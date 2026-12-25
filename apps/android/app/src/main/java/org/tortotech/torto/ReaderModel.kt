@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import org.tortotech.torto.core.*
 import org.tortotech.torto.core.Annotation
 
+internal const val DefaultReadingFontSize = 20f
 internal val readingSizeStops by lazy { readingFontSizes() }
 internal fun readingFontSize(value:Float) = readingSizeStops[readingFontSizeIndex(value)]
 
@@ -74,7 +75,7 @@ data class ScreenState(
     val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
     val processing:Boolean=false,val enhancing:Boolean=false,val autoLayout:Boolean=false,
     val appTheme: String = "system", val language: String = "system",
-    val fontSize: Float = 20f, val unified: Boolean = false, val dark: Boolean = false,
+    val fontSize: Float = DefaultReadingFontSize, val unified: Boolean = false, val dark: Boolean = false,
     val readingBrightness:Float=-1f,
 )
 object NativePixels {
@@ -197,7 +198,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }
         runOperation {
         val preferences=withContext(Dispatchers.IO) { application.getSharedPreferences("reading",0).let {
-            val savedSize=it.getFloat("size",20f);val size=readingFontSize(savedSize)
+            val savedSize=it.getFloat("size",DefaultReadingFontSize);val size=readingFontSize(savedSize)
             if(savedSize!=size)check(it.edit().putFloat("size",size).commit())
             Triple(size,it.getBoolean("unified",false),it.getBoolean("dark",false))
         } }
@@ -1398,7 +1399,6 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val token=generation
         readerOperation { session -> session.resolveChatChanges(accept).also { if(token==generation)mutable.update { it.copy(changes=emptyList()) } } }
     }
-    fun undoRewrites() = readerOperation { it.undoRewrites() }
     fun clearChat() {
         val token=generation
         runOperation { if(token==generation) { reader?.clearChat();if(token==generation)mutable.update { it.copy(messages=emptyList(),changes=emptyList(),draftImages=emptyList(),sendingImages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet()) } } }

@@ -21,6 +21,7 @@ struct Stored {
     entries: BTreeMap<String, Entry>,
 }
 pub struct TranslationCache {
+    ticket: Option<crate::reading_cache::Ticket>,
     path: PathBuf,
     inputs: BTreeMap<String, (usize, Option<usize>, String)>,
     entries: BTreeMap<String, Entry>,
@@ -113,12 +114,26 @@ impl TranslationCache {
         let identity =
             serde_json::to_vec(&(1u8, book, section, configuration_key(settings)?))
                 .map_err(io::Error::other)?;
-        let path = root
+        let ticket = crate::reading_cache::current();
+        let name = format!("{}.json", blake3::hash(&identity).to_hex());
+        let legacy = ticket.as_ref().map_or(root, |t| t.paths().cache_dir())
             .join("translations/v1")
             .join(crate::persistence::safe_book_id(book))
-            .join(format!("{}.json", blake3::hash(&identity).to_hex()));
+            .join(&name);
+        let toc = section == usize::MAX;
+        let path = match &ticket {
+            Some(t) if toc => t.retained_path("toc", &name),
+            Some(t) => t.path("body", &name),
+            None => legacy.clone(),
+        };
+        // The original TOC cache is still valid after resetting the body.
+        let read = if ticket.as_ref().is_some_and(|t| toc || t.legacy()) && !path.exists() {
+            &legacy
+        } else {
+            &path
+        };
         let mut entries = BTreeMap::new();
-        if let Ok(file) = fs::File::open(&path) {
+        if let Ok(file) = fs::File::open(read) {
             let mut bytes = Vec::new();
             if file.take(LIMIT as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= LIMIT {
                 if let Ok(stored) = serde_json::from_slice::<Stored>(&bytes)
@@ -138,12 +153,13 @@ impl TranslationCache {
             }
         }
         Ok(Self {
-            path,
+            ticket, path,
             inputs,
             entries,
         })
     }
     pub fn load(&self) -> Vec<BlockTranslation> {
+        if self.ticket.as_ref().is_some_and(|t| !t.valid()){return Vec::new()}
         self.entries
             .iter()
             .filter_map(|(key, entry)| {
@@ -205,7 +221,8 @@ impl TranslationCache {
         if bytes.len() > LIMIT || self.entries.len() > 4096 {
             return Ok(());
         }
-        crate::persistence::write_bytes_atomic(&self.path, &bytes)?;
+        let write = || crate::persistence::write_bytes_atomic(&self.path, &bytes);
+        match &self.ticket {Some(t)=>t.publish(write),None=>write()}?;
         Ok(())
     }
 }

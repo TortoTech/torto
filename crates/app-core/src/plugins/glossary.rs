@@ -16,6 +16,8 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub struct Context {
     path: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+    ticket: Option<crate::reading_cache::Ticket>,
     section: Option<usize>,
 }
 
@@ -34,31 +36,41 @@ struct Store {
     entries: Vec<Entry>,
 }
 
+pub(crate) fn file_name(book:&str,language:&str)->String{
+    let identity = serde_json::to_vec(&(book, normalize(language))).unwrap();
+    format!("{:x}.json", Sha256::digest(identity))
+}
+
 impl Context {
     #[cfg(test)]
     pub fn at_path(path: PathBuf) -> Self {
         Self {
             path: Some(path),
+            legacy: None, ticket: None,
             section: Some(2),
         }
     }
     pub fn new(book: &str, language: &str, section: Option<usize>) -> Self {
-        let identity = serde_json::to_vec(&(book, normalize(language))).unwrap();
-        let key = format!("{:x}", Sha256::digest(identity));
-        Self {
-            path: crate::environment::paths().map(|dirs| {
-                dirs.data_dir()
-                    .join("translation-glossary-v1")
-                    .join(format!("{key}.json"))
-            }),
-            section,
-        }
+        let ticket = crate::reading_cache::current();
+        let name = file_name(book, language);
+        let legacy_path = |dirs: &crate::environment::AppPaths| {
+            dirs.data_dir().join("translation-glossary-v1").join(&name)
+        };
+        let (path, legacy) = match &ticket {
+            Some(t) => (Some(t.retained_path("terms", &name)), Some(legacy_path(t.paths()))),
+            None => (crate::environment::paths().as_ref().map(legacy_path), None),
+        };
+        Self { path, legacy, ticket, section }
     }
 
     fn read(&self) -> Result<Store, String> {
         let Some(path) = &self.path else {
             return Err("glossary storage unavailable".into());
         };
+        if self.ticket.as_ref().is_some_and(|t| !t.valid()) {
+            return Ok(Store::default());
+        }
+        let path = self.legacy.as_ref().filter(|_| !path.exists()).unwrap_or(path);
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
@@ -176,7 +188,8 @@ impl Context {
                 added += 1;
             }
             if added > 0 {
-                crate::persistence::write_json_atomic(self.path.as_ref().unwrap(), &store)
+                let write = || crate::persistence::write_json_atomic(self.path.as_ref().unwrap(), &store);
+                match self.ticket.as_ref() {Some(t)=>t.publish(write),None=>write()}
                     .map_err(|e| e.to_string())?;
             }
             Ok(())

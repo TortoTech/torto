@@ -25,7 +25,7 @@ use super::{
     focus_unit_screen_center_y, focus_unit_target_offset_for_rect,
 };
 use crate::plugins::{ChatCommand, ChatRole, PdfOcrViewMode, chat_command_suggestions};
-use crate::preferences::{AppLanguage, ReaderTheme};
+use crate::preferences::AppLanguage;
 use crate::settings::ReaderSettingsChange;
 use crate::ui::{
     Icon, ToastKind, dialog_action_button, icon, icon_button, navigation_button,
@@ -877,6 +877,10 @@ impl DesktopReader {
                             self.wheel_interaction(&response, interaction_blocked);
                         }
                     }
+                    let brightness=self.panel.profiles.draft.brightness;
+                    if brightness<100{
+                        ui.painter().rect_filled(page_rect,0.,Color32::from_black_alpha(((100-brightness) as f32*2.55) as u8));
+                    }
                     self.resize_canvas(
                         f64::from(page_rect.width()),
                         f64::from(page_rect.height()),
@@ -1582,6 +1586,10 @@ impl DesktopReader {
             }
             return;
         }
+        // Let the open selector handle navigation and Escape before the reading panel.
+        if self.is_text_settings_open() && egui::Popup::is_any_open(ctx) {
+            return;
+        }
         if self.thought_popup_keyboard(ctx, interaction_blocked) {
             return;
         }
@@ -1602,7 +1610,9 @@ impl DesktopReader {
         )
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if reader_menu_close_requested(self.ui.overlay, escape_pressed) {
-            self.close_overlay();
+            if !self.panel.dismiss() {
+                self.close_overlay();
+            }
             return;
         }
         if self.is_focus_mode()
@@ -2902,7 +2912,7 @@ impl DesktopReader {
                         Icon::FontSettings,
                         self.ui.overlay == ReaderOverlay::TextSettings,
                     )
-                    .action_tip(self.language.text("字体设置", "Font settings"))
+                    .action_tip(self.language.text("设置排版", "Reading settings"))
                     .clicked()
                     {
                         if self.ui.overlay == ReaderOverlay::TextSettings {
@@ -5902,20 +5912,7 @@ impl DesktopReader {
             .show(ctx, |ui| {
                 ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
                 ui.multiply_opacity(progress);
-                egui::Frame::popup(ui.style())
-                    .fill(palette().surface.gamma_multiply(progress))
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        palette().border.gamma_multiply(progress),
-                    ))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 28,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha((32.0 * progress) as u8),
-                    })
-                    .corner_radius(9)
-                    .inner_margin(6)
+                super::reading_panel::popup_frame(ui.style(), progress)
                     .show(ui, |ui| {
                         ui.set_width(180.0);
                         if navigation_button(
@@ -5927,71 +5924,6 @@ impl DesktopReader {
                         .clicked()
                         {
                             self.request_settings();
-                        }
-                        let reader_theme = ReaderTheme::from_dark(palette().dark);
-                        let (icon, label) = crate::ui::theme_option(self.language, reader_theme.into());
-                        if navigation_button(ui, icon, label, false).clicked() {
-                            self.request_settings_change(ReaderSettingsChange::Theme(
-                                reader_theme.toggle(),
-                            ));
-                        }
-                        let focus_allowed = self.focus_mode_allowed() || self.is_focus_mode();
-                        let mode_button = ui.add_enabled_ui(focus_allowed, |ui| {
-                            navigation_button(
-                                ui,
-                                if self.is_focus_mode() {
-                                    Icon::Target
-                                } else {
-                                    Icon::BookText
-                                },
-                                if self.is_focus_mode() {
-                                    self.language.text("专注模式", "Focus mode")
-                                } else {
-                                    self.language.text("经典模式", "Classic mode")
-                                },
-                                false,
-                            )
-                        });
-                        let mode_button = if focus_allowed {
-                            mode_button.inner
-                        } else {
-                            mode_button
-                                .inner
-                                .disabled_action_tip(self.focus_mode_hint())
-                        };
-                        if mode_button.clicked() {
-                            let mode = if self.is_focus_mode() {
-                                crate::preferences::ReadingMode::Classic
-                            } else {
-                                crate::preferences::ReadingMode::Focus
-                            };
-                            self.request_settings_change(ReaderSettingsChange::ReadingMode(mode));
-                        }
-                        if !self.is_focus_mode()
-                            && navigation_button(
-                                ui,
-                                Icon::BookOpen,
-                                match self.reader.style().spread {
-                                    SpreadMode::Single => {
-                                        self.language.text("单栏模式", "Single mode")
-                                    }
-                                    SpreadMode::Double => {
-                                        self.language.text("双栏模式", "Double mode")
-                                    }
-                                    SpreadMode::Scroll => {
-                                        self.language.text("滑动模式", "Scroll mode")
-                                    }
-                                },
-                                false,
-                            )
-                            .clicked()
-                        {
-                            let spread = if self.is_scroll_mode() {
-                                SpreadMode::Double
-                            } else {
-                                SpreadMode::Scroll
-                            };
-                            self.request_settings_change(ReaderSettingsChange::Spread(spread));
                         }
                         if navigation_button(
                             ui,
@@ -6009,65 +5941,6 @@ impl DesktopReader {
             && !self.ui.menu_motion.is_animating()
             && backdrop.response.clicked();
         if clicked_outside {
-            self.close_overlay();
-        }
-    }
-
-    fn text_settings_popup(&mut self, ctx: &egui::Context, _assistant_inset: f32) {
-        let is_open = self.ui.overlay == ReaderOverlay::TextSettings;
-        let visible = ctx.animate_bool_with_time(
-            egui::Id::unique("reader-text-settings-overlay-motion"),
-            is_open,
-            0.18,
-        );
-        if visible <= f32::EPSILON {
-            return;
-        }
-        let screen = crate::ui::overlay_rect(ctx);
-        let modal_width = 420.0_f32.min((screen.width() - 32.0).max(320.0));
-        let target_height: f32 = 404.0;
-        let modal_height = target_height.min((screen.height() - 72.0).max(340.0));
-        let offset = Vec2::new(-16.0, 52.0 + (1.0 - visible) * 8.0);
-        let modal_id = egui::Id::unique("reader-text-settings-modal");
-        let modal_area = crate::ui::modal_area(ctx, modal_id).anchor(
-            egui::Align2::RIGHT_TOP,
-            offset,
-        );
-        let mut close_requested = false;
-        let response = crate::ui::modal(ctx, modal_id, 0.06 * visible)
-            .area(modal_area)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette().surface.gamma_multiply(visible))
-                    .stroke(egui::Stroke::new(1.0, palette().border.gamma_multiply(visible)))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 28,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha((32.0 * visible) as u8),
-                    })
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::symmetric(20, 16)),
-            )
-            .show(ctx, |ui| {
-                ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
-                ui.multiply_opacity(visible);
-                ui.set_width((modal_width - 40.0).max(1.0));
-                ui.set_min_height((modal_height - 32.0).max(1.0));
-                ui.set_max_height((modal_height - 32.0).max(1.0));
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
-                ui.style_mut().visuals.widgets.hovered.expansion = 0.0;
-                ui.style_mut().visuals.widgets.active.expansion = 0.0;
-                ui.style_mut().visuals.widgets.open.expansion = 0.0;
-
-                ui.label(
-                    RichText::new(self.language.text("字号", "Font size"))
-                        .size(crate::ui::scaled_font_size(13.5)),
-                );
-
-                self.text_settings_menu(ui);
-            });
-        if is_open && (close_requested || response.should_close()) {
             self.close_overlay();
         }
     }
@@ -6145,7 +6018,7 @@ impl DesktopReader {
         }
     }
 
-    fn text_settings_menu(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn text_settings_menu(&mut self, ui: &mut egui::Ui) {
         let typography = self.reader.style().typography.clone();
         let is_cjk_book =
             self.source.book().metadata.writing_system() == rebook_publication::WritingSystem::Cjk;
@@ -6170,30 +6043,48 @@ impl DesktopReader {
                 } else {
                     self.language.text("中日韩字体", "CJK")
                 };
-                let pill_w = if is_cjk_book { 192.0 } else { 204.0 };
-                let btn_w = pill_w / 3.0;
+                let labels = [
+                    self.language.text("主要字体", "Primary"),
+                    secondary_label,
+                    self.language.text("代码字体", "Code"),
+                ];
+                // add_sized is a minimum for unwrapped buttons. Fit the longest
+                // label inside this row so it cannot resize the anchored popup.
+                let font_size = 11.5;
+                let font = egui::FontId::proportional(crate::ui::scaled_font_size(font_size));
+                let label_w = labels
+                    .iter()
+                    .map(|&text| {
+                        ui.painter()
+                            .layout_no_wrap(text.into(), font.clone(), palette().text)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0_f32, f32::max);
+                let margin = egui::Margin::same(2);
+                let btn_w = (label_w + 2.0 * ui.spacing().button_padding.x).ceil()
+                    .max(if is_cjk_book { 64.0 } else { 68.0 })
+                    .min(((ui.available_width() - margin.sum().x) / 3.0).floor().max(1.0));
+                let pill_w = btn_w * 3.0;
                 egui::Frame::new()
                     .fill(palette().surface_muted)
                     .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(2))
+                    .inner_margin(margin)
                     .show(ui, |ui| {
                         ui.allocate_ui_with_layout(
                             egui::vec2(pill_w, 22.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                for (tab_idx, tab_label) in [
-                                    (0u8, self.language.text("主要字体", "Primary")),
-                                    (1u8, secondary_label),
-                                    (2u8, self.language.text("代码字体", "Code")),
-                                ] {
+                                for (index, tab_label) in labels.into_iter().enumerate() {
+                                    let tab_idx = index as u8;
                                     let selected = active_tab == tab_idx;
                                     if font_picker_tab(
                                         ui,
                                         tab_label,
                                         Vec2::new(btn_w, 22.0),
                                         selected,
-                                        11.5,
+                                        font_size,
                                     )
                                     .clicked()
                                     {
@@ -6393,86 +6284,100 @@ impl DesktopReader {
 fn capsule_font_size_slider(ui: &mut egui::Ui, value: f32, language: AppLanguage) -> Option<f32> {
     use rebook_app_core::reading::{FONT_SIZES, font_size_index};
 
-    let index = font_size_index(value);
-    let last = FONT_SIZES.len() - 1;
+    capsule_slider(
+        ui,
+        font_size_index(value),
+        FONT_SIZES.len() - 1,
+        language,
+        false,
+    )
+    .map(|index| FONT_SIZES[index])
+}
+
+pub(super) fn brightness_slider(ui: &mut egui::Ui, value: u8, language: AppLanguage) -> Option<u8> {
+    capsule_slider(
+        ui,
+        usize::from(value.clamp(30, 100) - 30),
+        70,
+        language,
+        true,
+    )
+    .map(|i| i as u8 + 30)
+}
+
+fn capsule_slider(
+    ui: &mut egui::Ui,
+    index: usize,
+    last: usize,
+    language: AppLanguage,
+    brightness: bool,
+) -> Option<usize> {
+    use rebook_app_core::reading::{FONT_SIZES, font_size_index};
+    static DEFAULT_FONT_STOP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        font_size_index(rebook_layout::ReaderTypography::default().font_size)
+    });
+
+    let step = if brightness { 5 } else { 1 };
     let height = 38.0;
     let width = ui.available_width().max(160.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let mut next = index;
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, height * 0.5, palette().surface_muted);
-
-    let side_w = 40.0;
-    let left_rect = Rect::from_min_size(rect.min, Vec2::new(side_w, height));
-    let right_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - side_w, rect.top()),
-        Vec2::new(side_w, height),
-    );
-    let track_rect = Rect::from_min_max(
-        Pos2::new(left_rect.right(), rect.top()),
-        Pos2::new(right_rect.left(), rect.bottom()),
-    );
+    // Font stops are evenly spaced on screen. The end icons don't reserve track space.
+    let half = height * 0.5;
+    let radius = half - 4.0;
+    let start = rect.left() + half;
+    let usable_w = rect.width() - height;
+    let stop_center =
+        |i: usize| Pos2::new(start + usable_w * i as f32 / last as f32, rect.center().y);
+    let thumb_x = stop_center(index).x;
+    let mut left_rect = rect;
+    let mut right_rect = rect;
+    left_rect.max.x = (rect.left() + height).min(thumb_x - radius);
+    right_rect.min.x = (rect.right() - height).max(thumb_x + radius);
+    let left_visible = thumb_x - start >= radius + 8.0;
+    let right_visible = rect.right() - half - thumb_x >= radius + 10.0;
+    let mut track_rect = rect;
+    if left_visible {
+        track_rect.min.x = left_rect.right();
+    }
+    if right_visible {
+        track_rect.max.x = right_rect.left();
+    }
 
     let size_button = |rect: Rect, id: &str, tip: &str| {
-        let response = ui
-            .interact(rect, ui.scope_id().with(id), egui::Sense::click())
+        ui.interact(rect, ui.scope_id().with(id), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .action_tip(tip);
-        painter.circle_filled(
-            rect.center(),
-            15.0,
-            crate::ui::action_fill(&response, false),
-        );
-        response.clicked()
+            .action_tip(tip)
     };
-    if index > 0
-        && size_button(
+    let left = left_visible.then(|| {
+        size_button(
             left_rect,
             "capsule-font-dec",
-            language.text("减小字号", "Decrease font size"),
+            if brightness {
+                language.text("减小亮度", "Decrease brightness")
+            } else {
+                language.text("减小字号", "Decrease font size")
+            },
         )
-    {
-        next = index - 1;
-    }
-    if index < last
-        && size_button(
+    });
+    let right = right_visible.then(|| {
+        size_button(
             right_rect,
             "capsule-font-inc",
-            language.text("增大字号", "Increase font size"),
+            if brightness {
+                language.text("增大亮度", "Increase brightness")
+            } else {
+                language.text("增大字号", "Increase font size")
+            },
         )
-    {
-        next = index + 1;
+    });
+    let mut next = index;
+    if left.as_ref().is_some_and(egui::Response::clicked) {
+        next = index.saturating_sub(step);
+    }
+    if right.as_ref().is_some_and(egui::Response::clicked) {
+        next = (index + step).min(last);
     }
 
-    let left_color = if index > 0 {
-        palette().text
-    } else {
-        palette().muted
-    };
-    let right_color = if index < last {
-        palette().text
-    } else {
-        palette().muted
-    };
-    painter.text(
-        left_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "A",
-        egui::FontId::proportional(crate::ui::scaled_font_size(12.0)),
-        left_color,
-    );
-    painter.text(
-        right_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "A",
-        egui::FontId::proportional(crate::ui::scaled_font_size(17.0)),
-        right_color,
-    );
-
-    let thumb_h = height - 8.0;
-    let thumb_w = thumb_h;
-    let usable_w = (track_rect.width() - thumb_w).max(1.0);
     let track_resp = ui
         .interact(
             track_rect,
@@ -6483,32 +6388,155 @@ fn capsule_font_size_slider(ui: &mut egui::Ui, value: f32, language: AppLanguage
     if (track_resp.clicked() || track_resp.dragged())
         && let Some(pos) = track_resp.interact_pointer_pos()
     {
-        let ratio = ((pos.x - track_rect.left() - thumb_w * 0.5) / usable_w).clamp(0.0, 1.0);
+        let ratio = ((pos.x - start) / usable_w).clamp(0.0, 1.0);
         next = (ratio * last as f32).round() as usize;
     }
 
-    let ratio = next as f32 / last as f32;
-    let thumb_x = track_rect.left() + ratio * usable_w;
-    let thumb_rect = Rect::from_min_size(
-        Pos2::new(thumb_x, rect.center().y - thumb_h * 0.5),
-        Vec2::new(thumb_w, thumb_h),
-    );
-    painter.rect(
-        thumb_rect,
-        thumb_h * 0.5,
-        palette().surface,
-        egui::Stroke::new(1.0, palette().border),
-        egui::StrokeKind::Inside,
-    );
+    let painter = ui.painter();
+    let p = palette();
+    let (selected, marker, thumb, text) = if p.dark {
+        (
+            Color32::from_rgb(65, 65, 68),
+            Color32::from_rgb(102, 106, 115),
+            Color32::from_rgb(165, 165, 168),
+            Color32::from_gray(20),
+        )
+    } else {
+        (
+            Color32::from_rgb(224, 226, 229),
+            Color32::from_rgb(183, 192, 204),
+            p.surface,
+            p.text,
+        )
+    };
+    let center = stop_center(next);
+    let mut filled = rect;
+    filled.max.x = center.x + height * 0.5;
+    painter.rect_filled(rect, height * 0.5, p.pill_fill);
+    painter.rect_filled(filled, height * 0.5, selected);
+    for (icon_x, button, icon_size, font_size) in [
+        (start, left, 15., 12.),
+        (rect.right() - half, right, 20., 17.),
+    ] {
+        if (center.x - icon_x).abs() < radius + icon_size * 0.5 {
+            continue;
+        }
+        let icon_center = Pos2::new(icon_x, center.y);
+        if let Some(response) = button {
+            painter.circle_filled(
+                icon_center,
+                radius,
+                crate::ui::action_fill(&response, false),
+            );
+        }
+        let color = p.icon;
+        if brightness {
+            paint_icon(
+                ui,
+                Rect::from_center_size(icon_center, Vec2::splat(icon_size)),
+                Icon::Sun,
+                color,
+            );
+        } else {
+            painter.text(
+                icon_center,
+                egui::Align2::CENTER_CENTER,
+                "A",
+                egui::FontId::proportional(crate::ui::scaled_font_size(font_size)),
+                color,
+            );
+        }
+    }
+    if !brightness && next != *DEFAULT_FONT_STOP {
+        painter.circle_filled(stop_center(*DEFAULT_FONT_STOP), 3.0, marker);
+    }
+    let shadow = egui::Shadow {
+        offset: [0, 2],
+        blur: 7,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 70 } else { 30 }),
+    };
+    painter.add(shadow.as_shape(
+        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+        radius as u8,
+    ));
+    painter.circle_filled(center, radius, thumb);
     painter.text(
-        thumb_rect.center(),
+        center,
         egui::Align2::CENTER_CENTER,
-        format!("{}", FONT_SIZES[next] as i32),
+        if brightness {
+            (next + 30).to_string()
+        } else {
+            (FONT_SIZES[next] as i32).to_string()
+        },
         egui::FontId::proportional(crate::ui::scaled_font_size(13.0)),
-        palette().text,
+        text,
     );
+    (next != index).then_some(next)
+}
 
-    (next != index).then_some(FONT_SIZES[next])
+#[test]
+fn capsule_sliders_fill_to_thumb_and_only_font_has_a_clickable_default_mark() {
+    let ctx = egui::Context::default();
+    let frame = |brightness, value, events| {
+        let mut changed = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360., 60.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                changed = if brightness {
+                    brightness_slider(ui, value as u8, AppLanguage::English).map(f32::from)
+                } else {
+                    capsule_font_size_slider(ui, value, AppLanguage::English)
+                };
+            },
+        );
+        output.textures_delta.clear();
+        let mut marker = None;
+        let mut track = Vec::new();
+        let mut thumb = None;
+        let mut shadow = None;
+        for shape in output.shapes {
+            match shape.shape {
+                egui::Shape::Circle(c) if c.radius == 3. => marker = Some(c.center),
+                egui::Shape::Circle(c) if c.radius == 15. => thumb = Some(c.center),
+                egui::Shape::Rect(r) if r.blur_width > 0. => shadow = Some(r.rect.center()),
+                egui::Shape::Rect(r) if r.rect.height() == 38. => track.push(r),
+                _ => {}
+            }
+        }
+        let thumb = thumb.unwrap();
+        assert_eq!(track.len(), 2);
+        assert_ne!(track[0].fill, track[1].fill);
+        assert_eq!(track[0].rect.left(), track[1].rect.left());
+        assert!((track[1].rect.right() - track[1].rect.height() / 2. - thumb.x).abs() < 0.1);
+        assert!(shadow.unwrap().y > thumb.y);
+        if changed.is_none() {
+            let half = track[0].rect.height() / 2.;
+            if value == if brightness { 100. } else { 40. } {
+                assert_eq!(track[1].rect.right(), track[0].rect.right());
+            } else if value == if brightness { 30. } else { 16. } {
+                assert_eq!(thumb.x, track[0].rect.left() + half);
+            }
+        }
+        (marker, changed)
+    };
+    for brightness in [30., 75., 100.] {
+        assert_eq!(frame(true, brightness, vec![]).0, None);
+    }
+    frame(false, 16., vec![]);
+    let pos = frame(false, 40., vec![]).0.unwrap();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(false, 40., vec![egui::Event::PointerMoved(pos), button(true)]);
+    assert_eq!(frame(false, 40., vec![button(false)]), (None, Some(20.)));
 }
 
 #[test]
@@ -6652,6 +6680,7 @@ fn font_picker_tab(
             .size(crate::ui::scaled_font_size(font_size))
             .color(if selected { p.text } else { p.muted }),
     )
+    .truncate()
     .stroke(egui::Stroke::NONE);
     let base = if selected {
         p.surface
@@ -6676,12 +6705,8 @@ fn font_card_button(
 ) -> egui::Response {
     let colors = palette();
     let imported = crate::fonts::is_custom_font_id(family);
-    let color = if highlighted { colors.accent_text } else { colors.text };
-    let stroke = if highlighted {
-        egui::Stroke::new(1.5, colors.accent)
-    } else {
-        egui::Stroke::new(1.0, colors.border)
-    };
+    let color = if highlighted {colors.text}else{colors.muted};
+    let stroke=egui::Stroke::new(1.0,colors.border);
     let text = RichText::new(label)
         .size(crate::ui::scaled_font_size(12.5))
         .color(color);
@@ -6695,7 +6720,7 @@ fn font_card_button(
     .stroke(stroke);
     let size = Vec2::new(width, crate::ui::scaled_font_size(36.0).max(36.0));
     let response = ui.add_sized(size, |ui: &mut egui::Ui| {
-        let painted = font_picker_button(ui, button, colors.surface, 8, interactive);
+        let painted = font_picker_button(ui, button, if highlighted{colors.hovered_weak_fill}else{colors.surface}, 8, interactive);
         if let Some(rect) = painted.rect(plus_id) {
             paint_icon(ui, rect, Icon::Plus, color);
         }
@@ -11488,7 +11513,7 @@ mod reference_suggestion_label_tests {
     }
 
     #[test]
-    fn reader_menu_places_the_current_theme_immediately_after_settings() {
+    fn reader_menu_has_only_settings_and_feedback() {
         let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
         reader.language = AppLanguage::English;
         reader.set_overlay(ReaderOverlay::Menu);
@@ -11523,9 +11548,7 @@ mod reference_suggestion_label_tests {
                 _ => None,
             })
             .collect();
-        let theme = if palette().dark { "Dark" } else { "Light" };
-        assert!(labels.starts_with(&["Settings", theme]), "{labels:?}");
-        assert!(matches!(labels[2], "Classic mode" | "Focus mode"));
+        assert_eq!(labels, ["Settings", "Report an issue"]);
     }
 
     #[test]
@@ -12344,6 +12367,8 @@ mod reference_suggestion_label_tests {
                 plugin_settings: settings,
                 language: AppLanguage::SimplifiedChinese,
                 reading_mode: ReadingMode::Focus,
+
+                configured_typesetting: Default::default(),
                 focus_style: crate::preferences::FocusStyle::default(),
                 hide_cursor_in_focus_mode: false,
                 selection_granularity: SelectionGranularity::Paragraph,
@@ -12532,6 +12557,8 @@ mod reference_suggestion_label_tests {
                     plugin_settings: settings,
                     language: AppLanguage::SimplifiedChinese,
                     reading_mode: ReadingMode::Focus,
+
+                    configured_typesetting: Default::default(),
                     focus_style: crate::preferences::FocusStyle::default(),
                     hide_cursor_in_focus_mode: false,
                     selection_granularity: SelectionGranularity::Paragraph,

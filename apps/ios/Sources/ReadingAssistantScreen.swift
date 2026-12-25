@@ -45,10 +45,6 @@ struct ReadingAssistantScreen: View {
         VStack(spacing: 0) {
             MobileHeader(title: mobileText("AI 问书", "Ask this book"), subtitle: book.title, backIcon: "expand", back: close) {
                 Menu {
-                    Button(action: model.undoChatRewrites) {
-                        Label(mobileText("还原临时改写", "Undo rewrites"), image: "symbol-undo")
-                    }
-                        .disabled(model.working || model.chatStream != nil || !model.chatChanges.isEmpty)
                     Button(role: .destructive) { confirmClear = true } label: {
                         Label(mobileText("清空本次对话", "Clear conversation"), image: "symbol-clear")
                     }

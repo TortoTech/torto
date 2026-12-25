@@ -28,6 +28,7 @@ pub(crate) struct WindowView {
     pub(crate) presented: bool,
     font_notice_dismissed: Option<u64>,
     reopen_text_settings_open: bool,
+    reading_panel_restore: Option<crate::reader::PanelRestore>,
     reader: Option<DesktopReader>,
     feedback: crate::feedback::FeedbackFeature,
     applied_settings_revision: u64,
@@ -55,6 +56,16 @@ pub(crate) struct DesktopApp {
 }
 
 impl WindowView {
+    pub(crate) fn editing_reading_theme(&self) -> bool {
+        self.reopen_text_settings_open || self.reader.as_ref().is_some_and(DesktopReader::is_text_settings_open)
+    }
+
+    pub(crate) fn dismiss_reading_panel(&mut self) {
+        self.reopen_text_settings_open = false;
+        if let Some(reader) = &mut self.reader {
+            reader.dismiss_reading_panel();
+        }
+    }
     pub(crate) fn new(key: crate::platform::WindowKey) -> Box<Self> {
         let mut view = Box::<Self>::default();
         view.key = key;
@@ -198,6 +209,7 @@ impl DesktopApp {
         if self.shelf.complete_open(message, runtime)
             && let Some(current) = self.view.reader.take()
         {
+            self.view.reading_panel_restore = Some(current.reading_panel_snapshot());
             current.prepare_for_shutdown();
             runtime.spawn_blocking(move || drop(current));
         }
@@ -361,11 +373,11 @@ impl DesktopApp {
             self.settings.applied().language,
         );
         if self.settings_owner == self.view.key {
-            self.settings.fixed_epub = self.view.reader.as_ref().is_some_and(DesktopReader::fixed_epub);
             settings_overlay(ui.ctx(), &mut self.settings, self.shelf.sync_status());
         }
-        if std::mem::take(&mut self.settings.font_retry_requested) {
-            self.fonts.retry();
+        if let Err(error)=self.settings.flush_themes(ui.ctx()) {
+            if let Some(reader)=self.view.reader.as_mut(){reader.report_settings_error(format!("保存阅读主题失败：{error}"))}
+            else{tracing::warn!(%error,"theme save failed")}
         }
         for family in crate::fonts::take_requests(ui.ctx()) {
             self.fonts.request_family_download(&family);
@@ -537,6 +549,7 @@ impl DesktopApp {
 
     pub(crate) fn open_settings(&mut self) {
         if self.view.feedback.is_open() { return; }
+        if self.settings_visible() { return; }
         self.settings_owner = self.view.key;
         if !self.settings.is_open() { self.settings.open(); }
     }
@@ -665,7 +678,6 @@ impl DesktopApp {
                 let _ = self.settings.apply_reader_change(change);
             }
         }
-        self.settings.font_statuses = self.fonts.statuses.clone();
     }
 
     pub(crate) fn complete_custom_fonts_imported(
@@ -896,6 +908,7 @@ impl DesktopApp {
             self.view.pending_reader_notice = notice;
             self.view.pending_reader_error = error;
             if locator.is_none() {
+                self.view.reading_panel_restore = self.view.reader.as_ref().map(DesktopReader::reading_panel_snapshot);
                 self.view.reader = None;
             }
             self.shelf.reopen_reader(&path);
@@ -929,7 +942,11 @@ impl DesktopApp {
                 next_reader.open_text_settings();
             }
             self.view.font_notice_dismissed = None;
+            if let Some(saved) = self.view.reading_panel_restore.take() {
+                next_reader.restore_reading_panel(saved);
+            }
             if let Some(current) = &self.view.reader {
+                next_reader.restore_reading_panel(current.reading_panel_snapshot());
                 current.prepare_for_shutdown();
             }
             if self.view.focused { next_reader.activate_sync_reader(); }

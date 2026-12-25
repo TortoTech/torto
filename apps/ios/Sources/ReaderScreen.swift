@@ -11,7 +11,7 @@ struct ReaderScreen: View {
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("reader.fontSize") private var fontSize = 20
+    @AppStorage("reader.fontSize") private var fontSize = ReadingFontSize.defaultSize
     @AppStorage("reader.focus") private var preferFocus = true
     @AppStorage("reader.unified") private var unified = false
     @AppStorage("interface.theme") private var interfaceTheme = "system"
@@ -412,7 +412,10 @@ struct ReaderScreen: View {
     }
 
     private func footerAction(_ icon: String, _ title: String, _ selected: Bool, _ action: @escaping () -> Void) -> some View {
-        MobileIconButton(icon: icon, label: title, selected: selected, action: action).frame(maxWidth: .infinity)
+        // Repagination briefly locks actions. Keep the footer steady while adjusting type.
+        MobileIconButton(icon: icon, label: title, selected: selected,
+                         dimWhenDisabled: panel != .typography || model.frame == nil || leaving,
+                         action: action).frame(maxWidth: .infinity)
     }
 
     private var floatingActions: some View {

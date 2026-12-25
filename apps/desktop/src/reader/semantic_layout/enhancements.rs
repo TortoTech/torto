@@ -237,7 +237,7 @@ impl DesktopReader {
             prefetch: false,
         };
         self.semantic_layout.enhancements.worker = Some(runtime.spawn(
-            crate::plugins::semantic_layout::with_job(id, async move {
+            rebook_app_core::reading_cache::scoped(self.semantic_source.ticket(),crate::plugins::semantic_layout::with_job(id, async move {
                 let result = scheduler
                     .run(
                         task,
@@ -253,7 +253,7 @@ impl DesktopReader {
                     .await;
                 let _ = tx.send((job, result));
                 let _ = proxy.send_event(UserEvent::RepaintAfter(Duration::ZERO));
-            }),
+            })),
         ));
     }
 }

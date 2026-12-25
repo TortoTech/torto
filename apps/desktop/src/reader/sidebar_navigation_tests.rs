@@ -549,6 +549,8 @@ fn source_reader(
             plugin_settings: settings,
             language: AppLanguage::English,
             reading_mode,
+
+            configured_typesetting: Default::default(),
             focus_style: crate::preferences::FocusStyle::default(),
             hide_cursor_in_focus_mode: false,
             selection_granularity: SelectionGranularity::Free,

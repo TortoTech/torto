@@ -1,6 +1,6 @@
 use crate::ui::ActionTipExt as _;
 use egui::{Align2, Color32, Response, RichText, Vec2};
-use rebook_layout::{SpreadMode, TypesettingMode};
+
 
 use super::{
     ProviderModelsRequest, SettingsFeature, SettingsTab, ShortcutAction, ShortcutCaptureTarget,
@@ -11,13 +11,13 @@ use crate::plugins::{
     TranslationMode,
 };
 use crate::preferences::{
-    AppLanguage, AppTheme, FocusStyle, MAX_SHORTCUT_KEYS, ReadingMode, SYSTEM_INTERFACE_FONT,
+    AppLanguage, AppTheme, MAX_SHORTCUT_KEYS, SYSTEM_INTERFACE_FONT,
     shortcut_chord_key_count,
 };
 use crate::shelf::SyncButtonState;
 use crate::sync::CloudProviderKind;
 use crate::ui::{
-    Icon, choice_button, choice_icon_button, hint_icon, icon_button, navigation_button, paint_icon,
+    Icon, choice_icon_button, hint_icon, icon_button, navigation_button, paint_icon,
     palette, small_icon_button, theme_option,
 };
 
@@ -150,8 +150,8 @@ fn settings_sidebar(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         (
             SettingsTab::Typography,
             Icon::BookOpen,
-            "排版",
-            "Typography",
+            "AI 排版",
+            "AI layout",
         ),
         (
             SettingsTab::Shortcuts,
@@ -196,7 +196,7 @@ fn settings_content(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status:
         |ui| {
             let title = match state.settings_tab {
                 SettingsTab::System => state.draft_language.text("系统", "System"),
-                SettingsTab::Typography => state.draft_language.text("排版", "Typography"),
+                SettingsTab::Typography => state.draft_language.text("AI 排版", "AI layout"),
                 SettingsTab::Shortcuts => state.draft_language.text("快捷键", "Shortcuts"),
                 SettingsTab::Ai => state.draft_language.text("AI 提供商", "AI providers"),
                 SettingsTab::AiChat => state.draft_language.text("对话", "Chat"),
@@ -941,6 +941,21 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     1.0,
                     " px",
                 );
+
+                let label = state.draft_language.text("自动隐藏鼠标", "Auto-hide cursor");
+                settings_row_label(ui, label);
+                settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
+                    let toggle = toggle_switch(ui, &mut state.draft_auto_hide_cursor);
+                    toggle.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Switch,
+                            ui.is_enabled(),
+                            state.draft_auto_hide_cursor,
+                            label,
+                        )
+                    });
+                });
+                ui.end_row();
             });
     });
 }
@@ -949,124 +964,23 @@ fn typography_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     state.draft_plugin_settings.fill_layout_image_model();
     reader_layout_settings(ui, state);
     state.schedule_layout_probe();
-    super::font_downloads::show(ui, state);
+
 }
 
 fn reader_layout_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     let language = state.draft_language;
-    let fixed = state.fixed_epub;
-    // Show this book's effective values without changing the preferences
-    // that will apply to reflowable books when the user saves a spread.
-    let mut reading_mode = if fixed {
-        ReadingMode::Classic
-    } else {
-        state.draft_reading_mode
-    };
-    let typesetting = if fixed {
-        TypesettingMode::Book
-    } else {
-        state.draft_typesetting.mode
-    };
-    let spread = &mut state.draft_spread;
-    let focus_style = &mut state.draft_focus_style;
-    let hide_cursor_in_focus_mode = &mut state.draft_hide_cursor_in_focus_mode;
     let plugin_settings = &mut state.draft_plugin_settings;
     let model_options = configured_model_options(plugin_settings);
     settings_card(ui, |ui| {
-        settings_module_label(ui, language.text("布局", "Layout"));
+        settings_module_label(ui, language.text("排版模型", "Layout models"));
         ui.add_space(4.0);
         egui::Grid::new("typography-layout-settings-grid")
             .num_columns(2)
             .spacing([24.0, 16.0])
             .show(ui, |ui| {
-                settings_row_label(ui, language.text("界面布局", "Interface layout"));
-                settings_choice_row(ui, |ui| {
-                    if fixed {
-                        ui.disable();
-                    }
-                    for (mode, label) in [
-                        (ReadingMode::Focus, language.text("专注模式", "Focus mode")),
-                        (ReadingMode::Classic, language.text("经典模式", "Classic mode")),
-                    ] {
-                        if choice_button(ui, label, reading_mode == mode).clicked() {
-                            reading_mode = mode;
-                            state.draft_reading_mode = mode;
-                        }
-                    }
-                });
-                ui.end_row();
-
-                if classic_content_settings_visible(reading_mode) {
-                    settings_row_label(ui, language.text("正文布局", "Content layout"));
-                    settings_choice_row(ui, |ui| {
-                        let single = *spread == SpreadMode::Single;
-                        if choice_button(ui, language.text("单栏", "Single column"), single)
-                            .clicked()
-                        {
-                            *spread = SpreadMode::Single;
-                        }
-                        let double = *spread == SpreadMode::Double;
-                        if choice_button(ui, language.text("双栏", "Two columns"), double).clicked()
-                        {
-                            *spread = SpreadMode::Double;
-                        }
-                        let scroll = *spread == SpreadMode::Scroll;
-                        if choice_button(ui, language.text("滑动", "Scroll"), scroll).clicked() {
-                            *spread = SpreadMode::Scroll;
-                        }
-                    });
-                    ui.end_row();
-
-                    settings_row_label(ui, language.text("正文样式", "Content style"));
-                    settings_choice_row(ui, |ui| {
-                        if fixed {
-                            ui.disable();
-                        }
-                        for (mode, label) in [
-                            (
-                                TypesettingMode::Unified,
-                                language.text("统一覆盖", "Unified override"),
-                            ),
-                            (TypesettingMode::Book, language.text("跟随书籍", "Follow book")),
-                        ] {
-                            if choice_button(ui, label, typesetting == mode).clicked() {
-                                state.draft_typesetting.mode = mode;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-
-                if reading_mode == ReadingMode::Focus {
-                    settings_row_label(ui, language.text("聚焦样式", "Focus style"));
-                    settings_choice_row(ui, |ui| {
-                        for (style, label) in [
-                            (
-                                FocusStyle::SurroundingDim,
-                                language.text("周边淡化", "Dim surroundings"),
-                            ),
-                            (
-                                FocusStyle::BackgroundHighlight,
-                                language.text("背景高亮", "Background highlight"),
-                            ),
-                        ] {
-                            if choice_button(ui, label, *focus_style == style).clicked() {
-                                *focus_style = style;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-
-                settings_row_label(ui, language.text("自动隐藏光标", "Auto-hide cursor"));
-                settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
-                    toggle_switch(ui, hide_cursor_in_focus_mode);
-                });
-                ui.end_row();
-
                 semantic_layout_rows(ui, language, plugin_settings, &model_options);
             });
-        if plugin_settings.semantic_layout.enabled {
+        if !plugin_settings.semantic_layout.model.is_empty() {
             if let Err(error) = plugin_settings.semantic_layout_endpoint() {
                 ui.colored_label(palette().muted, error);
             }
@@ -1083,16 +997,7 @@ fn semantic_layout_rows(
     use rebook_app_core::plugins::semantic_layout::{LayoutModelProtocol, layout_model_protocol};
     let providers = &plugin_settings.providers;
     let settings = &mut plugin_settings.semantic_layout;
-    settings_row_label(ui, language.text("AI排版", "AI layout"));
-    settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
-        toggle_switch(ui, &mut settings.enabled);
-        settings_help_icon(ui, language.text(
-            "补充未被识别的块（脚注、图注等），公式转latex、图片表格转文字表格、公式符号说明",
-            "Detect missed blocks such as footnotes and captions, convert formulas to LaTeX and table images to text tables, and explain formula symbols.",
-        ));
-    });
-    ui.end_row();
-    if settings.enabled {
+    {
         settings_row_label(
             ui,
             language.text("排版分类模型", "Layout classification model"),
@@ -1179,10 +1084,6 @@ fn semantic_layout_rows(
         });
         ui.end_row();
     }
-}
-
-fn classic_content_settings_visible(reading_mode: ReadingMode) -> bool {
-    reading_mode == ReadingMode::Classic
 }
 
 #[allow(
@@ -1984,36 +1885,14 @@ fn font_family_label(family: &str, language: Option<AppLanguage>) -> String {
 }
 
 pub(super) fn secondary_button(ui: &mut egui::Ui, text: &str) -> Response {
-    paint_secondary_button(ui, text, None)
+    crate::ui::settings_action_button(ui, text, false, None)
 }
 
 fn secondary_button_sized(ui: &mut egui::Ui, text: &str, width: f32) -> Response {
-    paint_secondary_button(ui, text, Some(width))
+    crate::ui::settings_action_button(ui, text, false, Some(Vec2::new(width, 32.0)))
 }
 
-fn paint_secondary_button(ui: &mut egui::Ui, text: &str, fixed_width: Option<f32>) -> Response {
-    let p = palette();
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(text.into(), font, p.text);
-    let width = fixed_width.unwrap_or_else(|| (galley.mesh_bounds.width() + 28.0).max(56.0));
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
-    if ui.is_rect_visible(rect) {
-        let fill = p.surface.blend(crate::ui::action_fill(&response, false));
-        ui.painter().rect(
-            rect,
-            6.0,
-            fill,
-            egui::Stroke::new(1.0, p.border),
-            egui::StrokeKind::Inside,
-        );
-        let origin = rect.center() - galley.mesh_bounds.center().to_vec2();
-        ui.painter().galley(origin, galley, p.text);
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
+pub(crate) fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(42.0, 24.0), egui::Sense::click());
     if response.clicked() {
         *value = !*value;
@@ -2022,18 +1901,13 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let progress = ui.ctx().animate_bool_with_time(response.id, *value, 0.14);
     if ui.is_rect_visible(rect) {
-        let enabled = ui.is_enabled();
+        // Disabled widgets already inherit egui's reduced opacity.
         let track = if *value {
             palette().control_active
-        } else if response.hovered() && enabled {
+        } else if !ui.is_enabled() || response.hovered() {
             palette().hovered_stroke
         } else {
             palette().border
-        };
-        let track = if enabled {
-            track
-        } else {
-            track.gamma_multiply(0.55)
         };
         ui.painter().rect_filled(rect, rect.height() / 2.0, track);
         let knob_radius = 9.0;
@@ -2044,7 +1918,7 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> Response {
         ui.painter().circle_filled(
             egui::pos2(knob_x, rect.center().y),
             knob_radius,
-            Color32::WHITE.gamma_multiply(if enabled { 1.0 } else { 0.72 }),
+            Color32::WHITE,
         );
     }
     response
@@ -2431,13 +2305,10 @@ fn text_field_sized_with_hint(
     width: f32,
     hint: &str,
 ) -> Response {
-    ui.add_sized(
-        [width, 36.0],
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .password(password)
-            .align(egui::Align2::LEFT_CENTER)
-            .margin(egui::Margin::symmetric(10, 0)),
+    crate::ui::singleline_field(
+        ui,
+        width,
+        egui::TextEdit::singleline(value).hint_text(hint).password(password),
     )
 }
 
@@ -2471,64 +2342,55 @@ mod tests {
     }
 
     #[test]
-    fn fixed_epub_layout_choices_leave_reflow_preferences_intact() {
+    fn auto_hide_cursor_is_the_last_system_setting() {
         let mut state = settings_fixture();
-        state.fixed_epub = true;
-        state.draft_reading_mode = ReadingMode::Focus;
-        state.draft_typesetting.mode = TypesettingMode::Unified;
-        state.draft_spread = SpreadMode::Single;
+        state.open();
         let ctx = egui::Context::default();
-        let frame = |state: &mut SettingsFeature, events: Vec<egui::Event>| {
+        ctx.enable_accesskit();
+        let frame = |state: &mut SettingsFeature, events| {
             let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000., 800.),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| reader_layout_settings(ui, state),
+                egui::RawInput { events, ..Default::default() },
+                |ui| system_settings(ui, state),
             );
             output.textures_delta.clear();
-            output.shapes
+            output
         };
-        for _ in 0..3 {
-            frame(&mut state, vec![]);
-        }
-        let mut click = |label: &str, expected| {
-            let shapes = frame(&mut state, vec![]);
-            let pos = shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + t.galley.rect.center().to_vec2())
-                }
-                _ => None,
-            }).unwrap_or_else(|| panic!("missing choice {label}"));
-            frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(&mut state, vec![egui::Event::PointerButton {
+        frame(&mut state, vec![]);
+        let output = frame(&mut state, vec![]);
+        let last_label = output.shapes.iter().rev().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        });
+        assert_eq!(last_label, Some("Auto-hide cursor"));
+        let bounds = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.role() == egui::Role::Switch && n.label() == last_label)
+            .and_then(|(_, n)| n.bounds())
+            .expect("system cursor switch");
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.) as f32,
+            ((bounds.y0 + bounds.y1) / 2.) as f32,
+        );
+        frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
                     pos,
                     button: egui::PointerButton::Primary,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
-                }]);
-            }
-            assert_eq!(state.draft_spread, expected, "{label}");
-            assert_eq!(state.draft_reading_mode, ReadingMode::Focus);
-            assert_eq!(state.draft_typesetting.mode, TypesettingMode::Unified);
-        };
-        click("Two columns", SpreadMode::Double);
-        click("Scroll", SpreadMode::Scroll);
-        click("Single column", SpreadMode::Single);
-        click("Focus mode", SpreadMode::Single);
-        click("Classic mode", SpreadMode::Single);
-        click("Unified override", SpreadMode::Single);
-        click("Follow book", SpreadMode::Single);
-        state.fixed_epub = false;
-        let shapes = frame(&mut state, vec![]);
-        assert!(shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Focus style")
-        }));
+                }],
+            );
+        }
+        assert_ne!(
+            state.draft_settings().hide_cursor_in_focus_mode,
+            state.applied.hide_cursor_in_focus_mode,
+        );
     }
 
     #[test]
@@ -2553,7 +2415,7 @@ mod tests {
             SettingsTab::About,
         ] {
             state.settings_tab = tab;
-            state.draft_focus_style = FocusStyle::SurroundingDim;
+            state.draft_focus_style = crate::preferences::FocusStyle::SurroundingDim;
             let ctx = egui::Context::default();
             for pass in 0..12 {
                 let mut output = ctx.run_ui(
@@ -2628,31 +2490,13 @@ mod tests {
     }
 
     #[test]
-    fn focus_mode_hides_content_style_without_overwriting_the_classic_preference() {
-        let mut typesetting = rebook_layout::ReaderTypesetting::default();
-        typesetting.mode = TypesettingMode::Book;
-
-        assert_eq!(typesetting.mode, TypesettingMode::Book);
-        assert!(!classic_content_settings_visible(ReadingMode::Focus));
-        assert!(classic_content_settings_visible(ReadingMode::Classic));
-    }
-
-    #[test]
-    fn classic_mode_preserves_the_selected_typesetting_mode() {
-        let mut typesetting = rebook_layout::ReaderTypesetting::default();
-        typesetting.mode = TypesettingMode::Book;
-
-        assert_eq!(typesetting.mode, TypesettingMode::Book);
-    }
-
-    #[test]
     fn choice_selection_uses_neutral_fill_and_stronger_text_without_an_outline() {
         let ctx = egui::Context::default();
         let mut buttons = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for selected in [false, true] {
                 let theme = choice_icon_button(ui, Icon::Sun, "Light", selected);
-                let mode = choice_button(ui, "Classic", selected);
+                let mode = crate::ui::choice_button(ui, "Classic", selected);
                 let period = crate::ui::choice_button(ui, "Week", selected);
                 buttons.push((theme.rect, "Light", selected));
                 buttons.push((mode.rect, "Classic", selected));
@@ -2717,7 +2561,7 @@ mod tests {
                     .push(egui::Event::PointerMoved(bounds.center()));
             }
             let mut output = ctx.run_ui(input, |ui| {
-                let response = choice_button(ui, "Light", false);
+                let response = crate::ui::choice_button(ui, "Light", false);
                 assert_eq!(response.hovered(), hover);
                 bounds = response.rect;
             });
@@ -2850,7 +2694,7 @@ mod tests {
                             ui.painter()
                                 .layout_no_wrap(label.into(), font.clone(), palette().text);
                         let width = text.mesh_bounds.width();
-                        let plain = choice_button(ui, label, false);
+                        let plain = crate::ui::choice_button(ui, label, false);
                         let with_icon = choice_icon_button(ui, icon, label, true);
                         assert!((plain.rect.width() - width - 20.0).abs() < 0.01);
                         assert!((with_icon.rect.width() - width - 40.0).abs() < 0.01);

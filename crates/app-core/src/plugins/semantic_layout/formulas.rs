@@ -409,7 +409,7 @@ async fn flush(
             && !response.transient
             && let Some(path) = item.path
         {
-            let _ = crate::persistence::write_json_atomic(&path, response);
+            let _ = crate::reading_cache::write_layout(&path, response);
         }
         for href in &item.aliases {
             record(result.as_ref(), href, annotations, failed);
@@ -488,7 +488,7 @@ pub(super) async fn recognize(
         let path = cache_path(&format!("formula-{key}"));
         let cached = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| std::fs::read(crate::reading_cache::layout_read_path(p)).ok())
             .and_then(|b| serde_json::from_slice::<Response>(&b).ok())
             .filter(|r| r.revision == TEXT_REVISION && r.formula().is_ok());
         if let Some(cached) = cached {

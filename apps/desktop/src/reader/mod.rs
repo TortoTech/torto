@@ -35,6 +35,7 @@ use crate::preferences::{
     self, AppLanguage, FocusStyle, ReaderPreferences, ReadingMode, ShortcutPreferences,
 };
 use crate::settings::ReaderSettingsChange;
+use crate::preferences::layout::ReadingLayout;
 use crate::sync::{SyncSettings, SyncStore};
 
 const INITIAL_WIDTH: u32 = 1200;
@@ -93,6 +94,8 @@ mod footnotes;
 mod images;
 mod media_preview;
 mod media_links;
+mod reading_panel;
+pub(crate) use reading_panel::PanelRestore;
 mod annotation_edits;
 mod interaction;
 mod navigation;
@@ -318,7 +321,7 @@ pub(crate) fn open_reader_staged(
     } else {
         canonical_source
     };
-    let plugin_settings = PluginSettings::load_default().unwrap_or_else(|error| {
+    let mut plugin_settings = PluginSettings::load_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "failed to load plugin settings; using defaults");
         PluginSettings::default()
     });
@@ -351,10 +354,16 @@ pub(crate) fn open_reader_staged(
         tracing::warn!(%error, "failed to load reader preferences; using defaults");
         ReaderPreferences::default()
     });
+    if let Some(themes)=preferences::themes::live(){
+        plugin_settings.semantic_layout.enabled=themes.draft.ai;
+    }
     let fixed_epub = canonical_source.book().is_fixed_epub();
-    let reading_mode = if fixed_epub { ReadingMode::Classic } else {
-        allowed_reading_mode(format, pdf_ocr_mode, reader_preferences.reading_mode)
-    };
+    let layout = ReadingLayout::resolve(
+        fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
+        reader_preferences.reading_mode,
+        reader_preferences.spread,
+    );
+    let reading_mode = layout.mode;
     let progress_store = Some(local_store.clone());
     let progress_started = Instant::now();
     let mut stored_progress = progress_store
@@ -402,6 +411,8 @@ pub(crate) fn open_reader_staged(
     let rewrite_source = pipeline.rewrite;
     let translation_source = pipeline.translation;
     let semantic_source = pipeline.semantic;
+    let cache = rebook_app_core::reading_cache::BookCache::open(&book_id)?;
+    let _ = semantic_source.reading_cache.set(cache);
     let structure_source = pipeline.structure;
     let media_source = Arc::new(media_links::Source::new(structure_source.clone(), media_original));
     let source: Arc<dyn BookSource> = media_source.clone();
@@ -440,34 +451,19 @@ pub(crate) fn open_reader_staged(
     }
     let highlights_ms = highlights_started.elapsed().as_secs_f32() * 1_000.0;
     let mut style = ReaderStyle {
-        spread: if reading_mode == ReadingMode::Focus {
-            SpreadMode::Scroll
-        } else {
-            reader_preferences.spread
-        },
         focus_footnote_icons: !fixed_page,
-        minimum_content_width: if reading_mode == ReadingMode::Focus {
-            400.0
-        } else {
-            0.0
-        },
-        minimum_horizontal_margin: if reading_mode == ReadingMode::Focus {
-            24.0
-        } else {
-            0.0
-        },
         typography: reader_preferences.typography.clone(),
-        typesetting: effective_typesetting(reading_mode, &reader_preferences.typesetting),
         ..ReaderStyle::default()
     };
-    if fixed_epub {
+    layout.apply(&mut style, &reader_preferences.typesetting);
+    if fixed_epub || fixed_page {
         style.typesetting.mode = rebook_layout::TypesettingMode::Book;
     }
     if fixed_epub || fixed_page {
         style.column_gap = 0.0;
     }
-    apply_theme_colors(&mut style, crate::ui::theme());
-    semantic_source.configure_presentation(&crate::plugins::pdf_native::cache_identity(&book_id,rewrite_source.as_ref()),&plugin_settings,
+    apply_theme_colors(&mut style, if reader_preferences.reader_theme.is_some_and(|t|t.is_dark()){egui::Theme::Dark}else{egui::Theme::Light});
+    semantic_source.configure_desktop(&crate::plugins::pdf_native::cache_identity(&book_id,rewrite_source.as_ref()),&plugin_settings,
         !fixed_page && style.typesetting.mode==rebook_layout::TypesettingMode::Unified);
     let sync_settings = SyncSettings::load_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "failed to load WebDAV settings; using defaults");
@@ -628,6 +624,8 @@ pub(crate) fn open_reader_staged(
             plugin_settings,
             language: reader_preferences.language,
             reading_mode,
+
+            configured_typesetting: reader_preferences.typesetting,
             focus_style: reader_preferences.focus_style,
             hide_cursor_in_focus_mode: reader_preferences.hide_cursor_in_focus_mode,
             selection_granularity: reader_preferences.selection_granularity,
@@ -935,6 +933,10 @@ pub(super) struct DesktopReader {
     plugin_settings: PluginSettings,
     language: AppLanguage,
     reading_mode: ReadingMode,
+    panel: reading_panel::Panel,
+    configured_layout: ReadingLayout,
+
+    configured_typesetting: ReaderTypesetting,
     focus_style: FocusStyle,
     hide_cursor_in_focus_mode: bool,
     cursor_last_pos: Option<egui::Pos2>,
@@ -3175,6 +3177,7 @@ impl DesktopReader {
         self.ui.focus_footnote_scroll_delta = 0.0;
         self.focus_toc_override = None;
         self.semantic_layout.viewport_anchor = None;
+        self.resume_content_after_navigation();
         self.focus_unit_index = index;
         self.focus_overflow_origin = None;
         self.focus_anchor = self
@@ -3545,6 +3548,7 @@ impl DesktopReader {
     }
 
     pub(crate) fn font_selection_changed(&self, typography: &rebook_layout::ReaderTypography) -> bool {
+        if !self.focus_mode_allowed(){return false}
         let style = self.reader.style();
         style.typography.selected_families(style.writing_system)
             != typography.selected_families(style.writing_system)
@@ -3640,29 +3644,6 @@ impl DesktopReader {
     }
 }
 
-fn focus_mode_allowed(format: BookFormat, pdf_ocr_mode: PdfOcrViewMode) -> bool {
-    format != BookFormat::Pdf || pdf_ocr_mode == PdfOcrViewMode::Reflow
-}
-
-fn allowed_reading_mode(
-    format: BookFormat,
-    pdf_ocr_mode: PdfOcrViewMode,
-    requested: ReadingMode,
-) -> ReadingMode {
-    if requested == ReadingMode::Focus && !focus_mode_allowed(format, pdf_ocr_mode) {
-        ReadingMode::Classic
-    } else {
-        requested
-    }
-}
-
-fn effective_typesetting(
-    reading_mode: ReadingMode,
-    configured: &ReaderTypesetting,
-) -> ReaderTypesetting {
-    rebook_app_core::reading::effective_typesetting(reading_mode == ReadingMode::Focus, configured)
-}
-
 struct DesktopReaderResources {
     source: Arc<dyn BookSource>,
     media_source: Option<Arc<media_links::Source>>,
@@ -3685,6 +3666,8 @@ struct DesktopReaderResources {
     plugin_settings: PluginSettings,
     language: AppLanguage,
     reading_mode: ReadingMode,
+
+    configured_typesetting: ReaderTypesetting,
     focus_style: FocusStyle,
     hide_cursor_in_focus_mode: bool,
     selection_granularity: SelectionGranularity,
@@ -3755,7 +3738,6 @@ struct ChatTask {
     source: Arc<dyn BookSource>,
     format: BookFormat,
     kind: ChatRequestKind,
-    rewrite_source: Arc<RewriteBookSource>,
     book_id: String,
     selection: Option<crate::plugins::ChatSelection>,
     annotations: Vec<StoredHighlight>,
@@ -4134,7 +4116,6 @@ enum SceneChange {
 enum MarkRetention {
     Keep,
     ClearSelectedHighlight,
-    ClearAll,
 }
 
 #[derive(Clone, Copy)]
@@ -4469,6 +4450,8 @@ impl DesktopReader {
             plugin_settings,
             language,
             reading_mode,
+
+            configured_typesetting,
             focus_style,
             hide_cursor_in_focus_mode,
             selection_granularity,
@@ -4552,6 +4535,7 @@ impl DesktopReader {
         }
         let search = SearchUiState::default();
         let footnote_fonts = reader.font_snapshot();
+        let configured_layout = ReadingLayout { mode: reading_mode, spread: reader.style().spread };
         let mut view = Self {
             reader,
             images: images::ImageLoader::default(),
@@ -4641,6 +4625,10 @@ impl DesktopReader {
             plugin_settings,
             language,
             reading_mode,
+            panel: Default::default(),
+            configured_layout,
+
+            configured_typesetting,
             focus_style,
             hide_cursor_in_focus_mode,
             cursor_last_pos: None,
@@ -5031,8 +5019,8 @@ mod tests {
         FocusUnit, FollowUp, HashSet, Instant, MOTION_DURATION, Motion, MotionCurve,
         NOTICE_AUTO_DISMISS_DELAY, ReaderOverlay, ReaderUiState, ScrollSectionLayout, SidebarTab,
         SnapshotEffects, TOOLBAR_HIDE_DELAY, TOOLBAR_MOTION_DURATION, TransientMessageTimer,
-        TranslationUiState, allowed_reading_mode, block_is_footnote_definition,
-        effective_typesetting, embedded_toc_is_page_index, focus_block_paint_ranges,
+        TranslationUiState, block_is_footnote_definition,
+        embedded_toc_is_page_index, focus_block_paint_ranges,
         focus_footnote_text, focus_footnote_text_in_section,
         focus_footnote_translation_ranges_in_section, focus_list_descendant_root,
         focus_navigation_destination, focus_offset_after_viewport_resize, focus_reading_window,
@@ -5046,9 +5034,7 @@ mod tests {
         resolved_focus_unit_index, source_range_contains_anchor, table_block_markdown,
         text_block_focus_footnotes, text_block_focus_text, text_block_footnote_references,
     };
-    use crate::plugins::PdfOcrViewMode;
     use crate::preferences::ReadingMode;
-    use rebook_formats::BookFormat;
     use rebook_layout::{
         ImagePlacement, LayoutViewport, PageItem, PageLayout, QuotePlacement, RasterImage,
         SeparatorPlacement,
@@ -5872,26 +5858,15 @@ mod tests {
 
     #[test]
     fn original_pdf_forces_classic_mode_until_ocr_reflow_is_active() {
-        assert_eq!(
-            allowed_reading_mode(
-                BookFormat::Pdf,
-                PdfOcrViewMode::Original,
-                ReadingMode::Focus
-            ),
-            ReadingMode::Classic
-        );
-        assert_eq!(
-            allowed_reading_mode(BookFormat::Pdf, PdfOcrViewMode::Reflow, ReadingMode::Focus),
-            ReadingMode::Focus
-        );
-        assert_eq!(
-            allowed_reading_mode(
-                BookFormat::Epub,
-                PdfOcrViewMode::Original,
-                ReadingMode::Focus
-            ),
-            ReadingMode::Focus
-        );
+        use super::{ReadingLayout, SpreadMode};
+        let original = ReadingLayout::resolve(true, ReadingMode::Focus, SpreadMode::Double);
+        assert_eq!(original.mode, ReadingMode::Classic);
+        assert_eq!(original.spread, SpreadMode::Scroll);
+        let reflow = ReadingLayout::resolve(false, ReadingMode::Focus, SpreadMode::Double);
+        assert_eq!(reflow.mode, ReadingMode::Focus);
+        let ordinary = ReadingLayout::resolve(false, ReadingMode::Classic, SpreadMode::Double);
+        assert_eq!(ordinary.mode, ReadingMode::Classic);
+        assert_eq!(ordinary.spread, SpreadMode::Double);
     }
 
     #[test]
@@ -5899,13 +5874,18 @@ mod tests {
         let configured = rebook_layout::ReaderTypesetting::default();
         assert_eq!(configured.mode, rebook_layout::TypesettingMode::Book);
 
-        let focus = effective_typesetting(ReadingMode::Focus, &configured);
-        let classic = effective_typesetting(ReadingMode::Classic, &configured);
-        let classic_again = effective_typesetting(ReadingMode::Classic, &configured);
-
-        assert_eq!(focus, rebook_layout::ReaderTypesetting::unified());
-        assert_eq!(classic, configured);
-        assert_eq!(classic_again, configured);
+        let mut style = rebook_layout::ReaderStyle::default();
+        let mut layout = super::ReadingLayout {
+            mode: ReadingMode::Focus,
+            spread: super::SpreadMode::Double,
+        };
+        layout.apply(&mut style, &configured);
+        assert_eq!(style.typesetting, rebook_layout::ReaderTypesetting::unified());
+        assert_eq!(style.spread, super::SpreadMode::Scroll);
+        layout.mode = ReadingMode::Classic;
+        layout.apply(&mut style, &configured);
+        assert_eq!(style.typesetting, configured);
+        assert_eq!(style.spread, super::SpreadMode::Double);
     }
 
     #[test]

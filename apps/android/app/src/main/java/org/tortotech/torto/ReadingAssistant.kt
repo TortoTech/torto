@@ -96,7 +96,6 @@ import org.tortotech.torto.core.ChatMessage
             Box(Modifier.align(Alignment.CenterEnd)){
                 ActionIcon("more",tr("助手菜单","Assistant menu")){menu=true}
                 AssistantMenu(menu,{menu=false},above=false){
-                    AssistantMenuItem("undo",tr("还原临时改写","Undo rewrites"),!state.chatWorking&&!state.busy&&state.changes.isEmpty()){menu=false;model.undoRewrites()}
                     AssistantMenuItem("clear",tr("清空本次对话","Clear conversation"),!state.chatWorking&&!state.busy&&state.messages.isNotEmpty()){menu=false;confirmClear=true}
                 }
             }

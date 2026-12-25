@@ -1,4 +1,6 @@
 use crate::plugins::TranslationMode;
+use crate::preferences::ReadingMode;
+use crate::preferences::layout::{ModeChoice, ReadingLayout};
 use crate::settings::{AppliedSettings, ReaderSettingsChange};
 use rebook_formats::BookFormat;
 use rebook_publication::RenditionLayout;
@@ -312,7 +314,7 @@ impl DesktopReader {
     }
 
     pub(in crate::reader) fn request_settings_change(&mut self, change: ReaderSettingsChange) {
-        if change == ReaderSettingsChange::ReadingMode(crate::preferences::ReadingMode::Focus)
+        if change == ReaderSettingsChange::Layout(ModeChoice::Focus)
             && !self.focus_mode_allowed()
         {
             let hint = self.focus_mode_hint();
@@ -320,13 +322,7 @@ impl DesktopReader {
                 .show(&mut self.notice, hint.into(), std::time::Instant::now());
             return;
         }
-        let keep_overlay = matches!(
-            change,
-            ReaderSettingsChange::FontSize(_)
-                | ReaderSettingsChange::CjkFont(_)
-                | ReaderSettingsChange::LatinFont(_)
-                | ReaderSettingsChange::CjkLatinFont(_)
-        );
+        let keep_overlay = self.ui.overlay==super::ReaderOverlay::TextSettings;
         self.cancel_text_selection();
         if !keep_overlay {
             self.close_overlay();
@@ -342,17 +338,22 @@ impl DesktopReader {
         self.error = Some(error);
     }
 
-    pub(super) fn leave_focus_mode_for_pdf(&mut self) {
-        if !self.is_focus_mode() {
+    pub(super) fn finish_mode_change(&mut self, mode: ReadingMode) {
+        if mode == self.reading_mode {
             return;
         }
         self.close_thought_popup();
-        self.reading_mode = crate::preferences::ReadingMode::Classic;
-        self.restore_book_chat_session();
+        self.ui.classic_sidebar = self.classic_sidebar_state();
+        self.reading_mode = mode;
+        self.ui.focus_footnotes_visible = false;
+        self.ui.focus_footnote_scroll_delta = 0.0;
+        if !self.is_focus_mode() {
+            self.restore_book_chat_session();
+        }
         self.invalidate_focus_units();
         self.focus_target_offset = None;
         self.ui.focus_scroll_motion = None;
-        let sidebar = self.ui.classic_sidebar;
+        let sidebar = self.ui.classic_sidebar.for_mode(mode);
         self.ui.sidebar_pinned = sidebar.pinned;
         self.ui.sidebar_width = sidebar.width;
         self.set_sidebar_open(sidebar.open);
@@ -362,11 +363,31 @@ impl DesktopReader {
         self.cancel_text_selection();
     }
 
+    pub(super) fn reset_layout_anchors(&mut self) {
+        self.cancel_deferred_scroll();
+        self.scroll_target_source = None;
+        self.focus_anchor = None;
+        self.clear_chat_selection();
+        self.semantic_layout.paginated_anchor = None;
+        self.semantic_layout.viewport_anchor = None;
+        self.focus_reflow_anchor = None;
+    }
+
+    pub(crate) fn apply_global_settings(&mut self, settings: &AppliedSettings) {
+        if let Some(t)=crate::preferences::themes::live(){self.panel.profiles=t;}
+        let layout = ReadingLayout::resolve(
+            !self.focus_mode_allowed(),
+            settings.reading_mode,
+            settings.spread,
+        );
+        self.apply_reader_settings(settings, layout);
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "settings application coordinates reader and translation follow-ups"
     )]
-    pub(crate) fn apply_global_settings(&mut self, settings: &AppliedSettings) {
+    fn apply_reader_settings(&mut self, settings: &AppliedSettings, layout: ReadingLayout) -> bool {
         let mut plugin_settings = settings.plugin_settings.clone();
         if self.fixed_epub()
             || (self.format == BookFormat::Pdf
@@ -412,46 +433,39 @@ impl DesktopReader {
                 "{}: {error}",
                 language.text("应用翻译设置失败", "Failed to apply translation settings")
             ));
-            return;
+            return false;
         }
 
-        let reading_mode = if settings.reading_mode == crate::preferences::ReadingMode::Focus
-            && !self.focus_mode_allowed()
-        {
-            crate::preferences::ReadingMode::Classic
-        } else {
-            settings.reading_mode
-        };
-        let mode_changed = self.reading_mode != reading_mode;
-        if mode_changed {
-            self.close_thought_popup();
-            self.ui.classic_sidebar = self.classic_sidebar_state();
-        }
-        self.reading_mode = reading_mode;
+        let mode_changed = self.reading_mode != layout.mode;
         let mut style = self.reader.style();
-        style.spread = if self.reading_mode == crate::preferences::ReadingMode::Focus {
-            rebook_layout::SpreadMode::Scroll
-        } else {
-            settings.spread
-        };
+        layout.apply(&mut style, &settings.typesetting);
         style.focus_footnote_icons =
             self.source.book().metadata.layout != RenditionLayout::PrePaginated;
-        style.minimum_paragraph_gap = 0.0;
-        style.minimum_content_width = if self.is_focus_mode() { 400.0 } else { 0.0 };
-        style.minimum_horizontal_margin = if self.is_focus_mode() { 24.0 } else { 0.0 };
-        style.typography.clone_from(&settings.typography);
-        style.typesetting = super::effective_typesetting(self.reading_mode, &settings.typesetting);
-        if self.fixed_epub() {
+        if self.focus_mode_allowed(){style.typography.clone_from(&settings.typography);}
+        if !self.focus_mode_allowed() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         self.selection_granularity = settings.selection_granularity;
-        super::apply_theme_colors(&mut style, crate::ui::theme());
-        let citation_mode_changed = self.semantic_source.configure_presentation(
-            &crate::plugins::pdf_native::cache_identity(&self.book_id,self.rewrite_source.as_ref()),&self.plugin_settings,
+        let theme = match settings.reader_theme {
+            Some(crate::preferences::ReaderTheme::Light) => egui::Theme::Light,
+            Some(crate::preferences::ReaderTheme::Dark) => egui::Theme::Dark,
+            None => crate::ui::theme(),
+        };
+        super::apply_theme_colors(&mut style, theme);
+        let citation_mode_changed = self.semantic_source.configure_desktop(
+            &crate::plugins::pdf_native::cache_identity(&self.book_id,self.rewrite_source.as_ref()),&plugin_settings,
             style.focus_footnote_icons
                 && style.typesetting.mode == rebook_layout::TypesettingMode::Unified,
         );
+        if citation_mode_changed {
+            self.discard_prepared_layout();
+            self.invalidate_semantic_plan("presentation_changed");
+            let _=self.translation_source.clear();
+            self.footnote_loader.invalidate_cache();
+        }
         let previous_style = self.reader.style();
+        let layout_changed = mode_changed || style.spread != previous_style.spread;
+        let position = if layout_changed { self.progress_source_range() } else { None };
         let updated = if citation_mode_changed {
             self.reader.refresh_source_with_style(style)
         } else {
@@ -459,12 +473,16 @@ impl DesktopReader {
         };
         match updated {
             Ok(snapshot) => {
-                if mode_changed || self.reader.style().spread != previous_style.spread {
-                    self.clear_chat_selection();
-                    self.semantic_layout.paginated_anchor = None;
-                    self.semantic_layout.viewport_anchor = None;
-                    self.focus_reflow_anchor = None;
+                if layout_changed {
+                    self.reset_layout_anchors();
+                    if layout.mode == ReadingMode::Focus {
+                        self.focus_anchor = position.map(|range| range.start);
+                    } else if layout.spread == rebook_layout::SpreadMode::Scroll {
+                        self.scroll_target_source = position;
+                    }
                 }
+                self.configured_layout=ReadingLayout{mode:settings.reading_mode,spread:settings.spread};
+                self.configured_typesetting.clone_from(&settings.typesetting);
                 let content_changed = mode_changed
                     || self.reader.style() != previous_style
                     || citation_mode_changed
@@ -481,24 +499,7 @@ impl DesktopReader {
                 }
                 self.hide_cursor_in_focus_mode = settings.hide_cursor_in_focus_mode;
                 self.shortcuts.clone_from(&settings.shortcuts);
-                if mode_changed {
-                    self.ui.focus_footnotes_visible = false;
-                    self.ui.focus_footnote_scroll_delta = 0.0;
-                    if !self.is_focus_mode() {
-                        self.restore_book_chat_session();
-                    }
-                    self.invalidate_focus_units();
-                    self.focus_target_offset = None;
-                    self.ui.focus_scroll_motion = None;
-                    let sidebar = self.ui.classic_sidebar.for_mode(self.reading_mode);
-                    self.ui.sidebar_pinned = sidebar.pinned;
-                    self.ui.sidebar_width = sidebar.width;
-                    self.set_sidebar_open(sidebar.open);
-                    self.close_assistant_panel();
-                    self.ui.focus_actions_visible = false;
-                    self.focus_toc_override = None;
-                    self.cancel_text_selection();
-                }
+                self.finish_mode_change(layout.mode);
                 self.sync_settings.clone_from(&settings.sync_settings);
                 self.sync_password.clone_from(&settings.sync_password);
                 self.translation.clear_error();
@@ -529,12 +530,14 @@ impl DesktopReader {
                     self.queue_visible_section_translation();
                 }
                 self.queue_toc_translation();
+                true
             }
             Err(error) => {
                 self.error = Some(format!(
                     "{}: {error}",
                     language.text("应用阅读设置失败", "Failed to apply reading settings")
                 ));
+                false
             }
         }
     }

@@ -844,6 +844,7 @@ async fn dispatch(
     callback: &mut impl FnMut(ChatStreamEvent),
     streaming: bool,
 ) -> Result<CompletionResponse, CompletionError> {
+    crate::reading_cache::check().map_err(CompletionError::Provider)?;
     consume_attempt()?;
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     let http = HTTP

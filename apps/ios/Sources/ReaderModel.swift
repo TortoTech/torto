@@ -764,11 +764,6 @@ final class ReaderModel: ObservableObject {
         }
     }
 
-    func undoChatRewrites() {
-        guard let reader, chatChanges.isEmpty else { return }
-        run { [self] in try show(try await reader.undoRewrites()) }
-    }
-
     func setSentenceSplit(_ split: Bool, source: String) {
         guard let control = frame?.info.controls.first(where: { $0.kind == "sentences" && $0.source == source }),
               control.active != split else { return }

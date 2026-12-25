@@ -360,6 +360,10 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
             let headers_end = request.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
             let payload: serde_json::Value = serde_json::from_slice(&request[headers_end..]).unwrap();
             assert!(payload.to_string().contains("data:image/png;base64,"));
+            let tools = payload["tools"].to_string();
+            for retired in ["rewriteBlocks", "clearRewrites", "listRewrites"] {
+                assert!(!tools.contains(retired));
+            }
             let body = concat!("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"第一\"}}]}\n\n","data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"第二\"}}]}\n\n","data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"共享阅读助手 [1](link://j/0)\"}}]}\n\n", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", "data: [DONE]\n\n");
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
@@ -375,6 +379,14 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         #[derive(Default)] struct Stream(Mutex<Vec<String>>);
         impl chat::ChatListener for Stream { fn update(&self, content: String, _: String, _: String) { self.0.lock().unwrap().push(content); } }
         let stream = Arc::new(Stream::default());
+        let retired = reader.clone().chat(
+            "/ReWrItE simplify".into(),
+            chat::ChatRequest::new(),
+            stream.clone(),
+        ).await;
+        assert!(retired.is_err());
+        assert!(stream.0.lock().unwrap().is_empty());
+        assert!(reader.clone().chat_history().await.unwrap().is_empty());
         let image_path = root.join("chat-fixture.png");
         image::RgbaImage::from_pixel(80, 60, image::Rgba([30, 120, 70, 255])).save(&image_path).unwrap();
         let attachment = reader.clone().add_chat_image(image_path.to_string_lossy().into_owned(), "fixture".into()).await.unwrap();
@@ -414,68 +426,21 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         assert!(reader.clone().chat_history().await.unwrap().is_empty());
         assert!(reader.clone().chat_image(attachment.id).await.is_err());
 
-        // Reviewing/discarding tools must not mutate saved notes or temporary rewrites.
-        let response = || rebook_app_core::plugins::ChatResponse {
-            content: "proposed deletion".into(),
-            rewrites: vec![],
-            rewrite_transactions: vec![],
-            annotation_actions: vec![rebook_app_core::plugins::ChatAnnotationAction::Delete {
-                annotation_id: annotation.id.clone(),
-            }],
+        // Only annotation proposals can be applied after review.
+        let deletion = || rebook_app_core::plugins::ChatAnnotationAction::Delete {
+            annotation_id: annotation.id.clone(),
         };
-        reader
-            .with(|s| {
-                s.pending = Some(chat::PendingChanges {
-                    response: response(),
-                    rewrites: vec![],
-                    replace_rewrites: false,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(false).await.unwrap();
-        assert_eq!(reader.clone().annotations().await.unwrap().len(), 1);
-        reader
-            .with(|s| {
-                s.pending = Some(chat::PendingChanges {
-                    response: response(),
-                    rewrites: vec![],
-                    replace_rewrites: false,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(true).await.unwrap();
-        assert!(reader.clone().annotations().await.unwrap().is_empty());
+        for accept in [false, true] {
+            reader
+                .with(|s| {
+                    s.pending = Some(vec![deletion()]);
+                    Ok(())
+                })
+                .unwrap();
+            reader.clone().resolve_chat_changes(accept).await.unwrap();
+            assert_eq!(reader.clone().annotations().await.unwrap().is_empty(), accept);
+        }
         assert!(reader.clone().page().await.unwrap().info().marks.is_empty());
-        // An AI-requested clear has an empty final rewrite set but still needs applying.
-        reader
-            .with(|s| {
-                s.pipeline
-                    .rewrite
-                    .apply_rewrites(&[rebook_app_core::plugins::BlockRewrite {
-                        section_index: 0,
-                        block_id: "test-block".into(),
-                        text: "temporary".into(),
-                    }])
-                    .map_err(error)?;
-                let mut proposal = response();
-                proposal.annotation_actions.clear();
-                s.pending = Some(chat::PendingChanges {
-                    response: proposal,
-                    rewrites: vec![],
-                    replace_rewrites: true,
-                });
-                Ok(())
-            })
-            .unwrap();
-        reader.clone().resolve_chat_changes(true).await.unwrap();
-        reader
-            .with(|s| {
-                assert!(s.pipeline.rewrite.list_rewrites(None).unwrap().is_empty());
-                Ok(())
-            })
-            .unwrap();
         reader.clone().reading_activity(false, false).await.unwrap();
         reader.clone().mark_finished().await.unwrap();
         let count=core.clone().book_statistics(books[0].id.clone()).await.unwrap().history.iter().filter(|e|e.kind=="finished").count();

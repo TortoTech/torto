@@ -58,6 +58,7 @@ struct MobileIconButton: View {
     let label: String
     var size: CGFloat = 28
     var selected = false
+    var dimWhenDisabled = true
     var action: () -> Void
     @Environment(\.colorScheme) private var scheme
 
@@ -66,16 +67,17 @@ struct MobileIconButton: View {
             MobileIcon(icon, size: size, tint: selected ? MobilePalette(scheme).active : nil)
                 .frame(width: 48, height: 48).contentShape(Rectangle())
         }
-        .buttonStyle(MobileInkButtonStyle())
+        .buttonStyle(MobileInkButtonStyle(dimWhenDisabled: dimWhenDisabled))
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
 struct MobileInkButtonStyle: ButtonStyle {
+    var dimWhenDisabled = true
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(enabled ? (configuration.isPressed ? 0.64 : 1) : 0.38)
+        configuration.label.opacity(!enabled && dimWhenDisabled ? 0.38 : (configuration.isPressed ? 0.64 : 1))
     }
 }
 
@@ -295,6 +297,7 @@ struct ReadingCapsuleSlider: View {
     var step: Double? = nil
     let label: String
     var thumbText: String? = nil
+    var marker: Double? = nil
     private var fontSize: Bool { thumbText != nil }
     var commit: (Double) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -302,61 +305,84 @@ struct ReadingCapsuleSlider: View {
 
     var body: some View {
         let palette = MobilePalette(scheme)
-        HStack(spacing: 0) {
-            if fontSize { endpoint(decrease: true) }
-            else { MobileIcon("sun", size: 20).frame(width: 40).accessibilityHidden(true) }
-            GeometryReader { geometry in
-                let radius: CGFloat = 16
-                let span = max(1, geometry.size.width - 2 * radius)
-                let fraction = (value - range.lowerBound) / (range.upperBound - range.lowerBound)
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(.clear).contentShape(Rectangle())
-                    Circle().fill(.white)
-                        .strokeBorder(.black.opacity(0.06), lineWidth: 1)
-                        .shadow(color: .black.opacity(0.14), radius: 3, y: 2)
-                        .frame(width: 32, height: 32)
-                        .overlay {
-                            if let thumbText {
-                                Text(thumbText).font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(MobilePalette.hex(0x252a32)).monospacedDigit()
-                            }
-                        }
-                        .offset(x: span * min(1, max(0, fraction)))
+        GeometryReader { geometry in
+            let radius: CGFloat = 16
+            let inset: CGFloat = 18
+            let span = max(1, geometry.size.width - 2 * inset)
+            let offset = span * fraction(value)
+            ZStack(alignment: .leading) {
+                Rectangle().fill(.clear).contentShape(Rectangle())
+                if let marker, value != marker {
+                    Circle().fill(MobilePalette.hex(palette.dark ? 0x666a73 : 0xb7c0cc))
+                        .frame(width: 6, height: 6)
+                        .offset(x: inset + span * fraction(marker) - 3)
                         .allowsHitTesting(false)
                 }
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        guard enabled else { return }
-                        let fraction = min(1, max(0, (gesture.location.x - radius) / span))
-                        value = clamped(range.lowerBound + fraction * (range.upperBound - range.lowerBound))
+                Circle().fill(palette.dark ? MobilePalette.hex(0xa5a5a8) : .white)
+                    .shadow(color: .black.opacity(palette.dark ? 0.28 : 0.13), radius: 3, y: 2)
+                    .frame(width: 32, height: 32)
+                    .overlay {
+                        if let thumbText {
+                            Text(thumbText).font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(MobilePalette.hex(0x252a32)).monospacedDigit()
+                        }
                     }
-                    .onEnded { _ in if enabled { commit(value) } })
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(label)
-                .accessibilityIdentifier(fontSize ? "reading-font-size" : "reading-brightness")
-                .accessibilityValue(thumbText ?? value.formatted(.percent.precision(.fractionLength(0))))
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: adjust(step ?? 0.05)
-                    case .decrement: adjust(-(step ?? 0.05))
-                    @unknown default: break
-                    }
+                    .offset(x: inset - radius + offset)
+                    .allowsHitTesting(false)
+            }
+            .background(alignment: .leading) {
+                Capsule().fill(MobilePalette.hex(palette.dark ? 0x414449 : 0xe0e2e5))
+                    .frame(width: 2 * inset + offset, height: 36)
+                    .allowsHitTesting(false)
+            }
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { gesture in
+                    guard enabled else { return }
+                    let fraction = min(1, max(0, (gesture.location.x - inset) / span))
+                    value = clamped(range.lowerBound + fraction * (range.upperBound - range.lowerBound))
+                }
+                .onEnded { _ in if enabled { commit(value) } })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityIdentifier(fontSize ? "reading-font-size" : "reading-brightness")
+            .accessibilityValue(thumbText ?? value.formatted(.percent.precision(.fractionLength(0))))
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: adjust(step ?? 0.05)
+                case .decrement: adjust(-(step ?? 0.05))
+                @unknown default: break
                 }
             }
-            if fontSize { endpoint(decrease: false) } else { Spacer().frame(width: 4) }
+            .overlay(alignment: .leading) {
+                if fontSize {
+                    endpoint(decrease: true, space: offset + inset - radius)
+                } else if offset >= radius + 10 {
+                    MobileIcon("sun", size: 20).frame(width: 36)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if fontSize { endpoint(decrease: false, space: span - offset + inset - radius) }
+            }
         }
         .frame(height: 48)
         .background { Capsule().fill(scheme == .dark ? palette.raised : MobilePalette.hex(0xeceeee)).frame(height: 36) }
         .opacity(enabled ? 1 : 0.48)
     }
 
-    private func endpoint(decrease: Bool) -> some View {
+    private func fraction(_ position: Double) -> CGFloat {
+        min(1, max(0, (position - range.lowerBound) / (range.upperBound - range.lowerBound)))
+    }
+
+    private func endpoint(decrease: Bool, space: CGFloat) -> some View {
         Button { adjust(decrease ? -1 : 1) } label: {
             Text("A").font(.system(size: decrease ? 12 : 18))
                 .foregroundStyle(MobilePalette(scheme).icon)
-                .frame(width: 40, height: 48).contentShape(Rectangle())
+                .frame(width: min(36, space), height: 48).contentShape(Rectangle())
         }
         .buttonStyle(MobileInkButtonStyle())
+        .opacity(space < 18 ? 0 : 1)
+        .allowsHitTesting(space >= 18)
         .accessibilityLabel(decrease ? mobileText("减小字号", "Decrease font size") : mobileText("增大字号", "Increase font size"))
         .disabled(decrease ? value <= range.lowerBound : value >= range.upperBound)
     }

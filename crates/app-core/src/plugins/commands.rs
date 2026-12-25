@@ -10,6 +10,7 @@ pub struct ChatCommand {
 pub enum ChatCommandResolution {
     NotCommand,
     Unknown,
+    Disabled,
     MissingArguments {
         message: String,
         insert_text: &'static str,
@@ -28,7 +29,7 @@ pub enum ChatRequestKind {
     ChapterSummary,
 }
 
-pub const CHAT_COMMANDS: [ChatCommand; 4] = [
+pub const CHAT_COMMANDS: [ChatCommand; 3] = [
     ChatCommand {
         name: "/summary",
         description: "总结当前章节内容",
@@ -40,12 +41,6 @@ pub const CHAT_COMMANDS: [ChatCommand; 4] = [
         description: "搜索书籍内容并整理答案",
         insert_text: "/search ",
         requires_args: true,
-    },
-    ChatCommand {
-        name: "/rewrite",
-        description: "非持久改写当前章节正文",
-        insert_text: "/rewrite ",
-        requires_args: false,
     },
     ChatCommand {
         name: "/extract",
@@ -77,10 +72,18 @@ pub fn chat_command_suggestions(input: &str) -> Vec<ChatCommand> {
         .collect()
 }
 
+// A retired command in a draft must not fall through to ordinary chat.
+pub(super) fn disabled_command(input: &str) -> bool {
+    command_token(input.trim_start()).is_some_and(|token| token.eq_ignore_ascii_case("/rewrite"))
+}
+
 pub fn resolve_chat_command(input: &str) -> ChatCommandResolution {
     let input = input.trim();
     if !input.starts_with('/') {
         return ChatCommandResolution::NotCommand;
+    }
+    if disabled_command(input) {
+        return ChatCommandResolution::Disabled;
     }
     let (name, args) = input
         .split_once(char::is_whitespace)
@@ -107,16 +110,6 @@ pub fn resolve_chat_command(input: &str) -> ChatCommandResolution {
         "/search" => format!(
             "用 searchBook 搜索本书中与“{args}”相关的信息。需要完整章节时调用 getContent。用中文列出最相关的章节或段落，并简要解释上下文。"
         ),
-        "/rewrite" => {
-            let extra = if args.is_empty() {
-                String::new()
-            } else {
-                format!("\n额外改写要求：{args}")
-            };
-            format!(
-                "将当前章节正文改写为通俗易懂的中文。先调用 getContent 获取块 id，再调用 rewriteBlocks 修改正文。保留核心信息、术语和逻辑。不要修改图片或表格。完成后简要说明结果。{extra}"
-            )
-        }
         "/extract" => "用中文提取当前章节的关键概念。先列出概念，再解释各自的含义、在本章中的作用和相互关系。具体内容使用对应段落的 citation 引用。".into(),
         _ => unreachable!("every registered command has a prompt"),
     };
@@ -175,15 +168,25 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_expands_to_controlled_document_tools() {
-        let ChatCommandResolution::Resolved { prompt, .. } =
-            resolve_chat_command("/rewrite 保持英文")
-        else {
-            panic!("command should resolve");
-        };
-        assert!(prompt.contains("getContent"));
-        assert!(prompt.contains("rewriteBlocks"));
-        assert!(prompt.contains("保持英文"));
+    fn rewrite_is_not_suggested_or_sent_as_a_question() {
+        let names: Vec<_> = chat_command_suggestions("/")
+            .into_iter()
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(names, ["/summary", "/search", "/extract"]);
+        assert!(chat_command_suggestions("/r").is_empty());
+        for input in ["/rewrite", "  /REWRITE 保持英文", "/Rewrite\n原文"] {
+            assert!(chat_command_suggestions(input).is_empty());
+            assert_eq!(resolve_chat_command(input), ChatCommandResolution::Disabled);
+        }
+        assert_eq!(
+            resolve_chat_command("/rewrite-other"),
+            ChatCommandResolution::Unknown
+        );
+        assert_eq!(
+            resolve_chat_command("解释 /rewrite"),
+            ChatCommandResolution::NotCommand
+        );
     }
 
     #[test]

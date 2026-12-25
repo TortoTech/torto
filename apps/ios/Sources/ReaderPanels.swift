@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 enum ReadingFontSize {
+    static let defaultSize = 20
+    static let defaultIndex = index(for: defaultSize)
     static let stops = readingFontSizes().map { Int($0) }
 
     static func index(for size: Int) -> Int {
@@ -24,7 +26,8 @@ struct ReaderTypographyPanel: View {
         VStack(spacing: 16) {
             let sizes = ReadingFontSize.stops
             ReadingCapsuleSlider(value: $pending, range: 0...Double(sizes.count - 1), step: 1,
-                                 label: mobileText("字号", "Font size"), thumbText: String(sizes[Int(pending)])) { index in
+                                 label: mobileText("字号", "Font size"), thumbText: String(sizes[Int(pending)]),
+                                 marker: Double(ReadingFontSize.defaultIndex)) { index in
                 let next = sizes[Int(index)]
                 if next != size { change(next) }
             }

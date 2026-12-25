@@ -109,7 +109,8 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     Box(modifier.height(48.dp).clickable(enabled=enabled,role=Role.Button,interactionSource=remember {androidx.compose.foundation.interaction.MutableInteractionSource()},indication=null,onClick=onClick),contentAlignment=Alignment.Center){
         Surface(Modifier.fillMaxWidth().height(36.dp),shape=CircleShape,color=if(MaterialTheme.colorScheme.background.luminance()<.5f)MaterialTheme.colorScheme.surfaceContainerHigh else Color(0xfff7f8f8)){
             Row(Modifier.fillMaxSize().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center){
-                Text(label,Modifier.weight(1f,fill=false),fontSize=14.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurface.copy(alpha=if(enabled)1f else .38f))
+                // The lock only prevents duplicate actions during reflow. Don't flash the label.
+                Text(label,Modifier.weight(1f,fill=false),fontSize=14.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.onSurface)
                 Spacer(Modifier.width(2.dp))
                 AppIcon("next",size=12.dp,tint=defaultIconColor())
             }
@@ -123,13 +124,14 @@ private fun ReadingOptions.withFont(setting:ReadingFontSetting,value:String)=whe
     val increase=tr("增大字号","Increase font size")
     val sizes=readingSizeStops
     val index=remember(value){readingFontSizeIndex(value)}
+    val defaultIndex=remember { readingFontSizeIndex(DefaultReadingFontSize).toFloat() }
     fun sizeAt(position:Float)=sizes[position.roundToInt().coerceIn(sizes.indices)]
     ReadingCapsuleSlider(index.toFloat(),enabled,sizeLabel,0f..sizes.lastIndex.toFloat(),
-        steps=sizes.size-2,thumbText=sizes[index].toInt().toString(),
+        steps=sizes.size-2,marker=defaultIndex,thumbText=sizes[index].toInt().toString(),
         onChange={onChange(sizeAt(it))},onCommit={onCommit(sizeAt(it))},leading={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=decrease}.clickable(enabled=enabled&&index>0,role=Role.Button,onClickLabel=decrease){onCommit(sizes[index-1])},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
+            Box(Modifier.fillMaxSize().semantics {contentDescription=decrease}.clickable(enabled=enabled&&index>0,role=Role.Button,onClickLabel=decrease){onCommit(sizes[index-1])},contentAlignment=Alignment.Center){Text("A",fontSize=12.sp,color=defaultIconColor())}
         },trailing={
-            Box(Modifier.width(40.dp).fillMaxHeight().semantics {contentDescription=increase}.clickable(enabled=enabled&&index<sizes.lastIndex,role=Role.Button,onClickLabel=increase){onCommit(sizes[index+1])},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
+            Box(Modifier.fillMaxSize().semantics {contentDescription=increase}.clickable(enabled=enabled&&index<sizes.lastIndex,role=Role.Button,onClickLabel=increase){onCommit(sizes[index+1])},contentAlignment=Alignment.Center){Text("A",fontSize=18.sp,color=defaultIconColor())}
         })
 }
 

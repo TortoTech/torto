@@ -326,7 +326,18 @@ impl ApplicationHandler<UserEvent> for Application {
                 if self.readers[&key].saving {
                     return;
                 }
+                let editing = self.readers[&key].view.editing_reading_theme();
                 self.with_reader(key, |this| this.handle_window_event(event_loop, id, event));
+                // One global draft, one editor. Never lose an open rename or save
+                // dialog when the toolbar is clicked in a second book window.
+                if !editing && self.readers[&key].view.editing_reading_theme()
+                    && let Some(owner) = self.readers.iter().find_map(|(&other, window)| {
+                        (other != key && !window.saving && window.view.editing_reading_theme()).then_some(other)
+                    })
+                {
+                    self.readers.get_mut(&key).unwrap().view.dismiss_reading_panel();
+                    self.with_reader(owner, |this| this.restore_and_focus());
+                }
                 let reader = &self.readers[&key];
                 if reader.host.close_requested {
                     self.close_reader(event_loop, key);

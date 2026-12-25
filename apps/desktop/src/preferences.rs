@@ -1,3 +1,6 @@
+pub(crate) mod layout;
+pub(crate) mod themes;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -195,7 +198,7 @@ impl Default for ReaderPreferences {
             typography: ReaderTypography::default(),
             typesetting: ReaderTypesetting::unified(),
             language: AppLanguage::default(),
-            spread: SpreadMode::Single,
+            spread: SpreadMode::Double,
             reading_mode: ReadingMode::Focus,
             focus_style: FocusStyle::default(),
             hide_cursor_in_focus_mode: false,
@@ -207,7 +210,7 @@ impl Default for ReaderPreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ReadingMode {
     Classic,
     #[default]
@@ -1036,7 +1039,7 @@ struct StoredReaderPreferences {
     theme: StoredAppTheme,
     #[serde(default)]
     reader_theme: Option<ReaderTheme>,
-    #[serde(default = "default_spread")]
+    #[serde(default)]
     spread: StoredSpreadMode,
     #[serde(default)]
     reading_mode: StoredReadingMode,
@@ -1083,8 +1086,8 @@ impl From<ReadingMode> for StoredReadingMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum StoredSpreadMode {
-    #[default]
     Single,
+    #[default]
     Double,
     Scroll,
 }
@@ -1171,10 +1174,6 @@ impl From<SpreadMode> for StoredSpreadMode {
     }
 }
 
-const fn default_spread() -> StoredSpreadMode {
-    StoredSpreadMode::Single
-}
-
 fn normalize_reading_typography(typography: &mut ReaderTypography) {
     use rebook_app_core::reading::{FONT_SIZES, font_size_index};
 
@@ -1183,7 +1182,11 @@ fn normalize_reading_typography(typography: &mut ReaderTypography) {
 }
 
 pub(crate) fn load_reader_preferences() -> PreferencesResult<ReaderPreferences> {
-    load_from(settings_path()?)
+    let mut p=load_from(settings_path()?)?;
+    if let Some(t) = themes::live() {
+        t.draft.apply(&mut p);
+    }
+    Ok(p)
 }
 
 pub(crate) fn save_reader_preferences(preferences: &ReaderPreferences) -> PreferencesResult<()> {
@@ -1433,7 +1436,7 @@ mod tests {
         assert_eq!(stored.language, AppLanguage::System);
         assert_eq!(stored.interface_typography, InterfaceTypography::default());
         assert_eq!(stored.typesetting.mode, TypesettingMode::Unified);
-        assert!(matches!(stored.spread, StoredSpreadMode::Single));
+        assert!(matches!(stored.spread, StoredSpreadMode::Double));
         assert!(matches!(stored.reading_mode, StoredReadingMode::Focus));
         assert!(!stored.hide_cursor_in_focus_mode);
         assert_eq!(stored.focus_style, FocusStyle::SurroundingDim);

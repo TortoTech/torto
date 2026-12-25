@@ -628,7 +628,7 @@ struct ReaderState {
     focus_chats: std::collections::HashMap<String, Vec<chat::ChatMessage>>,
     focus_chat_prompts: std::collections::HashMap<String, String>,
     active_focus_chats: std::collections::HashSet<String>,
-    pending: Option<chat::PendingChanges>,
+    pending: Option<Vec<rebook_app_core::plugins::ChatAnnotationAction>>,
     translation_config: Option<String>,
     enhancements: services::enhancements::State,
     staged_layout: Vec<services::requests::Staged>,
