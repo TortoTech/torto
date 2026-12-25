@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createArtifactSource, createAssetDownloader, artifactName } from './sync-gitee-release.mjs';
-import { requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
+import { mirrorRelease, requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
 import { gitPushDiagnostics } from './sync-gitee-release.mjs';
 import { macosUpdateManifest, androidUpdateManifest } from './sync-gitee-release.mjs';
 import { cleanupAttachments, listPages, retentionWindow } from './sync-gitee-release.mjs';
@@ -26,6 +26,37 @@ const release = () => ({
   tag_name: 'v0.7.0', name: 'Torto 0.7.0', body: 'Updated notes', draft: false, prerelease: false,
   assets: requiredAssets('v0.7.0').map(name => ({ name, size: bytes.length, digest,
     browser_download_url: `https://github.com/TortoTech/torto/releases/download/v0.7.0/${name}` })),
+});
+
+test('Linux builds and checksums stay on GitHub even across mirror retries', async () => {
+  const source = release();
+  const other = 'Torto-0.7.0-notes.txt';
+  const add = name => source.assets.push({...source.assets[0], name,
+    browser_download_url: `https://github.com/TortoTech/torto/releases/download/v0.7.0/${name}`});
+  add(other);
+  const expected = source.assets.map(a => a.name);
+  for (const arch of ['amd64', 'arm64']) {
+    for (const suffix of ['AppImage', 'flatpak', 'rpm', 'deb', 'tar.gz', 'sha256']) {
+      add(`Torto-0.7.0-linux-${arch}.${suffix}`);
+    }
+  }
+  assert.deepEqual(mirrorRelease(source).assets.map(a => a.name), expected);
+  assert.deepEqual(mirrorRelease({assets: [{name: 'Torto-0.12.0-beta.1-linux-arm64.sha256'}]}).assets, []);
+  const files = [];
+  const api = async (method, _path, data) => {
+    if (method === 'GET') return {id: 1};
+    if (method === 'LIST') return [...files];
+    if (method === 'UPLOAD') files.push(data.asset);
+    else assert.equal(method, 'PATCH');
+  };
+  const download = async asset => {
+    assert.doesNotMatch(asset.name, /-linux-/);
+    return asset.name === 'torto-update.json' ? updateManifest(source).bytes : bytes;
+  };
+  await syncRelease(source, api, download);
+  await syncRelease(source, api, download);
+  assert.deepEqual(files.map(a => a.name).sort(), [...expected, 'torto-update.json'].sort());
+  assert.equal(source.assets.length, expected.length + 12);
 });
 
 function addAndroidAssets(source) {

@@ -11,6 +11,13 @@ const gitee = 'https://gitee.com/api/v5/repos/TortoTech/torto';
 const releaseVersion = String.raw`(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:beta|rc)\.(?:[1-9]|[1-4][0-9]))?`;
 const releaseTag = new RegExp(`^v?${releaseVersion}$`);
 
+// Linux previews and their checksums stay on GitHub. Apply this before
+// validation, download planning, retention staging and remote verification.
+const linuxAsset = new RegExp(String.raw`^Torto-${releaseVersion}-linux-`, 'i');
+export function mirrorRelease(release) {
+  return {...release, assets: release.assets.filter(asset => !linuxAsset.test(asset.name))};
+}
+
 export function requiredAssets(tag) {
   if (!releaseTag.test(tag)) throw new Error('Expected a stable or prerelease version tag');
   const version = tag.replace(/^v/, '');
@@ -477,7 +484,8 @@ async function mirrorTag(tag, token, directory) {
   }
 }
 
-export async function syncRelease(release, api, download, expired = []) {
+export async function syncRelease(source, api, download, expired = []) {
+  const release = mirrorRelease(source);
   const incomplete = validateRelease(release);
   if (incomplete.length) throw new Error(`Release is not complete: ${incomplete.join(', ')}`);
   const manifests = [updateManifest(release)];
@@ -565,6 +573,7 @@ async function main() {
     const tag = value('--tag') || 'latest';
     release = await request(`${github}/releases/${tag === 'latest' ? 'latest' : `tags/${encodeURIComponent(tag)}`}`, { token: githubToken });
   }
+  release = mirrorRelease(release);
   const missing = validateRelease(release);
   if (missing.length) {
     const message = `Release ${release.tag_name} is not complete yet: ${missing.join(', ')}`;

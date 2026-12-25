@@ -18,7 +18,9 @@ triggers another check. Manual runs fail if attachments are incomplete.
 
 The exact GitHub tag is pushed without force (an existing tag must reference the
 same commit). Release title and body are copied without rewriting their links.
-All GitHub release attachments are mirrored, including any additional files.
+Linux preview packages and checksums (`Torto-<version>-linux-*`) stay on GitHub.
+The mirror skips these files before download and verification. All other release
+attachments are mirrored, including any additional files.
 Existing matching attachments are reused and verified by size and SHA-256;
 missing ones are uploaded. Three attempts reconcile remote state after failures,
 including lost upload responses. Conflicting attachment names/sizes or tag
