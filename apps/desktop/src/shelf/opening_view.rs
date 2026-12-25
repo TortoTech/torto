@@ -1,4 +1,5 @@
 use crate::ui::ActionTipExt as _;
+use crate::reader::chrome::{TOOLBAR_HEIGHT, paint_header_shadow};
 use super::*;
 use rebook_publication::{PublicationUrl, TocEntry};
 
@@ -145,7 +146,7 @@ impl OpeningShell {
         {
             crate::app::window_chrome::header(
                 root.ctx(),
-                egui::Rect::from_min_size(screen.min, Vec2::new(screen.width(), 44.0)),
+                egui::Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOOLBAR_HEIGHT)),
             );
             crate::app::window_chrome::set_background(root.ctx(), paper);
         }
@@ -156,13 +157,14 @@ impl OpeningShell {
                     return;
                 }
                 let (header, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 44.0),
+                    Vec2::new(ui.available_width(), TOOLBAR_HEIGHT),
                     egui::Sense::hover(),
                 );
                 let header = egui::Rect::from_min_max(
                     header.min + Vec2::new(self.sidebar.reserved_width(self.mode), 0.0),
                     header.max,
                 );
+                paint_header_shadow(ui.painter(), header, paper, 1.0);
                 let title_center = header.center().x;
                 #[cfg(target_os = "macos")]
                 let header = egui::Rect::from_min_max(

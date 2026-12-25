@@ -1775,11 +1775,40 @@ mod tests {
             reader
         };
 
+        let check_header = |reader: &mut DesktopReader, top: f32| {
+            // Finish the mode switch's sidebar animation before varying only the header.
+            reader.ui.sidebar_motion =
+                super::super::Motion::settled(reader.ui.sidebar_motion.target);
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 852.0))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(2.0);
+            let mut canvas = None;
+            for visibility in [0.0, 1.0, 0.0] {
+                reader.ui.toolbar_motion = super::super::Motion::settled(visibility);
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    let rect = reader.ui(ui, None, false).rect;
+                    assert_eq!(ui.pixels_per_point(), 2.0);
+                    assert_eq!(rect.top(), top);
+                    assert_eq!(rect.bottom(), 852.0);
+                    assert_eq!(rect, *canvas.get_or_insert(rect));
+                });
+                output.textures_delta.clear();
+            }
+        };
         let mut epub = open("TORTO_FIXED_BOOK");
         let pdf = open("TORTO_PDF_ZOOM_BOOK");
         let mut flow = open("TORTO_FLOW_BOOK");
         assert!(epub.fixed_epub());
         assert!(flow.is_focus_mode());
+        check_header(&mut epub, 28.0);
+        check_header(&mut flow, 28.0);
         for reader in [&epub, &pdf] {
             assert_eq!(reader.reader.style().spread, Scroll);
             assert_eq!(
@@ -1811,6 +1840,7 @@ mod tests {
         global.plugin_settings.semantic_layout.enabled = true;
         for reader in [&mut pdf, &mut epub, &mut flow] {
             reader.apply_global_settings(&global);
+            check_header(reader, 44.0);
             assert_eq!(reader.reader.style().spread, Double);
             assert!(!reader.is_focus_mode());
             assert_eq!(
@@ -1821,5 +1851,13 @@ mod tests {
         switch_pdf(&mut pdf);
         assert!(!pdf.is_focus_mode());
         assert_eq!(pdf.reader.style().spread, Double);
+        check_header(&mut pdf, 44.0);
+        for spread in [SpreadMode::Single, Scroll] {
+            global.spread = spread;
+            for reader in [&mut pdf, &mut epub, &mut flow] {
+                reader.apply_global_settings(&global);
+                check_header(reader, if spread == Scroll { 28.0 } else { 44.0 });
+            }
+        }
     }
 }

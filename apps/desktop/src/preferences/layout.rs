@@ -39,13 +39,17 @@ impl ReadingLayout {
             Self { mode, spread }
         }
     }
-    pub fn apply(self, style: &mut ReaderStyle, configured: &ReaderTypesetting) {
-        let focus = self.mode == ReadingMode::Focus;
-        style.spread = if focus {
+    pub fn effective_spread(self) -> SpreadMode {
+        if self.mode == ReadingMode::Focus {
             SpreadMode::Scroll
         } else {
             self.spread
-        };
+        }
+    }
+
+    pub fn apply(self, style: &mut ReaderStyle, configured: &ReaderTypesetting) {
+        let focus = self.mode == ReadingMode::Focus;
+        style.spread = self.effective_spread();
         style.minimum_paragraph_gap = 0.0;
         style.minimum_content_width = if focus { 400.0 } else { 0.0 };
         style.minimum_horizontal_margin = if focus { 24.0 } else { 0.0 };

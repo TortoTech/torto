@@ -179,12 +179,12 @@ fn open_cached_publication_for_reading(
     }
 }
 
-pub(crate) fn open_viewport(ui: &egui::Ui) -> LayoutViewport {
+pub(crate) fn open_viewport(ui: &egui::Ui, spread: SpreadMode) -> LayoutViewport {
     let rect = ui.max_rect();
     LayoutViewport::new(
         logical_dimension(f64::from(rect.width())).max(1),
         logical_dimension(f64::from(
-            rect.height() - egui_view::TOOLBAR_HEIGHT + egui_view::HEADER_EDGE_FADE_HEIGHT,
+            rect.height() - chrome::content_top_inset(spread == SpreadMode::Scroll),
         ))
         .max(1),
     )

@@ -59,7 +59,9 @@ fn local_book_open_performance() {
         ..Default::default()
     };
     let mut viewport = default_open_viewport();
-    let mut output = ctx.run_ui(input(), |ui| viewport = open_viewport(ui));
+    let prefs = crate::preferences::load_reader_preferences().unwrap_or_default();
+    let spread = ReadingLayout { mode: prefs.reading_mode, spread: prefs.spread }.effective_spread();
+    let mut output = ctx.run_ui(input(), |ui| viewport = open_viewport(ui, spread));
     output.textures_delta.clear();
     rebook_layout::clear_raster_cache();
     let started = Instant::now();
@@ -869,7 +871,7 @@ fn initial_viewport_matches_first_reader_canvas() {
             ..Default::default()
         },
         |ui| {
-            let opening = open_viewport(ui);
+            let opening = open_viewport(ui, reader.reader.style().spread);
             reader.ui(ui, None, false);
             assert_eq!(Some(opening), reader.semantic_layout.pending_viewport);
         },

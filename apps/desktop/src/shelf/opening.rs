@@ -196,7 +196,16 @@ impl Opening {
     }
 
     pub(super) fn update_viewport(&mut self, ui: &egui::Ui) {
-        let mut viewport = crate::reader::open_viewport(ui);
+        // Focus scrolls even if the last classic spread was paginated. Fixed
+        // pages also fall back from Focus to scrolling, so resolving the book
+        // format on the worker cannot change this height.
+        let spread = self.settings.as_ref().map_or(rebook_layout::SpreadMode::Scroll, |settings| {
+            crate::preferences::layout::ReadingLayout {
+                mode: settings.reading_mode,
+                spread: settings.spread,
+            }.effective_spread()
+        });
+        let mut viewport = crate::reader::open_viewport(ui, spread);
         let reserved = if let Some(shell) = &mut self.shell {
             shell.sidebar = shell.sidebar.constrained(ui.max_rect().width());
             shell.sidebar.reserved_width(shell.mode)

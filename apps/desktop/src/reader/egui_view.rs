@@ -70,8 +70,8 @@ const ASSISTANT_SELECTION_SCROLL_EDGE: f32 = 36.0;
 const ASSISTANT_SELECTION_SCROLL_MIN_SPEED: f32 = 90.0;
 const ASSISTANT_SELECTION_SCROLL_MAX_SPEED: f32 = 640.0;
 const ASSISTANT_KEYBOARD_SCROLL_STEP: f32 = 64.0;
-pub(super) const TOOLBAR_HEIGHT: f32 = 44.0;
-pub(super) const HEADER_EDGE_FADE_HEIGHT: f32 = 16.0;
+pub(super) use super::chrome::TOOLBAR_HEIGHT;
+use super::chrome::HEADER_EDGE_FADE_HEIGHT;
 pub(super) const TOOLBAR_CONTROL_SIZE: f32 = crate::ui::ICON_BUTTON_SIZE;
 const TOOLBAR_TITLE_SIZE: f32 = 15.0;
 const TOC_SCROLL_ID_SALT: &str = "reader-toc-scroll";
@@ -240,24 +240,29 @@ pub(super) fn shortcut_has_fresh_press(input: &egui::InputState, shortcut: &egui
     })
 }
 
-/// The gradient occupies the bottom of the existing header, over the reading
-/// canvas. Revealing controls fills that same strip without reflowing the book.
-fn paint_reader_header(painter: &egui::Painter, header: Rect, paper: Color32, visibility: f32) {
+fn paint_reader_header(
+    painter: &egui::Painter,
+    header: Rect,
+    paper: Color32,
+    opacity: f32,
+    scroll: bool,
+) {
     if !header.is_positive() { return; }
+    chrome::paint_header_shadow(painter, header, paper, opacity);
     let painter = painter.with_clip_rect(header);
-    let visibility = chrome::header_opacity(visibility);
-    if visibility >= 0.999 {
+    if !scroll || opacity >= 0.999 {
         painter.rect_filled(header, 0.0, paper);
         return;
     }
+    // Only scrolling content extends underneath this inner strip.
     let top = (header.bottom() - HEADER_EDGE_FADE_HEIGHT).max(header.top());
     painter.rect_filled(Rect::from_min_max(header.min, Pos2::new(header.right(), top)), 0.0, paper);
     let mut mesh = egui::Mesh::default();
     for (pos, color) in [
         (Pos2::new(header.left(), top), paper),
         (Pos2::new(header.right(), top), paper),
-        (header.right_bottom(), paper.gamma_multiply(visibility)),
-        (header.left_bottom(), paper.gamma_multiply(visibility)),
+        (header.right_bottom(), paper.gamma_multiply(opacity)),
+        (header.left_bottom(), paper.gamma_multiply(opacity)),
     ] { mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color }); }
     mesh.indices.extend([0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
@@ -809,8 +814,9 @@ impl DesktopReader {
                         - TOOLBAR_CONTROL_SIZE - 12.0).min(header_rect.right());
                     toolbar_rect.max.x = right.max(header_rect.left() + 1.0);
                 }
+                let scroll = self.is_scroll_mode();
                 let mut content_rect = Rect::from_min_max(
-                    Pos2::new(header_rect.left(), header_rect.bottom() - HEADER_EDGE_FADE_HEIGHT),
+                    Pos2::new(header_rect.left(), header_rect.top() + chrome::content_top_inset(scroll)),
                     ui.max_rect().right_bottom(),
                 );
                 thought_right_edge = content_rect.right().min(crate::ui::overlay_rect(&ctx).right());
@@ -828,7 +834,7 @@ impl DesktopReader {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
                     let size = Vec2::new(ui.available_width(), ui.available_height().max(1.0));
-                    if self.is_scroll_mode() {
+                    if scroll {
                         page_rect = ui
                             .scope(|ui| {
                                 if self.assistant_is_docked()
@@ -889,20 +895,10 @@ impl DesktopReader {
                     self.request_frame_repaint(ui.ctx());
 
                 });
-                let visibility = if matches!(
-                    self.ui.overlay,
-                    ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-                ) {
-                    1.0
-                } else {
-                    self.ui.toolbar_motion.value
-                };
-                paint_reader_header(ui.painter(), header_rect, background_ui, visibility);
+                let opacity = self.toolbar_opacity();
+                paint_reader_header(ui.painter(), header_rect, background_ui, opacity, scroll);
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
-                crate::app::window_chrome::set_controls_visibility(
-                    &ctx,
-                    chrome::header_opacity(visibility),
-                );
+                crate::app::window_chrome::set_controls_visibility(&ctx, opacity);
                 let toolbar_hover_blocked = interaction_blocked
                     || floating_sidebar_visible
                     || self.pdf_toc.editing
@@ -925,12 +921,7 @@ impl DesktopReader {
             self.floating_sidebar(&ctx, sidebar_progress);
         }
         self.header_sidebar_toggles(&ctx, page_rect, sidebar_progress);
-        if self.ui.toolbar_motion.value > 0.02
-            || matches!(
-                self.ui.overlay,
-                ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-            )
-        {
+        if self.toolbar_opacity() > 0.0 {
             paint_toolbar_title(
                 root_ui,
                 toolbar_rect,
@@ -2680,14 +2671,23 @@ impl DesktopReader {
         self.turn_page(direction);
     }
 
+    fn toolbar_opacity(&self) -> f32 {
+        if matches!(
+            self.ui.overlay,
+            ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
+        ) {
+            1.0
+        } else if self.ui.toolbar_motion.value <= 0.02 {
+            0.0
+        } else {
+            chrome::header_opacity(self.ui.toolbar_motion.value)
+        }
+    }
+
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn window_menu(&mut self, ctx: &egui::Context) {
-        if self.ui.toolbar_motion.value <= 0.02
-            && !matches!(
-                self.ui.overlay,
-                ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-            )
-        {
+        let toolbar_opacity = self.toolbar_opacity();
+        if toolbar_opacity == 0.0 {
             return;
         }
         let screen = ctx.content_rect();
@@ -2698,14 +2698,6 @@ impl DesktopReader {
                 - 12.0,
             screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5,
         );
-        let toolbar_opacity = if matches!(
-            self.ui.overlay,
-            ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-        ) {
-            1.0
-        } else {
-            chrome::header_opacity(self.ui.toolbar_motion.value)
-        };
         egui::Area::new(egui::Id::unique("reader-window-menu"))
             .fade_in(false)
             .order(egui::Order::Middle)
@@ -2735,11 +2727,8 @@ impl DesktopReader {
         if self.focus_assistant_popup_visible() {
             return;
         }
-        let hovered = self.ui.toolbar_motion.value > 0.02
-            || matches!(
-                self.ui.overlay,
-                ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-            );
+        let toolbar_opacity = self.toolbar_opacity();
+        let hovered = toolbar_opacity > 0.0;
         let screen = ctx.content_rect();
         let floating = !self.ui.sidebar_pinned && sidebar_progress > 0.001;
         let left = if floating {
@@ -2757,24 +2746,8 @@ impl DesktopReader {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let menu_left = page_rect.right() - TOOLBAR_CONTROL_SIZE - 12.0;
         let y = screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5;
-        let toolbar_opacity = if matches!(
-            self.ui.overlay,
-            ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-        ) {
-            1.0
-        } else {
-            chrome::header_opacity(self.ui.toolbar_motion.value)
-        };
-        let left_opacity = if self.is_focus_mode() {
-            chrome::header_opacity(1.0 - sidebar_progress)
-        } else {
-            chrome::header_opacity((sidebar_progress * 2.0 - 1.0).abs())
-        } * if self.ui.sidebar_open || floating {
-            1.0
-        } else {
-            toolbar_opacity
-        };
-        if (hovered || self.ui.sidebar_open || floating) && left_opacity > 0.02 {
+        let left_opacity = self.left_toolbar_opacity(sidebar_progress) * toolbar_opacity;
+        if left_opacity > 0.02 {
             #[cfg(target_os = "macos")]
             let left_toggle_x = if left <= crate::app::window_chrome::left_edge(ctx) + 1.0 {
                 (crate::app::window_chrome::left_edge(ctx) - 2.0).max(0.0)
@@ -2960,8 +2933,8 @@ impl DesktopReader {
         }
     }
 
-    fn left_toolbar_opacity(&self) -> f32 {
-        let progress = self.ui.sidebar_motion.value.clamp(0.0, 1.0);
+    fn left_toolbar_opacity(&self, progress: f32) -> f32 {
+        let progress = progress.clamp(0.0, 1.0);
         if self.is_focus_mode() || !self.ui.sidebar_pinned {
             chrome::header_opacity(1.0 - progress)
         } else {
@@ -2979,20 +2952,9 @@ impl DesktopReader {
             Vec2::new(toolbar_width, TOOLBAR_HEIGHT),
         );
         let content_left = self.toolbar_content_left(toolbar_width);
-        let left_opacity = self.left_toolbar_opacity()
-            * if matches!(
-                self.ui.overlay,
-                ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-            ) {
-                1.0
-            } else {
-                chrome::header_opacity(self.ui.toolbar_motion.value)
-            };
-        let toolbar_actions_visible = self.ui.toolbar_motion.value.clamp(0.0, 1.0) > 0.02
-            || matches!(
-                self.ui.overlay,
-                ReaderOverlay::Menu | ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
-            );
+        let opacity = self.toolbar_opacity();
+        let left_opacity = self.left_toolbar_opacity(self.ui.sidebar_motion.value) * opacity;
+        let toolbar_actions_visible = opacity > 0.0;
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(0, vertical_padding))
             .show(ui, |ui| {
@@ -11393,6 +11355,7 @@ mod reference_suggestion_label_tests {
         reader.reading_mode = crate::preferences::ReadingMode::Focus;
         reader.ui.sidebar_pinned = false;
         reader.ui.sidebar_open = true;
+        reader.ui.toolbar_motion = super::super::Motion::settled(1.0);
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
         for fullscreen in [false, true] {
@@ -14689,11 +14652,11 @@ mod edge_gradient_tests {
                     ..Default::default()
                 }, |ui| {
                     let before = ui.max_rect();
-                    paint_reader_header(ui.painter(), header, paper, visibility);
+                    paint_reader_header(ui.painter(), header, paper, chrome::header_opacity(visibility), true);
                     assert_eq!(ui.max_rect(), before, "Painting must not reserve extra height");
                 });
                 let meshes = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) => Some((shape.clip_rect, mesh)), _ => None,
+                    egui::Shape::Mesh(mesh) if shape.clip_rect == header => Some((shape.clip_rect, mesh)), _ => None,
                 }).collect::<Vec<_>>();
                 if visibility == 1.0 {
                     assert!(meshes.is_empty());
@@ -14716,10 +14679,87 @@ mod edge_gradient_tests {
     }
 
     #[test]
-    fn book_extends_under_the_internal_fade_without_moving_when_controls_appear() {
-        for mode in [crate::preferences::ReadingMode::Focus, crate::preferences::ReadingMode::Classic] {
+    fn paginated_header_is_solid_and_only_a_visible_header_casts_a_shadow() {
+        let ctx = egui::Context::default();
+        let header = Rect::from_min_size(Pos2::new(40.0, 0.0), Vec2::new(400.0, TOOLBAR_HEIGHT));
+        for paper in [Color32::WHITE, Color32::BLACK] {
+            for scroll in [false, true] {
+                for opacity in [0.0, 0.5, 1.0] {
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        paint_reader_header(ui.painter(), header, paper, opacity, scroll);
+                    });
+                    output.textures_delta.clear();
+                    if !scroll {
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Rect(r) if r.rect == header && r.fill == paper)));
+                        assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Mesh(m) if m.calc_bounds().top() < header.bottom())));
+                    }
+                    let shadow = output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) if m.calc_bounds().top() == header.bottom() => {
+                            assert!(s.clip_rect.contains_rect(m.calc_bounds()));
+                            Some(m)
+                        }
+                        _ => None,
+                    });
+                    if opacity == 0.0 {
+                        assert!(shadow.is_none());
+                    } else {
+                        let shadow = shadow.unwrap();
+                        assert_eq!(shadow.calc_bounds().x_range(), header.x_range());
+                        assert_eq!(shadow.calc_bounds().height(), 6.0);
+                        let alpha = if paper == Color32::WHITE { 20.0 } else { 38.0 };
+                        assert_eq!(shadow.vertices[0].color.a(), (alpha * opacity) as u8);
+                        assert_eq!(shadow.vertices[2].color.a(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_sidebar_toggle_only_has_a_target_while_the_toolbar_is_visible() {
+        let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+        reader.reading_mode = crate::preferences::ReadingMode::Classic;
+        reader.ui.sidebar_pinned = true;
+        reader.ui.sidebar_open = true;
+        let ctx = egui::Context::default();
+        let page = Rect::from_min_max(Pos2::new(260.0, 44.0), Pos2::new(1200.0, 800.0));
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("reader-left-sidebar-toggle"));
+        for (visibility, overlay, shown) in [
+            (1.0, ReaderOverlay::None, true),
+            (0.0, ReaderOverlay::None, false),
+            (0.0, ReaderOverlay::TextSettings, true),
+            (0.0, ReaderOverlay::None, false),
+            (1.0, ReaderOverlay::None, true),
+        ] {
+            reader.ui.toolbar_motion = super::super::Motion::settled(visibility);
+            reader.ui.overlay = overlay;
+            for _ in 0..2 {
+                ctx.run_ui(Default::default(), |_| {
+                    reader.header_sidebar_toggles(&ctx, page, 1.0);
+                }).drop_without_applying_deltas();
+            }
+            assert_eq!(ctx.memory(|m| m.areas().is_visible(&layer)), shown);
+            assert!(reader.ui.sidebar_open);
+        }
+    }
+
+    #[test]
+    fn canvas_inset_depends_only_on_the_effective_spread_and_never_on_hover() {
+        use crate::preferences::{ReadingMode, layout::ReadingLayout};
+        for (mode, spread, inset) in [
+            (ReadingMode::Focus, SpreadMode::Double, 28.0),
+            (ReadingMode::Classic, SpreadMode::Scroll, 28.0),
+            (ReadingMode::Classic, SpreadMode::Single, 44.0),
+            (ReadingMode::Classic, SpreadMode::Double, 44.0),
+        ] {
             let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
             reader.reading_mode = mode;
+            let layout = ReadingLayout { mode, spread };
+            let mut style = reader.reader.style();
+            layout.apply(&mut style, &reader.configured_typesetting);
+            reader.reader.set_style(style).unwrap();
             reader.ui.sidebar_open = false;
             reader.ui.sidebar_pinned = false;
             reader.ui.sidebar_motion = super::super::Motion::settled(0.0);
@@ -14731,11 +14771,14 @@ mod edge_gradient_tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                     ..Default::default()
                 }, |ui| {
+                    let opening = crate::reader::open_viewport(ui, layout.effective_spread());
                     let plan = reader.ui(ui, None, false);
-                    assert_eq!(plan.rect.top(), TOOLBAR_HEIGHT - HEADER_EDGE_FADE_HEIGHT);
+                    assert_eq!(plan.rect.top(), inset);
                     assert_eq!(plan.rect.bottom(), 800.0);
-                    if let Some(before) = previous { assert_eq!(plan.rect, before); }
-                    previous = Some(plan.rect);
+                    assert_eq!(plan.rect.height(), opening.height as f32);
+                    let state = (plan.rect, reader.semantic_layout.pending_viewport, reader.semantic_layout.viewport_reflow_at);
+                    if let Some(before) = previous { assert_eq!(state, before); }
+                    previous = Some(state);
                 });
                 output.textures_delta.clear();
             }
