@@ -1430,7 +1430,7 @@ async fn statistics_cloud_and_diagnostics(
     // resume action is bound to both its original book position and account.
     let settings=core.clone().cloud_options().await.unwrap();
     let reader=core.clone().open_book(book.into(),Viewport {width:360,height:640,scale:1.0}).await.unwrap();
-    let baseline=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus))).unwrap();
+    let baseline=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus()))).unwrap();
     let store=services::store().unwrap();
     let mut remote=baseline.clone();remote.source=None;remote.total_progression=Some(0.8);remote.progression=Some(0.8);
     let mut updated=store.tick().unwrap();updated.device_id="remote-resume-peer".into();
@@ -1457,7 +1457,7 @@ async fn statistics_cloud_and_diagnostics(
         scroll::invalidate(s);
         Ok(())
     }).unwrap();
-    let normalized=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus))).unwrap();
+    let normalized=reader.with(|s|Ok(sync_locator(s,scroll::active(s),s.focus()))).unwrap();
     assert!(store.resume_offer(book,&normalized).unwrap().is_some(),"fixture must still contain a distinct foreign locator");
     assert!(reader.clone().cloud_resume_offer().await.unwrap().is_none(),"accepted progress must stay consumed after reflow");
 
@@ -1504,6 +1504,7 @@ async fn retained_focus_chapter_boundaries(core: &Arc<MobileCore>, root: &std::p
     let reader=core.clone().open_book(book.id.clone(),Viewport {width:360,height:640,scale:1.0,
             },
         ).await.unwrap();
+    continuous_reading(&reader).await;
     reader.clone().focus_mode(true).await.unwrap();
     reader.with(|s| {
         let expected=s.session.current_reading_unit_pages().map_err(error)?.iter().map(|p|p.position).collect::<Vec<_>>();
@@ -1708,6 +1709,26 @@ async fn media_and_presentation(core:&Arc<MobileCore>,root:&std::path::Path) {
     assert!(updated.info().controls.iter().any(|c|c.kind=="formula"&&c.active));
     reader.clone().close_document(action.target).await.unwrap();
     reflow::tests::media(&reader).await;
+    let ticket = reader.cache.ticket();
+    let generation = reader.clone().layout_cache_generation().await.unwrap().unwrap();
+    reader.with(|s| {
+        s.toc_labels.insert("one".into(), "目录".into());
+        Ok(())
+    }).unwrap();
+    let clean = reader.clone().delete_layout_cache(generation).await.unwrap();
+    assert!(!clean.info().controls.iter().any(|c| matches!(c.kind.as_str(), "formula" | "chart")));
+    assert!(!ticket.valid());
+    assert!(ticket.sync(|| reader.with(|_| Ok(()))).is_err());
+    assert!(reader.clone().layout_cache_generation().await.unwrap().is_none());
+    assert!(reader.clone().delete_layout_cache(generation).await.is_err());
+    reader.with(|s| {
+        assert_eq!(s.toc_labels["one"], "目录");
+        assert!(s.auto_paused);
+        assert!(s.staged_layout.is_empty());
+        Ok(())
+    }).unwrap();
+    reader.clone().turn_reading_unit(true).await.unwrap();
+    reader.with(|s| { assert!(!s.auto_paused); Ok(()) }).unwrap();
     reader.clone().shutdown().await.unwrap();
 }
 
@@ -1843,6 +1864,17 @@ async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
         .await
         .unwrap();
     assert!(!reader.clone().focus_mode_available().await.unwrap());
+    let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
+    assert!(first.info().vertical && first.info().focus_bounds.is_empty());
+    let second = reader.clone().scroll_by(900.).await.unwrap().info();
+    assert!(second.at_scroll_end);
+    assert_eq!(second.section, 1);
+    assert!(second.regions.iter().any(|r| r.text.contains("A label")));
+    assert!((second.scroll_distance - 648.).abs() < 0.1);
+    let top = reader.clone().scroll_by(-1000.).await.unwrap().info();
+    assert_eq!(top.section, 0);
+    assert!(top.scroll_distance.abs() < 0.1);
+    reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap();
     let page = reader.clone().configure(26., true, false).await.unwrap();
     let at = |x: usize, y: usize| &page.pixels[(y * 360 + x) * 4..(y * 360 + x) * 4 + 4];
     assert_eq!(at(40, 40), [239, 32, 48, 255]);
@@ -1883,4 +1915,56 @@ async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
             .any(|p| p[0] < 200 && p[3] > 0)
     );
     reader.shutdown().await.unwrap();
+}
+
+async fn continuous_reading(reader: &Arc<MobileReader>) {
+    let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
+    let info = first.info();
+    assert!(info.vertical && info.is_scroll && info.focus_bounds.is_empty());
+    assert!(info.previous_focus.is_none() && info.next_focus.is_none());
+    assert!(info.regions.iter().any(|r|r.text.contains("First unit")));
+    reader.with(|s| {
+        let demand = vertical::visible_demand(s);
+        assert!(demand.len() >= 2);
+        for (index,ranges) in demand {
+            assert!(ranges.iter().all(|r|r.start.spine==s.session.book().sections[index].id));
+        }
+        Ok(())
+    }).unwrap();
+    let small = reader.clone().scroll_by(20.).await.unwrap();
+    assert_eq!(first.raster_id(),small.raster_id());
+    assert_eq!(small.info().scroll_distance,20.);
+    let moved = reader.clone().scroll_by(400.).await.unwrap().info();
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    reader.with(|s| {
+        assert!(s.pending_save.is_none());
+        assert_eq!(s.store.load_progress(&s.book_id).map_err(error)?.unwrap().locator, sync_locator(s,0,true));
+        Ok(())
+    }).unwrap();
+    assert_eq!(moved.section,2);
+    assert_eq!(moved.scroll_context, info.scroll_context);
+    let hit = moved.regions.iter().flat_map(|r|&r.bounds).find(|r|r.y>1. && r.y<500.).unwrap();
+    let y = hit.y + hit.height/2.;
+    let selected = reader.clone().select(hit.x+1.,y,hit.x+50.,y).await.unwrap().unwrap();
+    assert!(!selected.text.is_empty());
+    assert!(selected.bounds.iter().any(|r|r.y<=y && r.y+r.height>=y));
+    let changed = reader.clone().configure(22.,false,false).await.unwrap().info();
+    assert!(changed.vertical && changed.section==2);
+    let mut last = changed;
+    for _ in 0..80 {
+        last=reader.clone().scroll_by(540.).await.unwrap().info();
+        if last.at_scroll_end { break; }
+    }
+    assert!(last.at_scroll_end && last.section==3);
+    assert!(last.regions.iter().any(|r|r.text.contains("B block 9:")));
+    assert!(reader.clone().turn_with_result(true,false).await.unwrap().reached_end);
+    for _ in 0..80 {
+        let back=reader.clone().scroll_by(-500.).await.unwrap().info();
+        if back.section==0 {break;}
+    }
+    let start=reader.clone().scroll_by(-500.).await.unwrap().info();
+    assert_eq!(start.section,0);
+    assert_eq!(start.scroll_distance,reader.clone().scroll_by(-20.).await.unwrap().info().scroll_distance);
+    let single=reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap().info();
+    assert!(!single.vertical && !single.is_scroll);
 }

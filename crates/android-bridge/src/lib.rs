@@ -27,6 +27,28 @@ mod presentation;
 mod reflow;
 pub use presentation::ReadingControl;
 mod scroll;
+mod vertical;
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PageTurnMode {
+    Focus,
+    Horizontal,
+    Vertical,
+}
+
+impl ReaderState {
+    fn vertical(&self) -> bool {
+        self.mode == PageTurnMode::Vertical
+    }
+    fn scrolling(&self) -> bool {
+        self.mode != PageTurnMode::Horizontal
+    }
+    fn focus(&self) -> bool {
+        self.mode == PageTurnMode::Focus
+    }
+}
+mod layout_cache;
+use rebook_app_core::reading_cache;
 mod secrets;
 mod services;
 mod settings;
@@ -89,7 +111,11 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 async fn work<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    runtime().spawn_blocking(f).await.map_err(error)?
+    let ticket = reading_cache::current();
+    runtime().spawn_blocking(move || match ticket {
+        Some(t) => t.sync(f),
+        None => f(),
+    }).await.map_err(error)?
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -230,6 +256,10 @@ pub struct PageInfo {
     pub focus_fade_color: u32,
     pub focus_highlight: bool,
     pub is_scroll: bool,
+    #[uniffi(default = false)]
+    pub vertical: bool,
+    #[uniffi(default = false)]
+    pub at_scroll_end: bool,
     pub scroll_distance: f64,
     pub scroll_context: u64,
     pub raster_top: f32,
@@ -517,6 +547,12 @@ impl MobileCore {
                 &settings,
                 reader_fonts.clone(),
             );
+            let cache = reading_cache::BookCache::open(&id).map_err(error)?;
+            let _ = pipeline.semantic.reading_cache.set(cache.clone());
+            pipeline.semantic.configure_desktop(
+                &rebook_app_core::plugins::pdf_native::cache_identity(&id, pipeline.rewrite.as_ref()),
+                &settings, style.typesetting.mode == TypesettingMode::Unified,
+            );
             pipeline
                 .translation
                 .set_enabled(options.translated)
@@ -539,8 +575,12 @@ impl MobileCore {
             });
             let store = services::store()?;
             store.register_book_if_missing(&id).map_err(error)?;
+            let mut restored_fraction = None;
             let restored_anchor = if let Some(progress) = store.load_progress(&id).map_err(error)? {
                 session.restore_locator(&progress.locator).map_err(error)?;
+                if source.book().metadata.layout == rebook_publication::RenditionLayout::PrePaginated {
+                    restored_fraction = progress.locator.progression.map(|v| (session.snapshot().location.section_index, v as f32));
+                }
                 progress.locator.source
             } else { None };
             store.wake().protect_progress(&id);
@@ -555,6 +595,7 @@ impl MobileCore {
             let messages = Vec::new();
             let session_typesetting = session.style().typesetting;
             Ok(Arc::new(MobileReader {
+                cache,
                 resume_notices: Arc::clone(&self.resume_notices),
                 scheduler: Default::default(),
                 ai: Default::default(),
@@ -562,6 +603,7 @@ impl MobileCore {
                 ai_snapshots: Default::default(),
                 ai_delivery: Default::default(),
                 state: Mutex::new(Some(ReaderState {
+                    auto_paused: false,
                     session,
                     failed_images: Default::default(),
                     source,
@@ -588,6 +630,8 @@ impl MobileCore {
                     options,
                     root: self.root.clone(),
                     scroll_offset: 0.0,
+                    pending_save: None,
+                    fixed_offset: restored_fraction,
                     scroll_distance: 0.0,
                     scroll_context: scroll::context_id(),
                     scroll_cache: None,
@@ -597,7 +641,7 @@ impl MobileCore {
                     selection_end: None,
                     selection_drag_anchor: None,
                     classic_typesetting: session_typesetting,
-                    focus: false,
+                    mode: PageTurnMode::Horizontal,
                     focus_units: vec![],
                     focus_anchor: restored_anchor,
                     focus_history: Default::default(),
@@ -611,6 +655,7 @@ impl MobileCore {
 const MOBILE_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 
 struct ReaderState {
+    auto_paused: bool,
     failed_images: std::cell::RefCell<std::collections::HashSet<u64>>,
     session: ReaderSession,
     source: Arc<dyn BookSource>,
@@ -637,6 +682,8 @@ struct ReaderState {
     options: settings::ReadingOptions,
     root: PathBuf,
     scroll_offset: f32,
+    pending_save: Option<std::time::Instant>,
+    fixed_offset: Option<(usize, f32)>,
     scroll_distance: f64,
     scroll_context: u64,
     scroll_cache: Option<scroll::Cache>,
@@ -645,7 +692,7 @@ struct ReaderState {
     selection_start: Option<rebook_reader::ReaderTextHit>,
     selection_end: Option<rebook_reader::ReaderTextHit>,
     selection_drag_anchor: Option<rebook_reader::ReaderTextHit>,
-    focus: bool,
+    mode: PageTurnMode,
     classic_typesetting: rebook_layout::ReaderTypesetting,
     focus_units: Vec<interactions::FocusUnit>,
     focus_anchor: Option<SourceRange>,
@@ -654,6 +701,7 @@ struct ReaderState {
 }
 #[derive(uniffi::Object)]
 pub struct MobileReader {
+    cache: reading_cache::BookCache,
     resume_notices: Arc<Mutex<rebook_app_core::sync::ResumeNoticeHistory>>,
     scheduler: rebook_app_core::reading_ai::Scheduler,
     ai: Mutex<services::driver::State>,
@@ -670,12 +718,19 @@ pub struct ReaderTurn {
 }
 
 fn turn_result(s: &mut ReaderState, forward: bool, whole_unit: bool) -> Result<ReaderTurn> {
-    s.store.wake().allow_progress(&s.book_id);
+    s.allow_navigation();
+    if s.vertical() {
+        clear_selection_state(s);
+        let before = s.scroll_distance;
+        let step = s.session.viewport().height as f32 * if forward { 0.9 } else { -0.9 };
+        let page = vertical::advance(s, step, true)?;
+        return Ok(ReaderTurn { reached_end: forward && (s.scroll_distance-before).abs()<0.01 && page.info().at_scroll_end, page });
+    }
     if whole_unit {
         return scroll::turn_unit_result(s,forward).map(|(page,reached_end)|ReaderTurn {page,reached_end});
     }
     clear_selection_state(s);
-    if s.focus {
+    if s.focus() {
         // Vertical focus stops are not synthetic book-completion pages.
         return scroll::turn(s,forward).map(|page|ReaderTurn {page,reached_end:false,
         });
@@ -687,6 +742,7 @@ fn turn_result(s: &mut ReaderState, forward: bool, whole_unit: bool) -> Result<R
 impl MobileReader {
     fn with<T>(&self, f: impl FnOnce(&mut ReaderState) -> Result<T>) -> Result<T> {
         let mut state = self.state.lock().map_err(error)?;
+        reading_cache::check().map_err(error)?;
         f(state.as_mut().ok_or(CoreError::Closed)?)
     }
 }
@@ -695,7 +751,8 @@ impl MobileReader {
     pub async fn shutdown(self: Arc<Self>) -> Result<()> {
         self.stop_ai();
         work(move || {
-            let state = self.state.lock().map_err(error)?.take();
+            let mut state = self.state.lock().map_err(error)?.take();
+            if let Some(s) = state.as_mut() { vertical::flush(s)?; }
             if let Some(s)=&state {let _=std::fs::remove_dir_all(s.chat_path.with_extension("images"));}
             if let Some(s)=&state {let wake=s.store.wake();if wake.snapshot().active.as_deref()==Some(&s.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
             if let Some(s) = &state {
@@ -723,7 +780,8 @@ impl MobileReader {
     pub async fn preview_turn(self: Arc<Self>, forward: bool) -> Result<Option<Arc<MobilePage>>> {
         work(move || {
             self.with(|s| {
-            if s.focus { return scroll::preview_unit(s,forward); }
+            if s.vertical() { return Ok(None); }
+            if s.focus() { return scroll::preview_unit(s,forward); }
             let locator = s.session.current_locator();
             let position = scroll::position(s);
             let result = (|| {
@@ -746,14 +804,16 @@ impl MobileReader {
         work(move ||self.with(|s|turn_result(s,forward,whole_unit))).await
     }
     pub async fn turn_reading_unit(self: Arc<Self>, forward: bool) -> Result<Arc<MobilePage>> {
-        work(move ||self.with(|s|{s.store.wake().allow_progress(&s.book_id);scroll::turn_unit(s,forward)})).await
+        work(move ||self.with(|s|{s.allow_navigation();scroll::turn_unit(s,forward)})).await
     }
     pub async fn resize(self: Arc<Self>, viewport: Viewport) -> Result<Arc<MobilePage>> {
         work(move || {
             self.with(|s| {
+                let anchor = vertical::Anchor::capture(s);
                 s.scroll_center = true;
                 scroll::invalidate(s);
                 s.session.resize(viewport.validate()?).map_err(error)?;
+                if let Some(anchor) = anchor { anchor.restore(s); }
                 render(s)
             })
         })
@@ -773,7 +833,7 @@ impl MobileReader {
                 let mut style = s.session.style();
                 settings::apply_typography(&mut style, &s.options);
                 style.typography.font_size = font_size;
-                let mode = if unified && !s.source.book().is_fixed_epub() {
+                let mode = if unified && interactions::focus_mode_allowed(s) {
                     TypesettingMode::Unified
                 } else {
                     TypesettingMode::Book
@@ -797,9 +857,11 @@ impl MobileReader {
                     style.background = ReaderStyle::default().background;
                     style.foreground = ReaderStyle::default().foreground;
                 }
+                let anchor = vertical::Anchor::capture(s);
                 s.scroll_center = true;
                 scroll::invalidate(s);
                 s.session.refresh_source_with_style(style).map_err(error)?;
+                if let Some(anchor) = anchor { anchor.restore(s); }
                 render(s)
             })
         })
@@ -807,15 +869,15 @@ impl MobileReader {
     }
     pub async fn navigate(self: Arc<Self>, href: String) -> Result<Arc<MobilePage>> {
         work(move || {
-            self.with(|s| {s.store.wake().allow_progress(&s.book_id);interactions::follow(s, &PublicationUrl::parse(&href).map_err(error)?)})
+            self.with(|s| {s.allow_navigation();interactions::follow(s, &PublicationUrl::parse(&href).map_err(error)?)})
         })
         .await
     }
     pub async fn navigate_toc(self: Arc<Self>, id: String) -> Result<Arc<MobilePage>> {
         work(move || {
             self.with(|s| {
-                s.store.wake().allow_progress(&s.book_id);
-                let locator = s.session.current_locator();
+                s.allow_navigation();
+                let locator = sync_locator(s, scroll::active(s), s.scrolling());
                 s.session.go_to_toc(&id).map_err(error)?;
                 s.history.push(locator);
                 if s.history.len() > 32 {
@@ -856,12 +918,12 @@ impl MobileReader {
     pub async fn go_to_source(self: Arc<Self>, source: String) -> Result<Arc<MobilePage>> {
         work(move || {
             self.with(|s| {
-                s.store.wake().allow_progress(&s.book_id);
+                s.allow_navigation();
                 let range: SourceRange = serde_json::from_str(&source).map_err(error)?;
+                let previous = sync_locator(s, scroll::active(s), s.scrolling());
+                s.session.go_to_source(&range.start).map_err(error)?;
                 s.scroll_center = true;
                 scroll::invalidate(s);
-                let previous = s.session.current_locator();
-                s.session.go_to_source(&range.start).map_err(error)?;
                 s.history.push(previous);
                 if s.history.len() > 32 {
                     s.history.remove(0);
@@ -943,10 +1005,10 @@ fn clear_selection_state(s: &mut ReaderState) {
     s.selection_drag_anchor = None;
 }
 fn apply_presentation_mode(s: &mut ReaderState, style: &mut ReaderStyle) -> Result<()> {
-    style.typesetting = rebook_app_core::reading::effective_typesetting(s.focus, &s.classic_typesetting);
+    style.typesetting = rebook_app_core::reading::effective_typesetting(s.focus(), &s.classic_typesetting);
     apply_mobile_page_style(style);
     let settings = rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
-    s.pipeline.semantic.configure_presentation(
+    s.pipeline.semantic.configure_desktop(
         &rebook_app_core::plugins::pdf_native::cache_identity(&s.book_id, s.pipeline.rewrite.as_ref(),
         ),
         &settings,
@@ -972,7 +1034,7 @@ fn render(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
         reflow::refresh(s)?;
     }
     clear_selection_state(s);
-    if s.focus {
+    if s.scrolling() {
         scroll::render(s)
     } else {
         render_page(s)
@@ -1041,7 +1103,9 @@ fn page_info(s: &mut ReaderState, persist: bool) -> Result<PageInfo> {
 }
 fn sync_locator(s:&ReaderState,index:usize,is_scroll:bool)->rebook_publication::LocatorV1 {
     let mut locator = s.session.current_locator();
-    if is_scroll && let Some(unit) = s.focus_units.get(index) {
+    if s.vertical() {
+        vertical::locate(s, &mut locator);
+    } else if is_scroll && let Some(unit) = s.focus_units.get(index) {
         let continuation = locator.source.as_ref().is_some_and(|leading| {
             unit.ranges
                 .iter()
@@ -1100,8 +1164,9 @@ fn finish_page_info(
         })
         .collect();
     let state = s.session.snapshot();
-    let locator=sync_locator(s,index,is_scroll);
     if persist {
+        let locator=sync_locator(s,index,is_scroll);
+        s.pending_save = None;
         s.store.save_progress(&s.book_id, &locator).map_err(error)?;
     }
     let controls=presentation::controls(s)?;
@@ -1120,6 +1185,8 @@ fn finish_page_info(
         focus_bounds,
         focus_highlight: false,
         is_scroll,
+        vertical: s.vertical(),
+        at_scroll_end: false,
         scroll_distance: s.scroll_distance,
         scroll_context: s.scroll_context,
         raster_top: 0.0,

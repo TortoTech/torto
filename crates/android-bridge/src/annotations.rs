@@ -79,7 +79,7 @@ impl MobileReader {
     ) -> Result<Option<Vec<Annotation>>> {
         work(move || {
             self.with(|s| {
-                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus()) else {
                     return Ok(None);
                 };
                 let source = s.pipeline.rewrite.as_ref();
@@ -111,7 +111,7 @@ impl MobileReader {
     pub async fn select_focus_unit(self: Arc<Self>) -> Result<Option<SelectedText>> {
         work(move || {
             self.with(|s| {
-                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus()) else {
                     return Ok(None);
                 };
                 let source = s.pipeline.rewrite.as_ref();
@@ -133,7 +133,7 @@ impl MobileReader {
     pub async fn focus_thought_ids(self: Arc<Self>) -> Result<Vec<String>> {
         work(move || {
             self.with(|s| {
-                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus) else {
+                let Some(unit) = s.focus_units.get(scroll::active(s)).filter(|_| s.focus()) else {
                     return Ok(Vec::new());
                 };
                 let source = s.pipeline.rewrite.as_ref();

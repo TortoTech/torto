@@ -1,4 +1,4 @@
-//! Desktop readers opt in at open. Scope every worker, including cache hits,
+//! Desktop and mobile readers opt in at open. Scope every worker, including cache hits,
 //! to the generation it started with. A late task cannot discover the new path.
 use crate::environment::AppPaths;
 use std::{
@@ -45,10 +45,10 @@ pub async fn scoped<T>(ticket: Option<Ticket>, future: impl Future<Output = T>) 
         None => future.await,
     }
 }
-pub(crate) fn current() -> Option<Ticket> {
+pub fn current() -> Option<Ticket> {
     ACTIVE.try_with(Clone::clone).ok()
 }
-pub(crate) fn check() -> Result<(), String> {
+pub fn check() -> Result<(), String> {
     if current().is_some_and(|t| !t.valid()) {
         Err("已停止处理".into())
     } else {
@@ -249,7 +249,7 @@ impl Ticket {
             && self.generation == s.generation.load(Acquire)
             && !s.deleting.load(Acquire)
     }
-    pub(crate) fn sync<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub fn sync<T>(&self, f: impl FnOnce() -> T) -> T {
         ACTIVE.sync_scope(self.clone(), f)
     }
     pub(crate) fn path(&self, group: &str, name: impl AsRef<Path>) -> PathBuf {

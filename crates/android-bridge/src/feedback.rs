@@ -196,7 +196,7 @@ fn context(
             });
             let anchor = s.focus_anchor.as_ref().or(locator.source.as_ref());
             let focus = s
-                .focus
+                .focus()
                 .then(|| {
                     anchor.and_then(|range| {
                         let ranges = s
@@ -249,8 +249,8 @@ fn context(
             let settings =
                 rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
             context.reader = Some(data::Reader {
-                mode: if s.focus { "focus" } else { "classic" }.into(),
-                typesetting: if s.focus
+                mode: if s.focus() { "focus" } else if s.vertical() { "vertical" } else { "classic" }.into(),
+                typesetting: if s.focus()
                     || s.session.style().typesetting.mode == TypesettingMode::Unified
                 {
                     "unified"

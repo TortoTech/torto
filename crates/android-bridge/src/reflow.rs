@@ -15,7 +15,7 @@ pub(crate) struct Anchor {
 
 impl Anchor {
     pub(crate) fn capture(s: &ReaderState) -> Option<Self> {
-        if !s.focus {
+        if !s.focus() {
             return None;
         }
         let focus = s.focus_anchor.as_ref()?;
@@ -110,21 +110,24 @@ impl Anchor {
 /// Source overlays may already contain new data; retained pages still describe
 /// exactly what the reader was seeing before this refresh.
 pub(crate) fn refresh(s: &mut ReaderState) -> Result<()> {
+    let vertical = vertical::Anchor::capture(s);
     let anchor = Anchor::capture(s);
     let mut style = s.session.style();
     style.typesetting =
-        rebook_app_core::reading::effective_typesetting(s.focus, &s.classic_typesetting);
+        rebook_app_core::reading::effective_typesetting(s.focus(), &s.classic_typesetting);
     apply_mobile_page_style(&mut style);
     s.session.refresh_source_with_style(style).map_err(error)?;
     scroll::invalidate(s);
-    if let Some(anchor) = anchor {
+    if let Some(anchor) = vertical {
+        anchor.restore(s);
+    } else if let Some(anchor) = anchor {
         let fallback = s.session.current_locator();
         if !anchor.restore(s) {
             s.session.restore_locator(&fallback).map_err(error)?;
             s.focus_anchor = None;
             s.scroll_center = true;
         }
-    } else if s.focus {
+    } else if s.focus() {
         s.scroll_center = true;
     }
     s.enhancements.dirty = false;

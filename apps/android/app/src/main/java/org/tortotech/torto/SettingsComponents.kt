@@ -43,13 +43,17 @@ import androidx.compose.ui.unit.sp
     }
 }
 
-@Composable internal fun SettingsSwitch(title:String,checked:Boolean,enabled:Boolean=true,description:String?=null,change:(Boolean)->Unit){
+@Composable internal fun SettingsSwitch(title:String,checked:Boolean,enabled:Boolean=true,description:String?=null,help:(@Composable ()->Unit)?=null,action:(@Composable ()->Unit)?=null,change:(Boolean)->Unit){
     Row(Modifier.fillMaxWidth().heightIn(min=56.dp).toggleable(value=checked,enabled=enabled,role=Role.Switch,onValueChange=change).padding(horizontal=16.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
         Column(Modifier.weight(1f)){
-            Text(title,fontSize=16.sp,lineHeight=20.sp,color=MaterialTheme.colorScheme.onSurface.copy(alpha=if(enabled)1f else .38f))
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                Text(title,fontSize=16.sp,lineHeight=20.sp,color=MaterialTheme.colorScheme.onSurface.copy(alpha=if(enabled)1f else .38f),modifier=Modifier.weight(1f,fill=false))
+                help?.invoke()
+            }
             if(description!=null){Spacer(Modifier.height(2.dp));Text(description,fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)}
         }
-        Spacer(Modifier.width(16.dp))
+        action?.invoke()
+        Spacer(Modifier.width(if(action==null)16.dp else 4.dp))
         Switch(checked,onCheckedChange=null,enabled=enabled,colors=tortoSwitchColors())
     }
 }

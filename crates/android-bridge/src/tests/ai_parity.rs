@@ -359,6 +359,11 @@ pub(super) async fn verify(core: &Arc<MobileCore>, root: &std::path::Path) {
         .await
         .unwrap();
     reader.clone().page().await.unwrap();
+    // Book formatting must not dispatch even an explicit recognition request.
+    reader.clone().configure(20.0, false, false).await.unwrap();
+    reader.clone().recognize_page().await.unwrap();
+    assert!(reader.clone().layout_cache_generation().await.unwrap().is_none());
+    reader.clone().configure(20.0, true, false).await.unwrap();
     server.pause_structure.store(true, Ordering::Release);
     let cancelled = chat::ChatRequest::new();
     let worker = runtime().spawn(reader.clone().recognize_page_cancellable(cancelled.clone()));
@@ -752,6 +757,38 @@ pub(super) async fn driver_delivery(core: &Arc<MobileCore>) {
         .map(|(v, _, _)| *v)
         .collect::<Vec<_>>();
     assert!(versions.windows(2).all(|p| p[0] < p[1]));
+
+    // Author formatting must hide cached AI output even when automatic layout is on.
+    let authored = reader.clone().configure(20., false, false).await.unwrap();
+    assert!(!authored.info().controls.iter().any(|c| matches!(c.kind.as_str(), "chart" | "formula")));
+    let activity = services::driver::ReaderAiActivity {
+        active: true, interacting: false, manual_layout: false, ui_epoch: 10,
+    };
+    let count = server.requests.lock().unwrap().len();
+    reader.clone().update_ai_demand(activity.clone(), listener.clone()).await.unwrap();
+    tokio::time::sleep(reading_ai_settle()).await;
+    assert_eq!(server.requests.lock().unwrap().len(), count);
+    reader.clone().set_ai_layout_enabled(false).await.unwrap();
+    let cached = reader.clone().configure(20., true, false).await.unwrap();
+    assert!(cached.info().controls.iter().any(|c| c.kind == "chart"));
+
+    // Delete while a model response is held by the test server. Neither the late
+    // response nor redrawing the same page may recreate the deleted generation.
+    settings.target_language = "Français".into();
+    settings.save_default().unwrap();
+    reader.clone().reload_ai_options().await.unwrap();
+    server.pause.store(true, Ordering::Release);
+    reader.clone().update_ai_demand(activity.clone(), listener.clone()).await.unwrap();
+    server.entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let version = reader.clone().layout_cache_generation().await.unwrap().unwrap();
+    reader.clone().delete_layout_cache(version).await.unwrap();
+    let count = server.requests.lock().unwrap().len();
+    server.release.send(()).unwrap();
+    reader.clone().update_ai_demand(activity, listener.clone()).await.unwrap();
+    tokio::time::sleep(reading_ai_settle()).await;
+    assert_eq!(server.requests.lock().unwrap().len(), count);
+    assert_eq!(reader.clone().layout_cache_generation().await.unwrap(), None);
+    settings.target_language = "日本語".into();
     reader.shutdown().await.unwrap();
     // An in-flight prefetched batch becomes visible before its HTTP completes.
     // Completing it must automatically hand off to translation, without another

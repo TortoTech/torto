@@ -13,6 +13,8 @@ struct ReaderScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("reader.fontSize") private var fontSize = ReadingFontSize.defaultSize
     @AppStorage("reader.focus") private var preferFocus = true
+    @AppStorage("reader.vertical") private var preferVertical = false
+    private var preferredMode: PageTurnMode { preferFocus ? .focus : (preferVertical ? .vertical : .horizontal) }
     @AppStorage("reader.unified") private var unified = false
     @AppStorage("interface.theme") private var interfaceTheme = "system"
     @AppStorage("reader.theme") private var theme = "system"
@@ -64,7 +66,7 @@ struct ReaderScreen: View {
         if theme == "light" { return false }
         return interfaceTheme == "dark" || (interfaceTheme == "system" && colorScheme == .dark)
     }
-    private var immersive: Bool { model.frame?.info.isScroll ?? preferFocus }
+    private var immersive: Bool { model.frame?.info.isFocus ?? preferFocus }
     private var hideStatusBar: Bool {
         (model.preview?.isImage == true && model.preview?.isFormula != true) || immersive && !model.showingChrome && panel == nil && model.previewedNote == nil && !model.finished && !assistant && !feedback
     }
@@ -81,7 +83,7 @@ struct ReaderScreen: View {
                 GeometryReader { geometry in
                     ZStack {
                         if let frame = model.frame {
-                            let showBadges = frame.info.isScroll && !moving && !model.finished && panel == nil &&
+                            let showBadges = frame.info.isFocus && !moving && !model.finished && panel == nil &&
                                 model.preview == nil && model.selection == nil && model.previewedNote == nil
                             let gaps = showBadges || model.focusKey != nil
                                 ? ParagraphGap.layout(frame: frame, model: model, size: geometry.size, topInset: safe.safeAreaInsets.top,
@@ -89,7 +91,7 @@ struct ReaderScreen: View {
                             let gap = gaps.first { $0.id == model.focusKey }
                             ReadingCanvas(frame: frame, selection: model.selection,
                                           enabled: gap == nil && !model.working && !model.finished && panel == nil && model.preview?.document == nil && !leaving,
-                                          turn: model.turn, activate: model.activate, select: model.select,
+                                          turn: model.turn, scroll: model.scroll, activate: model.activate, select: model.select,
                                           splitSentences: model.setSentenceSplit,
                                           chatOpen: gap != nil,
                                           focusHighlight: model.focusHighlightGesture,
@@ -177,11 +179,11 @@ struct ReaderScreen: View {
     private var readingSheets: some View {
         readingSurface
         .onChange(of: model.focusKey) { _, key in if key == nil { chatLayout = ParagraphLayout() } }
-        .onChange(of: model.frame?.info.isScroll) { _, focus in
+        .onChange(of: model.frame?.info.isFocus) { _, focus in
             if focus == true && !gesturesShown && panel == nil { onboarding = true }
         }
         .onChange(of: panel) { _, current in
-            if current == nil && model.frame?.info.isScroll == true && !gesturesShown { onboarding = true }
+            if current == nil && model.frame?.info.isFocus == true && !gesturesShown { onboarding = true }
         }
         .allowsHitTesting(!onboarding)
         .accessibilityHidden(onboarding)
@@ -542,7 +544,7 @@ struct ReaderScreen: View {
         case .notes: notesPanel(searching: false)
         case .notesSearch: notesPanel(searching: true)
         case .typography:
-            ReaderTypographyPanel(size: fontSize, canFocus: model.focusAvailable, focused: model.frame?.info.isScroll == true,
+            ReaderTypographyPanel(size: fontSize, pageMode: model.frame?.info.pageMode ?? preferredMode,
                                   change: { size in
                 fontSize = size; model.changeFont(Float(size), dark: dark)
             }, fonts: { self.panel = .fonts }, layout: { self.panel = .layout }, mode: { self.panel = .mode })
@@ -557,30 +559,25 @@ struct ReaderScreen: View {
             }
         case .layout:
             VStack(spacing: 0) {
-                panelHeader(mobileText("AI 排版", "AI layout")) { self.panel = .typography }
-                AiRoleSettings(core: core, role: .layout, onSave: model.reloadAI, onSaveError: { model.error = $0 })
-                    .frame(height: height * 0.54)
+                panelHeader(mobileText("布局样式", "Layout style")) { self.panel = .typography }
+                ReaderLayoutPanel(model: model, unified: unified) { value in
+                    unified = !value
+                    model.changeFont(Float(fontSize), dark: dark, unified: !value)
+                }
             }
         case .mode:
-            let focused = model.frame?.info.isScroll == true
+            let current = model.frame?.info.pageMode ?? preferredMode
             VStack(spacing: 0) {
-                panelHeader(mobileText("阅读模式", "Reading mode")) { self.panel = .typography }
+                panelHeader(mobileText("翻页模式", "Page turning")) { self.panel = .typography }
                 VStack(spacing: 12) {
-                    choiceCard(mobileText("专注模式", "Focus mode"), selected: focused) {
-                        preferFocus = true
-                        if !focused { model.changeMode(true) }
-                    }.disabled(!model.focusAvailable || model.working)
-                    choiceCard(mobileText("经典模式", "Classic mode"), selected: !focused) {
-                        preferFocus = false
-                        if focused { model.changeMode(false) }
-                    }.disabled(model.working)
-                    if !focused && model.focusAvailable {
-                        MobileGroup {
-                            MobileToggle(title: mobileText("统一版式", "Unified layout"), value: Binding(get: { unified }, set: { value in
-                                unified = value
-                                model.changeFont(Float(fontSize), dark: dark, unified: value)
-                            })).disabled(model.working)
-                        }
+                    ForEach([PageTurnMode.focus, .horizontal, .vertical], id: \.self) { mode in
+                        choiceCard(mode.title, selected: current == mode) {
+                            guard current != mode else { return }
+                            model.changeMode(mode) {
+                                preferFocus = mode == .focus
+                                preferVertical = mode == .vertical
+                            }
+                        }.disabled(model.working || (mode == .focus && !model.focusAvailable))
                     }
                 }.padding(16)
             }
@@ -985,7 +982,7 @@ struct ReaderScreen: View {
         let normalized = ReadingFontSize.stops[ReadingFontSize.index(for: fontSize)]
         if fontSize != normalized { fontSize = normalized }
         model.updateViewport(size: size, scale: scale, dark: dark, font: Float(normalized),
-                             focus: preferFocus, unified: unified)
+                             mode: preferredMode, unified: unified)
     }
 
     private func configureBrightness(_ screen: UIScreen) {

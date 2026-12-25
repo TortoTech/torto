@@ -6,6 +6,7 @@ struct ReadingCanvas: UIViewRepresentable {
     let selection: SelectedText?
     let enabled: Bool
     let turn: (Bool, Bool, Bool) -> Void
+    let scroll: (Float) -> Void
     let activate: (CGPoint) -> Void
     let select: (CGPoint, CGPoint) -> Void
     let splitSentences: (Bool, String) -> Void
@@ -43,6 +44,11 @@ struct ReadingCanvas: UIViewRepresentable {
         private var ticker: CADisplayLink?
         private var phase: CGFloat = 0
         private var lastReportedMotion = false
+        private var flingLink: CADisplayLink?
+        private var flingVelocity: CGFloat = 0
+        private var lastPanY: CGFloat = 0
+        private var startedAtEnd = false
+        private var stoppedFling = false
 
         private enum Axis { case horizontal, vertical }
         private struct Transition {
@@ -89,6 +95,9 @@ struct ReadingCanvas: UIViewRepresentable {
                           previous?.frame.raster.id != value.frame.raster.id ||
                           previous?.frame.viewport != value.frame.viewport
             input = value
+            if flingLink != nil && (!value.enabled || previous?.frame.info.scrollContext != value.frame.info.scrollContext) {
+                stopFling()
+            }
             if let previous, let motion = value.turnMotion, motion != previous.turnMotion {
                 let offset = pendingOffset ?? .zero
                 pendingOffset = nil
@@ -159,7 +168,7 @@ struct ReadingCanvas: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if window == nil { stopAnimation(); stopEdgeScroll() }
+            if window == nil { stopAnimation(); stopEdgeScroll(); stopFling() }
         }
 
         override func layoutSubviews() {
@@ -356,8 +365,39 @@ struct ReadingCanvas: UIViewRepresentable {
         }
 
         private func reportMotion() {
-            let motion = dragActive || handle != nil || selecting
+            let motion = dragActive || handle != nil || selecting || flingLink != nil
             if motion != lastReportedMotion { lastReportedMotion = motion; input?.moving(motion) }
+        }
+
+        private func stopFling() {
+            guard let link = flingLink else { return }
+            link.invalidate()
+            flingLink = nil
+            reportMotion()
+        }
+
+        private func fling(_ speed: CGFloat) {
+            guard abs(speed) > 60, !UIAccessibility.isReduceMotionEnabled else { return }
+            flingVelocity = speed
+            let link = CADisplayLink(target: self, selector: #selector(flingTick(_:)))
+            flingLink = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func flingTick(_ link: CADisplayLink) {
+            guard let input, input.enabled, input.frame.info.vertical, window != nil,
+                  window?.windowScene?.activationState == .foregroundActive,
+                  abs(flingVelocity) > 12, !(flingVelocity > 0 && input.frame.info.atScrollEnd)
+            else { stopFling(); return }
+            let dt = min(0.05, link.targetTimestamp - link.timestamp)
+            input.scroll(Float(flingVelocity * dt))
+            flingVelocity *= pow(UIScrollView.DecelerationRate.normal.rawValue, 1000 * dt)
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            stoppedFling = flingLink != nil
+            stopFling()
+            super.touchesBegan(touches, with: event)
         }
 
         private var selecting = false
@@ -380,6 +420,7 @@ struct ReadingCanvas: UIViewRepresentable {
                            y: point.y * CGFloat(viewport.height) / bounds.height)
         }
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+            if stoppedFling { return }
             if let input, input.chatOpen { input.focusChat(); return }
             if input?.enabled == true { input?.activate(location(gesture)) }
         }
@@ -404,10 +445,10 @@ struct ReadingCanvas: UIViewRepresentable {
         @objc private func twoFingerTapped(_ gesture: UITapGestureRecognizer) {
             guard gesture.state == .ended, let input else { return }
             if input.chatOpen { input.focusChat(); return }
-            if input.enabled && input.frame.info.isScroll { input.focusChat() }
+            if input.enabled && input.frame.info.isFocus { input.focusChat() }
         }
         @objc private func twoFingerPanned(_ gesture: UIPanGestureRecognizer) {
-            guard let input, input.enabled, input.frame.info.isScroll else { sentenceSource = nil; return }
+            guard let input, input.enabled, input.frame.info.isFocus else { sentenceSource = nil; return }
             if gesture.state == .began {
                 sentenceSource = input.frame.info.controls.first { $0.kind == "sentences" }?.source
             }
@@ -422,7 +463,7 @@ struct ReadingCanvas: UIViewRepresentable {
             }
         }
         @objc private func threeFingerPanned(_ gesture: UIPanGestureRecognizer) {
-            guard let input, input.enabled, input.frame.info.isScroll else { return }
+            guard let input, input.enabled, input.frame.info.isFocus else { return }
             if gesture.state == .began {
                 threeFingerPeak = .zero
                 gestureFocusKey = input.frame.info.focusChatKey
@@ -452,6 +493,8 @@ struct ReadingCanvas: UIViewRepresentable {
                 } else {
                     if !input.turnPending { stopAnimation() }
                     axis = nil
+                    lastPanY = 0
+                    startedAtEnd = f.info.atScrollEnd
                     dragActive = true
                 }
                 reportMotion()
@@ -462,6 +505,14 @@ struct ReadingCanvas: UIViewRepresentable {
                     axis = abs(motion.x) > abs(motion.y) ? .horizontal : .vertical
                 }
                 guard let axis, !input.turnPending else { return }
+                if f.info.vertical {
+                    if axis == .vertical {
+                        let delta = (lastPanY - motion.y) * CGFloat(f.viewport.height) / bounds.height
+                        lastPanY = motion.y
+                        input.scroll(Float(delta))
+                    }
+                    return
+                }
                 if axis == .horizontal {
                     let width = CGFloat(f.viewport.width)
                     let dx = motion.x / bounds.width * width
@@ -492,6 +543,15 @@ struct ReadingCanvas: UIViewRepresentable {
                 defer { reportMotion() }
                 guard gesture.state == .ended, input.enabled || input.turnPending else {
                     if !input.turnPending { resetOffset(animated: true) }
+                    return
+                }
+                if f.info.vertical {
+                    guard !horizontal else { return }
+                    if startedAtEnd && f.info.atScrollEnd && motion.y < -64 {
+                        input.turn(true, false, false)
+                    } else {
+                        fling(-speed.y * CGFloat(f.viewport.height) / bounds.height)
+                    }
                     return
                 }
                 guard horizontal || f.info.isScroll else { return }

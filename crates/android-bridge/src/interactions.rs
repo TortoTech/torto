@@ -107,7 +107,7 @@ pub(crate) fn arrange_focus_units(units: Vec<FocusUnit>, height:f32) -> Vec<Focu
     output
 }
 pub(crate) fn focus_units(s: &mut ReaderState) -> Result<Vec<FocusUnit>> {
-    if !s.focus { return Ok(vec![]); }
+    if !s.focus() { return Ok(vec![]); }
     let specs=focus_specs(s)?;
     Ok(arrange_focus_units(focus_units_on(&specs,s.session.current_page()),s.session.viewport().height as f32))
 }
@@ -375,10 +375,10 @@ pub(crate) fn preview_page(width: u32, height: u32, pixels: Vec<u8>) -> Arc<Mobi
 }
 
 pub(crate) fn follow(s: &mut ReaderState, target: &PublicationUrl) -> Result<Arc<MobilePage>> {
+    let locator = sync_locator(s, scroll::active(s), s.scrolling());
+    s.session.go_to_href(target).map_err(error)?;
     s.scroll_center = true;
     scroll::invalidate(s);
-    let locator = s.session.current_locator();
-    s.session.go_to_href(target).map_err(error)?;
     s.history.push(locator);
     if s.history.len() > 32 {
         s.history.remove(0);
@@ -394,150 +394,10 @@ impl MobileReader {
                 if !x.is_finite() || !y.is_finite() {
                     return Err(error("Invalid touch coordinates"));
                 }
-                let (view_x, view_y) = (x, y);
-                let (x, y) = scroll::map_touch(s, x, y)?;
-                if let Some(url) = s.session.website_at_current_spread(x, y).map_err(error)? {
-                    return Ok(TouchAction::new("external", String::new(), url));
-                }
-                if let Some(hit)=s.session.media_reference_at_current_spread(x,y).map_err(error)? {
-                    if let Some(target)=s.media.resolve(&hit.source,&hit.key){return documents::reference(s,target)}
-                }
-                if let Some(mut note) = note_at(s, x, y)? {
-                    if let Some(bar)=&mut note.indicator {bar.y+=view_y-y;}
-                    return Ok(note);
-                }
-                if let Some(hit) = s.session.image_at_current_spread(x, y).map_err(error)? {
-                    let formula = hit.formula.clone();
-                    let target = hit
-                        .source
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(error)?
-                        .unwrap_or_default();
-                    let media = image_page(s, hit)?;
-                    return Ok(TouchAction {
-                        kind: if formula.is_some() {
-                            "formula"
-                        } else {
-                            "image"
-                        }
-                        .into(),
-                        text: formula.as_ref().map_or_else(String::new, |math| math.copy_text().to_owned()),
-                        markup: String::new(),
-                        target,
-                        media: Some(media),
-                        marker:String::new(),indicator:None,
-                    });
-                }
-                let display = s.session.current_page();
-                if let Some(hit) = display.hit_test_text(x, y, true)
-                    && let Some(range) = display.text_region_source_range(
-                        hit.region_index,
-                        hit.cluster_start..hit.cluster_end,
-                    )
-                {
-                    let section = s
-                        .source
-                        .parse_section(s.session.snapshot().location.section_index)
-                        .map_err(error)?;
-                    if let Some((target, role, marker)) = linked(&section, &range.start) {
-                        if target.website_url().is_some() {
-                            return Ok(TouchAction::new(
-                                "external",
-                                String::new(),
-                                target.to_string(),
-                            ));
-                        }
-                        if role == LinkRole::FootnoteReference {
-                            if let Some(content) = resolve_note(s, &target, &marker) {
-                                return Ok(TouchAction::new("note", content, target.to_string())
-                                    .with_markup(rich_note(s, &target, &marker)));
-                            }
-                        }
-                        let is_toc_target = s
-                            .session
-                            .toc_items()
-                            .iter()
-                            .any(|item| item.target.as_ref() == Some(&target));
-                        if role == LinkRole::Normal
-                            && !is_toc_target
-                            && let Some(fragment) = target.fragment()
-                            && let Some(target_section_index) = s.session.section_index_for_href(&target)
-                            && let Ok(target_section) = s.source.parse_section(target_section_index)
-                            && let Some(preview) = rebook_app_core::media::resolve_anchor_preview(&target_section, fragment)
-                        {
-                            let mut parts = Vec::new();
-                            if !preview.title.is_empty() {
-                                parts.push(preview.title);
-                            }
-                            parts.extend(preview.paragraphs);
-                            return Ok(TouchAction::new("note", parts.join("\n\n"), target.to_string()));
-                        }
-                        s.store.wake().allow_progress(&s.book_id);
-                        let page = follow(s, &target)?;
-                        return Ok(TouchAction {
-                            kind: "page".into(),
-                            text: String::new(),
-                            markup: String::new(),
-                            target: String::new(),
-                            media: Some(page),
-                            marker:String::new(),indicator:None,
-                        });
-                    }
-                    let notes = rebook_app_core::highlights::HighlightStore::from_repository(
-                        s.store.clone(),
-                    )
-                    .for_book(&s.book_id);
-                    if let Some(thought) = notes.iter().find(|a| {
-                        a.note.as_deref().is_some_and(|note| !note.trim().is_empty())
-                            && a.ranges
-                                .iter()
-                                .any(|r| text::source_range_contains_anchor(r, &range.start))
-                    }) {
-                        let cluster = rebook_app_core::highlights::selection::overlapping_thought_cluster(
-                            &notes,
-                            &thought.id,
-                        );
-                        let ids = cluster
-                            .iter()
-                            .map(|item| item.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        return Ok(TouchAction::new(
-                            "annotation",
-                            thought.quote.clone(),
-                            ids,
-                        ));
-                    }
-                }
-                if s.focus
-                    && let Some(index) = s.focus_units.iter().position(|u| {
-                        u.paint_bounds().iter().any(|r| {
-                            view_x >= r.x
-                                && view_x <= r.x + r.width
-                                && view_y >= r.y
-                                && view_y <= r.y + r.height
-                        })
-                    })
-                {
-                    if s.focus_anchor.as_ref().is_some_and(|anchor|s.focus_units[index].ranges.iter().any(|range|range==anchor)) {
-                        return Ok(TouchAction::new("none",String::new(),String::new()));
-                    }
-                    s.store.wake().allow_progress(&s.book_id);
-                    s.scroll_center = true;
-                    s.focus_anchor = s.focus_units[index].ranges.first().cloned();
-                    let page = render(s)?;
-                    return Ok(TouchAction {
-                        kind: "focus".into(),
-                        text: String::new(),
-                        markup: String::new(),
-                        target: String::new(),
-                        media: Some(page),
-                        marker:String::new(),indicator:None,
-                    });
-                }
-                Ok(TouchAction::new("none", String::new(), String::new()))
+                let result = activate_at(s, x, y);
+                // Activation may temporarily adopt another visible page for hit testing.
+                if s.vertical() && !s.scroll_slices.is_empty() { vertical::adopt(s)?; }
+                result
             })
         })
         .await
@@ -546,11 +406,28 @@ impl MobileReader {
         work(move || self.with(|s| Ok(focus_mode_allowed(s)))).await
     }
     pub async fn focus_mode(self: Arc<Self>, enabled: bool) -> Result<Arc<MobilePage>> {
+        self.page_turn_mode(if enabled { PageTurnMode::Focus } else { PageTurnMode::Horizontal }).await
+    }
+    pub async fn page_turn_mode(self: Arc<Self>, mode: PageTurnMode) -> Result<Arc<MobilePage>> {
         work(move || {
             self.with(|s| {
-                let enabled = enabled && focus_mode_allowed(s);
-                let mut anchor = s.focus_anchor.clone().or_else(|| s.session.current_locator().source);
-                s.focus = enabled;
+                let enabled = mode == PageTurnMode::Focus && focus_mode_allowed(s);
+                let vertical = mode == PageTurnMode::Vertical;
+                let mut anchor = if s.vertical() {
+                    sync_locator(s, 0, true).source
+                } else {
+                    s.focus_anchor.clone().or_else(|| s.session.current_locator().source)
+                };
+                if s.vertical() && !focus_mode_allowed(s) {
+                    s.fixed_offset = vertical::fraction(s).map(|y| (scroll::position(s).section_index, y));
+                }
+                s.scroll_offset = 0.0;
+                s.focus_units.clear();
+                s.mode = if enabled { PageTurnMode::Focus } else if vertical {
+                    PageTurnMode::Vertical
+                } else {
+                    PageTurnMode::Horizontal
+                };
                 s.scroll_center = true;
                 scroll::invalidate(s);
                 s.pipeline
@@ -559,7 +436,7 @@ impl MobileReader {
                     .map_err(error)?;
                 let mut style = s.session.style();
                 apply_presentation_mode(s, &mut style)?;
-                style.spread = if enabled {
+                style.spread = if enabled || vertical {
                     SpreadMode::Scroll
                 } else {
                     SpreadMode::Single
@@ -578,19 +455,22 @@ impl MobileReader {
         .await
     }
     pub async fn follow_link(self: Arc<Self>, target: String) -> Result<Arc<MobilePage>> {
-        work(move || self.with(|s| {s.store.wake().allow_progress(&s.book_id);follow(s, &PublicationUrl::parse(&target).map_err(error)?) }))
+        work(move || self.with(|s| {s.allow_navigation();follow(s, &PublicationUrl::parse(&target).map_err(error)?) }))
             .await
     }
     pub async fn go_back(self: Arc<Self>) -> Result<Arc<MobilePage>> {
         work(move || {
             self.with(|s| {
                 if let Some(locator) = s.history.last().cloned() {
-                    s.store.wake().allow_progress(&s.book_id);
+                    s.allow_navigation();
                     s.scroll_center = true;
                     scroll::invalidate(s);
                     s.session.restore_locator(&locator).map_err(error)?;
                     s.history.pop();
-                    s.focus_anchor = None;
+                    s.focus_anchor = locator.source;
+                    if s.vertical() && !focus_mode_allowed(s) {
+                        s.fixed_offset = locator.progression.map(|y| (scroll::position(s).section_index, y as f32));
+                    }
                 }
                 render(s)
             })
@@ -599,8 +479,155 @@ impl MobileReader {
     }
 }
 
-fn focus_mode_allowed(s: &ReaderState) -> bool {
+pub(crate) fn focus_mode_allowed(s: &ReaderState) -> bool {
     if s.source.book().is_fixed_epub() { return false; }
     s.format != rebook_formats::BookFormat::Pdf
         || s.source.book().metadata.layout != rebook_publication::RenditionLayout::PrePaginated
+}
+
+fn activate_at(s: &mut ReaderState, x: f32, y: f32) -> Result<TouchAction> {
+    let (view_x, view_y) = (x, y);
+    let (x, y) = scroll::map_touch(s, x, y)?;
+    if let Some(url) = s.session.website_at_current_spread(x, y).map_err(error)? {
+        return Ok(TouchAction::new("external", String::new(), url));
+    }
+    if let Some(hit)=s.session.media_reference_at_current_spread(x,y).map_err(error)? {
+        if let Some(target)=s.media.resolve(&hit.source,&hit.key){return documents::reference(s,target)}
+    }
+    if let Some(mut note) = note_at(s, x, y)? {
+        if let Some(bar)=&mut note.indicator {bar.y+=view_y-y;}
+        return Ok(note);
+    }
+    if let Some(hit) = s.session.image_at_current_spread(x, y).map_err(error)? {
+        let formula = hit.formula.clone();
+        let target = hit
+            .source
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(error)?
+            .unwrap_or_default();
+        let media = image_page(s, hit)?;
+        return Ok(TouchAction {
+            kind: if formula.is_some() {
+                "formula"
+            } else {
+                "image"
+            }
+            .into(),
+            text: formula.as_ref().map_or_else(String::new, |math| math.copy_text().to_owned()),
+            markup: String::new(),
+            target,
+            media: Some(media),
+            marker:String::new(),indicator:None,
+        });
+    }
+    let display = s.session.current_page();
+    if let Some(hit) = display.hit_test_text(x, y, true)
+        && let Some(range) = display.text_region_source_range(
+            hit.region_index,
+            hit.cluster_start..hit.cluster_end,
+        )
+    {
+        let section = s
+            .source
+            .parse_section(s.session.snapshot().location.section_index)
+            .map_err(error)?;
+        if let Some((target, role, marker)) = linked(&section, &range.start) {
+            if target.website_url().is_some() {
+                return Ok(TouchAction::new(
+                    "external",
+                    String::new(),
+                    target.to_string(),
+                ));
+            }
+            if role == LinkRole::FootnoteReference {
+                if let Some(content) = resolve_note(s, &target, &marker) {
+                    return Ok(TouchAction::new("note", content, target.to_string())
+                        .with_markup(rich_note(s, &target, &marker)));
+                }
+            }
+            let is_toc_target = s
+                .session
+                .toc_items()
+                .iter()
+                .any(|item| item.target.as_ref() == Some(&target));
+            if role == LinkRole::Normal
+                && !is_toc_target
+                && let Some(fragment) = target.fragment()
+                && let Some(target_section_index) = s.session.section_index_for_href(&target)
+                && let Ok(target_section) = s.source.parse_section(target_section_index)
+                && let Some(preview) = rebook_app_core::media::resolve_anchor_preview(&target_section, fragment)
+            {
+                let mut parts = Vec::new();
+                if !preview.title.is_empty() {
+                    parts.push(preview.title);
+                }
+                parts.extend(preview.paragraphs);
+                return Ok(TouchAction::new("note", parts.join("\n\n"), target.to_string()));
+            }
+            s.allow_navigation();
+            let page = follow(s, &target)?;
+            return Ok(TouchAction {
+                kind: "page".into(),
+                text: String::new(),
+                markup: String::new(),
+                target: String::new(),
+                media: Some(page),
+                marker:String::new(),indicator:None,
+            });
+        }
+        let notes = rebook_app_core::highlights::HighlightStore::from_repository(
+            s.store.clone(),
+        )
+        .for_book(&s.book_id);
+        if let Some(thought) = notes.iter().find(|a| {
+            a.note.as_deref().is_some_and(|note| !note.trim().is_empty())
+                && a.ranges
+                    .iter()
+                    .any(|r| text::source_range_contains_anchor(r, &range.start))
+        }) {
+            let cluster = rebook_app_core::highlights::selection::overlapping_thought_cluster(
+                &notes,
+                &thought.id,
+            );
+            let ids = cluster
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(TouchAction::new(
+                "annotation",
+                thought.quote.clone(),
+                ids,
+            ));
+        }
+    }
+    if s.focus()
+        && let Some(index) = s.focus_units.iter().position(|u| {
+            u.paint_bounds().iter().any(|r| {
+                view_x >= r.x
+                    && view_x <= r.x + r.width
+                    && view_y >= r.y
+                    && view_y <= r.y + r.height
+            })
+        })
+    {
+        if s.focus_anchor.as_ref().is_some_and(|anchor|s.focus_units[index].ranges.iter().any(|range|range==anchor)) {
+            return Ok(TouchAction::new("none",String::new(),String::new()));
+        }
+        s.allow_navigation();
+        s.scroll_center = true;
+        s.focus_anchor = s.focus_units[index].ranges.first().cloned();
+        let page = render(s)?;
+        return Ok(TouchAction {
+            kind: "focus".into(),
+            text: String::new(),
+            markup: String::new(),
+            target: String::new(),
+            media: Some(page),
+            marker:String::new(),indicator:None,
+        });
+    }
+    Ok(TouchAction::new("none", String::new(), String::new()))
 }

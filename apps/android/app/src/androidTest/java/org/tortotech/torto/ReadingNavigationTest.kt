@@ -547,14 +547,14 @@ class ReadingNavigationTest {
             await("focus settings are shown"){label("专注模式","Focus mode")!=null}
             assertNull("Android always dims surroundings without a style choice",label("专注样式","Focus style"))
             assertFalse("Android does not highlight the focused block",model!!.state.value.frame!!.info.focusHighlight)
-            assertNull("Focus always uses unified layout",label("统一版式","Unified layout"))
+            assertNull("Focus always uses unified layout",label("使用书籍排版","Use book layout"))
             assertNull("Focus always scrolls",label("滚动专注","Scrolling focus"))
             assertNull("Sentence splitting is gesture-only",label("按句分段显示","Split sentences onto separate lines"))
             assertTrue(model!!.state.value.frame!!.info.isScroll)
             click(label("专注模式","Focus mode"))
-            await("mode details open"){label("阅读模式","Reading mode")!=null}
+            await("mode details open"){label("翻页模式","Page turning")!=null}
             instrumentation.runOnMainSync {model!!.focus(false)}
-            await("classic offers the layout choice"){label("统一版式","Unified layout")!=null&&!model!!.state.value.busy}
+            await("page turning only shows mode choices"){!model!!.state.value.focus&&label("使用书籍排版","Use book layout")==null&&!model!!.state.value.busy}
             assertNull("Classic does not offer focus styles",label("专注样式","Focus style"))
             assertNull("Classic does not offer focus scrolling",label("滚动专注","Scrolling focus"))
             assertEquals("Switching modes preserves the classic choice",classicLayout,model!!.state.value.unified)

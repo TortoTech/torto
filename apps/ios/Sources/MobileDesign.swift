@@ -211,20 +211,27 @@ struct MobileToggle: View {
     }
 }
 
-private struct MobileSwitchStyle: ToggleStyle {
+struct MobileSwitchTrack: View {
+    let isOn: Bool
     @Environment(\.colorScheme) private var scheme
-    func makeBody(configuration: Configuration) -> some View {
+    var body: some View {
         let palette = MobilePalette(scheme)
+        Capsule().fill(isOn ? palette.active : palette.surface)
+            .overlay { Capsule().strokeBorder(isOn ? .clear : palette.outline, lineWidth: 2) }
+            .overlay(alignment: isOn ? .trailing : .leading) {
+                Circle().fill(isOn ? .white : palette.controlOutline)
+                    .frame(width: isOn ? 24 : 16, height: isOn ? 24 : 16)
+                    .padding(.horizontal, isOn ? 4 : 8)
+            }.frame(width: 52, height: 32).accessibilityHidden(true)
+    }
+}
+
+private struct MobileSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 16) {
                 configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                Capsule().fill(configuration.isOn ? palette.active : palette.surface)
-                    .overlay { Capsule().strokeBorder(configuration.isOn ? .clear : palette.outline, lineWidth: 2) }
-                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                        Circle().fill(configuration.isOn ? .white : palette.controlOutline)
-                            .frame(width: configuration.isOn ? 24 : 16, height: configuration.isOn ? 24 : 16)
-                            .padding(.horizontal, configuration.isOn ? 4 : 8)
-                    }.frame(width: 52, height: 32).accessibilityHidden(true)
+                MobileSwitchTrack(isOn: configuration.isOn)
             }.padding(.horizontal, 16).padding(.vertical, 10)
                 .frame(minHeight: 56).contentShape(Rectangle())
         }.buttonStyle(MobileInkButtonStyle())

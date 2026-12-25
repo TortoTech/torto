@@ -44,7 +44,7 @@ fn settings(s: &ReaderState) -> Result<(PluginSettings, String, String)> {
 }
 
 fn current(s: &ReaderState, job: &Job) -> bool {
-    settings(s).is_ok_and(|(_, book, key)| book == job.book && key == job.configuration)
+    s.allows_layout() && settings(s).is_ok_and(|(_, book, key)| book == job.book && key == job.configuration)
         && s.pipeline
             .rewrite
             .parse_section(job.index)
@@ -139,7 +139,7 @@ impl MobileReader {
         request: Arc<chat::ChatRequest>,
     ) -> Result<EnhancementUpdate> {
         runtime()
-            .spawn(async move { run_next(self, request).await })
+            .spawn(reading_cache::scoped(reading_cache::current().or_else(|| Some(self.cache.ticket())), run_next(self, request)))
             .await
             .map_err(error)?
     }

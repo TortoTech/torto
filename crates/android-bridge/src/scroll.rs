@@ -13,6 +13,8 @@ pub(crate) struct Slice {
     pub page: Arc<PageDisplayList>,
     pub top: f32,
     pub origin: f32,
+    pub scale: f32,
+    pub left: f32,
     pub height: f32,
 }
 pub(crate) fn position(s: &ReaderState) -> ReaderPosition {
@@ -121,6 +123,8 @@ fn window(s: &mut ReaderState, lower: f32, upper: f32) -> Result<Vec<Slice>> {
         page: current,
         top: -s.scroll_offset,
         origin,
+        scale: 1.,
+        left: 0.,
         height,
     }];
     for _ in 0..3 {
@@ -141,6 +145,8 @@ fn window(s: &mut ReaderState, lower: f32, upper: f32) -> Result<Vec<Slice>> {
                 page,
                 top,
                 origin,
+                scale: 1.,
+                left: 0.,
                 height: height + gap,
             },
         );
@@ -170,6 +176,8 @@ fn window(s: &mut ReaderState, lower: f32, upper: f32) -> Result<Vec<Slice>> {
             page,
             top: cursor,
             origin,
+            scale: 1.,
+            left: 0.,
             height,
         });
         cursor += height;
@@ -178,7 +186,7 @@ fn window(s: &mut ReaderState, lower: f32, upper: f32) -> Result<Vec<Slice>> {
     Ok(slices)
 }
 pub(crate) fn map_touch(s: &mut ReaderState, x: f32, y: f32) -> Result<(f32, f32)> {
-    if !s.focus {
+    if !s.scrolling() {
         return Ok((x, y));
     }
     if let Some(slice) = s
@@ -187,9 +195,11 @@ pub(crate) fn map_touch(s: &mut ReaderState, x: f32, y: f32) -> Result<(f32, f32
         .find(|p| y >= p.top && y <= p.top + p.height)
         .cloned()
     {
-        let local = y - slice.top + slice.origin;
+        let local = (y - slice.top)/slice.scale + slice.origin;
         if position(s) != slice.position {
-            if s.session.set_visible_position(slice.position).is_err() {
+            if s.vertical() {
+                s.session.set_scroll_position(&slice.entry()).map_err(error)?;
+            } else if s.session.set_visible_position(slice.position).is_err() {
                 s.session
                     .go_to_section(slice.position.section_index)
                     .map_err(error)?;
@@ -199,8 +209,9 @@ pub(crate) fn map_touch(s: &mut ReaderState, x: f32, y: f32) -> Result<(f32, f32
             }
             s.scroll_offset = -slice.top;
         }
-        Ok((x, local))
+        Ok((x / slice.scale + slice.left, local))
     } else {
+        if s.vertical() { return Ok((-1., -1.)); }
         Ok((x, y + s.scroll_offset + current_extent(s).0))
     }
 }
@@ -212,7 +223,7 @@ pub(crate) fn hit(
     y: f32,
     exact: bool,
 ) -> Result<Option<rebook_reader::ReaderTextHit>> {
-    if !s.focus {
+    if !s.scrolling() {
         return s.session.hit_test_current_spread(x, y, exact).map_err(error);
     }
     let height=s.session.viewport().height as f32;
@@ -222,8 +233,8 @@ pub(crate) fn hit(
     let distance=|p:&Slice| (p.top-y).max(y-p.top-p.height).max(0.0);
     slices.sort_by(|a,b|distance(a).total_cmp(&distance(b)));
     for slice in slices {
-        let local_y=(y-slice.top+slice.origin).clamp(slice.origin,slice.origin+slice.height);
-        if let Some(hit)=s.session.hit_test_page(slice.position,x,local_y,exact).map_err(error)? {
+        let local_y=(y-slice.top).clamp(0.,slice.height)/slice.scale+slice.origin;
+        if let Some(hit)=s.session.hit_test_page(slice.position,x/slice.scale+slice.left,local_y,exact).map_err(error)? {
             return Ok(Some(hit));
         }
     }
@@ -232,7 +243,7 @@ pub(crate) fn hit(
 
 pub(crate) fn selected(s: &ReaderState) -> Result<Option<SelectedText>> {
     let Some(selected) = s.selected.as_ref() else {return Ok(None)};
-    let bounds = if s.focus {
+    let bounds = if s.scrolling() {
         s.scroll_slices
             .iter()
             .flat_map(|slice| {
@@ -240,12 +251,7 @@ pub(crate) fn selected(s: &ReaderState) -> Result<Option<SelectedText>> {
                     .page
                     .source_rects(&selected.ranges)
                     .into_iter()
-                    .map(move |r| Rect {
-                        x: r.x0 as f32,
-                        y: r.y0 as f32 + slice.top - slice.origin,
-                        width: r.width() as f32,
-                        height: r.height() as f32,
-                    })
+                    .map(move |r| slice.rect(r))
             })
             .collect()
     } else {
@@ -268,7 +274,7 @@ pub(crate) fn selected(s: &ReaderState) -> Result<Option<SelectedText>> {
     }))
 }
 pub(crate) fn visible_ranges(s: &ReaderState) -> Vec<SourceRange> {
-    if !s.focus {
+    if !s.scrolling() {
         return Vec::new();
     }
     let h = s.session.viewport().height as f32;
@@ -280,7 +286,7 @@ pub(crate) fn visible_ranges(s: &ReaderState) -> Vec<SourceRange> {
                     .source_block_bounds(std::slice::from_ref(r))
                     .iter()
                     .any(|b| {
-                        b.y1 as f32 + p.top - p.origin > 0.0 && b.y0 as f32 + p.top - p.origin < h
+                        (b.y1 as f32-p.origin)*p.scale+p.top > 0.0 && (b.y0 as f32-p.origin)*p.scale+p.top < h
                     })
             })
         })
@@ -295,6 +301,9 @@ pub(crate) struct Cache {
     top: f32,
     height: f32,
     slices: Vec<Slice>,
+    marks: Option<(Vec<Rect>, Vec<Rect>)>,
+    min: Option<f32>,
+    max: Option<f32>,
     units: Vec<interactions::FocusUnit>,
     regions: Vec<TextRegion>,
     underlay_fills: Vec<UnderlayFill>,
@@ -405,8 +414,12 @@ fn strip_size(s: &ReaderState) -> (u32, u32, f32, f32) {
 }
 fn build_cache(s: &mut ReaderState) -> Result<Cache> {
     let (width, height, top, logical_height) = strip_size(s);
-    let slices = window(s, top, top + logical_height)?;
-    let specs=interactions::focus_specs(s)?;
+    let vertical::Window {slices, min, max} = if s.vertical() {
+        vertical::window(s, top, top + logical_height)?
+    } else {
+        vertical::Window {slices:window(s, top, top + logical_height)?,min:None,max:None}
+    };
+    let specs=if s.focus() {interactions::focus_specs(s)?} else {vec![]};
     let mut units = Vec::<interactions::FocusUnit>::new();
     let mut regions = Vec::new();
     for p in &slices {
@@ -435,12 +448,7 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                 source: serde_json::to_string(&fragment.range).map_err(error)?,
                 bounds: rects
                     .into_iter()
-                    .map(|r| Rect {
-                        x: r.x0 as f32,
-                        y: r.y0 as f32 + p.top - p.origin,
-                        width: r.width() as f32,
-                        height: r.height() as f32,
-                    })
+                    .map(|r| p.rect(r))
                     .collect(),
             });
         }
@@ -544,26 +552,18 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                         f64::from(p.top + p.height - top),
                     ),
                 );
-                let dy = p.top - p.origin - top;
+                let transform = Affine::scale(f64::from(scale))
+                    * Affine::translate((0., f64::from(p.top - top)))
+                    * Affine::scale(f64::from(p.scale))
+                    * Affine::translate((-f64::from(p.left), -f64::from(p.origin)));
                 let clip = KRect::new(
-                    0.0,
-                    f64::from(p.origin + (top - p.top).max(0.0)),
-                    f64::from(s.session.viewport().width),
-                    f64::from(p.origin + (top + logical_height - p.top).min(p.height)),
+                    f64::from(p.left),
+                    f64::from(p.origin + (top - p.top).max(0.0) / p.scale),
+                    f64::from(p.left + s.session.viewport().width as f32 / p.scale),
+                    f64::from(p.origin + (top + logical_height - p.top).min(p.height) / p.scale),
                 );
-                p.page.paint_on_worker(
-                    scene,
-                    Affine::scale(f64::from(scale)) * Affine::translate((0.0, f64::from(dy))),
-                    clip,
-                    transparent,
-                    |request| resolve_image(s, request),
-                );
-                p.page.paint_footnote_icons_transformed(
-                    scene,
-                    reference_ink(s),
-                    Affine::scale(f64::from(scale))
-                        * Affine::translate((0.0, f64::from(p.top - p.origin - top))),
-                );
+                p.page.paint_on_worker(scene, transform, clip, transparent, |request| resolve_image(s, request));
+                p.page.paint_footnote_icons_transformed(scene, reference_ink(s), transform);
                 scene.pop_layer();
             }
         },
@@ -577,6 +577,8 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
         top,
         height: logical_height,
         slices,
+        min, max,
+        marks: None,
         units,
         regions,
         underlay_fills,
@@ -585,8 +587,10 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
 pub(crate) fn render(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
     render_with_progress(s,true)
 }
-fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>> {
-    if s.scroll_center {
+pub(super) fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>> {
+    if s.vertical() && s.scroll_center {
+        vertical::reset(s);
+    } else if s.scroll_center {
         let distance = s.scroll_distance;
         let previous = s.scroll_slices.clone();
         center(s)?;
@@ -597,6 +601,10 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
         }
     }
     let viewport = s.session.viewport();
+    if let Some(cache) = &s.scroll_cache {
+        if let Some(min) = cache.min { s.scroll_distance = s.scroll_distance.max(cache.distance + f64::from(min)); }
+        if let Some(max) = cache.max { s.scroll_distance = s.scroll_distance.min(cache.distance + f64::from(max)); }
+    }
     let reuse = s.scroll_cache.as_ref().is_some_and(|cache| {
         let delta = (s.scroll_distance - cache.distance) as f32;
         let guard = (-cache.top * 0.2).min(64.0);
@@ -609,7 +617,7 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
                 .any(|p| p.position == position(s) && Arc::ptr_eq(&p.page, &page))
     });
     let previous = s.scroll_cache.take();
-    let cache = if reuse {
+    let mut cache = if reuse {
         previous.unwrap()
     } else {
         drop(previous);
@@ -620,6 +628,7 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
     for p in &mut s.scroll_slices {
         p.top -= delta;
     }
+    if s.vertical() { vertical::adopt(s)?; }
     s.focus_units = cache.units.clone();
     for u in &mut s.focus_units {
         shift_bounds(&mut u.bounds, delta);
@@ -635,30 +644,23 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
             .iter()
             .any(|b| b.y < viewport.height as f32 && b.y + b.height > 0.0)
     });
-    let saved = s.store.annotations_for_book(&s.book_id).map_err(error)?;
-    let collect_marks = |with_note: bool| -> Vec<Rect> {
-        s.scroll_slices
-            .iter()
-            .flat_map(|p| {
-                saved
-                    .iter()
-                    .filter(move |a| a.note.is_some() == with_note)
-                    .flat_map(move |a| {
-                        p.page
-                            .source_rects(&a.ranges)
-                            .into_iter()
-                            .map(move |r| Rect {
-                                x: r.x0 as f32,
-                                y: r.y0 as f32 + p.top - p.origin,
-                                width: r.width() as f32,
-                                height: r.height() as f32,
-                            })
-                    })
-            })
-            .collect()
-    };
-    let marks = collect_marks(false);
-    let thought_marks = collect_marks(true);
+    // Store annotation geometry in strip coordinates. A published content
+    // update (including annotation edits) refreshes it even on a raster hit.
+    if persist || cache.marks.is_none() {
+        let saved = s.store.annotations_for_book(&s.book_id).map_err(error)?;
+        let mut marks = Vec::new();
+        let mut thoughts = Vec::new();
+        for slice in &cache.slices {
+            for annotation in &saved {
+                let out = if annotation.note.is_some() { &mut thoughts } else { &mut marks };
+                out.extend(slice.page.source_rects(&annotation.ranges).into_iter().map(|r| slice.rect(r)));
+            }
+        }
+        cache.marks = Some((marks, thoughts));
+    }
+    let (mut marks, mut thought_marks) = cache.marks.clone().unwrap_or_default();
+    shift_bounds(&mut marks, delta);
+    shift_bounds(&mut thought_marks, delta);
     let index = active(s);
     s.focus_anchor = s
         .focus_units
@@ -697,6 +699,7 @@ fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>
         }
     }
     let mut info = finish_page_info(s, regions, marks, thought_marks, index, true, persist)?;
+    info.at_scroll_end = cache.max.is_some_and(|max| delta >= max - 0.01);
     info.raster_top = cache.top - delta;
     info.raster_height = cache.height;
     info.underlay_fills = cache
@@ -844,7 +847,24 @@ fn scroll(s: &mut ReaderState, delta: f32, follow_center: bool) -> Result<Arc<Mo
 #[uniffi::export]
 impl MobileReader {
     pub async fn scroll_by(self: Arc<Self>, delta: f32) -> Result<Arc<MobilePage>> {
-        work(move || self.with(|s| {s.store.wake().allow_progress(&s.book_id);scroll(s, delta, true)})).await
+        work(move || self.with(|s| {
+            s.store.wake().allow_progress(&s.book_id);
+            // A small drag within the same passages must not regenerate just-deleted content.
+            let before = s.auto_paused.then(|| vertical::visible_demand(s));
+            let page = if s.vertical() {
+                let page = vertical::advance(s,delta,false)?;
+                vertical::defer_save(&self,s);
+                Ok(page)
+            } else if s.focus() { scroll(s, delta, true) } else { render(s) }?;
+            if let Some(previous) = before {
+                s.auto_paused = !vertical::visible_demand(s).iter().any(|(index, ranges)| {
+                    ranges.iter().any(|range| !rebook_app_core::reading_ai::relevant(
+                        *index, std::slice::from_ref(range), &previous,
+                    ))
+                });
+            }
+            Ok(page)
+        })).await
     }
     pub async fn selection(self: Arc<Self>) -> Result<Option<SelectedText>> {
         work(move || self.with(|s| selected(s))).await

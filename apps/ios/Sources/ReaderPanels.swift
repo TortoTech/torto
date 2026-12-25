@@ -11,10 +11,108 @@ enum ReadingFontSize {
     }
 }
 
+extension PageTurnMode {
+    var title: String {
+        switch self {
+        case .focus: mobileText("专注模式", "Focus mode")
+        case .horizontal: mobileText("左右滑动", "Swipe horizontally")
+        case .vertical: mobileText("上下滚动", "Scroll vertically")
+        }
+    }
+}
+
+struct ReaderLayoutPanel: View {
+    @ObservedObject var model: ReaderModel
+    let unified: Bool
+    let setBookLayout: (Bool) -> Void
+    @State private var pending: UInt64?
+    @State private var notice: String?
+
+    var body: some View {
+        let fixed = !model.focusAvailable
+        let focus = model.frame?.info.pageMode == .focus
+        MobileGroup {
+            LayoutToggle(title: mobileText("使用书籍排版", "Use book layout"),
+                         help: fixed ? mobileText("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.") : mobileText("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting."),
+                         checked: fixed || (!focus && !unified),
+                         enabled: !model.working && !fixed && !focus,
+                         change: setBookLayout)
+            LayoutToggle(title: mobileText("使用 AI 排版", "Use AI layout"),
+                         help: mobileText("生效前提：\n1. 书籍为流式版式，如流式版式的epub和重排后的PDF\n2. 关闭「使用书籍排版」\n3. 在「设置 - AI排版」中，已配置排版模型\n\n功能说明：\n1. 补充未被识别的块（如脚注、引用、代码块等）\n2. 公式图片转latex、公式符号说明、可视化", "Requirements\n1. Reflowable text such as EPUB or reflowed PDF\n2. “Use book layout” is off\n3. A model in Settings → AI layout\n\nFeatures\n1. Identify missed footnotes, quotes and code blocks.\n2. Convert formula images to LaTeX, explain symbols and generate charts."),
+                         checked: model.aiEnabled, enabled: !model.working, change: model.setAiLayoutEnabled,
+                         delete: {
+                model.checkLayoutCache { version in
+                    if let version { pending = version }
+                    else { notice = mobileText("本书暂无可删除的 AI 排版缓存", "This book has no AI layout cache to delete.") }
+                }
+            })
+        }
+        .padding(16)
+        .overlay(alignment: .top) {
+            if let notice {
+                Text(notice).font(.system(size: 13)).foregroundStyle(.white)
+                    .padding(10).background(.black.opacity(0.8), in: .rect(cornerRadius: 12))
+                    .padding(.horizontal, 16).offset(y: -42).allowsHitTesting(false)
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(3))
+                        if !Task.isCancelled { self.notice = nil }
+                    }
+            }
+        }
+        .alert("", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { version in
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            Button(mobileText("删除", "Delete"), role: .destructive) {
+                model.deleteLayoutCache(version) {
+                    notice = mobileText("已删除本书的 AI 排版缓存、正文译文缓存和段落可视化", "Deleted the AI layout cache, body translations and passage charts for this book.")
+                }
+            }
+        } message: { _ in Text(mobileText("删除本书的 AI 排版缓存后，正文译文缓存和手动生成的段落可视化也会被删除。目录译文和翻译术语表会保留。", "Deleting this book’s AI layout cache also deletes body translations and manually generated passage charts. The translated table of contents and glossary are kept.")) }
+    }
+}
+
+private struct LayoutToggle: View {
+    let title: String
+    let help: String
+    let checked: Bool
+    let enabled: Bool
+    let change: (Bool) -> Void
+    var delete: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
+    @State private var showingHelp = false
+
+    var body: some View {
+        let palette = MobilePalette(scheme)
+        HStack(spacing: 0) {
+            Button(title) { change(!checked) }
+                .font(.system(size: 16)).foregroundStyle(palette.ink)
+                .disabled(!enabled).opacity(enabled ? 1 : 0.38).accessibilityHidden(true)
+            Button { showingHelp = true } label: {
+                Image(systemName: "questionmark.circle").foregroundStyle(palette.secondary)
+                    .frame(width: 36, height: 44)
+            }
+            .accessibilityLabel(title + "?")
+            .alert(title, isPresented: $showingHelp) {
+                Button(mobileText("知道了", "OK"), role: .cancel) {}
+            } message: { Text(help) }
+            Spacer(minLength: 0)
+            if let delete {
+                Button(mobileText("删除缓存", "Delete cache"), action: delete)
+                    .font(.system(size: 14)).foregroundStyle(.red).disabled(!enabled)
+                    .frame(minHeight: 44).padding(.trailing, 12)
+            }
+            Button { change(!checked) } label: { MobileSwitchTrack(isOn: checked).frame(height: 44) }
+                .disabled(!enabled).opacity(enabled ? 1 : 0.38)
+                .accessibilityLabel(title).accessibilityAddTraits(.isToggle)
+                .accessibilityValue(checked ? "1" : "0")
+        }
+        .buttonStyle(MobileInkButtonStyle())
+        .padding(.horizontal, 16).padding(.vertical, 6)
+    }
+}
+
 struct ReaderTypographyPanel: View {
     let size: Int
-    let canFocus: Bool
-    let focused: Bool
+    let pageMode: PageTurnMode
     let change: (Int) -> Void
     let fonts: () -> Void
     let layout: () -> Void
@@ -33,8 +131,8 @@ struct ReaderTypographyPanel: View {
             }
             HStack(spacing: 10) {
                 pill(mobileText("字体样式", "Font styles"), fonts)
-                pill(mobileText("AI 排版", "AI layout"), layout)
-                if canFocus { pill(focused ? mobileText("专注模式", "Focus mode") : mobileText("经典模式", "Classic mode"), mode) }
+                pill(mobileText("布局样式", "Layout style"), layout)
+                pill(pageMode.title, mode)
             }
         }.padding(.horizontal, 20).padding(.vertical, 16)
             .onChange(of: size, initial: true) { _, value in pending = Double(ReadingFontSize.index(for: value)) }
