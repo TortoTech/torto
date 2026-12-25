@@ -392,6 +392,8 @@ fn is_paste_key(
 
 struct WindowState {
     occluded: bool,
+    #[cfg(target_os = "linux")]
+    caption: super::linux::CaptionInput,
     #[cfg(target_os = "windows")]
     native_input: Option<rebook_windows_text_input::TextInput>,
     window: Arc<Window>,
@@ -727,6 +729,8 @@ impl Application {
         };
         let state = WindowState {
             occluded: false,
+            #[cfg(target_os = "linux")]
+            caption: Default::default(),
             #[cfg(target_os = "windows")]
             native_input,
             window,
@@ -1050,6 +1054,10 @@ impl Application {
             // the same thread egui-winit reads it on, and the worker only
             // decodes what that read captured.
         }
+        #[cfg(target_os = "linux")]
+        if state.caption.handle(&state.window, &self.host.egui_ctx, &event) {
+            return;
+        }
         let response = state.egui_state.on_window_event(&state.window, &event);
         // RedrawRequested is already being serviced below. egui-winit marks
         // it as needing paint, but requesting another frame here creates a
@@ -1182,11 +1190,10 @@ impl Application {
                     event_loop.exit();
                 } else {
                     #[cfg(target_os = "windows")]
-                    {
-                        sync_window_chrome(state, &self.host.egui_ctx);
-                        if crate::app::window_chrome::take_close_request(&self.host.egui_ctx) {
-                            self.host.close_requested = true;
-                        }
+                    sync_window_chrome(state, &self.host.egui_ctx);
+                    #[cfg(not(target_os = "macos"))]
+                    if crate::app::window_chrome::take_close_request(&self.host.egui_ctx) {
+                        self.host.close_requested = true;
                     }
                     // A theme switch lands during render; keep the surface
                     // clear color in step for the next frame.

@@ -2,6 +2,20 @@ use super::*;
 use crate::library::LocalLibrary;
 use std::fs;
 
+fn run_test(
+    batch: LibraryImportBatch,
+    source: Source,
+    cancel: &AtomicBool,
+    progress: impl FnMut(usize, usize, &Path),
+) -> crate::library::LibraryResult<Report> {
+    let root = Path::new("");
+    let job = run(batch, source, cancel, progress);
+    match job.publish(root, None, &crate::sync::SyncSettings::new_device())? {
+        Published::Local(report) => Ok(report),
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn format_filters_match_reader_extensions_only_and_preserve_choices() {
     let default = Formats::from_saved(&[]);
@@ -65,11 +79,10 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
     }
     let stop = AtomicBool::new(false);
     let mut visits = 0;
-    let report = run(
+    let report = run_test(
         library.begin_import_batch(),
         Source::Folder(source.clone(), Formats::from_saved(&[])),
         &stop,
-        None,
         |done, total, _| {
             assert_eq!(total, 4);
             assert_eq!(done, visits);
@@ -84,11 +97,10 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
     );
     library.adopt_imports(report.added);
     assert_eq!(LocalLibrary::load_from(lib_path).unwrap().books().len(), 2);
-    let repeat = run(
+    let repeat = run_test(
         library.begin_import_batch(),
         Source::Files(vec![epub.clone(), pdf.clone()].into()),
         &stop,
-        None,
         |_, _, _| {},
     )
     .unwrap();
@@ -96,11 +108,10 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
 
     let other = root.join("partial");
     let fresh = LocalLibrary::load_from(other.clone()).unwrap();
-    let report = run(
+    let report = run_test(
         fresh.begin_import_batch(),
         Source::Files(vec![epub, pdf].into()),
         &stop,
-        None,
         |done, _, _| {
             if done == 1 {
                 stop.store(true, Ordering::Relaxed);
@@ -254,4 +265,145 @@ fn plus_menu_opens_the_form_or_the_native_file_picker() {
         );
         assert!(!egui::Popup::is_any_open(&ctx));
     }
+}
+
+#[test]
+fn local_import_finishes_during_full_sync_and_queues_another_pass() {
+    use crate::shelf::{SyncTask, SyncTaskMessage};
+    use crate::sync::{SyncMode, SyncReport, SyncSettings};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("torto-interleaved-{}", uuid::Uuid::new_v4()));
+    let data = root.join("library");
+    let library = LocalLibrary::load_from(data.clone()).unwrap();
+    let mut feature = ShelfFeature::new(library, Arc::from([]));
+    feature.local_store = Some(SyncStore::open_at(root.join("sync.sqlite3"), "test").unwrap());
+    let full = SyncMode::Full {
+        force_statistics: false,
+    };
+    feature.sync.schedule.started(full);
+    let sync_id = feature.sync.task.begin(SyncTask {
+        mode: full,
+        password: String::new(),
+        settings: SyncSettings::new_device(),
+        books: vec![],
+    });
+    feature.sync.task.take_pending().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatch = |feature: &mut ShelfFeature| {
+        let tx = tx.clone();
+        feature.spawn_import(&runtime, move |msg| tx.send(msg).unwrap());
+    };
+    let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let local = root.join("local.txt");
+    fs::write(&local, "Local book").unwrap();
+    feature.imports.start(Source::Files(vec![local].into()));
+    dispatch(&mut feature);
+    while feature.imports.visible() {
+        feature.complete_import(next());
+        dispatch(&mut feature);
+    }
+    assert_eq!(feature.shelf.library.books().len(), 1);
+    assert!(feature.sync.task.in_flight(sync_id).is_some());
+
+    // A downloaded book and the terminal sync event arrive back-to-back.
+    let cache = root.join("cloud.partial");
+    let content = b"A different book".to_vec();
+    fs::write(&cache, &content).unwrap();
+    let id = format!("{:x}", Sha256::digest(&content));
+    let book = crate::library::RemoteLibraryBook {
+        id: id.clone(),
+        content_sha256: id,
+        content,
+        file_name: "cloud.txt".into(),
+        title: "From cloud".into(),
+        authors: vec![],
+        added_at: 1,
+        cover: None,
+    };
+    let staged = LibraryImportBatch::from_remote(&data, book).unwrap();
+    feature.complete_import(TaskResult {
+        id: sync_id,
+        result: Ok(Event::Ready(Commit::Download(staged, cache.clone(), 1))),
+    });
+    dispatch(&mut feature);
+    feature.complete_sync(SyncTaskMessage {
+        id: sync_id,
+        result: Ok(SyncReport::default()),
+        rate_limit: None,
+    });
+    assert!(feature.sync.task.is_pending());
+    feature.complete_import(next());
+    assert!(!feature.sync.task.is_pending());
+    assert!(!cache.exists());
+    assert_eq!(feature.shelf.library.books().len(), 2);
+    assert_eq!(LocalLibrary::load_from(data).unwrap().books().len(), 2);
+    assert_eq!(
+        feature.sync.schedule.next(Instant::now(), 0, None),
+        Some(full)
+    );
+    drop(feature);
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn removal_after_download_planning_is_not_undone_by_a_late_commit() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("library");
+    let mut library = LocalLibrary::load_from(data.clone()).unwrap();
+    let store = SyncStore::open_at(root.path().join("sync.sqlite3"), "test").unwrap();
+    let source = root.path().join("book.txt");
+    let content = b"One book".to_vec();
+    fs::write(&source, &content).unwrap();
+    let id = format!("{:x}", Sha256::digest(&content));
+    let remote = crate::library::RemoteLibraryBook {
+        id: id.clone(),
+        content_sha256: id.clone(),
+        content,
+        file_name: "book.txt".into(),
+        title: "Cloud".into(),
+        authors: vec![],
+        added_at: 1,
+        cover: None,
+    };
+    let download = LibraryImportBatch::from_remote(&data, remote).unwrap();
+    let cache = root.path().join("cached.partial");
+    fs::write(&cache, b"partial").unwrap();
+    library.import_for_open(&source).unwrap();
+    assert!(library.remove(&id).unwrap());
+    store.set_book_present(&id, false).unwrap();
+    let job = Commit::Download(download, cache.clone(), 1);
+    let result = job
+        .publish(&data, Some(store), &crate::sync::SyncSettings::new_device())
+        .unwrap();
+    assert!(matches!(result, Published::Download(added, _) if added.is_empty()));
+    assert!(!cache.exists());
+    assert!(LocalLibrary::load_from(data).unwrap().books().is_empty());
+    assert_eq!(fs::read(&source).unwrap(), b"One book");
+}
+
+#[test]
+fn prepared_local_batch_takes_priority_over_pending_cloud_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let library = LocalLibrary::load_from(root.path().to_owned()).unwrap();
+    let mut state = ImportState::default();
+    state.enqueue(
+        1,
+        Commit::stage_cover(root.path(), "book".into(), b"cover").unwrap(),
+    );
+    state.enqueue(
+        2,
+        Commit::Local(library.begin_import_batch(), Report::default()),
+    );
+    assert!(matches!(
+        state.queue.pop_front(),
+        Some((2, Commit::Local(..)))
+    ));
+    assert!(matches!(
+        state.queue.pop_front(),
+        Some((1, Commit::Cover(..)))
+    ));
 }

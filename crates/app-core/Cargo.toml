@@ -38,6 +38,7 @@ pulldown-cmark.workspace = true
 quick-xml.workspace = true
 rusqlite.workspace = true
 sys-locale.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 unicode-segmentation.workspace = true
 chrono = "0.4"

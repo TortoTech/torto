@@ -275,13 +275,7 @@ impl ApplicationHandler<UserEvent> for Application {
                 let refresh = match &event {
                     UserEvent::ShelfSync(m) => Some(m.result.is_ok()),
                     UserEvent::ShelfSyncProgress(m)
-                        if matches!(
-                            m.progress,
-                            crate::sync::SyncProgress::Stage {
-                                stage: crate::sync::SyncStage::ReadingApplied,
-                                ..
-                            }
-                        ) =>
+                        if m.stage == crate::sync::SyncStage::ReadingApplied =>
                     {
                         Some(false)
                     }

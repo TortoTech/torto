@@ -35,16 +35,9 @@ use crate::preferences::{
     AppLanguage, AppTheme, DEFAULT_INTERFACE_FONT_SIZE, InterfaceTypography,
 };
 
-/// Space available to page overlays, excluding the Windows caption row.
+/// Space available to page overlays, excluding the caption row.
 pub(crate) fn overlay_rect(ctx: &egui::Context) -> Rect {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    {
-        crate::app::window_chrome::body_rect(ctx)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        ctx.content_rect()
-    }
+    crate::app::window_chrome::body_rect(ctx)
 }
 
 pub(crate) fn modal_area(ctx: &egui::Context, id: egui::Id) -> egui::Area {
@@ -63,7 +56,6 @@ pub(crate) fn modal_area(ctx: &egui::Context, id: egui::Id) -> egui::Area {
 /// Full-window modal with matching dimming for caption controls painted above it.
 pub(crate) fn modal(ctx: &egui::Context, id: egui::Id, opacity: f32) -> egui::Modal {
     let opacity = opacity.clamp(0.0, 1.0);
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::dim_controls(ctx, opacity);
     egui::Modal::new(id)
         .area(modal_area(ctx, id))
@@ -687,7 +679,6 @@ pub(crate) fn danger_icon_button(ui: &mut Ui, glyph: Icon) -> Response {
 
 pub(crate) fn spinning_icon_button(ui: &mut Ui, glyph: Icon, spinning: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::exclude(ui.ctx(), rect);
     let palette = palette();
     let fill = if spinning { Color32::TRANSPARENT } else { action_fill(&response, false) };
@@ -771,7 +762,6 @@ fn painted_icon_button(
     icon_size: f32,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(button_size), Sense::click());
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::exclude(ui.ctx(), rect);
     let palette = palette();
     let fill = match state {
@@ -1106,7 +1096,7 @@ mod tests {
     }
 
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn modal_backdrop_is_not_clipped_below_the_caption() {
         use super::*;
@@ -1208,7 +1198,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn modal_backdrop_owns_clicks_over_caption_controls() {
         use crate::app::window_chrome;

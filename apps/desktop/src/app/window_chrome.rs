@@ -1,18 +1,18 @@
 //! Shared client title bar. Native hit testing uses the same rectangles as painting.
 use egui::{Color32, Pos2, Rect};
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use egui::{Sense, Stroke, Vec2};
 
 pub(crate) const HEIGHT: f32 = 44.0;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 const BUTTON_SIZE: f32 = 32.0;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 const BUTTON_SPACING: f32 = 4.0;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 const RIGHT_PADDING: f32 = 12.0;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 const CONTROLS_LEFT_GAP: f32 = 8.0;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) const CONTROLS_WIDTH: f32 = BUTTON_SIZE * 3.0 + BUTTON_SPACING * 2.0 + RIGHT_PADDING;
 
 #[derive(Clone, Copy, Default)]
@@ -30,7 +30,7 @@ pub(crate) struct Geometry {
     pub excluded: Vec<Rect>,
     pub buttons: [Option<Rect>; 3],
     pub drag_enabled: bool,
-    pub background: Option<Color32>,
+    background: Option<(Color32, egui::Theme)>,
     pub controls_visibility: Option<f32>,
     pub overlay_dim: f32,
     pub header_masks: Vec<(Rect, f32)>,
@@ -111,7 +111,7 @@ pub(crate) fn bounded_ui<R>(
 pub(crate) fn reserve_width(ctx: &egui::Context) -> f32 {
     #[cfg(target_os = "macos")]
     { let _ = ctx; 0.0 }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     { if state(ctx).fullscreen { 0.0 } else { CONTROLS_WIDTH + CONTROLS_LEFT_GAP } }
 }
 pub(crate) fn header(ctx: &egui::Context, rect: Rect) {
@@ -136,11 +136,10 @@ pub(crate) fn exclude(ctx: &egui::Context, rect: Rect) {
 pub(crate) fn set_background(ctx: &egui::Context, color: Color32) {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Geometry>(geometry_id())
-            .background = Some(color)
+            .background = Some((color, crate::ui::theme()))
     });
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn set_controls_visibility(ctx: &egui::Context, visibility: f32) {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Geometry>(geometry_id())
@@ -197,7 +196,7 @@ pub(crate) fn fallback_header(ui: &mut egui::Ui) {
         .frame(egui::Frame::new().fill(crate::ui::palette().background))
         .show(ui, |ui| {
             header(ui.ctx(), ui.max_rect());
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             ui.painter().text(
                 ui.max_rect().left_center() + Vec2::new(16.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -208,7 +207,7 @@ pub(crate) fn fallback_header(ui: &mut egui::Ui) {
         });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn paint_controls(ctx: &egui::Context) {
     let state = state(ctx);
     let geometry = geometry(ctx);
@@ -277,8 +276,11 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
 
     let mut painter = ctx.layer_painter(controls_layer());
     painter.set_opacity(visibility);
-    let palette = crate::ui::palette();
-    let style = ctx.global_style();
+    // The reader restores the interface theme before the final caption pass.
+    // Keep controls and hover fills on the same theme as their header.
+    let palette = geometry.background.map_or_else(crate::ui::palette, |(_, theme)| {
+        crate::ui::theme_palette(theme)
+    });
     let dim = geometry.overlay_dim.clamp(0.0, 1.0);
     let apply_dim = |color: Color32| -> Color32 {
         if dim <= 0.0 {
@@ -295,7 +297,7 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
     painter.rect_filled(
         controls,
         0.0,
-        apply_dim(geometry.background.unwrap_or(palette.background)),
+        apply_dim(geometry.background.map_or(palette.background, |(color, _)| color)),
     );
     for (index, btn_rect) in buttons.into_iter().enumerate() {
         if hovered[index] || pressed[index] {
@@ -305,9 +307,9 @@ pub(crate) fn paint_controls(ctx: &egui::Context) {
                 apply_dim(if index == 2 {
                     Color32::from_rgb(196, 43, 28)
                 } else if pressed[index] {
-                    style.visuals.widgets.active.weak_bg_fill
+                    palette.active_weak_fill
                 } else {
-                    style.visuals.widgets.hovered.weak_bg_fill
+                    palette.hovered_weak_fill
                 }),
             );
         }
@@ -361,9 +363,30 @@ pub(crate) fn take_close_request(ctx: &egui::Context) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_uses_reader_theme_even_after_the_interface_theme_is_restored() {
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let palette = crate::ui::theme_palette(theme);
+            let mut output = ctx.run_ui(Default::default(), |_| {
+                begin_frame(&ctx);
+                ctx.data_mut(|data| {
+                    data.get_temp_mut_or_default::<Geometry>(geometry_id()).background =
+                        Some((palette.background, theme));
+                });
+                paint_controls(&ctx);
+            });
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == palette.text
+            )));
+        }
+    }
+
     #[test]
     fn caption_rectangles_stay_inside_header_across_widths_and_fullscreen() {
         let ctx = egui::Context::default();

@@ -5,11 +5,11 @@ use super::{
     dialog_action_button, navigation_button, paint_icon, palette, prepare_shelf_menu,
 };
 use crate::async_task::TaskResult;
-use crate::library::LibraryImportBatch;
-use crate::platform::UserEvent;
+use crate::library::{LibraryImportBatch, LocalLibrary};
 use crate::ui::{ActionTipExt as _, dialog_actions, dialog_submit_button};
 use egui::{RichText, Vec2};
 use rebook_formats::BookFormat;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -97,6 +97,10 @@ pub(super) struct ImportState {
     progress: Option<(usize, usize, String)>,
     pub(super) deferred_metadata: Vec<LibraryMetadataUpdate>,
     pub(super) deferred_opens: Vec<PathBuf>,
+    pub(super) deferred_removals: Vec<String>,
+    queue: VecDeque<(u64, Commit)>,
+    writer: Option<u64>,
+    sync_done: Option<super::SyncTaskMessage>,
 }
 
 impl Drop for ImportState {
@@ -119,10 +123,73 @@ pub(crate) struct Report {
 pub(crate) enum Event {
     Picked(Vec<PathBuf>),
     Progress(usize, usize, String),
-    Finished(Report),
+    Ready(Commit),
+    Committed(Result<Published, String>),
 }
 
 pub(crate) type ShelfImportTaskMessage = TaskResult<Event>;
+
+// Only ready-to-publish changes enter this queue. No network, book parsing
+// or file scanning happens while a worker owns the manifest.
+pub(crate) enum Commit {
+    Local(LibraryImportBatch, Report),
+    Download(LibraryImportBatch, PathBuf, u64),
+    Cover(String, tempfile::TempPath),
+}
+
+pub(crate) enum Published {
+    Local(Report),
+    Download(Vec<LibraryBook>, u64),
+    Cover(String),
+}
+
+impl Commit {
+    pub(super) fn stage_cover(root: &Path, id: String, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.write_all(bytes)?;
+        Ok(Self::Cover(id, file.into_temp_path()))
+    }
+
+    fn publish(
+        self,
+        root: &Path,
+        store: Option<SyncStore>,
+        settings: &crate::sync::SyncSettings,
+    ) -> crate::library::LibraryResult<Published> {
+        match self {
+            Self::Local(batch, mut report) => {
+                let staged = batch.staged_books().len();
+                report.added = batch.finish()?;
+                report.duplicates += staged - report.added.len();
+                if let Some(store) = store {
+                    for book in &report.added {
+                        if let Err(error) = store.set_book_present(&book.id, true) {
+                            tracing::warn!(%error, "failed to register imported book membership");
+                        }
+                    }
+                }
+                Ok(Published::Local(report))
+            }
+            Self::Download(batch, cache_path, total) => {
+                // A removal can land after the cloud download was planned.
+                let removed = if let Some(store) = &store {
+                    store.is_locally_removed(&batch.staged_books()[0].id)?
+                } else {
+                    false
+                };
+                let added = if removed { Vec::new() } else { batch.finish()? };
+                std::fs::remove_file(cache_path).ok();
+                Ok(Published::Download(added, total))
+            }
+            Self::Cover(id, path) => {
+                LocalLibrary::store_missing_cover_from(root, &id, &std::fs::read(path)?)?;
+                crate::sync::acknowledge_downloaded_cover(settings, &id)?;
+                Ok(Published::Cover(id))
+            }
+        }
+    }
+}
 
 fn scan(
     root: &Path,
@@ -182,9 +249,8 @@ fn run(
     mut batch: LibraryImportBatch,
     source: Source,
     cancel: &AtomicBool,
-    store: Option<SyncStore>,
     mut progress: impl FnMut(usize, usize, &Path),
-) -> Result<Report, String> {
+) -> Commit {
     let mut report = Report::default();
     let paths = match source {
         Source::Files(paths) => paths,
@@ -213,15 +279,7 @@ fn run(
     if !report.cancelled && !paths.is_empty() {
         progress(paths.len(), paths.len(), Path::new(""));
     }
-    report.added = batch.finish().map_err(|e| e.to_string())?;
-    if let Some(store) = store {
-        for book in &report.added {
-            if let Err(error) = store.set_book_present(&book.id, true) {
-                tracing::warn!(%error, "failed to register imported book membership");
-            }
-        }
-    }
-    Ok(report)
+    Commit::Local(batch, report)
 }
 
 impl ImportState {
@@ -240,7 +298,29 @@ impl ImportState {
     }
 
     pub(super) fn writing(&self) -> bool {
-        self.batch_pending() && self.task.pending.is_none()
+        self.writer.is_some()
+    }
+
+    pub(super) fn has_commits(&self, id: u64) -> bool {
+        self.writer == Some(id) || self.queue.iter().any(|(pending, _)| *pending == id)
+    }
+
+    pub(super) fn defer_sync(&mut self, message: super::SyncTaskMessage) {
+        self.sync_done = Some(message);
+    }
+
+    pub(super) fn invalidate_sync(&mut self) {
+        self.sync_done = None;
+    }
+
+    fn enqueue(&mut self, id: u64, job: Commit) {
+        // A user import only waits for the current local disk write, even if a
+        // large sync has already delivered a queue of downloaded books.
+        if matches!(job, Commit::Local(..)) {
+            self.queue.push_front((id, job));
+        } else {
+            self.queue.push_back((id, job));
+        }
     }
 
     pub(super) fn pick_files(&mut self) {
@@ -261,25 +341,15 @@ impl ShelfFeature {
     pub(super) fn spawn_import(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
+        send: impl Fn(ShelfImportTaskMessage) + Send + Clone + 'static,
     ) {
+        self.spawn_commit(runtime, send.clone());
         let imports = &mut self.imports;
-        if imports.task.pending.is_none() {
-            return;
-        }
-        // Sync may still deliver new books or covers. Wait for its terminal
-        // event before snapshotting the manifest, without polling the worker.
-        if imports.batch_pending() && self.sync.task.is_pending() {
-            return;
-        }
         let Some(request) = imports.task.take_pending() else {
             return;
         };
         let id = request.id;
-        let proxy = proxy.clone();
-        let notify = move |result| {
-            let _ = proxy.send_event(UserEvent::ShelfImport(TaskResult { id, result }));
-        };
+        let notify = move |result| send(TaskResult { id, result });
         let worker = match request.payload {
             Request::PickFiles | Request::PickFolder => runtime.spawn(async move {
                 let picker = rfd::AsyncFileDialog::new();
@@ -304,12 +374,11 @@ impl ShelfFeature {
             }),
             Request::Import(source, cancel) => {
                 let batch = self.shelf.library.begin_import_batch();
-                let store = self.local_store.clone();
                 let send = notify.clone();
                 runtime.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let mut last = None::<Instant>;
-                        run(batch, source, &cancel, store, |done, total, path| {
+                        run(batch, source, &cancel, |done, total, path| {
                             if done == total
                                 || last.is_none_or(|at| at.elapsed() >= Duration::from_millis(80))
                             {
@@ -324,34 +393,117 @@ impl ShelfFeature {
                         })
                     })
                     .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r);
-                    notify(result.map(Event::Finished));
+                    .map_err(|e| e.to_string());
+                    notify(result.map(Event::Ready));
                 })
             }
         };
         imports.task.attach_worker(worker);
     }
 
-    pub(crate) fn complete_import(&mut self, message: ShelfImportTaskMessage) {
-        if let Ok(Event::Progress(done, total, name)) = message.result {
-            if matches!(
-                self.imports.task.in_flight(message.id),
-                Some(Request::Import(..))
-            ) {
-                self.imports.progress = Some((done, total, name));
-            }
+    fn spawn_commit(
+        &mut self,
+        runtime: &tokio::runtime::Runtime,
+        send: impl Fn(ShelfImportTaskMessage) + Send + Clone + 'static,
+    ) {
+        if self.imports.writing() {
             return;
         }
-        let Some(request) = self.imports.task.complete(message.id) else {
+        while let Some((id, job)) = self.imports.queue.pop_front() {
+            if self.imports.task.in_flight(id).is_none() && self.sync.task.in_flight(id).is_none() {
+                // The account or task was replaced. Clean staging files off the UI thread.
+                runtime.spawn_blocking(move || drop(job));
+                continue;
+            }
+            self.imports.writer = Some(id);
+            let root = self.shelf.library.root().to_owned();
+            let settings = self.sync.settings.clone();
+            let store = self.local_store.clone();
+            runtime.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    job.publish(&root, store, &settings)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                send(TaskResult {
+                    id,
+                    result: Ok(Event::Committed(result)),
+                });
+            });
+            break;
+        }
+    }
+
+    fn committed(&mut self, id: u64, result: Result<Published, String>) {
+        if self.imports.writer != Some(id) {
             return;
-        };
+        }
+        self.imports.writer = None;
+        // A committed local file remains valid if the user switched accounts
+        // mid-write, but its progress/error must not affect the new sync.
+        let current = self.sync.task.in_flight(id).is_some();
+        match result {
+            Ok(Published::Local(report)) => {
+                if let Some(request) = self.imports.task.complete(id) {
+                    self.finish_local(request, report);
+                }
+            }
+            Ok(Published::Download(added, total)) => {
+                if !added.is_empty() {
+                    self.shelf.library.adopt_imports(added);
+                    self.refresh_read_activity();
+                }
+                if current {
+                    self.sync.button.book_ready(total);
+                }
+            }
+            Ok(Published::Cover(book_id)) => {
+                self.shelf.library.adopt_cover(&book_id);
+                self.view_cache.list = None;
+                self.pane.covers.remove(&book_id);
+            }
+            Err(error) => self.import_failed(id, error),
+        }
+        self.apply_deferred_library_changes();
+        if let Some(message) = self.imports.sync_done.take() {
+            self.complete_sync(message);
+        }
+    }
+
+    fn import_failed(&mut self, id: u64, error: String) {
+        if self.sync.task.in_flight(id).is_some() {
+            self.sync.import_error = Some(format!(
+                "{}: {error}",
+                self.language
+                    .text("导入云端书籍失败", "Failed to import a cloud book")
+            ));
+        } else if self.imports.task.complete(id).is_some() {
+            self.imports.progress = None;
+            self.show_error(format!(
+                "{}: {error}",
+                self.language.text("导入失败", "Import failed")
+            ));
+        }
+    }
+
+    pub(crate) fn complete_import(&mut self, message: ShelfImportTaskMessage) {
+        let id = message.id;
         match message.result {
-            Ok(Event::Picked(paths)) => match request {
-                Request::PickFiles if !paths.is_empty() => {
+            Err(error) => self.import_failed(id, error),
+            Ok(Event::Ready(job)) => self.imports.enqueue(id, job),
+            Ok(Event::Committed(result)) => self.committed(id, result),
+            Ok(Event::Progress(done, total, name)) => {
+                if matches!(self.imports.task.in_flight(id), Some(Request::Import(..))) {
+                    self.imports.progress = Some((done, total, name));
+                }
+            }
+            Ok(Event::Picked(paths)) => match self.imports.task.complete(id) {
+                Some(Request::PickFiles) if !paths.is_empty() => {
                     self.imports.start(Source::Files(paths.into()))
                 }
-                Request::PickFolder => {
+                Some(Request::PickFolder) => {
                     if let Some(folder) = paths.into_iter().next()
                         && let Some(dialog) = &mut self.imports.dialog
                     {
@@ -360,37 +512,36 @@ impl ShelfFeature {
                 }
                 _ => {}
             },
-            Ok(Event::Finished(mut report)) => {
-                self.imports.progress = None;
-                let summary = report.summary(self.language);
-                let imported = !report.added.is_empty();
-                let failed = !imported && (report.failed != 0 || report.unreadable != 0);
-                if imported {
-                    self.shelf
-                        .library
-                        .adopt_imports(std::mem::take(&mut report.added));
-                    self.request_file_sync();
-                }
-                if let Request::Import(Source::Folder(_, formats), _) = request
-                    && !report.cancelled
-                    && !failed
-                    && (report.duplicates != 0 || imported)
-                {
-                    self.imports.saved_formats = formats.saved();
-                    self.persist_shelf_ui_state();
-                }
-                if failed {
-                    self.show_error(summary);
-                } else {
-                    self.show_notice(summary);
-                }
-            }
-            Err(error) => self.show_error(format!(
-                "{}: {error}",
-                self.language.text("导入失败", "Import failed")
-            )),
-            Ok(Event::Progress(..)) => unreachable!(),
         }
+    }
+
+    fn finish_local(&mut self, request: Request, mut report: Report) {
+        self.imports.progress = None;
+        let summary = report.summary(self.language);
+        let imported = !report.added.is_empty();
+        let failed = !imported && (report.failed != 0 || report.unreadable != 0);
+        if imported {
+            self.shelf
+                .library
+                .adopt_imports(std::mem::take(&mut report.added));
+            self.request_file_sync();
+        }
+        if let Request::Import(Source::Folder(_, formats), _) = request
+            && !report.cancelled
+            && !failed
+            && (report.duplicates != 0 || imported)
+        {
+            self.imports.saved_formats = formats.saved();
+            self.persist_shelf_ui_state();
+        }
+        if failed {
+            self.show_error(summary);
+        } else {
+            self.show_notice(summary);
+        }
+    }
+
+    fn apply_deferred_library_changes(&mut self) {
         // Apply edits arriving from independent reader windows after the
         // batch's manifest has been adopted, even on cancellation or error.
         if !self.imports.writing() {
@@ -401,6 +552,9 @@ impl ShelfFeature {
                     Ok(false) => {}
                     Err(error) => self.show_error(error.to_string()),
                 }
+            }
+            for id in std::mem::take(&mut self.imports.deferred_removals) {
+                self.remove_book(&id);
             }
             for path in std::mem::take(&mut self.imports.deferred_opens) {
                 self.open_book(&path);
@@ -559,8 +713,6 @@ impl ImportState {
                     let finalizing = self.progress.as_ref().is_some_and(|(done, total, _)| done == total);
                     if stopping {
                         ui.label(language.text("正在取消…", "Cancelling…"));
-                    } else if !self.writing() {
-                        ui.label(language.text("正在等待书架同步完成…", "Waiting for library sync…"));
                     } else if let Some((done, total, name)) = &self.progress {
                         ui.add(egui::ProgressBar::new(*done as f32 / *total as f32)
                             .desired_width(width).desired_height(7.0).fill(p.accent));
@@ -582,7 +734,7 @@ impl ImportState {
         if let Some(Request::Import(_, stop)) = self.task.active() {
             if cancel || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
-                if self.writing() {
+                if self.task.pending.is_none() {
                     stop.store(true, Ordering::Relaxed);
                 } else {
                     self.task.cancel();

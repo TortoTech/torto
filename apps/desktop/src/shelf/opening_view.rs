@@ -142,7 +142,6 @@ impl OpeningShell {
         );
         let screen = root.ctx().content_rect();
         let format = rebook_formats::BookFormat::from_file_name(&self.book.file_name);
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             crate::app::window_chrome::header(
                 root.ctx(),
@@ -178,7 +177,6 @@ impl OpeningShell {
                     ),
                     header.max,
                 );
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 let header = egui::Rect::from_min_max(
                     header.min,
                     egui::pos2(
@@ -223,10 +221,7 @@ impl OpeningShell {
                     },
                 );
                 // Keep the same control positions while reader-dependent actions prepare.
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 let menu_left = header.right();
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let menu_left = header.right() - 44.0;
                 let is_focus = self.mode == crate::preferences::ReadingMode::Focus;
                 let slots = crate::reader::chrome::toolbar_slots(
                     screen.right(), menu_left, header.top() + 6.0, is_focus,
@@ -554,7 +549,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        #[cfg(target_os = "windows")]
+                        #[cfg(not(target_os = "macos"))]
                         crate::app::window_chrome::begin_frame(ui.ctx());
                         covers.begin_frame(ui.ctx());
                         shell.ui(
@@ -620,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn opening_header_title_is_centered_from_first_frame_and_clear_of_controls() {
         use crate::app::window_chrome;
         use crate::preferences::ReadingMode;

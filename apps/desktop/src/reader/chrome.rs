@@ -189,28 +189,12 @@ pub(crate) fn toc_row(
 }
 
 pub(crate) fn sidebar_frame(floating: bool) -> egui::Frame {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let margin = egui::Margin {
         top: ((super::egui_view::TOOLBAR_HEIGHT - super::egui_view::TOOLBAR_CONTROL_SIZE) / 2.0)
             as i8
             - i8::from(floating),
         right: 0,
         ..egui::Margin::same(8)
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let margin = if floating {
-        egui::Margin {
-            top: ((super::egui_view::TOOLBAR_HEIGHT - super::egui_view::TOOLBAR_CONTROL_SIZE) / 2.0)
-                as i8
-                - 1,
-            right: 0,
-            ..egui::Margin::same(8)
-        }
-    } else {
-        egui::Margin {
-            right: 0,
-            ..egui::Margin::same(8)
-        }
     };
     let frame = egui::Frame::new()
         .fill(crate::ui::palette().sidebar)

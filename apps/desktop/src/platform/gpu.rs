@@ -523,7 +523,11 @@ impl GpuState {
         let mut plan = None;
         let previous_texture = self.page_texture();
         let mut output = egui_ctx.run_ui(raw_input, |ui| {
+            #[cfg(target_os = "linux")]
+            super::linux::begin_frame(ui.ctx(), frame_state.maximized, window.fullscreen().is_some());
             plan = app.ui(ui, previous_texture);
+            #[cfg(target_os = "linux")]
+            super::linux::resize_cursor(ui.ctx());
         });
         let ui_finished = frame_started.elapsed();
         crate::ui::resolve_interface_font_fallbacks(egui_ctx, &output.shapes);

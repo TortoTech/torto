@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+mod linux_os;
 mod model;
 pub(crate) mod screenshots;
 #[cfg(test)]
@@ -765,19 +767,15 @@ fn collect_os() -> model::Os {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let version = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("VERSION_ID=")
-                    .map(|v| v.trim_matches('"').to_owned())
-            })
-        });
+    #[cfg(target_os = "linux")]
+    let version = Some(linux_os::collect_version());
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let version: Option<String> = None;
     model::Os {
         name: match std::env::consts::OS {
             "windows" => "Windows",
             "macos" => "macOS",
+            "linux" => "Linux",
             other => other,
         }
         .into(),

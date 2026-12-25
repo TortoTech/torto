@@ -515,10 +515,7 @@ fn panel_resize_pointer(
     covered_by_drawer: bool,
 ) -> Option<f32> {
     let viewport = ctx.content_rect();
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let top = viewport.top();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let top = viewport.top() + TOOLBAR_HEIGHT;
     let response = egui::Area::new(egui::Id::unique(id))
         .fade_in(false)
         .order(if covered_by_drawer {
@@ -557,7 +554,6 @@ fn panel_resize_pointer(
     }
     // The divider owns its strip through the integrated title bar as well.
     // Resizing there must not also start a native window drag.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     crate::app::window_chrome::exclude(ctx, response.rect);
     response
         .dragged()
@@ -766,7 +762,6 @@ impl DesktopReader {
             }
         }
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let screen = ctx.content_rect();
             crate::app::window_chrome::header(
@@ -778,10 +773,8 @@ impl DesktopReader {
                 color32(self.reader.style().background),
             );
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.window_menu(&ctx);
         if self.completion.is_some() {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
             egui::Panel::top("completion-header-space")
                 .exact_size(TOOLBAR_HEIGHT)
                 .show(root_ui, |_| {});
@@ -807,7 +800,6 @@ impl DesktopReader {
                     Vec2::new(ui.available_width(), TOOLBAR_HEIGHT), egui::Sense::hover(),
                 );
                 toolbar_rect = header_rect;
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 {
                     let right = (ctx.content_rect().right()
                         - crate::app::window_chrome::reserve_width(&ctx)
@@ -897,7 +889,6 @@ impl DesktopReader {
                 });
                 let opacity = self.toolbar_opacity();
                 paint_reader_header(ui.painter(), header_rect, background_ui, opacity, scroll);
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::set_controls_visibility(&ctx, opacity);
                 let toolbar_hover_blocked = interaction_blocked
                     || floating_sidebar_visible
@@ -906,13 +897,7 @@ impl DesktopReader {
                     || self.ui.overlay != ReaderOverlay::None
                     || self.ui.overlay_visible()
                     || ctx.memory(|memory| memory.top_modal_layer().is_some());
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::bounded_ui(ui, toolbar_rect, |ui| {
-                    self.toolbar(ui, toolbar_hover_blocked);
-                });
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(toolbar_rect));
                     self.toolbar(ui, toolbar_hover_blocked);
                 });
             });
@@ -960,7 +945,6 @@ impl DesktopReader {
         }
         self.image_preview_overlay(&ctx);
         self.media_preview_overlay(&ctx);
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.preview_is_open() {
             crate::app::window_chrome::block_drag(&ctx);
         }
@@ -968,10 +952,7 @@ impl DesktopReader {
         self.pdf_toc_review(&ctx);
         self.highlight_delete_dialog(&ctx);
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let pointer_over_header = crate::app::window_chrome::state(&ctx).header_hovered;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let pointer_over_header = false;
         let now = Instant::now();
         let (pointer_pos, pointer_active) = ctx.input(|input| {
             let pos = input.pointer.hover_pos().or(input.pointer.interact_pos());
@@ -2685,7 +2666,6 @@ impl DesktopReader {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn window_menu(&mut self, ctx: &egui::Context) {
         let toolbar_opacity = self.toolbar_opacity();
         if toolbar_opacity == 0.0 {
@@ -2739,13 +2719,10 @@ impl DesktopReader {
         };
         #[cfg(target_os = "macos")]
         let left = left.max(crate::app::window_chrome::left_edge(ctx));
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let menu_left = screen.right()
             - crate::app::window_chrome::reserve_width(ctx)
             - TOOLBAR_CONTROL_SIZE
             - 12.0;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let menu_left = page_rect.right() - TOOLBAR_CONTROL_SIZE - 12.0;
         let y = screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5;
         let left_opacity = self.left_toolbar_opacity(sidebar_progress) * toolbar_opacity;
         if left_opacity > 0.02 {
@@ -2798,7 +2775,6 @@ impl DesktopReader {
         let text_button_left = slots.font;
         if hovered {
             let extra_rect = slots.extras;
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
             crate::app::window_chrome::exclude(ctx, extra_rect);
             egui::Area::new(egui::Id::unique("reader-right-extra-controls"))
                 .fade_in(false)
@@ -3021,13 +2997,6 @@ impl DesktopReader {
                                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
                             |ui| {
                                 ui.add_space(12.0);
-                                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                                if icon_button(ui, Icon::Menu)
-                                    .action_tip(self.language.text("菜单", "Menu"))
-                                    .clicked()
-                                {
-                                    self.toggle_menu();
-                                }
                                 if !self.is_focus_mode() {
                                     ui.allocate_space(Vec2::splat(TOOLBAR_CONTROL_SIZE));
                                 }
@@ -3036,15 +3005,7 @@ impl DesktopReader {
                     }
                 });
             });
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let hovered = crate::app::window_chrome::state(ui.ctx()).header_hovered;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let hovered = ui.ctx().input(|input| {
-            input
-                .pointer
-                .hover_pos()
-                .is_some_and(|position| hover_rect.contains(position))
-        });
         if self.set_toolbar_hovered(hovered && !hover_blocked) {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
@@ -3068,7 +3029,6 @@ impl DesktopReader {
                     if pending {
                         let (rect, response) =
                             ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::click());
-                        #[cfg(any(target_os = "windows", target_os = "macos"))]
                         crate::app::window_chrome::exclude(ui.ctx(), rect);
                         crate::ui::LoadingSpinner::new()
                             .color(palette().accent)
@@ -3239,7 +3199,6 @@ impl DesktopReader {
         if scrim_rect.width() <= 0.0 {
             return self.floating_sidebar_panel(ctx, screen, progress);
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::app::window_chrome::dim_header(
             ctx,
             0.31 * progress,
@@ -3255,13 +3214,10 @@ impl DesktopReader {
             .show(ctx, |ui| {
                 ui.set_clip_rect(scrim_rect);
                 ui.allocate_space(scrim_rect.size());
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 let paint_rect = Rect::from_min_max(
                     Pos2::new(scrim_rect.left(), screen.top() + TOOLBAR_HEIGHT),
                     screen.max,
                 );
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let paint_rect = scrim_rect;
                 ui.painter().with_clip_rect(paint_rect).rect_filled(
                     scrim_rect,
                     0.0,
@@ -3298,9 +3254,6 @@ impl DesktopReader {
 
     fn focus_assistant_overlay(&mut self, ctx: &egui::Context, page_rect: Rect) {
         self.sync_focus_chat_session();
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let viewport = ctx.content_rect();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let viewport = crate::app::window_chrome::body_rect(ctx);
         let content_right = self.focus_content_right(page_rect);
         self.focus_data_indicator_overlays(ctx, page_rect, viewport, content_right);
@@ -3578,9 +3531,6 @@ impl DesktopReader {
             .copied()
             .unwrap_or(0.0);
         let mut next_scroll_offset = scroll_offset;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let viewport = ctx.content_rect();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let viewport = crate::app::window_chrome::body_rect(ctx);
         let style = self.reader.style();
         let content_right = page_rect.left()
@@ -5786,13 +5736,6 @@ impl DesktopReader {
         reason = "the compact reader menu keeps its mutually exclusive mode actions together"
     )]
     fn menu(&mut self, ctx: &egui::Context) {
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let assistant_inset = if self.is_focus_mode() {
-            0.0
-        } else {
-            ASSISTANT_WIDTH * self.ui.assistant_motion.value.clamp(0.0, 1.0)
-        };
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let assistant_inset = crate::app::window_chrome::reserve_width(ctx);
         self.text_settings_popup(ctx, assistant_inset);
         self.selection_mode_popup(ctx);
@@ -5807,7 +5750,6 @@ impl DesktopReader {
             return;
         }
         let backdrop_rect = ctx.content_rect();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::app::window_chrome::dim_controls(ctx, 0.06 * progress);
         let backdrop = egui::Area::new(egui::Id::unique("reader-menu-backdrop"))
             .fade_in(false)
@@ -9681,10 +9623,7 @@ pub(crate) fn paint_toolbar_title(
 ) {
     // The title follows the body center. Controls only constrain its available
     // width, so asymmetric native caption buttons cannot shift the title.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let right_controls_width = TOOLBAR_CONTROL_SIZE;
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let right_controls_width = TOOLBAR_CONTROL_SIZE * 2.0 + 12.0;
     let title_clip = Rect::from_min_max(
         Pos2::new(
             toolbar_rect.left()
@@ -9698,7 +9637,6 @@ pub(crate) fn paint_toolbar_title(
             toolbar_rect.bottom(),
         ),
     );
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let title_clip = {
         let mut title_clip = title_clip;
         for rect in crate::app::window_chrome::geometry(ui.ctx()).excluded {
@@ -10140,7 +10078,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn opening_sidebar_header_and_toc_match_loaded_reader_with_and_without_cover_texture() {
         use crate::app::window_chrome;
@@ -10413,7 +10351,7 @@ mod reference_suggestion_label_tests {
     /// carry that paragraph into the conversation, exactly as opening the panel
     /// on it would; the paragraph left behind keeps its own reference, and a
     /// closed panel leaves the context alone.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn opening_toolbar_icons_are_dim_from_first_frame_and_opaque_when_ready() {
         use crate::app::window_chrome;
@@ -10540,7 +10478,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn pdf_header_buttons_keep_their_slots_from_opening_through_loaded_source_states() {
         use crate::app::window_chrome;
@@ -10651,7 +10589,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn reader_header_hover_is_suppressed_until_the_backdrop_is_gone() {
         use crate::app::window_chrome;
@@ -10691,7 +10629,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn window_header_spans_pinned_panels_and_native_hover_reveals_reader_actions() {
         use crate::app::window_chrome;
@@ -10773,7 +10711,7 @@ mod reference_suggestion_label_tests {
     }
     use rebook_layout::ReaderStyle;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn window_controls_follow_reader_header_visibility_without_moving_the_canvas() {
         use crate::app::window_chrome;
@@ -10816,7 +10754,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn reader_side_panels_do_not_reveal_hidden_window_controls() {
         use crate::app::window_chrome;
@@ -10866,7 +10804,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn reader_title_tracks_body_center_and_leaves_room_for_both_action_groups() {
         use crate::app::window_chrome;
@@ -11067,7 +11005,6 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn dragging_a_divider_in_the_header_does_not_drag_the_window() {
         use crate::app::window_chrome;
@@ -11092,7 +11029,6 @@ mod reference_suggestion_label_tests {
         assert_eq!(resized, Some(280.0));
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn side_panel_headers_and_dividers_cover_the_title_bar_in_both_modes() {
         use crate::app::window_chrome;
@@ -11145,7 +11081,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn three_column_headers_leave_caption_buttons_and_menu_clear() {
         use crate::app::window_chrome;
@@ -11279,7 +11215,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn focus_sidebar_spans_caption_and_scrim_dims_window_controls() {
         use crate::app::window_chrome;
@@ -11372,7 +11308,7 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn focus_sidebar_scrim_closes_on_an_outside_click() {
         let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
@@ -11618,7 +11554,7 @@ mod reference_suggestion_label_tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     fn image_preview_backdrop_covers_header_and_caption_controls() {
         use crate::app::window_chrome;
         let ctx = egui::Context::default();

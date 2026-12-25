@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod window_chrome;
 mod fonts;
 
@@ -248,7 +247,6 @@ impl DesktopApp {
         page_texture: Option<ReaderPageTexture>,
     ) -> Option<ReaderFramePlan> {
         let ui_started = std::time::Instant::now();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         window_chrome::begin_frame(ui.ctx());
         self.reconcile_state(ui.ctx());
         self.shelf.update_open_viewport(ui);
@@ -353,12 +351,10 @@ impl DesktopApp {
                 reader.report_settings_error(error);
             }
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             if window_chrome::geometry(ui.ctx()).header.is_none() {
                 window_chrome::fallback_header(ui);
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
             if self.view.reader.is_none() {
                 window_chrome::set_controls_visibility(ui.ctx(), 1.0);
             }
@@ -458,7 +454,6 @@ impl DesktopApp {
                 ],
             );
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         window_chrome::paint_controls(ui.ctx());
         self.sample_memory(ui.ctx());
         plan
@@ -744,7 +739,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn update_shelf_sync_progress(&mut self, message: SyncProgressMessage) {
-        if matches!(&message.progress,crate::sync::SyncProgress::Stage {stage:crate::sync::SyncStage::ReadingApplied,..}) {self.view.cloud_resume_check=true;}
+        if message.stage == crate::sync::SyncStage::ReadingApplied {
+            self.view.cloud_resume_check = true;
+        }
         self.shelf.update_sync_progress(message);
     }
 

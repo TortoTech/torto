@@ -4592,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-app-core"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -4637,6 +4637,7 @@ dependencies = [
  "skrifa 0.48.0",
  "syntect",
  "sys-locale",
+ "tempfile",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -4647,7 +4648,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-desktop"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -4700,6 +4701,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "skrifa 0.48.0",
+ "tempfile",
  "tokio",
  "tracing",
  "unicode-segmentation",
@@ -4713,7 +4715,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-formats"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -4751,7 +4753,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-html"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "color",
  "cssparser",
@@ -4763,7 +4765,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-inspect"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "rebook-formats",
  "rebook-publication",
@@ -4774,7 +4776,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-layout"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "fast_image_resize",
  "hyphenation",
@@ -4795,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-macos-open-file"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "objc2 0.5.2",
  "objc2-app-kit 0.2.2",
@@ -4804,7 +4806,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-macos-updater"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "rebook-app-core",
  "serde",
@@ -4815,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-math"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "fontique",
  "mathrax",
@@ -4825,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-publication"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "percent-encoding",
  "regex",
@@ -4836,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-reader"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "rebook-formats",
  "rebook-layout",
@@ -4850,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-renderer"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyrender",
  "kurbo",
@@ -4862,7 +4864,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-windows-text-input"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "egui",
  "windows",
@@ -4872,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "rebook-windows-window-background"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -6376,7 +6378,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "torto-android-bridge"
-version = "0.12.0-beta.1"
+version = "0.12.0-beta.2"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",

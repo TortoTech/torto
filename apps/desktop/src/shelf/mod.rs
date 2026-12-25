@@ -22,7 +22,6 @@ use sync_schedule::SyncSchedule;
 pub(crate) use sync_button::SyncButtonState;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fs;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -414,7 +413,9 @@ pub(crate) struct SyncTaskMessage {
 }
 pub(crate) struct SyncProgressMessage {
     pub(crate) id: u64,
-    pub(crate) progress: SyncProgress,
+    pub(crate) stage: SyncStage,
+    completed: u64,
+    total: u64,
 }
 pub(crate) use import::ShelfImportTaskMessage;
 
@@ -683,6 +684,10 @@ impl ShelfFeature {
     }
 
     fn remove_book(&mut self, id: &str) {
+        if self.imports.writing() {
+            self.imports.deferred_removals.push(id.to_owned());
+            return;
+        }
         if self.open_books.contains(id) {
             self.show_error(self.language.text("请先关闭这本书的阅读窗口，再移除书籍。", "Close this book’s reader window before removing it.").into());
             return;
@@ -753,6 +758,7 @@ impl ShelfFeature {
         if changed {
             self.sync.monitor.invalidate();
             self.sync.task.cancel();
+            self.imports.invalidate_sync();
             self.sync.button = SyncButtonState::default();
             self.sync.schedule = SyncSchedule::default();
             self.read_activity.invalidate();
@@ -841,8 +847,7 @@ impl ShelfFeature {
         if self.read_activity.poll() {
             self.refresh_read_activity();
         }
-        // The batch owns the manifest until its completion event. Keep any
-        // ready results in their job slots and apply them to the merged list.
+        // Only a manifest commit conflicts with applying these results.
         if self.imports.writing() {
             return;
         }
@@ -913,7 +918,7 @@ impl ShelfFeature {
                 .local_store
                 .as_ref()
                 .map(|store| store.path().to_owned()),
-            running: self.sync.task.is_pending() || self.imports.batch_pending(),
+            running: self.sync.task.is_pending(),
             schedule: self.sync.schedule.clone(),
         }
     }
@@ -937,7 +942,7 @@ impl ShelfFeature {
         if matches!(mode,SyncMode::Full {..}) && let Some(store)=&self.local_store {
             self.sync.schedule.attach_signal(&store.wake().snapshot());
         }
-        if self.sync.task.is_pending() || self.imports.batch_pending() {
+        if self.sync.task.is_pending() {
             self.sync.schedule.request(mode);
             return;
         }
@@ -1112,9 +1117,13 @@ impl ShelfFeature {
             .update(runtime, self.local_store.clone(), key, move |message| {
                 let _ = wake.send_event(crate::platform::UserEvent::ShelfSyncCheck(message));
             });
-        self.spawn_import(runtime, proxy);
+        let import_proxy = proxy.clone();
+        self.spawn_import(runtime, move |message| {
+            let _ = import_proxy.send_event(crate::platform::UserEvent::ShelfImport(message));
+        });
 
         if let Some(request) = self.sync.task.take_pending() {
+            let root = self.shelf.library.root().to_owned();
             let proxy = proxy.clone();
             let worker = runtime.spawn(async move {
                 let id = request.id;
@@ -1139,22 +1148,41 @@ impl ShelfFeature {
                         {
                             tracing::warn!(%error, "failed to append WebDAV sync log");
                         }
-                        if let SyncProgress::Stage { stage, .. } = &progress {
-                            if *stage == SyncStage::Uploading {
+                        let prepare = match progress {
+                            SyncProgress::Stage { stage, completed, total } => {
+                                if stage == SyncStage::Uploading {
+                                    return;
+                                }
+                                if last_stage.replace(stage) == Some(stage)
+                                    && !matches!(stage, SyncStage::Books | SyncStage::UploadingBooks | SyncStage::ReadingApplied)
+                                {
+                                    return;
+                                }
+                                let _ = progress_proxy.send_event(crate::platform::UserEvent::ShelfSyncProgress(
+                                    SyncProgressMessage { id, stage, completed, total },
+                                ));
                                 return;
                             }
-                            if last_stage.replace(*stage) == Some(*stage)
-                                && !matches!(stage, SyncStage::Books | SyncStage::UploadingBooks | SyncStage::ReadingApplied)
-                            {
-                                return;
+                            SyncProgress::Downloaded { book, cache_path, books_total, .. } => {
+                                tokio::task::block_in_place(|| {
+                                    crate::library::LibraryImportBatch::from_remote(&root, *book)
+                                        .map(|batch| import::Commit::Download(batch, cache_path, books_total))
+                                })
                             }
-                        }
-                        let _ = progress_proxy.send_event(
-                            crate::platform::UserEvent::ShelfSyncProgress(SyncProgressMessage {
-                                id,
-                                progress,
-                            }),
-                        );
+                            SyncProgress::CoverDownloaded { book_id, bytes } => {
+                                tokio::task::block_in_place(|| {
+                                    import::Commit::stage_cover(&root, book_id, &bytes).map_err(Into::into)
+                                })
+                            }
+                        };
+                        // Prepare on the producer side to keep whole books and covers
+                        // out of the UI event queue, even on a fast WebDAV link.
+                        let result = prepare
+                            .map(import::Event::Ready)
+                            .map_err(|error| error.to_string());
+                        let _ = progress_proxy.send_event(crate::platform::UserEvent::ShelfImport(
+                            TaskResult { id, result },
+                        ));
                     },
                 )
                 .await
@@ -1202,6 +1230,12 @@ impl ShelfFeature {
     }
 
     pub(crate) fn complete_sync(&mut self, message: SyncTaskMessage) {
+        // Downloads were submitted before this terminal event. Do not report
+        // success or start another pass until their local writes are durable.
+        if self.sync.task.in_flight(message.id).is_some() && self.imports.has_commits(message.id) {
+            self.imports.defer_sync(message);
+            return;
+        }
         let Some(task) = self.sync.task.complete(message.id) else {
             return;
         };
@@ -1248,48 +1282,7 @@ impl ShelfFeature {
         if self.sync.task.in_flight(message.id).is_none() {
             return;
         }
-        match message.progress {
-            SyncProgress::Stage {
-                stage,
-                completed,
-                total,
-            } => {
-                self.sync.button.update_stage(stage, completed, total);
-            }
-            SyncProgress::Downloaded {
-                book,
-                cache_path,
-                books_total,
-                ..
-            } => {
-                match self.shelf.library.import_remote(*book) {
-                    Ok(imported) => {
-                        if imported {
-                            self.view_cache = ShelfViewCache::default();
-                            self.pane.covers.clear();
-                        }
-                        fs::remove_file(&cache_path).ok();
-                        self.sync.button.book_ready(books_total);
-                    }
-                    Err(error) => {
-                        self.sync.import_error = Some(format!(
-                            "{}: {error}",
-                            self.language
-                                .text("导入云端书籍失败", "Failed to import a cloud book")
-                        ));
-                    }
-                }
-            }
-            SyncProgress::CoverDownloaded { book_id, bytes } => {
-                self.view_cache.list = None;
-                let result = self.shelf.library.update_missing_covers(&[(book_id.clone(), bytes)])
-                    .and_then(|()| crate::sync::acknowledge_downloaded_cover(&self.sync.settings, &book_id));
-                match result {
-                    Ok(()) => self.pane.covers.remove(&book_id),
-                    Err(error) => self.sync.import_error = Some(error.to_string()),
-                }
-            }
-        }
+        self.sync.button.update_stage(message.stage, message.completed, message.total);
     }
 
     pub(crate) fn ui(&mut self, root_ui: &mut egui::Ui, interaction_blocked: bool) {
@@ -1322,7 +1315,6 @@ impl ShelfFeature {
         );
 
         // Top window header (always present on both Shelf and Statistics pages)
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         egui::Panel::top("shelf-window-header")
             .exact_size(crate::app::window_chrome::HEIGHT)
             .resizable(false)
@@ -1462,8 +1454,6 @@ impl ShelfFeature {
                     }),
             )
             .show(root_ui, |ui| {
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                self.shelf_header(ui, interaction_blocked, drawer_width);
                 let search_hint =
                     shelf_search_hint(self.language, self.shelf.library.books().len());
                 let search_response = egui::Frame::NONE
@@ -1629,18 +1619,15 @@ impl ShelfFeature {
                     let expanded_x = sidebar_right - nav_group_width - 10.0;
                     collapsed_x.max(expanded_x)
                 };
-                // On Windows, mirror the toggle's inset on the far side of the fixed
+                // Mirror the toggle's inset on the far side of the fixed
                 // icon rail. Keep history controls stationary as the drawer slides.
-                #[cfg(target_os = "windows")]
+                #[cfg(not(target_os = "macos"))]
                 let nav_left = toggle_rect.left() + SHELF_ICON_RAIL_WIDTH;
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let nav_left = toggle_rect.right() + crate::ui::TOOLBAR_GAP;
                 let nav_rect = egui::Rect::from_min_size(
                     egui::pos2(nav_left, row.top()),
                     Vec2::new(nav_group_width, row.height()),
                 );
                 let controls_union = toggle_rect.union(nav_rect);
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 crate::app::window_chrome::exclude(ui.ctx(), controls_union);
                 let can_back = self.can_nav_back();
                 let can_forward = self.can_nav_forward();

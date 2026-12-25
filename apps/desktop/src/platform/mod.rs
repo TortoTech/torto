@@ -7,7 +7,7 @@ mod gpu;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::capture_activation_token;
+pub(crate) use linux::{capture_activation_token, display_protocol};
 pub(crate) mod gpu_startup;
 #[cfg(test)]
 mod native_text_input_tests;

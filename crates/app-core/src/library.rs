@@ -55,40 +55,106 @@ pub struct LocalLibrary {
     books: Vec<LibraryBook>,
 }
 
-/// A single writer for one batch. Only metadata (including shared TOC arcs)
-/// is copied. Book bytes and covers are streamed/stored one book at a time.
+/// Preparation may overlap other library writers. Only finish() needs exclusive
+/// access, and it always merges into the latest committed manifest.
 pub struct LibraryImportBatch {
     library: LocalLibrary,
     original_len: usize,
+    staging: Option<tempfile::TempDir>,
 }
 
 impl LibraryImportBatch {
+    fn staging_root(&mut self) -> LibraryResult<&Path> {
+        if self.staging.is_none() {
+            self.staging = Some(
+                tempfile::Builder::new()
+                    .prefix(".import-")
+                    .tempdir_in(&self.library.root)?,
+            );
+        }
+        Ok(self.staging.as_ref().unwrap().path())
+    }
+
     pub fn add(&mut self, source: &Path) -> LibraryResult<bool> {
-        let (book, added) = self.library.stage_local(source)?;
+        let root = self.staging_root()?.to_owned();
+        let (book, added) = self.library.stage_local(source, &root)?;
         if added {
             self.library.books.push(book);
         }
         Ok(added)
     }
 
-    /// Commit completed books even when the caller stopped early. Write the
-    /// manifest once, instead of serializing every existing TOC for each file.
+    /// Prepare a downloaded book on the sync worker. Only metadata and paths
+    /// cross the UI queue, even if a large local import is about to commit.
+    pub fn from_remote(root: &Path, remote: RemoteLibraryBook) -> LibraryResult<Self> {
+        let mut batch = Self {
+            library: LocalLibrary {
+                root: root.to_owned(),
+                books: Vec::new(),
+            },
+            original_len: 0,
+            staging: None,
+        };
+        let book = LocalLibrary::stage_remote(batch.staging_root()?, remote)?;
+        batch.library.books.push(book);
+        Ok(batch)
+    }
+
+    pub fn staged_books(&self) -> &[LibraryBook] {
+        &self.library.books[self.original_len..]
+    }
+
+    /// Commit completed books even when cancelled. The caller serializes this
+    /// short step with other writers, never the scan, network or parsing.
     pub fn finish(mut self) -> LibraryResult<Vec<LibraryBook>> {
-        if self.library.books.len() == self.original_len {
+        if self.staged_books().is_empty() {
             return Ok(Vec::new());
         }
-        self.library.persist_books(&self.library.books)?;
-        Ok(self.library.books.split_off(self.original_len))
+        let mut added = self.library.books.split_off(self.original_len);
+        // Discard the scan's lookup snapshot before loading the current manifest.
+        drop(self.library.books);
+        let root = &self.library.root;
+        let mut manifest = read_manifest(root)?;
+        let existing: std::collections::HashSet<_> =
+            manifest.books.iter().map(|book| book.id.as_str()).collect();
+        added.retain(|book| !existing.contains(book.id.as_str()));
+        if added.is_empty() {
+            return Ok(added);
+        }
+
+        let mut published = PublishedAssets::default();
+        for book in &mut added {
+            published.promote(&mut book.path, &root.join(BOOKS_DIRECTORY))?;
+            if let Some(path) = &mut book.cover_path {
+                published.promote(path, &root.join(COVERS_DIRECTORY))?;
+            }
+        }
+        manifest.books.extend(added.iter().map(StoredBook::from));
+        write_json_atomic(&root.join(MANIFEST_FILE), &manifest)?;
+        published.0.clear();
+        Ok(added)
     }
 }
 
-impl Drop for LibraryImportBatch {
+/// Drop rolls back only files promoted by this commit. Duplicate books remain
+/// in their private temporary directory and never touch another writer's files.
+#[derive(Default)]
+struct PublishedAssets(Vec<PathBuf>);
+
+impl PublishedAssets {
+    fn promote(&mut self, path: &mut PathBuf, directory: &Path) -> io::Result<()> {
+        let target = directory.join(path.file_name().expect("staged asset name"));
+        fs::rename(&*path, &target)?;
+        self.0.push(target.clone());
+        *path = target;
+        Ok(())
+    }
+}
+
+impl Drop for PublishedAssets {
     fn drop(&mut self) {
-        for book in &self.library.books[self.original_len..] {
-            remove_if_exists_warn(&book.path);
-            if let Some(path) = &book.cover_path {
-                remove_if_exists_warn(path);
-            }
+        for path in &self.0 {
+            remove_if_exists_warn(path);
         }
     }
 }
@@ -118,6 +184,31 @@ struct StoredBook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cached_toc: Option<Vec<TocEntry>>,
     added_at: u64,
+}
+
+impl From<&LibraryBook> for StoredBook {
+    fn from(book: &LibraryBook) -> Self {
+        Self {
+            cached_toc: book.cached_toc.as_ref().map(|toc| toc.to_vec()),
+            id: book.id.clone(),
+            title: book.title.clone(),
+            authors: book.authors.clone(),
+            file_name: book.file_name.clone(),
+            storage_name: book
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            cover_name: book
+                .cover_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            added_at: book.added_at,
+        }
+    }
 }
 
 fn read_manifest(root: &Path) -> LibraryResult<StoredLibrary> {
@@ -220,6 +311,16 @@ impl LocalLibrary {
         Ok(Some(bytes.to_vec()))
     }
 
+    pub fn adopt_cover(&mut self, id: &str) {
+        if let Some(book) = self
+            .books
+            .iter_mut()
+            .find(|book| book.id == id && book.cover_path.is_none())
+        {
+            book.cover_path = Some(self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover")));
+        }
+    }
+
     /// In-memory adoption only; metadata I/O is performed by the opening worker.
     pub fn adopt_cached_toc(&mut self, id: &str, toc: Arc<[TocEntry]>) {
         if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
@@ -243,28 +344,36 @@ impl LocalLibrary {
         Ok(summary)
     }
 
-    /// The caller must serialize other manifest writers until finish/drop.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn begin_import_batch(&self) -> LibraryImportBatch {
         LibraryImportBatch {
-            library: Self { root: self.root.clone(), books: self.books.clone() },
+            library: Self {
+                root: self.root.clone(),
+                books: self.books.clone(),
+            },
             original_len: self.books.len(),
+            staging: None,
         }
     }
 
     pub fn adopt_imports(&mut self, added: Vec<LibraryBook>) {
         self.books.extend(added);
-        self.books.sort_by_key(|book| std::cmp::Reverse(book.added_at));
+        self.books
+            .sort_by_key(|book| std::cmp::Reverse(book.added_at));
     }
 
     pub fn import_for_open(&mut self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
-        let (book, added) = self.stage_local(source_path)?;
+        let (book, added) = self.stage_local(source_path, &self.root)?;
         if added {
             self.commit_staged(&book)?;
         }
         Ok((book, added))
     }
 
-    fn stage_local(&self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
+    fn stage_local(&self, source_path: &Path, root: &Path) -> LibraryResult<(LibraryBook, bool)> {
         if let Some(book) = self.books.iter().find(|book| book.path == source_path) {
             return Ok((book.clone(), false));
         }
@@ -304,15 +413,14 @@ impl LocalLibrary {
         let format = publication.format();
         let storage_name = format!("{id}.{}", format.storage_extension());
         let cover = publication.cover_bytes();
-        let cover_path =
-            cover.map(|_| self.root.join(COVERS_DIRECTORY).join(format!("{id}.cover")));
+        let cover_path = cover.map(|_| root.join(COVERS_DIRECTORY).join(format!("{id}.cover")));
         let book = LibraryBook {
             cached_toc: Some(publication.book().table_of_contents.clone().into()),
             id,
             title,
             authors: metadata.authors.clone(),
             file_name,
-            path: self.root.join(BOOKS_DIRECTORY).join(storage_name),
+            path: root.join(BOOKS_DIRECTORY).join(storage_name),
             cover_path,
             added_at: unix_timestamp_millis(),
         };
@@ -327,6 +435,12 @@ impl LocalLibrary {
         if self.books.iter().any(|book| book.id == remote.id) {
             return Ok(false);
         }
+        let book = Self::stage_remote(&self.root, remote)?;
+        self.commit_staged(&book)?;
+        Ok(true)
+    }
+
+    fn stage_remote(root: &Path, remote: RemoteLibraryBook) -> LibraryResult<LibraryBook> {
         let digest = format!("{:x}", Sha256::digest(&remote.content));
         if digest != remote.id || digest != remote.content_sha256 {
             return Err(
@@ -351,8 +465,7 @@ impl LocalLibrary {
             .as_deref()
             .or_else(|| publication.cover_bytes());
         let cover_path = cover.map(|_| {
-            self.root
-                .join(COVERS_DIRECTORY)
+            root.join(COVERS_DIRECTORY)
                 .join(format!("{}.cover", remote.id))
         });
         let book = LibraryBook {
@@ -361,13 +474,14 @@ impl LocalLibrary {
             title,
             authors,
             file_name: remote.file_name,
-            path: self.root.join(BOOKS_DIRECTORY).join(storage_name),
+            path: root.join(BOOKS_DIRECTORY).join(storage_name),
             cover_path,
             added_at: remote.added_at,
         };
-        Self::write_assets(&book, cover, |path| write_bytes_atomic(path, &remote.content))?;
-        self.commit_staged(&book)?;
-        Ok(true)
+        Self::write_assets(&book, cover, |path| {
+            write_bytes_atomic(path, &remote.content)
+        })?;
+        Ok(book)
     }
 
     fn import_file(&mut self, source_path: &Path) -> LibraryResult<bool> {
@@ -475,29 +589,7 @@ impl LocalLibrary {
     fn persist_books(&self, books: &[LibraryBook]) -> LibraryResult<()> {
         let stored = StoredLibrary {
             version: LIBRARY_VERSION,
-            books: books
-                .iter()
-                .map(|book| StoredBook {
-                    cached_toc: book.cached_toc.as_ref().map(|toc| toc.to_vec()),
-                    id: book.id.clone(),
-                    title: book.title.clone(),
-                    authors: book.authors.clone(),
-                    file_name: book.file_name.clone(),
-                    storage_name: book
-                        .path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or_default()
-                        .to_owned(),
-                    cover_name: book
-                        .cover_path
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned),
-                    added_at: book.added_at,
-                })
-                .collect(),
+            books: books.iter().map(StoredBook::from).collect(),
         };
         write_json_atomic(&self.root.join(MANIFEST_FILE), &stored)?;
         Ok(())
@@ -919,6 +1011,109 @@ mod tests {
         assert_eq!(library.books().len(), 1);
         assert_eq!(LocalLibrary::load_from(data).unwrap().books().len(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn remote_fixture(content: Vec<u8>) -> RemoteLibraryBook {
+        let id = format!("{:x}", Sha256::digest(&content));
+        RemoteLibraryBook {
+            id: id.clone(),
+            content_sha256: id,
+            title: "Cloud title".into(),
+            authors: vec!["Cloud author".into()],
+            file_name: "download.epub".into(),
+            content,
+            added_at: 123,
+            cover: Some(b"original cover".to_vec()),
+        }
+    }
+
+    #[test]
+    fn overlapping_imports_merge_latest_manifest_and_preserve_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let epub = root.path().join("source.epub");
+        build_fixture(&epub);
+        let txt = root.path().join("another.txt");
+        fs::write(&txt, "Another book").unwrap();
+        let data = root.path().join("library");
+        let mut library = LocalLibrary::load_from(data.clone()).unwrap();
+        let mut batch = library.begin_import_batch();
+        assert!(batch.add(&epub).unwrap());
+        assert!(batch.add(&txt).unwrap());
+        let remote = remote_fixture(fs::read(&epub).unwrap());
+        let cloud = LibraryImportBatch::from_remote(&data, remote.clone()).unwrap();
+        assert_eq!(fs::read_dir(data.join(BOOKS_DIRECTORY)).unwrap().count(), 0);
+        library.adopt_imports(cloud.finish().unwrap());
+        library
+            .update_metadata(&remote.id, "Edited", &["Author".into()])
+            .unwrap();
+
+        let added = batch.finish().unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].file_name, "another.txt");
+        let loaded = LocalLibrary::load_from(data.clone()).unwrap();
+        assert_eq!(loaded.books.len(), 2);
+        let book = loaded
+            .books
+            .iter()
+            .find(|book| book.id == remote.id)
+            .unwrap();
+        assert_eq!(book.title, "Edited");
+        assert_eq!(book.authors, ["Author"]);
+        assert_eq!(book.added_at, 123);
+        assert_eq!(fs::read(&book.path).unwrap(), remote.content);
+        assert_eq!(
+            fs::read(book.cover_path.as_ref().unwrap()).unwrap(),
+            b"original cover"
+        );
+        assert!(book.cached_toc.is_some());
+        assert_eq!(fs::read_dir(data.join(BOOKS_DIRECTORY)).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn dropping_or_failing_a_staged_import_never_removes_the_other_writer_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let epub = root.path().join("source.epub");
+        build_fixture(&epub);
+        let data = root.path().join("library");
+        let library = LocalLibrary::load_from(data.clone()).unwrap();
+        let remote = remote_fixture(fs::read(&epub).unwrap());
+        let abandoned = LibraryImportBatch::from_remote(&data, remote.clone()).unwrap();
+        let mut local = library.begin_import_batch();
+        local.add(&epub).unwrap();
+        let mut extra = Vec::new();
+        for n in 0..2 {
+            let path = root.path().join(format!("extra{n}.txt"));
+            fs::write(&path, format!("Extra book {n}")).unwrap();
+            extra.push(path);
+        }
+        let mut failed = library.begin_import_batch();
+        for path in [&epub, &extra[0], &extra[1]] {
+            assert!(failed.add(path).unwrap());
+        }
+        let winner = local.finish().unwrap().pop().unwrap();
+        drop(abandoned);
+        // Force an error after the first additional file has been promoted.
+        fs::remove_file(&failed.library.books.last().unwrap().path).unwrap();
+        assert!(failed.finish().is_err());
+        assert!(
+            LibraryImportBatch::from_remote(&data, remote.clone())
+                .unwrap()
+                .finish()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(winner.path).unwrap(), remote.content);
+        assert_eq!(fs::read_dir(data.join(BOOKS_DIRECTORY)).unwrap().count(), 1);
+        assert_eq!(
+            LocalLibrary::load_from(data.clone()).unwrap().books.len(),
+            1
+        );
+        assert!(fs::read_dir(data).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".import-")
+        }));
     }
 
     #[test]
