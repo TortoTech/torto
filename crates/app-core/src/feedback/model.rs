@@ -29,25 +29,76 @@ pub struct SectionArchive {
     pub data: String,
 }
 
-/// Packages section source bytes into a deflated ZIP archive (up to 2 MiB) for bug feedback.
+impl SectionArchive {
+    pub fn includes_pdf_page(&self) -> bool {
+        self.filename.ends_with(".pdf.zip")
+    }
+}
+
+/// Called on a worker with the original (not reflowed) page index. Prefer the
+/// reproducible PDF over the optional selection layer when space is tight.
+pub fn pack_pdf_page(
+    source: &dyn rebook_publication::BookSource,
+    index: usize,
+) -> Option<SectionArchive> {
+    let page = index.checked_add(1)?;
+    let pdf = source.pdf_feedback_page(index);
+    let section = source
+        .parse_section(index)
+        .ok()
+        .and_then(|s| serde_json::to_vec(&s.blocks).ok());
+    pack_pdf_parts(page, pdf.as_deref(), section.as_deref())
+}
+
+fn pack_pdf_parts(
+    page: usize,
+    pdf: Option<&[u8]>,
+    section: Option<&[u8]>,
+) -> Option<SectionArchive> {
+    let pdf_name = format!("page-{page}.pdf");
+    let json_name = format!("section-{page}.xhtml.subsection.json");
+    if let Some(pdf) = pdf {
+        if let Some(json) = section
+            && let Some(archive) = pack_entries(&[(&pdf_name, pdf), (&json_name, json)])
+        {
+            return Some(archive);
+        }
+        if let Some(archive) = pack_section_archive(&pdf_name, pdf) {
+            return Some(archive);
+        }
+    }
+    pack_section_archive(&json_name, section?)
+}
+
 pub fn pack_section_archive(entry_name: &str, content: &[u8]) -> Option<SectionArchive> {
+    pack_entries(&[(entry_name, content)])
+}
+
+fn pack_entries(entries: &[(&str, &[u8])]) -> Option<SectionArchive> {
     use base64::Engine as _;
     use std::io::Write as _;
-    if content.is_empty() {
-        return None;
-    }
-    let clean_name = entry_name
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("section.xhtml");
+    let clean = |name: &str| {
+        name.rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("section.xhtml")
+            .to_owned()
+    };
+    let clean_name = clean(entries.first()?.0);
+    let mut remaining = 10 * 1024 * 1024usize;
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
-        writer.start_file(clean_name, options).ok()?;
-        writer.write_all(content).ok()?;
+        for &(name, content) in entries {
+            if content.is_empty() {
+                return None;
+            }
+            remaining = remaining.checked_sub(content.len())?;
+            writer.start_file(clean(name), options).ok()?;
+            writer.write_all(content).ok()?;
+        }
         writer.finish().ok()?;
     }
     let zip_bytes = cursor.into_inner();
@@ -288,4 +339,43 @@ pub fn book_document(path: &str) -> Option<String> {
         && !path.contains(':')
         && !path.split(['/', '\\']).any(|part| part == ".."))
     .then(|| clipped(path, 1000))
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    fn names(archive: SectionArchive) -> Vec<String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(archive.data)
+            .unwrap();
+        let zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn pdf_archive_budget_prioritizes_the_page_and_keeps_json_as_fallback() {
+        let page = b"%PDF-test";
+        let json = b"[]";
+        let both = pack_pdf_parts(23, Some(page), Some(json)).unwrap();
+        assert_eq!(both.filename, "page-23.pdf.zip");
+        assert!(both.includes_pdf_page());
+        assert_eq!(
+            names(both),
+            ["page-23.pdf", "section-23.xhtml.subsection.json"]
+        );
+        let too_big = vec![0; 10 * 1024 * 1024 + 1];
+        assert_eq!(
+            names(pack_pdf_parts(23, Some(page), Some(&too_big)).unwrap()),
+            ["page-23.pdf"]
+        );
+        let fallback = pack_pdf_parts(23, Some(&too_big), Some(json)).unwrap();
+        assert!(!fallback.includes_pdf_page());
+        assert_eq!(names(fallback), ["section-23.xhtml.subsection.json"]);
+        assert!(pack_pdf_parts(23, None, None).is_none());
+    }
 }

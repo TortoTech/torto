@@ -54,8 +54,8 @@ struct FeedbackScreen: View {
                                 .padding(.horizontal, 16)
                         }
                         if kind == "bug", report.hasSectionArchive || report.includeSectionArchive {
-                            MobileToggle(title: mobileText("附上当前小节内容", "Include current section"),
-                                         description: mobileText("小节正文会随反馈提交，请确认可以分享。", "The section text will be sent with your report. Only include content you can share."),
+                            MobileToggle(title: report.includesPdfPage ? mobileText("附上当前 PDF 页", "Include current PDF page") : mobileText("附上当前小节内容", "Include current section"),
+                                         description: report.includesPdfPage ? mobileText("此页和可见批注会随反馈公开，请确认可以分享。", "This page and visible annotations will be public. Only include content you can share.") : mobileText("小节正文会随反馈提交，请确认可以分享。", "The section text will be sent with your report. Only include content you can share."),
                                          value: Binding(get: { report.includeSectionArchive }, set: { include in
                                 perform { try await $0.setIncludeSectionArchive(include: include) }
                             })).disabled(report.locked || busy)
@@ -226,6 +226,9 @@ struct FeedbackScreen: View {
             "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
         )
         guard report?.includeSectionArchive == true, kind == "bug" else { return details }
+        if report?.includesPdfPage == true {
+            return details + "\n\n" + mobileText("此次提交还包含当前 PDF 页和可见批注。", "This report also includes the current PDF page and visible annotations.")
+        }
         return details + "\n\n" + mobileText("此次提交还包含书籍小节正文。", "This report also includes the text of a book section.")
     }
 

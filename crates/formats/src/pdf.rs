@@ -1,4 +1,5 @@
 mod catalog;
+mod feedback;
 mod fonts;
 pub use fonts::set_pdf_cjk_fallback_provider;
 pub mod reflow;
@@ -253,6 +254,10 @@ fn open_data(
 }
 
 impl BookSource for PdfPublication {
+    fn pdf_feedback_page(&self, index: usize) -> Option<Vec<u8>> {
+        feedback::single_page(self.pdf.pages().get(index)?)
+    }
+
     fn fixed_page_points(&self, index: usize) -> Option<[f32; 2]> {
         self.pdf.pages().get(index).map(|page| {
             let (w, h) = page.render_dimensions();

@@ -10,7 +10,7 @@ use crate::platform::UserEvent;
 use crate::preferences::AppLanguage;
 use crate::ui::{Icon, dialog_action_button, dialog_submit_button, icon_button, palette};
 pub(crate) use model::{
-    Book, FocusLocation, Location, OpenContext, Reader, Translation, book_document, clipped,
+    Book, FocusLocation, Location, OpenContext, Reader, SectionPayload, Translation, book_document, clipped,
 };
 use model::{Draft, Kind, character_count, valid_description};
 #[cfg(test)] use model::Payload;
@@ -122,7 +122,9 @@ impl FeedbackFeature {
             Ok(Output::Ready(mut draft, restored)) => {
                 self.opening_size = None;
                 self.available_section_archive = draft.payload.section_archive.clone();
-                if !restored {
+                if restored {
+                    self.include_section_archive = self.available_section_archive.is_some();
+                } else {
                     if let Some((kind, description, screenshots)) = self.editor.take() {
                         draft.payload.kind = kind;
                         draft.payload.description = description;
@@ -483,10 +485,11 @@ impl FeedbackFeature {
                                 ui.add_enabled_ui(!self.locked, |ui| {
                                     if ui.checkbox(
                                         &mut self.include_section_archive,
-                                        language.text(
-                                            "上传当前小节内容辅助排查",
-                                            "Upload current section content to help diagnose",
-                                        ),
+                                        if self.available_section_archive.as_ref().is_some_and(model::SectionArchive::includes_pdf_page) {
+                                            language.text("公开附上当前 PDF 页（含批注外观）", "Share this PDF page publicly, including visible annotations")
+                                        } else {
+                                            language.text("上传当前小节内容辅助排查", "Upload current section content to help diagnose")
+                                        },
                                     ).changed() {
                                         draft.payload.section_archive = if self.include_section_archive {
                                             self.available_section_archive.clone()
@@ -511,8 +514,7 @@ impl FeedbackFeature {
                     crate::ui::request_repaint_in(ctx, Duration::from_secs(1).min(wait));
                 }
                 ui.add_space(12.0);
-                // Do not let the footer retain the Area's previous, taller form height.
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::ui::dialog_actions(ui, |ui| {
                     if !submitted {
                         let busy = self.task.is_pending();
                         if let Some(draft) = &self.draft {
@@ -722,7 +724,7 @@ fn prepare(mut seed: OpenContext, restore: bool) -> Result<Output, String> {
     let section_archive = seed
         .section_payload
         .take()
-        .and_then(|(name, bytes)| model::pack_section_archive(&name, &bytes));
+        .and_then(SectionPayload::pack);
     seed.context.os = collect_os();
     if let Some(id) = seed.pdf_id
         && let Some(reader) = &mut seed.context.reader

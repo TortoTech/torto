@@ -70,7 +70,14 @@ impl DesktopReader {
             .sections
             .get(self.snapshot.location.section_index)
             .map(|s| &s.href);
-        if let Some(href) = href
+        let fixed_pdf = self.format == BookFormat::Pdf
+            && self.source.book().metadata.layout == RenditionLayout::PrePaginated;
+        if fixed_pdf {
+            let source = original.as_ref().unwrap_or(&self.source);
+            seed.section_payload = Some(crate::feedback::SectionPayload::Pdf(
+                std::sync::Arc::downgrade(source), self.snapshot.location.section_index,
+            ));
+        } else if let Some(href) = href
             && let Ok(section) = self.source.parse_section(self.snapshot.location.section_index)
         {
             let toc_items = self.reader.toc_items();
@@ -206,7 +213,7 @@ impl DesktopReader {
                     }
                     if let Ok(bytes) = serde_json::to_vec(&blocks) {
                         let stem = href.path().rsplit('/').next().unwrap_or("section");
-                        seed.section_payload = Some((format!("{stem}.subsection.json"), bytes));
+                        seed.section_payload = Some(crate::feedback::SectionPayload::Json(format!("{stem}.subsection.json"), bytes));
                     }
                 }
             }
@@ -238,9 +245,7 @@ impl DesktopReader {
                 .and_then(|href| href.fragment())
                 .map(|v| clipped(v, 500))
                 .filter(|v| !v.is_empty()),
-            page: (self.format == BookFormat::Pdf
-                && self.source.book().metadata.layout == RenditionLayout::PrePaginated)
-                .then_some(self.snapshot.location.section_index + 1),
+            page: fixed_pdf.then_some(self.snapshot.location.section_index + 1),
             focus,
         });
         let pdf = self.format == BookFormat::Pdf;

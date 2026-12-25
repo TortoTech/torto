@@ -21,6 +21,7 @@ skrifa = "0.48.0"
 hayro.workspace = true
 image.workspace = true
 kurbo.workspace = true
+pdf-writer = "0.16"
 libchm.workspace = true
 quick-xml.workspace = true
 read-fonts.workspace = true

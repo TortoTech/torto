@@ -480,6 +480,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn feedback_exports_a_reopenable_pdf_through_the_original_mode_cache() {
+        use base64::Engine as _;
+        use std::io::{Cursor, Read as _};
+
+        let source = rebook_formats::open_bytes(minimal_pdf(), "original.pdf").unwrap().source();
+        let original = cache_pdf_original_source(Path::new("unused.pdf"), source);
+        let archive = crate::feedback::model::pack_pdf_page(original.as_ref(), 0).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(archive.data).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), 2);
+        let mut pdf = Vec::new();
+        zip.by_name("page-1.pdf").unwrap().read_to_end(&mut pdf).unwrap();
+        let reopened = rebook_formats::open_bytes(pdf, "page-1.pdf").unwrap();
+        assert_eq!(reopened.source().fixed_page_points(0), Some([120., 160.]));
+        assert_eq!(reopened.source().fixed_page_points(1), None);
+        assert!(crate::feedback::model::pack_pdf_page(original.as_ref(), 1).is_none());
+    }
+
     fn minimal_pdf() -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>",

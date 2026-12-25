@@ -128,6 +128,12 @@ pub trait BookSource: Send + Sync {
         Ok(None)
     }
 
+    /// Worker-only, standalone PDF of one original page for a bug report.
+    /// Never substitute the full document when a page cannot be exported.
+    fn pdf_feedback_page(&self, index: usize) -> Option<Vec<u8>> {
+        self.inner_source()?.pdf_feedback_page(index)
+    }
+
     /// Original fixed-page size in PDF points. Memory-only; no rasterization.
     fn fixed_page_points(&self, index: usize) -> Option<[f32; 2]> {
         self.inner_source()

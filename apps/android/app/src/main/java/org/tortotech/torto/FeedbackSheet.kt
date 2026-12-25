@@ -81,7 +81,8 @@ import kotlinx.coroutines.withContext
                                 enabled=!disabled,
                             )
                             Text(
-                                tr("上传当前小节内容辅助排查","Upload current section content to help diagnose"),
+                                if(state.includesPdfPage) tr("公开附上当前 PDF 页（含批注外观）","Share this PDF page publicly, including visible annotations")
+                                else tr("上传当前小节内容辅助排查","Upload current section content to help diagnose"),
                                 fontSize=14.sp,
                                 color=if(disabled)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                             )
