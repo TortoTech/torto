@@ -6624,16 +6624,34 @@ fn font_card_button(
     family: &str,
     label: &str,
     width: f32,
-    highlighted: bool,
+    selected: bool,
     interactive: bool,
+    status: Option<&crate::fonts::Status>,
 ) -> egui::Response {
+    use crate::fonts::Status;
     let colors = palette();
+    let progress = match status {
+        Some(Status::Downloading(p)) => Some(*p),
+        _ => None,
+    };
     let imported = crate::fonts::is_custom_font_id(family);
-    let color = if highlighted {colors.text}else{colors.muted};
-    let stroke=egui::Stroke::new(1.0,colors.border);
-    let text = RichText::new(label)
-        .size(crate::ui::scaled_font_size(12.5))
-        .color(color);
+    let highlighted = selected || progress.is_some();
+    let color = if highlighted { colors.text } else { colors.muted };
+    let stroke = egui::Stroke::new(1.0, colors.border);
+    let mut font_size = crate::ui::scaled_font_size(12.5);
+    let text = if let Some(percent) = progress {
+        let label = Status::Downloading(percent).label(language);
+        // Keep the percentage visible even on narrow English cards.
+        let available = (width - ui.spacing().button_padding.x * 2.0 - 2.0).max(1.0);
+        let measured = ui.painter().layout_no_wrap(
+            label.clone(), egui::FontId::proportional(font_size), color,
+        ).size().x;
+        font_size *= (available / measured).min(1.0);
+        label
+    } else {
+        label.to_owned()
+    };
+    let text = RichText::new(text).size(font_size).color(color);
     let plus_id = egui::IdSalt::new("font-card-import-plus");
     let button = if family == "__custom__" {
         egui::Button::new((egui::Atom::custom(plus_id, Vec2::splat(13.0)), text.clone())).gap(4.0)
@@ -6644,7 +6662,24 @@ fn font_card_button(
     .stroke(stroke);
     let size = Vec2::new(width, crate::ui::scaled_font_size(36.0).max(36.0));
     let response = ui.add_sized(size, |ui: &mut egui::Ui| {
-        let painted = font_picker_button(ui, button, if highlighted{colors.hovered_weak_fill}else{colors.surface}, 8, interactive);
+        let base = if selected { colors.hovered_weak_fill } else { colors.surface };
+        let painted = if let Some(p) = progress {
+            // Keep the ink above the progress fill and clip to the scroll area.
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let fill = ui.painter().add(egui::Shape::Noop);
+            let painted = font_picker_button(ui, button, Color32::TRANSPARENT, 8, false);
+            let rect = painted.response.rect;
+            ui.painter().set(bg, egui::Shape::rect_filled(rect, 8, base));
+            let mut clip = rect;
+            clip.set_width(rect.width() * f32::from(p) / 100.0);
+            ui.painter().with_clip_rect(clip).set(
+                fill,
+                egui::Shape::rect_filled(rect.shrink(1.0), 7, colors.accent.gamma_multiply(0.32)),
+            );
+            painted
+        } else {
+            font_picker_button(ui, button, base, 8, interactive)
+        };
         if let Some(rect) = painted.rect(plus_id) {
             paint_icon(ui, rect, Icon::Plus, color);
         }
@@ -6683,6 +6718,41 @@ fn font_card_button(
 }
 
 #[test]
+fn font_picker_progress_is_clipped_and_only_imported_fonts_have_badges() {
+    use crate::fonts::Status;
+    let ctx = egui::Context::default();
+    let draw = |family, status: &Status| {
+        let mut bounds = Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bounds = font_card_button(
+                ui, AppLanguage::English, family, "Font", 100.0, false, false, Some(status)
+            ).rect;
+        });
+        output.textures_delta.clear();
+        let mut labels = Vec::new();
+        let mut progress = None;
+        for s in output.shapes {
+            match s.shape {
+                egui::Shape::Text(t) => {
+                    assert!(!t.galley.elided);
+                    labels.push(t.galley.text().to_owned());
+                }
+                egui::Shape::Rect(r) if r.fill == palette().accent.gamma_multiply(0.32) => {
+                    progress = Some(s.clip_rect.width() / bounds.width());
+                }
+                _ => {}
+            }
+        }
+        (labels, progress)
+    };
+    let (labels, fraction) = draw("Literata", &Status::Downloading(65));
+    assert_eq!(labels, ["Downloading 65%"]);
+    assert!((fraction.unwrap() - 0.65).abs() < 0.001);
+    assert_eq!(draw("Literata", &Status::Ready).0, ["Font"]);
+    assert_eq!(draw("torto-import-test", &Status::Ready).0, ["Font", "Custom"]);
+}
+
+#[test]
 fn font_picker_hover_and_press_keep_layout_and_respect_download_lock() {
     use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
 
@@ -6712,6 +6782,7 @@ fn font_picker_hover_and_press_keep_layout_and_respect_download_lock() {
                             120.0,
                             selected,
                             interactive,
+                            None,
                         ),
                         None => font_picker_tab(ui, "Code", Vec2::new(68.0, 22.0), selected, 11.5),
                     };
@@ -6748,6 +6819,72 @@ fn font_picker_hover_and_press_keep_layout_and_respect_download_lock() {
         assert_eq!(initial != hover, interactive);
         assert_eq!(hover != down, interactive);
     }
+}
+
+fn font_picker_grid(
+    ui: &mut egui::Ui,
+    language: AppLanguage,
+    current_family: &str,
+    items: &[(String, String)],
+    grid_id: &str,
+    height: f32,
+) -> Option<FontPickerAction> {
+    let mut chosen = None;
+    let card_width = ((ui.available_width() - 16.0) / 3.0).max(96.0);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .min_scrolled_height(height)
+        .max_height(height)
+        .show(ui, |ui| {
+            egui::Grid::new(grid_id)
+                .num_columns(3)
+                .spacing([8.0, 8.0])
+                .show(ui, |ui| {
+                    let any_downloading = crate::fonts::any_downloading(ui.ctx());
+                    for (idx, (family, label)) in items.iter().enumerate() {
+                        let is_custom = family == "__custom__";
+                        let status = if is_custom {
+                            None
+                        } else {
+                            crate::fonts::family_status(ui.ctx(), family)
+                        };
+                        let selected = !is_custom && !any_downloading
+                            && family.eq_ignore_ascii_case(current_family);
+                        let hover_text = font_card_hover_text(
+                            ui.ctx(),
+                            language,
+                            family,
+                            label,
+                            status.as_ref(),
+                        );
+                        let mut response = font_card_button(
+                            ui,
+                            language,
+                            family,
+                            label,
+                            card_width,
+                            selected,
+                            !any_downloading,
+                            status.as_ref(),
+                        )
+                        .action_tip(hover_text.as_str());
+                        if !any_downloading {
+                            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        if !any_downloading && response.clicked() {
+                            chosen = Some(if is_custom {
+                                FontPickerAction::OpenCustomSearch
+                            } else {
+                                FontPickerAction::Select(family.clone())
+                            });
+                        }
+                        if idx % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+    chosen
 }
 
 fn grouped_cjk_font_picker(
@@ -6829,79 +6966,7 @@ fn grouped_cjk_font_picker(
             .map(|(f, l)| (f.to_owned(), l.to_owned()))
             .collect()
     };
-    let mut chosen = None;
-    let card_width = ((ui.available_width() - 16.0) / 3.0).max(96.0);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .min_scrolled_height(196.0)
-        .max_height(196.0)
-        .show(ui, |ui| {
-            egui::Grid::new("reader-menu-cjk-font-grid")
-                .num_columns(3)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    let any_downloading = crate::fonts::any_downloading(ui.ctx());
-                    for (idx, (family, label)) in items.iter().enumerate() {
-                        let is_custom = family == "__custom__";
-                        let status = if is_custom {
-                            None
-                        } else {
-                            crate::fonts::family_status(ui.ctx(), family)
-                        };
-                        let is_downloading = matches!(status, Some(crate::fonts::Status::Downloading(_)));
-                        let selected = !is_custom && !any_downloading && family == current_family;
-                        let card_text = if is_downloading {
-                            language.text("下载中", "Downloading")
-                        } else {
-                            label.as_str()
-                        };
-                        let hover_text = font_card_hover_text(
-                            ui.ctx(),
-                            language,
-                            family,
-                            label,
-                            status.as_ref(),
-                        );
-                        let mut response = font_card_button(
-                            ui,
-                            language,
-                            family,
-                            card_text,
-                            card_width,
-                            selected || is_downloading,
-                            !any_downloading,
-                        )
-                        .action_tip(hover_text.as_str());
-                        if !any_downloading {
-                            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        if let Some(crate::fonts::Status::Downloading(p)) = status {
-                            let frac = (p as f32 / 100.0).clamp(0.06, 1.0);
-                            let rect = response.rect.shrink(1.0);
-                            let clip = egui::Rect::from_min_max(
-                                rect.min,
-                                egui::pos2(rect.left() + rect.width() * frac, rect.max.y),
-                            );
-                            ui.painter().with_clip_rect(clip).rect_filled(
-                                rect,
-                                egui::CornerRadius::same(7),
-                                palette().accent.gamma_multiply(0.18),
-                            );
-                        }
-                        if !any_downloading && response.clicked() {
-                            chosen = Some(if is_custom {
-                                FontPickerAction::OpenCustomSearch
-                            } else {
-                                FontPickerAction::Select(family.clone())
-                            });
-                        }
-                        if idx % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
-        });
-    chosen
+    font_picker_grid(ui, language, current_family, &items, "reader-menu-cjk-font-grid", 196.0)
 }
 
 fn system_latin_font_families() -> &'static [String] {
@@ -6991,80 +7056,7 @@ fn grouped_latin_font_picker(
             .collect()
     };
 
-    let mut chosen = None;
-    let card_width = ((ui.available_width() - 16.0) / 3.0).max(96.0);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .min_scrolled_height(196.0)
-        .max_height(196.0)
-        .show(ui, |ui| {
-            egui::Grid::new("reader-menu-latin-font-grid")
-                .num_columns(3)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    let any_downloading = crate::fonts::any_downloading(ui.ctx());
-                    for (idx, (family, label)) in items.iter().enumerate() {
-                        let is_custom = family == "__custom__";
-                        let status = if is_custom {
-                            None
-                        } else {
-                            crate::fonts::family_status(ui.ctx(), family)
-                        };
-                        let is_downloading =
-                            matches!(status, Some(crate::fonts::Status::Downloading(_)));
-                        let selected = !is_custom && !any_downloading && family == current_family;
-                        let card_text = if is_downloading {
-                            language.text("下载中", "Downloading")
-                        } else {
-                            label.as_str()
-                        };
-                        let hover_text = font_card_hover_text(
-                            ui.ctx(),
-                            language,
-                            family,
-                            label,
-                            status.as_ref(),
-                        );
-                        let mut response = font_card_button(
-                            ui,
-                            language,
-                            family,
-                            card_text,
-                            card_width,
-                            selected || is_downloading,
-                            !any_downloading,
-                        )
-                        .action_tip(hover_text.as_str());
-                        if !any_downloading {
-                            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        if let Some(crate::fonts::Status::Downloading(p)) = status {
-                            let frac = (p as f32 / 100.0).clamp(0.06, 1.0);
-                            let rect = response.rect.shrink(1.0);
-                            let clip = egui::Rect::from_min_max(
-                                rect.min,
-                                egui::pos2(rect.left() + rect.width() * frac, rect.max.y),
-                            );
-                            ui.painter().with_clip_rect(clip).rect_filled(
-                                rect,
-                                egui::CornerRadius::same(7),
-                                palette().accent.gamma_multiply(0.18),
-                            );
-                        }
-                        if !any_downloading && response.clicked() {
-                            chosen = Some(if is_custom {
-                                FontPickerAction::OpenCustomSearch
-                            } else {
-                                FontPickerAction::Select(family.clone())
-                            });
-                        }
-                        if idx % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
-        });
-    chosen
+    font_picker_grid(ui, language, current_family, &items, "reader-menu-latin-font-grid", 196.0)
 }
 
 fn system_monospace_font_families() -> &'static [String] {
@@ -7109,70 +7101,7 @@ fn grouped_monospace_font_picker(
         language.text("导入字体", "Import font").to_owned(),
     ));
 
-    let mut chosen = None;
-    let card_width = ((ui.available_width() - 16.0) / 3.0).max(96.0);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .min_scrolled_height(232.0)
-        .max_height(232.0)
-        .show(ui, |ui| {
-            egui::Grid::new("reader-menu-mono-font-grid")
-                .num_columns(3)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    let any_downloading = crate::fonts::any_downloading(ui.ctx());
-                    for (idx, (family, label)) in items.iter().enumerate() {
-                        let is_custom = family == "__custom__";
-                        let status = if is_custom {
-                            None
-                        } else {
-                            crate::fonts::family_status(ui.ctx(), family)
-                        };
-                        let is_downloading =
-                            matches!(status, Some(crate::fonts::Status::Downloading(_)));
-                        let selected = !is_custom
-                            && !any_downloading
-                            && family.eq_ignore_ascii_case(current_family);
-                        let highlight = selected || is_downloading;
-                        let text = if is_downloading {
-                            language.text("下载中", "Downloading")
-                        } else {
-                            label.as_str()
-                        };
-                        let hover_text = font_card_hover_text(
-                            ui.ctx(),
-                            language,
-                            family,
-                            label,
-                            status.as_ref(),
-                        );
-                        let mut response = font_card_button(
-                            ui,
-                            language,
-                            family,
-                            text,
-                            card_width,
-                            highlight,
-                            !any_downloading,
-                        )
-                        .action_tip(hover_text.as_str());
-                        if !any_downloading {
-                            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        if !any_downloading && response.clicked() {
-                            chosen = Some(if is_custom {
-                                FontPickerAction::OpenCustomSearch
-                            } else {
-                                FontPickerAction::Select(family.clone())
-                            });
-                        }
-                        if idx % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
-        });
-    chosen
+    font_picker_grid(ui, language, current_family, &items, "reader-menu-mono-font-grid", 232.0)
 }
 
 impl DesktopReader {
