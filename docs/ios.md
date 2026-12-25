@@ -40,6 +40,12 @@ xcodebuild -project apps/ios/Torto.xcodeproj -scheme Torto \
 
 运行 `scripts/build-ios.sh release` 后，用生成的 Torto scheme 执行 Archive（AppStore 配置）。该配置关闭 GitHub 更新检查及 IPA 下载，由 App Store 管理更新。选择与 `org.tortotech.torto` 匹配的团队、iOS 分发描述文件和 Apple Distribution 证书，在上传前指定尚未使用的构建号。Debug 和 Release 配置保留直接下载渠道的更新流程。
 
+### 通过 GitHub Actions 上传 TestFlight
+
+在 `main` 上手动运行 `Upload iOS to TestFlight`，填写已发布且已合入主干的标签和该版本尚未使用的数字构建号（1–9999）。例如 `v0.12.0-beta.1` 对应 iOS 版本 `0.12.0`。上传新包时递增构建号。工作流从标签读取应用代码，从当前主干读取打包脚本和工程配置。上传完成后在 App Store Connect 中核对处理状态、出口合规信息和测试组。这个流程不会提交正式版审核。
+
+仓库的 `TestFlight` 环境只允许 `main` 分支部署。配置 `IOS_DISTRIBUTION_P12_BASE64`、`IOS_DISTRIBUTION_P12_PASSWORD`、`IOS_APP_STORE_PROFILE_BASE64`，分别存放加密的分发身份、密码和相匹配的 App Store 描述文件。App Store Connect 使用团队 API 密钥。可在同一环境配置 `ASC_KEY_ID`、`ASC_ISSUER_ID`、`ASC_KEY_P8_BASE64`，未配置时复用仓库的 `MACOS_NOTARY_*` 团队凭据。需具备 Torto 的读取和构建上传权限。工作流仅在临时构建机上签名，不公开 IPA 或签名材料。
+
 ## 验证
 
 `scripts/smoke/ios-bridge.sh` 在 macOS 用真实 Rust 静态库与生成的 Swift 绑定运行。它检查原书导入和去重、分组与阅读状态、反馈附件开关、联网搜索设置、专注翻节、高亮与重叠想法、批注保存、阅读会话关闭后的图像生命周期，以及在新进程和不同视口宽度恢复同一段落。测试只用合成书籍和临时书库，不连接个人账户。宿主测试不替代 iOS 编译、模拟器或真机检查。

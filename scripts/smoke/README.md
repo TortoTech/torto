@@ -33,8 +33,10 @@ and nonzero exits fail, even when `open` itself succeeds.
 Reports, console output, GPU information, optional screenshots and newly created
 Torto crash reports are retained as workflow artifacts. Screenshot availability
 does not decide pass/fail. Both architectures must pass before publishing macOS
-assets. Main/manual runs check the built app; tag runs check the app copied out
-of the final DMG, without modifying or rebuilding the release afterward.
+assets. The installer workflow runs this suite on the app copied from the final
+DMG for a tag or a manual release rebuild. Ordinary branch and pull request
+builds keep the portable profile check. Use the command above for local
+startup checks on other macOS versions.
 
 The runner must provide a working window server and GPU. Lack of either is a
 failure, not a silent skip or software-rendering substitution. These checks do
@@ -48,10 +50,3 @@ window minimized, restores it, and requires five seconds of successful rendering
 afterward. `OUTPUT` must be a fresh absolute directory. The report includes
 `minimize_check` and `minimize_restored` so a startup-only pass cannot be mistaken
 for a minimize/restore pass.
-
-The separate `Test macOS 27 startup` workflow runs on main pushes or manual
-dispatch. It builds the ARM64 Release app on macOS 15, transfers the signed app
-without rebuilding/re-signing, and runs the same five checks on `xcode-27`.
-It checks the actual OS version first because this preview runner label used to
-run macOS 26. GitHub currently offers this image only for ARM64. This compatibility
-workflow does not publish releases or change the macOS 15 minimum requirement.

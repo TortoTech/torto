@@ -18,6 +18,8 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         BGTaskSchedulerPermittedIdentifiers: [org.tortotech.torto.cloud-sync]
         UIBackgroundModes: [processing]
     sources:

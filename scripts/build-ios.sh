@@ -51,8 +51,8 @@ xcodebuild -create-xcframework \
   -library "$simulator" -headers "$build/headers" \
   -output "$build/output/TortoCore.xcframework"
 
-version="$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
-printf 'MARKETING_VERSION = %s\n' "$version" > "$build/output/Version.xcconfig"
+version="$(python3 scripts/release_version.py version)"
+printf 'MARKETING_VERSION = %s\n' "${version%%-*}" > "$build/output/Version.xcconfig"
 # Keep the generated app icon opaque; UIKit applies the system mask.
 mkdir -p "$build/output/Assets.xcassets/AppIcon.appiconset"
 swift apps/ios/Interop/GenerateIcon.swift assets/macos/torto-512@2x.png \
