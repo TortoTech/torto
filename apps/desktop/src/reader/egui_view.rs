@@ -726,6 +726,9 @@ impl DesktopReader {
     ) -> ReaderFramePlan {
         let ctx = root_ui.ctx().clone();
         self.poll_annotation_edits(&ctx);
+        // Keep the thought column in place behind the confirmation, even in narrow windows.
+        let show_thoughts = !interaction_blocked;
+        let interaction_blocked = interaction_blocked || self.annotation_edits.deletion.is_some();
         let now = Instant::now();
         if self.completion.is_none() {
             self.prepare_nearby_footnotes(&ctx);
@@ -754,10 +757,7 @@ impl DesktopReader {
             self.advance_frame(now);
         }
         if self.completion.is_none() {
-            self.apply_pending_focus_wheel_turn();
-            self.close_thought_popup_on_outside_click(&ctx);
-            self.copy_shortcut(&ctx, interaction_blocked);
-            self.keyboard_shortcuts(&ctx, interaction_blocked);
+            self.reader_input(&ctx, interaction_blocked);
         }
         if self.completion.is_none() {
             self.request_frame_repaint(&ctx);
@@ -797,7 +797,7 @@ impl DesktopReader {
         let mut thought_right_edge = 0.0;
         let layout_thoughts = self.is_focus_mode()
             && self.thought_popup.is_some()
-            && !interaction_blocked
+            && show_thoughts
             && !self.preview_is_open()
             && !self.ui.overlay_visible();
         egui::CentralPanel::default()
@@ -934,7 +934,7 @@ impl DesktopReader {
             self.focus_actions_overlay(&ctx, page_rect);
             self.focus_assistant_overlay(&ctx, page_rect);
         }
-        if !interaction_blocked && !self.preview_is_open() && !self.ui.overlay_visible() {
+        if show_thoughts && !self.preview_is_open() && !self.ui.overlay_visible() {
             if self.is_focus_mode() && !layout_thoughts && self.thought_popup.is_some() {
                 ctx.request_repaint();
             }
@@ -966,6 +966,7 @@ impl DesktopReader {
         }
         self.feedback(&ctx);
         self.pdf_toc_review(&ctx);
+        self.highlight_delete_dialog(&ctx);
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let pointer_over_header = crate::app::window_chrome::state(&ctx).header_hovered;
@@ -4603,6 +4604,28 @@ impl DesktopReader {
         }
     }
 
+    fn reader_input(&mut self, ctx: &egui::Context, interaction_blocked: bool) {
+        if self.annotation_edits.deletion.is_some()
+            || self.annotation_edits.delete_menu.is_some_and(|id| egui::Popup::is_id_open(ctx, id))
+        {
+            self.ui.focus_navigation_repeat.held = None;
+            return;
+        }
+        self.annotation_edits.delete_menu = None;
+        self.apply_pending_focus_wheel_turn();
+        // Highlight cards handle navigation themselves. Opening a deletion prompt
+        // from the sidebar must not discard an unrelated thought draft.
+        let in_highlights = self.ui.sidebar_open && self.ui.sidebar_tab == SidebarTab::Highlights
+            && ctx.pointer_interact_pos().is_some_and(|pos| {
+                pos.x <= ctx.content_rect().left() + self.ui.sidebar_display_width
+            });
+        if !in_highlights {
+            self.close_thought_popup_on_outside_click(ctx);
+        }
+        self.copy_shortcut(ctx, interaction_blocked);
+        self.keyboard_shortcuts(ctx, interaction_blocked);
+    }
+
     fn close_thought_popup_on_outside_click(&mut self, ctx: &egui::Context) {
         if self.thought_popup.is_none() {
             return;
@@ -4707,7 +4730,7 @@ impl DesktopReader {
                 self.start_thought_edit();
             } else if delete {
                 let id = id.clone();
-                self.remove_highlight(id);
+                self.request_highlight_deletion(&id);
             }
         }
     }
@@ -4939,7 +4962,7 @@ impl DesktopReader {
         match action {
             Some(ThoughtCardAction::Activate(index)) => popup.activate(index),
             Some(ThoughtCardAction::Edit(id)) => self.start_thought_edit_by_id(&id),
-            Some(ThoughtCardAction::Delete(id)) => self.remove_highlight(id),
+            Some(ThoughtCardAction::Delete(id)) => self.request_highlight_deletion(&id),
             Some(ThoughtCardAction::SaveEdit) => {
                 if let Some((id, draft)) = &popup.editing {
                     let (id, note) = (id.clone(), draft.note.clone());
@@ -4955,7 +4978,10 @@ impl DesktopReader {
     fn highlights(&mut self, ui: &mut egui::Ui) {
         let highlights = self.highlights.clone();
         let p = palette();
-        let card_width = (ui.available_width() - f32::from(SIDEBAR_PADDING)).max(1.0);
+        // Leave the badge outside the divider's drag strip. Reduce the horizontal
+        // insets equally so the text keeps its existing wrap width.
+        let card_width = (ui.available_width() - f32::from(SIDEBAR_PADDING)
+            - PANEL_RESIZE_HANDLE_WIDTH / 2.0).max(1.0);
         let anchors: Vec<_> = highlights
             .iter()
             .filter_map(|h| h.ranges.first().map(|r| r.start.clone()))
@@ -5072,9 +5098,9 @@ impl DesktopReader {
                                 },
                             ))
                             .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(12))
+                            .inner_margin(egui::Margin::symmetric(9, 12))
                             .show(ui, |ui| {
-                                ui.set_width((card_width - 24.0).max(1.0));
+                                ui.set_width((card_width - 20.0).max(1.0));
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 let first_line_h = ui.fonts_mut(|fonts| {
@@ -5113,74 +5139,10 @@ impl DesktopReader {
                                     },
                                     p.muted,
                                 );
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    let text_w = ui.available_width().max(40.0);
-                                    if let Some(note) = highlight
-                                        .note
-                                        .as_deref()
-                                        .filter(|n| !n.trim().is_empty())
-                                    {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(note)
-                                                    .size(crate::ui::scaled_font_size(12.0))
-                                                    .color(p.text),
-                                            )
-                                            .wrap(),
-                                        );
-                                        let mut quote_job = egui::text::LayoutJob::simple(
-                                            highlight.quote.split_whitespace().collect::<Vec<_>>().join(" "),
-                                            egui::FontId::proportional(crate::ui::scaled_font_size(11.0)),
-                                            p.muted,
-                                            (text_w - 10.0).max(30.0),
-                                        );
-                                        quote_job.wrap.max_rows = 3;
-                                        quote_job.wrap.overflow_character = Some('…');
-                                        let quote_galley = ui.painter().layout_job(quote_job);
-                                        let bar_height = quote_galley.size().y.max(16.0);
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let (bar_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(2.0, bar_height),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                bar_rect,
-                                                1.0,
-                                                p.border,
-                                            );
-                                            ui.label(quote_galley);
-                                        });
-                                    } else {
-                                        let mut quote_job = egui::text::LayoutJob::simple(
-                                            highlight.quote.split_whitespace().collect::<Vec<_>>().join(" "),
-                                            egui::FontId::proportional(crate::ui::scaled_font_size(12.0)),
-                                            p.text,
-                                            text_w,
-                                        );
-                                        quote_job.wrap.max_rows = 3;
-                                        quote_job.wrap.overflow_character = Some('…');
-                                        ui.label(quote_job);
-                                    }
-                                });
+                                ui.vertical(|ui| super::annotation_delete::preview(ui, &highlight));
                             });
                         });
-                        let card_resp = ui
-                            .interact(
-                                frame_resp.response.rect,
-                                ui.scope_id().with(("highlight-card", &highlight.id)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if card_resp.clicked() {
-                            self.go_to_highlight(&highlight.id);
-                            if has_note {
-                                self.open_sidebar_thoughts(&highlight.id);
-                            } else {
-                                self.close_thought_popup();
-                            }
-                        }
+                        self.highlight_card_action(ui, frame_resp.response.rect, &highlight);
                     }
                 }
             });

@@ -17,7 +17,7 @@ use crate::preferences::{
 use crate::shelf::SyncButtonState;
 use crate::sync::CloudProviderKind;
 use crate::ui::{
-    Icon, choice_icon_button, hint_icon, icon_button, navigation_button, paint_icon,
+    Icon, choice_icon_button, hint_icon, icon_button, navigation_button,
     palette, small_icon_button, theme_option,
 };
 
@@ -536,45 +536,14 @@ fn shortcut_binding_row(
                     .corner_radius(6),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let mut badge_clicked = false;
-            if !capturing {
-                let badge_center = egui::pos2(response.rect.right() - 1.0, response.rect.top() + 1.0);
-                let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::splat(16.0));
-                let show_badge = ui.input(|input| {
-                    input.pointer.hover_pos().is_some_and(|pos| {
-                        response.rect.contains(pos) || badge_rect.contains(pos)
-                    })
-                });
-                if show_badge {
-                    let badge_response = ui
-                        .interact(
-                            badge_rect,
-                            ui.scope_id().with(("shortcut-remove", action, index)),
-                            egui::Sense::click(),
-                        )
-                        .action_tip(language.text("移除此快捷键", "Remove shortcut"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let colors = palette();
-                    let fill = colors.surface.blend(crate::ui::action_fill(&badge_response, false));
-                    ui.painter().circle(
-                        badge_center,
-                        7.5,
-                        fill,
-                        egui::Stroke::new(1.0, colors.border),
-                    );
-                    paint_icon(
-                        ui,
-                        egui::Rect::from_center_size(badge_center, Vec2::splat(11.0)),
-                        Icon::X,
-                        if badge_response.hovered() { colors.text } else { colors.muted },
-                    );
-                    if badge_response.clicked() {
-                        remove_index = Some(index);
-                        badge_clicked = true;
-                    }
-                }
-            }
-            if response.clicked() && !badge_clicked {
+            if !capturing && crate::ui::corner_remove_button(
+                ui,
+                response.rect,
+                ui.scope_id().with(("shortcut-remove", action, index)),
+                language.text("移除此快捷键", "Remove shortcut"),
+            ).is_some_and(|badge| badge.clicked()) {
+                remove_index = Some(index);
+            } else if response.clicked() {
                 state.capturing_shortcut = if capturing { None } else { Some(target) };
                 state.error = None;
             }

@@ -64,14 +64,17 @@ fn render(
             ..Default::default()
         },
         |ui| {
+            if reader.ui.sidebar_open && reader.ui.sidebar_tab == SidebarTab::Highlights {
+                reader.ui(ui, None, false);
+                return;
+            }
             reader.poll_annotation_edits(ctx);
-            reader.close_thought_popup_on_outside_click(ctx);
-            reader.copy_shortcut(ctx, false);
-            reader.keyboard_shortcuts(ctx, false);
+            reader.reader_input(ctx, false);
             if reader.is_focus_mode() {
                 reader.focus_data_indicator_overlays(ctx, page_rect(), ctx.content_rect(), 1050.0);
             }
             reader.thought_popup_overlay(ui.ctx(), page_rect(), ctx.content_rect().right());
+            reader.highlight_delete_dialog(ctx);
         },
     );
     output.textures_delta.clear();
@@ -79,6 +82,19 @@ fn render(
         !matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("use of widget ID"))
     }));
     output
+}
+
+fn confirm_delete(ctx: &egui::Context, reader: &mut DesktopReader) {
+    assert!(reader.annotation_edits.deletion.is_some());
+    assert!(!reader.annotation_edits.is_pending());
+    let count = reader.highlights.len();
+    render(ctx, reader, vec![]);
+    let output = render(ctx, reader, vec![]);
+    let delete = text_shape(&output, "Delete").visual_bounding_rect().center();
+    render(ctx, reader, click(delete));
+    assert!(reader.annotation_edits.deletion.is_none());
+    settle(ctx, reader);
+    assert_eq!(reader.highlights.len(), count - 1);
 }
 
 fn settle(ctx: &egui::Context, reader: &mut DesktopReader) {
@@ -393,14 +409,22 @@ fn focus_thought_indicator_and_keyboard_keep_drafts_and_independent_records() {
     assert!(row.note.as_deref().unwrap().contains('!'));
     assert_eq!(row.ranges, reader.focus_units[target_index].paint_ranges);
 
+    tap(&mut reader, egui::Key::Backspace);
+    assert!(reader.annotation_edits.deletion.is_some());
+    let preview = render(&ctx, &mut reader, vec![]);
+    text_shape(&preview, "Delete this thought?");
+    tap(&mut reader, egui::Key::Escape);
+    assert!(reader.annotation_edits.deletion.is_none());
+    assert_eq!(active(&reader), Some(new_id.as_str()));
+    assert_eq!(reader.highlights.len(), 4);
     tap(&mut reader, egui::Key::Delete);
-    settle(&ctx, &mut reader);
+    confirm_delete(&ctx, &mut reader);
     assert_eq!(active(&reader), Some(first_id.as_str()));
     tap(&mut reader, egui::Key::Delete);
-    settle(&ctx, &mut reader);
+    confirm_delete(&ctx, &mut reader);
     assert_eq!(active(&reader), Some("across"));
     tap(&mut reader, egui::Key::Delete);
-    settle(&ctx, &mut reader);
+    confirm_delete(&ctx, &mut reader);
     assert!(reader.thought_popup.is_none());
     assert_eq!(reader.highlights.len(), 1);
     assert_eq!(reader.focus_unit_index, target_index);
@@ -572,7 +596,7 @@ fn classic_thought_buttons_edit_and_delete_in_place() {
         &mut reader,
         click(button_rects(&saved, Icon::X)[1].center()),
     );
-    settle(&ctx, &mut reader);
+    confirm_delete(&ctx, &mut reader);
     assert_eq!(reader.thought_popup.as_ref().unwrap().ids, ["left"]);
 
     let (x, y) = hit(ranges(22, 24));
@@ -607,7 +631,7 @@ fn classic_thought_buttons_edit_and_delete_in_place() {
         &mut reader,
         click(button_rects(&output, Icon::X)[0].center()),
     );
-    settle(&ctx, &mut reader);
+    confirm_delete(&ctx, &mut reader);
     assert!(reader.thought_popup.is_none());
     std::fs::remove_dir_all(store_path).unwrap();
 }
@@ -785,4 +809,124 @@ fn classic_thought_container_keeps_its_width_and_centered_half_width_divider() {
         assert!((right.x - left.x - inner_width * 0.5).abs() < 0.5);
         assert!(((left.x + right.x) * 0.5 - midpoint).abs() < 0.5);
     }
+}
+
+#[test]
+fn sidebar_corner_and_context_menu_confirm_only_the_targeted_record() {
+    check_sidebar_deletion(false);
+    check_sidebar_deletion(true);
+}
+
+fn check_sidebar_deletion(pinned: bool) {
+    let (mut reader, _, range) = crate::reader::semantic_layout::tests::fixture();
+    let path = install_store(&mut reader);
+    reader.ui.sidebar_open = true;
+    reader.ui.sidebar_pinned = pinned;
+    if pinned {
+        reader.reading_mode = ReadingMode::Classic;
+    }
+    reader.ui.sidebar_motion = super::super::Motion::settled(1.0);
+    reader.ui.sidebar_tab = SidebarTab::Highlights;
+    let quote = "A long highlighted selection with many words ".repeat(12);
+    let plain = StoredHighlight::with_note(
+        reader.book_id.clone(),
+        vec![range.clone()],
+        quote.trim().into(),
+        None,
+    );
+    reader.highlight_store.insert(&plain).unwrap();
+    reader.highlights.push(plain);
+    insert(&mut reader, "thought", 2, vec![range]);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let draw = |reader: &mut DesktopReader, events| render(&ctx, reader, events);
+    draw(&mut reader, vec![]);
+    let initial = draw(&mut reader, vec![]);
+    let pos = text_shape(&initial, quote.trim())
+        .visual_bounding_rect()
+        .center();
+    let badge = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.radius == 7.5 => Some(circle.center),
+            _ => None,
+        })
+    };
+    assert_eq!(badge(&initial), None);
+    let hovered = draw(&mut reader, vec![egui::Event::PointerMoved(pos)]);
+    assert_eq!(
+        text_shape(&hovered, quote.trim()).visual_bounding_rect(),
+        text_shape(&initial, quote.trim()).visual_bounding_rect()
+    );
+    let corner = badge(&hovered).expect("hover shows the corner button");
+    let outside = corner + Vec2::new(6.0, -3.0);
+    let moved = draw(&mut reader, vec![egui::Event::PointerMoved(outside)]);
+    assert_eq!(badge(&moved), Some(corner));
+    draw(&mut reader, click(outside));
+    assert!(reader.annotation_edits.deletion.is_some());
+    assert!(reader.selected_highlight_id.is_none());
+    let preview = draw(&mut reader, vec![]);
+    text_shape(&preview, "Delete this highlight?");
+    let excerpt = preview
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.job.text == quote.trim() && text.pos.x > SIDEBAR_WIDTH =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(excerpt.galley.elided);
+    assert_eq!(excerpt.galley.rows.len(), 3);
+    let cancel = text_shape(&preview, "Cancel")
+        .visual_bounding_rect()
+        .center();
+    if pinned {
+        draw(&mut reader, key(egui::Key::Enter, egui::Modifiers::NONE));
+    } else {
+        draw(&mut reader, click(cancel));
+    }
+    assert!(reader.annotation_edits.deletion.is_none());
+    assert_eq!(reader.highlights.len(), 2);
+    draw(&mut reader, vec![]);
+    let mut right = click(pos);
+    for event in &mut right {
+        if let egui::Event::PointerButton { button, .. } = event {
+            *button = egui::PointerButton::Secondary;
+        }
+    }
+    draw(&mut reader, right);
+    assert!(egui::Popup::is_any_open(&ctx));
+    let menu = draw(&mut reader, vec![]);
+    let remove = text_shape(&menu, "Delete").visual_bounding_rect().center();
+    draw(&mut reader, click(remove));
+    assert!(reader.selected_highlight_id.is_none());
+    assert!(!egui::Popup::is_any_open(&ctx));
+    confirm_delete(&ctx, &mut reader);
+    assert_eq!(reader.highlights[0].id, "thought");
+    assert_eq!(
+        reader.highlight_store.for_book(&reader.book_id),
+        reader.highlights
+    );
+    draw(&mut reader, vec![]);
+    let output = draw(&mut reader, vec![]);
+    let note = text_shape(&output, "Note thought")
+        .visual_bounding_rect()
+        .center();
+    let hovered = draw(&mut reader, vec![egui::Event::PointerMoved(note)]);
+    draw(&mut reader, click(badge(&hovered).unwrap()));
+    let preview = draw(&mut reader, vec![]);
+    text_shape(&preview, "Delete this thought?");
+    assert!(reader.thought_popup.is_none());
+    for text in ["Note thought", "Source text for thought"] {
+        assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text == text && t.pos.x > SIDEBAR_WIDTH)));
+    }
+    reader.highlights[0].note = Some("Changed by sync".into());
+    draw(&mut reader, vec![]);
+    assert!(reader.annotation_edits.deletion.is_none());
+    assert!(!reader.annotation_edits.is_pending());
+    std::fs::remove_dir_all(path).unwrap();
 }

@@ -18,10 +18,13 @@ struct PendingAnnotationEdit {
 enum AnnotationCompletion {
     Selection { close_selection: bool },
     Thought { focus: Option<String> },
+    Delete,
 }
 
 #[derive(Default)]
 pub(super) struct AnnotationEdits {
+    pub(super) deletion: Option<super::annotation_delete::DeleteConfirmation>,
+    pub(super) delete_menu: Option<egui::Id>,
     context: Option<egui::Context>,
     pending: Option<PendingAnnotationEdit>,
 }
@@ -87,7 +90,7 @@ impl DesktopReader {
                         }
                         preferred = focus;
                     }
-                    None => {}
+                    Some(AnnotationCompletion::Delete) | None => {}
                 }
                 self.refresh_thought_popup(preferred.as_deref());
                 self.bump_scene_revision();
@@ -181,9 +184,9 @@ impl DesktopReader {
         );
     }
 
-    pub(super) fn remove_highlight(&mut self, id: String) {
+    pub(super) fn remove_confirmed_highlight(&mut self, id: String) {
         self.start_annotation_edit(
-            AnnotationCompletion::Thought { focus: None },
+            AnnotationCompletion::Delete,
             move |mut store| {
                 store.remove(&id)?;
                 Ok(AnnotationChange::Remove(id))

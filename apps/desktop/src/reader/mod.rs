@@ -96,6 +96,7 @@ mod media_preview;
 mod media_links;
 mod reading_panel;
 pub(crate) use reading_panel::PanelRestore;
+mod annotation_delete;
 mod annotation_edits;
 mod interaction;
 mod navigation;

@@ -650,6 +650,37 @@ pub(crate) fn icon_button(ui: &mut Ui, glyph: Icon) -> Response {
     selectable_icon_button(ui, glyph, false)
 }
 
+/// A floating remove control that never reserves space in its parent.
+pub(crate) fn corner_remove_button(
+    ui: &mut Ui,
+    owner: Rect,
+    id: egui::Id,
+    label: &str,
+) -> Option<Response> {
+    let center = owner.right_top() + Vec2::new(-1.0, 1.0);
+    let rect = Rect::from_center_size(center, Vec2::splat(16.0));
+    if !ui.rect_contains_pointer(owner) && !ui.rect_contains_pointer(rect) {
+        return None;
+    }
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    let response = response.action_tip(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let colors = palette();
+    ui.painter().circle(
+        center,
+        7.5,
+        colors.surface.blend(action_fill(&response, false)),
+        Stroke::new(1.0, colors.border),
+    );
+    paint_icon(
+        ui,
+        Rect::from_center_size(center, Vec2::splat(11.0)),
+        Icon::X,
+        if response.hovered() { colors.text } else { colors.muted },
+    );
+    Some(response)
+}
+
 pub(crate) fn danger_icon_button(ui: &mut Ui, glyph: Icon) -> Response {
     painted_icon_button(ui, glyph, IconState::Danger, ICON_BUTTON_SIZE, 16.0)
 }
