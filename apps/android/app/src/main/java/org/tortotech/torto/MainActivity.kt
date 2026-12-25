@@ -613,6 +613,7 @@ class MainActivity : ComponentActivity() {
                 onHide = { hiddenUpdateVersion = pendingUpdate.version },
             )
         }
+        state.folderProgress?.let { FolderProgressDialog(it, model::cancelFolderImport) }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}
         }
     }

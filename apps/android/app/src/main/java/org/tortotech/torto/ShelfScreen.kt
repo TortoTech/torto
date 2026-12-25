@@ -142,7 +142,10 @@ internal fun ShelfScreen(
     var editGroup by remember { mutableStateOf<BookGroup?>(null) }
     var deleteGroup by remember { mutableStateOf<BookGroup?>(null) }
     var createGroup by remember { mutableStateOf(false) }
-    val hasLocalDialog = dialog != null || editGroup != null || deleteGroup != null || createGroup
+    var importMenu by rememberSaveable { mutableStateOf(false) }
+    var folderDialog by rememberSaveable { mutableStateOf(false) }
+    var importAnchor by remember { mutableStateOf<Rect?>(null) }
+    val hasLocalDialog = importMenu || folderDialog || state.folderProgress != null || dialog != null || editGroup != null || deleteGroup != null || createGroup
     LaunchedEffect(hasLocalDialog) { onDialogVisibleChange(hasLocalDialog) }
     DisposableEffect(Unit) { onDispose { onDialogVisibleChange(false) } }
     val rootGrid = rememberLazyGridState()
@@ -280,7 +283,13 @@ internal fun ShelfScreen(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        ShelfHeaderAction("add-circle", tr("导入", "Import"), !state.busy, onClick = onImport)
+                        Box(Modifier.onGloballyPositioned { coordinates ->
+                            val start = coordinates.localToScreen(Offset.Zero)
+                            if (start.isSpecified) importAnchor = Rect(start.x, start.y,
+                                start.x + coordinates.size.width, start.y + coordinates.size.height)
+                        }) {
+                            ShelfHeaderAction("add-circle", tr("导入", "Import"), !state.busy) { importMenu = true }
+                        }
                         ShelfHeaderAction("check-circle", tr("选择", "Select"), visibleIds.isNotEmpty() && !state.busy) {
                             onMode(ShelfMode.Select)
                         }
@@ -389,7 +398,7 @@ internal fun ShelfScreen(
                         Text(tr("分组中还没有书籍", "This group is empty"))
                     } else if (state.books.isEmpty()) {
                         Text(tr("书架还是空的", "Your library is empty"))
-                        ShelfTextButton(enabled = !state.busy, onClick = onImport) {
+                        ShelfTextButton(enabled = !state.busy, onClick = { importMenu = true }) {
                             Text(tr("导入书籍", "Import books"))
                         }
                     } else {
@@ -428,6 +437,12 @@ internal fun ShelfScreen(
 
     if (searching) return
 
+    if (importMenu) ShelfImportMenu(importAnchor, { importMenu = false },
+        { importMenu = false; onImport() }, { importMenu = false; folderDialog = true })
+    if (folderDialog) FolderImportDialog(state.busy, { folderDialog = false }) { tree, formats ->
+        folderDialog = false
+        model.importFolder(tree, formats)
+    }
     when (dialog) {
         ShelfDialog.Assign -> if (!createGroup) ShelfGroupAssignment(
             state, sourceGroupId = selectedGroup?.id, onDismiss = { dialog = null },
@@ -573,6 +588,27 @@ private fun ShelfGroupEditPopup(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    ShelfAnchoredPopup(anchor, false, tr("关闭分组菜单", "Dismiss group menu"), onDismiss) {
+        ShelfMenuAction(
+            label = tr("修改名称", "Rename group"), icon = "rename-group",
+            iconSize = editIconSize, onClick = onRename,
+        )
+        HorizontalDivider(
+            Modifier.padding(horizontal = 16.dp),
+            color = MaterialTheme.colorScheme.outlineVariant,
+        )
+        ShelfMenuAction(
+            label = tr("删除分组", "Delete group"), icon = "delete",
+            color = MaterialTheme.colorScheme.error, onClick = onDelete,
+        )
+    }
+}
+
+@Composable
+internal fun ShelfAnchoredPopup(
+    anchor: Rect?, wide: Boolean, closeLabel: String, onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -590,7 +626,6 @@ private fun ShelfGroupEditPopup(
                 }
             }
         }
-        val closeLabel = tr("关闭分组菜单", "Dismiss group menu")
         Box(Modifier.fillMaxSize()) {
             Box(
                 Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = .50f))
@@ -606,11 +641,18 @@ private fun ShelfGroupEditPopup(
             ) {
                 val start = origin ?: return@BoxWithConstraints
                 val density = LocalDensity.current
-                val margin = 12.dp.coerceAtMost(maxWidth / 4)
-                val width = (168.dp * density.fontScale.coerceAtLeast(1f)).coerceAtMost(maxWidth - margin * 2)
+                val margin = (if (wide) 18.dp else 12.dp).coerceAtMost(maxWidth / 4)
+                val width = (if (wide) 420.dp else 168.dp * density.fontScale.coerceAtLeast(1f))
+                    .coerceAtMost(maxWidth - margin * 2)
+                if (anchor == null || (wide && with(density) { (anchor.bottom - start.y).toDp() } + 240.dp > maxHeight)) {
+                    Surface(Modifier.align(Alignment.Center).width(width), shape = RoundedCornerShape(16.dp)) {
+                        Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp), content = content)
+                    }
+                    return@BoxWithConstraints
+                }
                 val anchorStart = with(density) { (anchor.left - start.x).toDp() }
                 val anchorEnd = with(density) { (anchor.right - start.x).toDp() }
-                val preferredLeft = if (LocalLayoutDirection.current == LayoutDirection.Ltr) {
+                val preferredLeft = if (wide) (anchorStart + anchorEnd - width) / 2 else if (LocalLayoutDirection.current == LayoutDirection.Ltr) {
                     anchorStart - 4.dp
                 } else {
                     anchorEnd + 4.dp - width
@@ -635,22 +677,11 @@ private fun ShelfGroupEditPopup(
                         )
                     }
                     Surface(
-                        shape = RoundedCornerShape(10.dp), color = panel,
+                        shape = RoundedCornerShape(if (wide) 16.dp else 10.dp), color = panel,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
-                            ShelfMenuAction(
-                                label = tr("修改名称", "Rename group"), icon = "rename-group",
-                                iconSize = editIconSize, onClick = onRename,
-                            )
-                            HorizontalDivider(
-                                Modifier.padding(horizontal = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                            )
-                            ShelfMenuAction(
-                                label = tr("删除分组", "Delete group"), icon = "delete",
-                                color = MaterialTheme.colorScheme.error, onClick = onDelete,
-                            )
+                            content()
                         }
                     }
                 }
@@ -1155,7 +1186,7 @@ private fun shelfTextInk(color: Color, interaction: MutableInteractionSource): C
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ShelfTextButton(
+internal fun ShelfTextButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
@@ -1179,7 +1210,7 @@ private fun ShelfTextButton(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ShelfMenuAction(
+internal fun ShelfMenuAction(
     label: String,
     onClick: () -> Unit,
     icon: String? = null,

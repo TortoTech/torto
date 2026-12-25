@@ -817,35 +817,67 @@ pub(crate) fn visually_centered_text_y(center: f32, galley: &egui::Galley) -> f3
     center - galley.mesh_bounds.center().y
 }
 
-/// Full-width navigation/menu row with left-aligned icon and label.
+pub(crate) fn popup_frame(style: &egui::Style, progress: f32) -> egui::Frame {
+    egui::Frame::popup(style)
+        .fill(palette().surface.gamma_multiply(progress))
+        .stroke(egui::Stroke::new(
+            1.0,
+            palette().border.gamma_multiply(progress),
+        ))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: egui::Color32::from_black_alpha((32.0 * progress) as u8),
+        })
+        .corner_radius(9)
+        .inner_margin(6)
+}
+
+/// Shared by settings, the reader and shelf menus.
 pub(crate) fn navigation_button(ui: &mut Ui, glyph: Icon, label: &str, selected: bool) -> Response {
+    navigation_row(ui, Some(glyph), label, selected, None, palette().text)
+}
+
+pub(crate) fn navigation_row(
+    ui: &mut Ui,
+    glyph: Option<Icon>,
+    label: &str,
+    selected: bool,
+    trailing: Option<Icon>,
+    foreground: Color32,
+) -> Response {
     let desired_size = Vec2::new(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
-    let fill = navigation_fill(&response, selected);
-    let foreground = palette().text;
-
+    let mut elided = false;
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 8.0, fill);
-        paint_icon(
-            ui,
-            Rect::from_min_size(
-                egui::pos2(rect.left() + 10.0, rect.center().y - 8.5),
-                Vec2::splat(17.0),
-            ),
-            glyph,
-            foreground,
-        );
-        let galley = ui.painter().layout_no_wrap(
-            label.into(),
-            TextStyle::Body.resolve(ui.style()),
-            foreground,
-        );
-        let text_y = visually_centered_text_y(rect.center().y, &galley);
-        ui.painter()
-            .galley(egui::pos2(rect.left() + 38.0, text_y), galley, foreground);
+        ui.painter().rect_filled(rect, 8.0, navigation_fill(&response, selected));
+        let mut content = rect.shrink2(Vec2::new(10.0, 0.0));
+        if let Some(glyph) = glyph {
+            let icon = Rect::from_center_size(rect.left_center() + Vec2::new(18.5, 0.0), Vec2::splat(17.0));
+            paint_icon(ui, icon, glyph, foreground);
+            content.min.x = rect.left() + 38.0;
+        }
+        if let Some(glyph) = trailing {
+            let icon = Rect::from_center_size(rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(14.0));
+            paint_icon(ui, icon, glyph, palette().muted);
+            content.max.x = icon.left() - 6.0;
+        }
+        if content.is_positive() {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                label.to_owned(), TextStyle::Body.resolve(ui.style()), foreground,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(content.width());
+            let painter = ui.painter_at(content);
+            let galley = painter.layout_job(job);
+            elided = galley.elided;
+            let y = visually_centered_text_y(rect.center().y, &galley);
+            painter.galley(egui::pos2(content.left(), y), galley, foreground);
+        }
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided { response.action_tip(label) } else { response }
 }
 
 /// Full-width navigation/menu row with a left-aligned, single-line label.

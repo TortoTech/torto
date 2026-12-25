@@ -35,6 +35,8 @@ pub(crate) struct ShelfUiState {
     pub(crate) active_filter: String,
     #[serde(default)]
     pub(crate) to_read_book_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) import_formats: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -54,6 +56,7 @@ impl Default for ShelfUiState {
             last_page: default_shelf_page(),
             active_filter: default_shelf_filter(),
             to_read_book_ids: Vec::new(),
+            import_formats: Vec::new(),
         }
     }
 }

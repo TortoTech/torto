@@ -55,6 +55,44 @@ pub struct LocalLibrary {
     books: Vec<LibraryBook>,
 }
 
+/// A single writer for one batch. Only metadata (including shared TOC arcs)
+/// is copied. Book bytes and covers are streamed/stored one book at a time.
+pub struct LibraryImportBatch {
+    library: LocalLibrary,
+    original_len: usize,
+}
+
+impl LibraryImportBatch {
+    pub fn add(&mut self, source: &Path) -> LibraryResult<bool> {
+        let (book, added) = self.library.stage_local(source)?;
+        if added {
+            self.library.books.push(book);
+        }
+        Ok(added)
+    }
+
+    /// Commit completed books even when the caller stopped early. Write the
+    /// manifest once, instead of serializing every existing TOC for each file.
+    pub fn finish(mut self) -> LibraryResult<Vec<LibraryBook>> {
+        if self.library.books.len() == self.original_len {
+            return Ok(Vec::new());
+        }
+        self.library.persist_books(&self.library.books)?;
+        Ok(self.library.books.split_off(self.original_len))
+    }
+}
+
+impl Drop for LibraryImportBatch {
+    fn drop(&mut self) {
+        for book in &self.library.books[self.original_len..] {
+            remove_if_exists_warn(&book.path);
+            if let Some(path) = &book.cover_path {
+                remove_if_exists_warn(path);
+            }
+        }
+    }
+}
+
 pub struct LibraryMetadataUpdate {
     pub id: String,
     pub title: String,
@@ -205,7 +243,28 @@ impl LocalLibrary {
         Ok(summary)
     }
 
+    /// The caller must serialize other manifest writers until finish/drop.
+    pub fn begin_import_batch(&self) -> LibraryImportBatch {
+        LibraryImportBatch {
+            library: Self { root: self.root.clone(), books: self.books.clone() },
+            original_len: self.books.len(),
+        }
+    }
+
+    pub fn adopt_imports(&mut self, added: Vec<LibraryBook>) {
+        self.books.extend(added);
+        self.books.sort_by_key(|book| std::cmp::Reverse(book.added_at));
+    }
+
     pub fn import_for_open(&mut self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
+        let (book, added) = self.stage_local(source_path)?;
+        if added {
+            self.commit_staged(&book)?;
+        }
+        Ok((book, added))
+    }
+
+    fn stage_local(&self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
         if let Some(book) = self.books.iter().find(|book| book.path == source_path) {
             return Ok((book.clone(), false));
         }
@@ -257,7 +316,7 @@ impl LocalLibrary {
             cover_path,
             added_at: unix_timestamp_millis(),
         };
-        self.commit_import(&book, cover, |path| match content {
+        Self::write_assets(&book, cover, |path| match content {
             Some(bytes) => write_bytes_atomic(path, &bytes),
             None => copy_epub_atomic(source_path, path, &book.id),
         })?;
@@ -306,9 +365,8 @@ impl LocalLibrary {
             cover_path,
             added_at: remote.added_at,
         };
-        self.commit_import(&book, cover, |path| {
-            write_bytes_atomic(path, &remote.content)
-        })?;
+        Self::write_assets(&book, cover, |path| write_bytes_atomic(path, &remote.content))?;
+        self.commit_staged(&book)?;
         Ok(true)
     }
 
@@ -445,8 +503,7 @@ impl LocalLibrary {
         Ok(())
     }
 
-    fn commit_import(
-        &mut self,
+    fn write_assets(
         book: &LibraryBook,
         cover: Option<&[u8]>,
         write_book: impl FnOnce(&Path) -> io::Result<()>,
@@ -459,6 +516,10 @@ impl LocalLibrary {
             return Err(error.into());
         }
 
+        Ok(())
+    }
+
+    fn commit_staged(&mut self, book: &LibraryBook) -> LibraryResult<()> {
         let mut books = self.books.clone();
         books.push(book.clone());
         books.sort_by_key(|entry| std::cmp::Reverse(entry.added_at));
@@ -834,6 +895,29 @@ mod tests {
         assert!(!was_imported);
         assert_eq!(managed.id, imported.id);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_import_deduplicates_and_rolls_back_uncommitted_assets() {
+        let root = test_directory("import-batch");
+        let source = root.join("source.epub");
+        build_fixture(&source);
+        let data = root.join("data");
+        let mut library = LocalLibrary::load_from(data.clone()).unwrap();
+        let mut batch = library.begin_import_batch();
+        assert!(batch.add(&source).unwrap());
+        assert!(!batch.add(&source).unwrap());
+        fs::create_dir(data.join(MANIFEST_FILE)).unwrap();
+        assert!(batch.finish().is_err());
+        assert_eq!(fs::read_dir(data.join(BOOKS_DIRECTORY)).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(data.join(COVERS_DIRECTORY)).unwrap().count(), 0);
+        fs::remove_dir(data.join(MANIFEST_FILE)).unwrap();
+        let mut batch = library.begin_import_batch();
+        assert!(batch.add(&source).unwrap());
+        library.adopt_imports(batch.finish().unwrap());
+        assert_eq!(library.books().len(), 1);
+        assert_eq!(LocalLibrary::load_from(data).unwrap().books().len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

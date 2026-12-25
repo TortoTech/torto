@@ -1,22 +1,7 @@
 use super::DesktopReader;
 use crate::ui::{Icon, palette};
 use egui::Ui;
-pub(super) fn popup_frame(style: &egui::Style, progress: f32) -> egui::Frame {
-    egui::Frame::popup(style)
-        .fill(palette().surface.gamma_multiply(progress))
-        .stroke(egui::Stroke::new(
-            1.0,
-            palette().border.gamma_multiply(progress),
-        ))
-        .shadow(egui::Shadow {
-            offset: [0, 8],
-            blur: 28,
-            spread: 0,
-            color: egui::Color32::from_black_alpha((32.0 * progress) as u8),
-        })
-        .corner_radius(9)
-        .inner_margin(6)
-}
+use crate::ui::popup_frame;
 
 use super::ReaderOverlay;
 use crate::preferences::{

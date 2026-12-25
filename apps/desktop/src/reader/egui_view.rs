@@ -5874,7 +5874,7 @@ impl DesktopReader {
             .show(ctx, |ui| {
                 ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
                 ui.multiply_opacity(progress);
-                super::reading_panel::popup_frame(ui.style(), progress)
+                crate::ui::popup_frame(ui.style(), progress)
                     .show(ui, |ui| {
                         ui.set_width(180.0);
                         if navigation_button(

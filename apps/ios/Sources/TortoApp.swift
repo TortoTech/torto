@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 import UIKit
 
 @main
@@ -135,13 +134,10 @@ private struct HomeView: View {
             }
         }
         #endif
-        .fileImporter(isPresented: $importing,
-                      allowedContentTypes: LibraryModel.extensions.sorted().compactMap { UTType(filenameExtension: $0) },
-                      allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls): Task { await library.importBooks(urls) }
-            case .failure(let error): library.error = message(error)
-            }
+        .accessibilityHidden(importing || library.folderProgress != nil)
+        .overlayPreferenceValue(ImportAnchor.self) { anchor in
+            ShelfImport(library: library, presented: $importing, anchor: anchor)
+                .foregroundStyle(palette.ink)
         }
         .fullScreenCover(item: $selected, onDismiss: { Task { await library.refresh() } }) { book in
             if let core = library.core { ReaderScreen(core: core, book: book, library: library) }

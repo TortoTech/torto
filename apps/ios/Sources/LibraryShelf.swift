@@ -244,6 +244,7 @@ struct LibraryShelf: View {
                     .foregroundStyle(palette.icon).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action: importBook) { headerAction("add_circle", mobileText("导入", "Import")) }
+                    .anchorPreference(key: ImportAnchor.self, value: .bounds) { $0 }
             }
             Button { selecting = true } label: { headerAction("check_circle", mobileText("选择", "Select")) }
                 .disabled(ids.isEmpty)

@@ -1,0 +1,24 @@
+import Foundation
+
+// swiftc apps/ios/{Sources/FolderImport,Smoke/FolderImportSmoke}.swift -o /tmp/import-smoke
+@main
+struct FolderImportSmoke {
+    static func main() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sub = root.appendingPathComponent("one/two")
+        try files.createDirectory(at: sub, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        for name in ["book.PDF", "one/two/book.ePub", "one/two/story.FB2.ZIP", "one/other.zip", "book.txt"] {
+            try Data([1]).write(to: root.appendingPathComponent(name))
+        }
+        try files.createSymbolicLink(at: sub.appendingPathComponent("loop"), withDestinationURL: root)
+        try files.createSymbolicLink(at: root.appendingPathComponent("link.pdf"),
+                                     withDestinationURL: root.appendingPathComponent("book.PDF"))
+        let basic = try FolderScan.read(root, groups: BookFormats.selection(nil))
+        precondition(basic.unreadable == 0)
+        precondition(basic.books.map(\.lastPathComponent).sorted() == ["book.PDF", "book.ePub"])
+        let custom = try FolderScan.read(root, groups: BookFormats.selection(["FB2/FBZ", "TXT", "removed"]))
+        precondition(custom.books.map(\.lastPathComponent).sorted() == ["book.txt", "story.FB2.ZIP"])
+    }
+}

@@ -47,6 +47,7 @@ data class ScreenState(
     val previousPage:ReaderFrame?=null,val nextPage:ReaderFrame?=null,
     val completionPage:Boolean=false,val completion:ReadingCompletion?=null,val completionLoading:Boolean=false,val completionError:String?=null,
     val hits: List<SearchHit> = emptyList(), val selected: SelectedText? = null,
+    val folderProgress: FolderProgress? = null,
     val busy: Boolean = false, val error: String? = null, val notice: String? = null,
     val services: ServiceSettings? = null,
     val cloud:CloudOptions?=null,val cloudPresets:List<CloudPreset> = emptyList(),val cloudStatus:CloudStatus=CloudStatus(),
@@ -663,17 +664,53 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     // Caller runs on the I/O dispatcher; provider metadata is never queried by painting.
     private fun documentName(uri:Uri,fallback:String):String = getApplication<Application>().contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {cursor->if(cursor.moveToFirst())cursor.getString(0) else null}?.takeIf {it.isNotBlank()} ?: fallback
     fun importBook(uri: Uri) = importBooks(listOf(uri))
-    fun importBooks(uris: List<Uri>) = runOperation {
-        if (uris.isEmpty()) return@runOperation
+    private val stopImport = java.util.concurrent.atomic.AtomicBoolean()
+    fun cancelFolderImport() {
+        stopImport.set(true)
+        mutable.update { it.copy(folderProgress = it.folderProgress?.copy(stopping = true)) }
+    }
+
+    fun importFolder(tree: Uri, groups: List<String>) = runOperation {
+        if (groups.isEmpty()) return@runOperation
         val app = getApplication<Application>()
+        stopImport.set(false)
+        mutable.update { it.copy(folderProgress = FolderProgress()) }
+        try {
+            val scan = withContext(Dispatchers.IO) {
+                app.getSharedPreferences("shelf", 0).edit().putStringSet("importFormats", groups.toSet()).apply()
+                app.contentResolver.scanBooks(tree, groups, stopImport::get)
+            }
+            importDocuments(scan.books.size, scan.unreadable) { index ->
+                val book = scan.books[index]
+                android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id) to book.name
+            }
+        } finally {
+            mutable.update { it.copy(folderProgress = null) }
+        }
+    }
+
+    fun importBooks(uris: List<Uri>) = runOperation {
+        if (uris.isNotEmpty()) importDocuments(uris.size, null) { uris[it] to null }
+    }
+
+    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Pair<Uri, String?>) {
+        val app = getApplication<Application>()
+        val folder = unreadable != null
+        val language = state.value.language
+        val zh = language == "zh-CN" || (language == "system" && app.resources.configuration.locales[0].language == "zh")
         var addedCount = 0
         var skippedCount = 0
         var lastError: String? = null
         var latestBooks: List<BookSummary>? = null
-        for (uri in uris) {
+        var attempted = 0
+        for (index in 0 until count) {
+            if (folder && stopImport.get()) break
+            val (uri, displayName) = document(index)
+            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, displayName.orEmpty())) }
+            attempted++
             val imported = try {
                 withContext(Dispatchers.IO) {
-                    val name = documentName(uri, "book.epub")
+                    val name = displayName ?: documentName(uri, "book.epub")
                     val dir = File(app.cacheDir, "imports").apply { mkdirs() }
                     val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
                     try {
@@ -710,9 +747,22 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 CloudRuntime.libraryChanged()
             }
         }
+        if (folder) {
+            val failed = attempted - addedCount - skippedCount
+            val summary = buildList {
+                if (stopImport.get()) add(if (zh) "已取消" else "Cancelled")
+                else if (count == 0) add(if (zh) "未找到匹配的书籍" else "No matching books found")
+                if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Added $addedCount")
+                if (skippedCount > 0) add(if (zh) "跳过 $skippedCount 本重复书籍" else "Skipped $skippedCount duplicates")
+                if (failed > 0) add(if (zh) "$failed 本导入失败" else "Failed $failed")
+                if (unreadable > 0) add(if (zh) "$unreadable 个文件夹无法读取" else "$unreadable unreadable folders")
+            }.joinToString(if (zh) "，" else ", ")
+            mutable.update { it.copy(notice = summary) }
+            return
+        }
         if (lastError != null) {
-            val failed = uris.size - addedCount - skippedCount
-            if (uris.size == 1) throw IllegalStateException(lastError)
+            val failed = count - addedCount - skippedCount
+            if (count == 1) throw IllegalStateException(lastError)
             val parts = buildList {
                 if (addedCount > 0) add("已导入 $addedCount 本")
                 if (skippedCount > 0) add("$skippedCount 本已在书架")
