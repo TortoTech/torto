@@ -9,6 +9,10 @@ binary=${1:-target/release/torto}
 out=${2:-target/linux}
 version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 pkg_version=${version/-/\~}
+revision=${PACKAGE_REVISION:-1}
+[[ "$revision" =~ ^[1-9][0-9]{0,5}$ ]]
+deb_version="$pkg_version"
+if [[ "$revision" != 1 ]]; then deb_version="$pkg_version-$revision"; fi
 machine=$(readelf -h "$binary" | awk -F: '/Machine:/ {print $2}')
 case "$machine" in
     *X86-64*) arch=amd64; cpu=x86_64 ;;
@@ -38,6 +42,7 @@ for size in 16 24 32 48 64 128 256; do
 done
 install -Dm644 LICENSE "$root/share/doc/torto/copyright"
 install -Dm644 docs/linux.md "$root/share/doc/torto/README.md"
+echo archive > "$root/share/doc/torto/package-format"
 mkdir "$stage/out"
 dest="$stage/out/$name"
 tar --owner=0 --group=0 -C "$stage" -czf "$dest.tar.gz" "$name"
@@ -45,10 +50,11 @@ tar --owner=0 --group=0 -C "$stage" -czf "$dest.tar.gz" "$name"
 # Debian and derivatives.
 mkdir -p "$stage/pkg/DEBIAN"
 mv "$root" "$stage/pkg/usr"
+echo deb > "$stage/pkg/usr/share/doc/torto/package-format"
 bytes=$(du -sk "$stage/pkg/usr" | cut -f1)
 cat >"$stage/pkg/DEBIAN/control" <<CONTROL
 Package: torto
-Version: $pkg_version
+Version: $deb_version
 Architecture: $arch
 Section: text
 Priority: optional
@@ -66,7 +72,7 @@ dpkg-deb --build --root-owner-group -Zxz -z3 "$stage/pkg" "$dest.deb"
 mkdir -p "$stage/rpm/SOURCES"
 ln "$dest.tar.gz" "$stage/rpm/SOURCES/torto.tar.gz"
 rpmbuild -bb --target "$cpu" --define "_topdir $stage/rpm" \
-    --define "torto_version $pkg_version" assets/linux/torto.spec
+    --define "torto_version $pkg_version" --define "torto_revision $revision" assets/linux/torto.spec
 mv "$stage/rpm/RPMS/$cpu/"*.rpm "$dest.rpm"
 
 # Type 2 AppImage. Use a dated runtime with a pinned digest for each CPU.
@@ -87,6 +93,7 @@ mkdir "$stage/AppDir"
 mv "$stage/pkg/usr" "$stage/AppDir/usr"
 (
     cd "$stage/AppDir"
+    echo appimage > usr/share/doc/torto/package-format
     ln -s usr/bin/torto AppRun
     ln -s "usr/share/applications/$id.desktop" "$id.desktop"
     ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$id.png"
@@ -100,6 +107,7 @@ chmod 755 "$dest.AppImage"
 flat="$stage/flat"
 mkdir "$flat"
 mv "$stage/AppDir/usr" "$flat/files"
+echo flatpak > "$flat/files/share/doc/torto/package-format"
 cat >"$flat/metadata" <<META
 [Application]
 name=$id

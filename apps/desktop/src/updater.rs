@@ -7,6 +7,8 @@ use serde::Deserialize;
 #[allow(unused_imports)]
 use rebook_app_core::updates::*;
 mod history;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 use history::{ReleaseNote, display_notes};
 
 
@@ -17,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::async_task::{TaskResult, TaskSlot};
 use crate::http::github;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::platform::UserEvent;
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 pub(crate) mod macos;
@@ -71,6 +73,8 @@ pub(crate) enum UpdateTaskMessage {
     Check(TaskResult<Option<UpdateRelease>>),
     Download(TaskResult<DownloadedUpdate>),
     History(TaskResult<Vec<ReleaseNote>>),
+    #[cfg(target_os = "linux")]
+    LinuxOpened(DownloadedUpdate),
 }
 
 pub(crate) enum ManualUpdateCheckResult {
@@ -90,6 +94,8 @@ pub(crate) struct DesktopUpdater {
     manual_check: bool,
     dialog_visible: bool,
     release_notes_cache: CommonMarkCache,
+    #[cfg(target_os = "linux")]
+    opened_externally: bool,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     rollback_notice: bool,
 }
@@ -111,6 +117,8 @@ impl DesktopUpdater {
             manual_check: false,
             dialog_visible: false,
             release_notes_cache: CommonMarkCache::default(),
+            #[cfg(target_os = "linux")]
+            opened_externally: false,
             #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             rollback_notice: macos::was_rolled_back(),
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
@@ -120,7 +128,7 @@ impl DesktopUpdater {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn spawn_pending_tasks(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -206,8 +214,16 @@ impl DesktopUpdater {
         message: UpdateTaskMessage,
     ) -> Option<ManualUpdateCheckResult> {
         match message {
+            #[cfg(target_os = "linux")]
+            UpdateTaskMessage::LinuxOpened(update) => {
+                self.state = UpdateState::Ready(update);
+                self.opened_externally = true;
+                self.dialog_visible = true;
+            }
             UpdateTaskMessage::Check(message) => {
                 self.check_task.complete(message.id)?;
+                #[cfg(target_os = "linux")]
+                { self.opened_externally = false; }
                 let manual = std::mem::take(&mut self.manual_check);
                 match message.result {
                     Ok(Some(release)) => {
@@ -385,6 +401,15 @@ impl DesktopUpdater {
                             ).clicked();
                         }
                     });
+                #[cfg(target_os = "linux")]
+                if let UpdateDialogView::Ready(update) = &view && self.opened_externally {
+                    ui.add_space(8.0);
+                    ui.label(language.text(
+                        "已下载并校验。请在系统中完成安装，然后重新打开 Torto。",
+                        "Download verified. Finish installing on your system, then reopen Torto.",
+                    ));
+                    ui.label(update.installer_path.display().to_string());
+                }
                 if let Some(message) = view.message() {
                     ui.add_space(10.0);
                     ui.colored_label(palette().error, message);
@@ -404,7 +429,10 @@ impl DesktopUpdater {
                             ui.label(language.text("正在下载…", "Downloading…"));
                         }
                         UpdateDialogView::Ready(_) | UpdateDialogView::InstallFailed(_, _) => {
-                            if dialog_action_button(ui, language.text("安装并重启", "Install and restart"), true)
+                            let label = language.text("安装并重启", "Install and restart");
+                            #[cfg(target_os = "linux")]
+                            let label = if self.opened_externally { language.text("重新打开", "Open again") } else { label };
+                            if dialog_action_button(ui, label, true)
                                 .clicked()
                             {
                                 action = Some(UpdateAction::Install);
@@ -573,7 +601,7 @@ fn show_release_notes(ui: &mut egui::Ui, cache: &mut CommonMarkCache, markdown: 
 }
 
 fn automatic_check_enabled() -> bool {
-    manual_updates_supported()
+    !crate::smoke::enabled() && manual_updates_supported()
         && (!cfg!(debug_assertions)
             || std::env::var_os("TORTO_ENABLE_UPDATE_CHECK").is_some_and(|value| value == "1"))
 }
@@ -590,7 +618,8 @@ pub(crate) fn manual_updates_supported() -> bool {
     });
 
     #[cfg(not(target_os = "windows"))]
-    cfg!(all(target_os = "macos", not(feature = "mac-app-store")))
+    cfg!(any(all(target_os = "macos", not(feature = "mac-app-store")),
+             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))
 }
 
 async fn check_for_update(include_prerelease: bool) -> Result<Option<UpdateRelease>, String> {
@@ -598,9 +627,12 @@ async fn check_for_update(include_prerelease: bool) -> Result<Option<UpdateRelea
     let platform = Platform::MacosArm64;
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     let platform = Platform::MacosX64;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let platform = linux::platform()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let platform = if crate::profile::is_portable() { Platform::WindowsPortableX64 } else { Platform::WindowsX64 };
-    check_release_with_channel(env!("CARGO_PKG_VERSION"), platform, UpdateSource::Automatic, include_prerelease).await
+    let source = UpdateSource::Automatic;
+    check_release_with_channel(env!("CARGO_PKG_VERSION"), platform, source, include_prerelease).await
 }
 
 #[cfg(test)]
@@ -626,7 +658,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
+    #[cfg(any(target_os = "windows", target_os = "linux", all(target_os = "macos", not(feature = "mac-app-store"))))]
     #[test]
     fn switching_channel_invalidates_in_flight_beta_check() {
         let mut updater = DesktopUpdater::new(true);
@@ -653,7 +685,7 @@ mod tests {
         assert!(AppVersion::parse("1.0.0-beta").unwrap() < AppVersion::parse("1.0.0").unwrap());
     }
 
-    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
+    #[cfg(any(target_os = "windows", target_os = "linux", all(target_os = "macos", not(feature = "mac-app-store"))))]
     #[test]
     fn history_failure_does_not_block_download_and_stale_history_is_rejected() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -956,7 +988,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "windows", all(target_os = "macos", not(feature = "mac-app-store"))))]
+    #[cfg(any(target_os = "windows", target_os = "linux", all(target_os = "macos", not(feature = "mac-app-store"))))]
     #[test]
     fn update_action_starts_download_only_after_a_release_is_available() {
         let digest = format!("sha256:{}", "a".repeat(64));
@@ -976,7 +1008,7 @@ mod tests {
         assert!(matches!(updater.state, UpdateState::Downloading(_)));
     }
 
-    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "mac-app-store")))]
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
     #[test]
     fn externally_updated_build_never_starts_an_in_app_download() {
         let mut updater = DesktopUpdater::new(false);

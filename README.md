@@ -108,7 +108,7 @@ Download the latest build from [GitHub Releases](https://github.com/TortoTech/to
 | Windows portable | `Torto-*-windows-x86_64-portable.zip` | Extract and run; settings and books stay in `Data` beside the program |
 | macOS, Apple silicon | `Torto-*-macos-arm64.dmg` | macOS 15 or later |
 | macOS, Intel | `Torto-*-macos-x86_64.dmg` | macOS 15 or later |
-| Linux preview, amd64 and arm64 | [CI test packages and setup](docs/linux.md) | X11 or Wayland, glibc 2.35+, Vulkan |
+| Linux preview, amd64 and arm64 | [DEB, RPM, AppImage, Flatpak and tar.gz](docs/linux.md) | X11 or Wayland, glibc 2.35+, Vulkan |
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 

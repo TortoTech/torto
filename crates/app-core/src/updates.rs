@@ -9,6 +9,15 @@ pub const RELEASE_DOWNLOAD_PREFIX: &str = "/TortoTech/torto/releases/download/";
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const CHINESE_RELEASE_NOTES_SUMMARY: &str = "中文更新说明";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxPackage {
+    Deb,
+    Rpm,
+    AppImage,
+    Flatpak,
+    Archive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     WindowsX64,
     WindowsPortableX64,
@@ -17,12 +26,27 @@ pub enum Platform {
     IosArm64,
     MacosArm64,
     MacosX64,
+    LinuxX64(LinuxPackage),
+    LinuxArm64(LinuxPackage),
 }
 impl Platform {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 17] = [
         Self::WindowsX64, Self::WindowsPortableX64, Self::AndroidArm64, Self::AndroidX64,
         Self::IosArm64, Self::MacosArm64, Self::MacosX64,
+        Self::LinuxX64(LinuxPackage::Deb),
+        Self::LinuxX64(LinuxPackage::Rpm),
+        Self::LinuxX64(LinuxPackage::AppImage),
+        Self::LinuxX64(LinuxPackage::Flatpak),
+        Self::LinuxX64(LinuxPackage::Archive),
+        Self::LinuxArm64(LinuxPackage::Deb),
+        Self::LinuxArm64(LinuxPackage::Rpm),
+        Self::LinuxArm64(LinuxPackage::AppImage),
+        Self::LinuxArm64(LinuxPackage::Flatpak),
+        Self::LinuxArm64(LinuxPackage::Archive),
     ];
+    pub fn is_linux(self) -> bool {
+        matches!(self, Self::LinuxX64(_) | Self::LinuxArm64(_))
+    }
     pub fn is_macos(self) -> bool {
         matches!(self, Self::MacosArm64 | Self::MacosX64)
     }
@@ -35,13 +59,24 @@ impl Platform {
             Self::IosArm64 => "-ios-arm64.ipa",
             Self::MacosArm64 => "-macos-arm64.zip",
             Self::MacosX64 => "-macos-x86_64.zip",
+            Self::LinuxX64(LinuxPackage::Deb) => "-linux-amd64.deb",
+            Self::LinuxX64(LinuxPackage::Rpm) => "-linux-amd64.rpm",
+            Self::LinuxX64(LinuxPackage::AppImage) => "-linux-amd64.AppImage",
+            Self::LinuxX64(LinuxPackage::Flatpak) => "-linux-amd64.flatpak",
+            Self::LinuxX64(LinuxPackage::Archive) => "-linux-amd64.tar.gz",
+            Self::LinuxArm64(LinuxPackage::Deb) => "-linux-arm64.deb",
+            Self::LinuxArm64(LinuxPackage::Rpm) => "-linux-arm64.rpm",
+            Self::LinuxArm64(LinuxPackage::AppImage) => "-linux-arm64.AppImage",
+            Self::LinuxArm64(LinuxPackage::Flatpak) => "-linux-arm64.flatpak",
+            Self::LinuxArm64(LinuxPackage::Archive) => "-linux-arm64.tar.gz",
         }
     }
     pub fn name(self, version: &str) -> String {
         format!("Torto-{version}{}", self.suffix())
     }
-    pub fn manifest(self) -> &'static str {
-        match self {
+    pub fn manifest(self) -> Option<&'static str> {
+        Some(match self {
+            Self::LinuxX64(_) | Self::LinuxArm64(_) => return None,
             Self::WindowsX64 => "torto-update.json",
             Self::WindowsPortableX64 => "torto-windows-portable-update.json",
             Self::MacosArm64 => "torto-macos-arm64-update.json",
@@ -51,7 +86,7 @@ impl Platform {
             Self::AndroidArm64 => "torto-android-update.json",
             Self::AndroidX64 => "torto-android-x86_64-update.json",
             Self::IosArm64 => "torto-ios-arm64-update.json",
-        }
+        })
     }
 }
 #[derive(Clone, Copy)]
@@ -143,6 +178,9 @@ pub async fn check_release_with_channel(
     match source {
         UpdateSource::Github => check_github_channel(&client, &current, platform, include_prerelease).await,
         UpdateSource::Gitee => check_gitee_channel(&client, &current, platform, include_prerelease).await,
+        UpdateSource::Automatic if platform.is_linux() => {
+            check_github_channel(&client, &current, platform, include_prerelease).await
+        }
         UpdateSource::Automatic => {
             let (a, b) = futures_util::future::join(
                 check_github_channel(&client, &current, platform, include_prerelease),
@@ -326,6 +364,7 @@ async fn check_gitee_channel(
     platform: Platform,
     include_prerelease: bool,
 ) -> Result<Option<UpdateRelease>, String> {
+    if platform.is_linux() { return Ok(None); }
     let version = |r: &GiteeRelease| eligible_version(&r.tag_name, r.draft, r.prerelease, include_prerelease);
     let releases = read_release_candidates(
         || gitee_releases_request(client), current, include_prerelease, version,
@@ -355,10 +394,11 @@ async fn gitee_candidate(
     }
     // The sync job uploads this marker last. If this platform's marker is absent,
     // no update is ready for this platform on Gitee yet.
+    let Some(marker) = platform.manifest() else { return Ok(None) };
     let Some(marker_url) = release
         .assets
         .iter()
-        .find(|asset| asset.name == platform.manifest())
+        .find(|asset| asset.name == marker)
         .map(|asset| asset.browser_download_url.clone())
     else {
         return Ok(None);
@@ -367,7 +407,7 @@ async fn gitee_candidate(
         &marker_url,
         "gitee.com",
         &release.tag_name,
-        platform.manifest(),
+        marker,
     )?;
     let mut response = client
         .get(&marker_url)
@@ -506,8 +546,8 @@ where
         urls.push(github::TORTO.asset_url(id));
     }
     urls.push(asset.url.clone());
-    // iOS packages are distributed via the GitHub release channel only.
-    if !asset.name.ends_with(Platform::IosArm64.suffix()) {
+    // iOS and Linux packages are never mirrored to Gitee.
+    if !asset.name.ends_with(Platform::IosArm64.suffix()) && !asset.name.contains("-linux-") {
         urls.push(alternative.to_string());
     }
     for url in urls {
@@ -591,7 +631,7 @@ fn release_from_github_channel(
         .assets
         .into_iter()
         .find(|asset| {
-            if platform == Platform::IosArm64 {
+            if platform == Platform::IosArm64 || platform.is_linux() {
                 asset.name == expected_name
             } else {
                 asset.name.ends_with(platform.suffix())
@@ -663,6 +703,7 @@ fn release_from_gitee_channel(
     else {
         return Ok(None);
     };
+    if platform.is_linux() { return Ok(None); }
     if manifest.tag != release.tag_name
         || manifest.version != version.to_string()
         || manifest.asset.name != platform.name(&version.to_string())
@@ -738,6 +779,9 @@ pub fn validate_asset(asset: &UpdateAsset) -> Result<(), String> {
         .is_some_and(|id| id == 0 || url.host_str() != Some("github.com"))
     {
         return Err("The GitHub installer asset ID is invalid".into());
+    }
+    if asset.name.contains("-linux-") && url.host_str() != Some("github.com") {
+        return Err("Linux updates are only published on GitHub".into());
     }
     if !matches!(url.host_str(), Some("github.com" | "gitee.com")) {
         return Err("The installer download URL is not trusted".into());
@@ -1069,11 +1113,11 @@ mod mobile_tests {
     fn android_gitee_manifest_is_distinct_from_the_windows_marker() {
         assert_eq!(
             Platform::AndroidArm64.manifest(),
-            "torto-android-update.json"
+            Some("torto-android-update.json")
         );
-        assert_eq!(Platform::AndroidX64.manifest(), "torto-android-x86_64-update.json");
-        let markers: std::collections::HashSet<_> = Platform::ALL.iter().map(|p| p.manifest()).collect();
-        assert_eq!(markers.len(), Platform::ALL.len());
+        assert_eq!(Platform::AndroidX64.manifest(), Some("torto-android-x86_64-update.json"));
+        let markers: std::collections::HashSet<_> = Platform::ALL.iter().filter_map(|p| p.manifest()).collect();
+        assert_eq!(markers.len(), Platform::ALL.iter().filter(|p| !p.is_linux()).count());
         let r=GiteeRelease{draft:false,tag_name:"v0.10.0".into(),body:None,prerelease:false,assets:vec![GiteeAsset{name:"Torto-0.10.0-android-arm64-v8a.apk".into(),browser_download_url:"https://gitee.com/TortoTech/torto/releases/download/v0.10.0/Torto-0.10.0-android-arm64-v8a.apk".into()}]};
         let m = GiteeManifest {
             version: "0.10.0".into(),
@@ -1090,5 +1134,75 @@ mod mobile_tests {
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod linux_tests {
+    use super::*;
+
+    fn release(version: &str) -> GitHubRelease {
+        let mut assets = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            for ext in ["deb", "rpm", "AppImage", "flatpak", "tar.gz"] {
+                let name = format!("Torto-{version}-linux-{arch}.{ext}");
+                assets.push(GitHubAsset {
+                    id: assets.len() as u64 + 1,
+                    browser_download_url: format!(
+                        "https://github.com/TortoTech/torto/releases/download/v{version}/{name}"
+                    ),
+                    name,
+                    digest: Some(format!("sha256:{}", "a".repeat(64))),
+                    size: 1024,
+                });
+            }
+        }
+        GitHubRelease {
+            tag_name: format!("v{version}"),
+            body: None,
+            draft: false,
+            prerelease: version.contains('-'),
+            assets,
+        }
+    }
+
+    #[test]
+    fn selects_the_same_package_format_and_architecture_on_both_channels() {
+        let current = AppVersion::parse("0.12.0-beta.1").unwrap();
+        let mut ids = std::collections::HashSet::new();
+        for platform in Platform::ALL.into_iter().filter(|p| p.is_linux()) {
+            assert!(platform.manifest().is_none());
+            let choose = |version, beta| {
+                release_from_github_channel(release(version), &current, platform, beta).unwrap()
+            };
+            assert!(choose("0.12.0-beta.1", true).is_none());
+            assert!(choose("0.12.0-beta.2", false).is_none());
+            assert!(choose("0.12.0-beta.2", true).is_some());
+            let stable = choose("0.12.0", false).unwrap();
+            assert_eq!(Some(&stable), choose("0.12.0", true).as_ref());
+            assert!(ids.insert(stable.asset.github_asset_id.unwrap()));
+        }
+        assert_eq!(ids.len(), 10);
+    }
+
+    #[test]
+    fn missing_linux_build_does_not_select_other_formats_or_contact_the_mirror() {
+        let platform = Platform::LinuxX64(LinuxPackage::Deb);
+        let mut partial = release("0.12.0");
+        partial.assets.remove(0);
+        assert!(release_from_github_platform(partial, "0.11.1", platform).unwrap().is_none());
+        let mut asset = release_from_github_platform(release("0.12.0"), "0.11.1", platform)
+            .unwrap().unwrap().asset;
+        let mut urls = vec![];
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let result = runtime.block_on(download_with_fallback(&asset, |url| {
+            urls.push(url);
+            std::future::ready(Err("offline".to_owned()))
+        }));
+        assert!(result.is_err());
+        assert_eq!(urls, [github::TORTO.asset_url(1), asset.url.clone()]);
+        asset.github_asset_id = None;
+        asset.url = asset.url.replace("github.com", "gitee.com");
+        assert!(validate_asset(&asset).is_err());
     }
 }

@@ -74,9 +74,9 @@ pub(crate) enum UserEvent {
     },
     ActivateInstance,
     OpenBook(std::path::PathBuf),
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     Update(crate::updater::UpdateTaskMessage),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     UpdatePrepared {
         request: crate::updater::InstallRequest,
         result: Result<(), String>,

@@ -761,7 +761,7 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             });
 
         ui.add_space(14.0);
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if crate::updater::manual_updates_supported() {
             ui.horizontal(|ui| {
                 field_label(ui, state.draft_language.text("接受Beta版更新", "Receive Beta updates"));
@@ -813,7 +813,7 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
             );
         }
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if crate::updater::manual_updates_supported() {
             ui.add_space(8.0);
             match &state.update_check_status {
@@ -848,7 +848,7 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 }
             }
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         ui.label(
             RichText::new(state.draft_language.text(
                 "当前平台暂不支持应用内自动更新。",

@@ -17,6 +17,14 @@ for sums in Torto-*-linux-*.sha256; do
     sha256sum -c "$sums"
     dir="$tmp/$base"
     mkdir -p "$dir"/{deb,rpm,tar}
+    version=${base#Torto-}
+    version=${version%-linux-*}
+    version=${version/-/\~}
+    revision=${PACKAGE_REVISION:-1}
+    deb_version=$version
+    if [[ $revision != 1 ]]; then deb_version="$version-$revision"; fi
+    test "$(dpkg-deb -f "$base.deb" Version)" = "$deb_version"
+    test "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$base.rpm")" = "$version-$revision"
     test "$(dpkg-deb -f "$base.deb" Architecture)" = "$arch"
     dpkg-deb -f "$base.deb" Depends | grep -Fq 'libc6 (>= 2.35)'
     dpkg-deb -x "$base.deb" "$dir/deb"
@@ -45,6 +53,9 @@ PY
     ostree --repo="$dir/repo" checkout "app/$id/$cpu/stable" "$dir/flat"
     grep -Fx "runtime=org.freedesktop.Platform/$cpu/25.08" "$dir/flat/metadata"
     grep -Fx 'command=torto' "$dir/flat/metadata"
+    for pair in tar:archive deb/usr:deb rpm/usr:rpm image/usr:appimage flat/files:flatpak; do
+        grep -Fxq "${pair#*:}" "$dir/${pair%:*}/share/doc/torto/package-format"
+    done
     for tree in deb/usr rpm/usr image/usr flat/files; do
         test -x "$dir/$tree/bin/torto"
         cmp "$dir/tar/bin/torto" "$dir/$tree/bin/torto"

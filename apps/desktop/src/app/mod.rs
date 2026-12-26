@@ -50,7 +50,7 @@ pub(crate) struct DesktopApp {
     shelf: ShelfFeature,
     settings: SettingsFeature,
     cloud_resume_history: rebook_app_core::sync::ResumeNoticeHistory,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     updater: crate::updater::DesktopUpdater,
 }
 
@@ -204,7 +204,7 @@ impl DesktopApp {
         let mut shelf = ShelfFeature::new(library, reader_fonts);
         shelf.apply_global_settings(settings.applied());
         crate::diagnostics::startup_step("shelf_ms");
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         let updater = crate::updater::DesktopUpdater::new(settings.accepts_beta_updates());
         Self {
             view: Box::default(),
@@ -215,7 +215,7 @@ impl DesktopApp {
             shelf,
             settings,
             cloud_resume_history: Default::default(),
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             updater,
         }
     }
@@ -464,7 +464,7 @@ impl DesktopApp {
         }) {
             self.view.fullscreen_toggle_requested = true;
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             if self.settings.take_update_check_request() {
                 self.updater.request_check(self.settings.accepts_beta_updates());
@@ -663,7 +663,7 @@ impl DesktopApp {
         let shelf_finished = started.elapsed();
         if self.view.key == crate::platform::SHELF { self.settings.spawn_pending_tasks(runtime, global); }
         self.view.feedback.spawn_pending_tasks(runtime, proxy);
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if self.view.key == crate::platform::SHELF { self.updater.spawn_pending_tasks(runtime, global); }
         let settings_finished = started.elapsed();
         let deadline = self.view.reader.as_mut().and_then(|reader| reader.spawn_pending_tasks(runtime, proxy));
@@ -799,14 +799,14 @@ impl DesktopApp {
         self.settings.complete_provider_models(message);
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn complete_update(&mut self, message: crate::updater::UpdateTaskMessage) {
         if let Some(result) = self.updater.complete(message) {
             self.settings.complete_update_check(result);
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn take_update_install_request(&mut self) -> Option<crate::updater::InstallRequest> {
         let request = self.updater.take_install_request();
         #[cfg(target_os = "windows")]
@@ -818,7 +818,7 @@ impl DesktopApp {
         request
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn report_update_install_error(
         &mut self,
         request: crate::updater::InstallRequest,

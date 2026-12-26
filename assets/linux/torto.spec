@@ -1,6 +1,6 @@
 Name:           torto
 Version:        %{torto_version}
-Release:        1
+Release:        %{torto_revision}
 Summary:        Native e-book reader with notes and highlights
 License:        AGPL-3.0-only
 URL:            https://github.com/TortoTech/torto
@@ -24,6 +24,7 @@ Read EPUB, PDF, MOBI, AZW3, FB2, CBZ and CHM books in independent windows.
 %install
 mkdir -p "%{buildroot}/usr"
 tar --strip-components=1 -xzf "%{SOURCE0}" -C "%{buildroot}/usr"
+echo rpm > "%{buildroot}/usr/share/doc/torto/package-format"
 
 %files
 %defattr(-,root,root,-)
@@ -33,4 +34,5 @@ tar --strip-components=1 -xzf "%{SOURCE0}" -C "%{buildroot}/usr"
 /usr/share/icons/hicolor/*/apps/org.tortotech.torto.png
 %dir /usr/share/doc/torto
 %license /usr/share/doc/torto/copyright
+/usr/share/doc/torto/package-format
 %doc /usr/share/doc/torto/README.md

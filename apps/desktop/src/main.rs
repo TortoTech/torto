@@ -28,7 +28,6 @@ mod startup_watch;
 mod statistics;
 mod sync;
 mod ui;
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod updater;
 
 use std::env;
@@ -53,6 +52,8 @@ fn main() -> ExitCode {
     }
     diagnostics::begin_startup();
     let result = run();
+    #[cfg(target_os = "linux")]
+    let result = result.and_then(|()| updater::linux::relaunch().map_err(Into::into));
     #[cfg(windows)]
     startup_watch::handled();
     let error = result.as_ref().err().map(ToString::to_string);

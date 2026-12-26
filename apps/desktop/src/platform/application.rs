@@ -919,9 +919,9 @@ impl Application {
             UserEvent::OpenBook(path) => {
                 self.app.open_book(&path);
             }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             UserEvent::Update(message) => self.app.complete_update(message),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             UserEvent::UpdatePrepared { request, result } => match result {
                 Ok(()) => {
                     if let Some(server) = &self.instance_server {
@@ -1225,6 +1225,20 @@ impl Application {
     }
 
     fn check_installer(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(request) = self.app.take_update_install_request() {
+            let save = self.all_save_job();
+            let proxy = self.host.proxy.clone();
+            self.runtime.spawn_blocking(move || {
+                use crate::updater::{linux, UpdateTaskMessage};
+                let event = match save().and_then(|()| linux::install(&request.update)) {
+                    Ok(linux::Outcome::Restart) => UserEvent::UpdatePrepared { request, result: Ok(()) },
+                    Ok(linux::Outcome::External) => UserEvent::Update(UpdateTaskMessage::LinuxOpened(request.update)),
+                    Err(error) => UserEvent::UpdatePrepared { request, result: Err(error) },
+                };
+                let _ = proxy.send_event(event);
+            });
+        }
         #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
         {
             crate::updater::macos::confirm_health(&self.runtime);

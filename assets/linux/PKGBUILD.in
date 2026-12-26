@@ -30,4 +30,5 @@ package() {
     esac
     install -d "$pkgdir/usr"
     cp -a --no-preserve=ownership "$srcdir/Torto-$_version-linux-$cpu/." "$pkgdir/usr/"
+    echo arch > "$pkgdir/usr/share/doc/torto/package-format"
 }

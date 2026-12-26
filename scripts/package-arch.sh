@@ -11,8 +11,10 @@ digest() {
 }
 amd64=$(digest amd64)
 arm64=$(digest arm64)
+revision=${PACKAGE_REVISION:-1}
+[[ "$revision" =~ ^[1-9][0-9]{0,5}$ ]]
 mkdir -p "$out"
-sed -e "s/@VERSION@/$version/g" -e "s/@PKGVER@/${version/-/}/g" \
+sed -e "s/^pkgrel=1$/pkgrel=$revision/" -e "s/@VERSION@/$version/g" -e "s/@PKGVER@/${version/-/}/g" \
     -e "s/@AMD64@/$amd64/g" -e "s/@ARM64@/$arm64/g" \
     assets/linux/PKGBUILD.in >"$out/PKGBUILD"
 bash -n "$out/PKGBUILD"

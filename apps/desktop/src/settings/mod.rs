@@ -97,21 +97,21 @@ pub(crate) struct SettingsFeature {
     provider_models_cache: HashMap<String, Vec<String>>,
     provider_models_errors: HashMap<String, String>,
     provider_models_loading: Option<String>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     update_check_requested: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     accept_beta_updates: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     update_preferences_dirty: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     update_preferences_writer: Option<tokio::sync::watch::Sender<bool>>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     update_requested: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     update_check_status: UpdateCheckStatus,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UpdatePreferences {
     #[serde(default)]
@@ -163,7 +163,7 @@ impl SettingsFeature {
         let mut feature = Self::from_applied(applied);
         feature.profiles=profiles;
         feature.credential_error = credential_error;
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             feature.accept_beta_updates = Self::update_preferences_path()
                 .and_then(std::fs::read)
@@ -207,17 +207,17 @@ impl SettingsFeature {
                 .unwrap_or_default(),
             provider_models_errors: HashMap::new(),
             provider_models_loading: None,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             update_check_requested: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             accept_beta_updates: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             update_preferences_dirty: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             update_preferences_writer: None,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             update_requested: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             update_check_status: UpdateCheckStatus::Idle,
         }
     }
@@ -290,7 +290,7 @@ impl SettingsFeature {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<UserEvent>,
     ) {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if std::mem::take(&mut self.update_preferences_dirty) {
             let enabled = self.accept_beta_updates;
             let writer = self.update_preferences_writer.get_or_insert_with(|| {
@@ -417,19 +417,19 @@ impl SettingsFeature {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn update_preferences_path() -> std::io::Result<std::path::PathBuf> {
         rebook_app_core::environment::paths()
             .map(|paths| paths.config.join("update-settings.json"))
             .ok_or_else(|| std::io::Error::other("Unable to resolve the update preferences directory"))
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn accepts_beta_updates(&self) -> bool {
         self.accept_beta_updates
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn set_beta_updates(&mut self, accept_beta_updates: bool) {
         self.accept_beta_updates = accept_beta_updates;
         self.update_preferences_dirty = true;
@@ -437,17 +437,17 @@ impl SettingsFeature {
         self.update_check_status = UpdateCheckStatus::Checking;
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn take_update_check_request(&mut self) -> bool {
         std::mem::take(&mut self.update_check_requested)
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn take_update_request(&mut self) -> bool {
         std::mem::take(&mut self.update_requested)
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(crate) fn complete_update_check(
         &mut self,
         result: crate::updater::ManualUpdateCheckResult,
@@ -1180,7 +1180,7 @@ impl ShortcutAction {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 enum UpdateCheckStatus {
     Idle,
     Checking,

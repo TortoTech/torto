@@ -4,29 +4,81 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing stable or prerelease tag to publish Linux packages for (optional)'
+        required: false
+        type: string
+      package_revision:
+        description: 'Linux-only rebuild from main for this version (optional package revision, starting at 2)'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  group: linux-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref_type == 'branch' && inputs.release_tag == '') }}
+
+env:
+  PACKAGE_REVISION: ${{ inputs.package_revision }}
+  RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag_commit: ${{ steps.source.outputs.tag_commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ !inputs.package_revision && inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate version and pin all package jobs to the same commit
+        id: source
+        run: |
+          set -euo pipefail
+          if [[ -n "$PACKAGE_REVISION" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && -n "$RELEASE_TAG" && "$PACKAGE_REVISION" =~ ^([2-9]|[1-9][0-9]{1,5})$ ]]
+          fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            python3 scripts/release_version.py version --tag "$RELEASE_TAG"
+            tag_commit="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            if [[ -n "$PACKAGE_REVISION" ]]; then
+              git merge-base --is-ancestor "$tag_commit" HEAD
+            else
+              test "$(git rev-parse HEAD)" = "$tag_commit"
+            fi
+            echo "tag_commit=$tag_commit" >> "$GITHUB_OUTPUT"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   tests:
+    needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -p 'test*release*.py'
       - name: Install native build and test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev fonts-noto-cjk fonts-noto-color-emoji
+      - run: python3 -m unittest discover -s scripts -p 'test*release*.py'
       - run: cargo check --locked --workspace --all-targets
       - run: cargo test --locked --workspace
 
   package:
+    needs: source
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +92,9 @@ jobs:
     container: rust:1.97.1-bookworm
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
       - name: Install native build and metadata tools
         run: |
           apt-get update
@@ -67,7 +122,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
+      # A manual rebuild can use corrected smoke checks from the workflow revision.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: linux-${{ matrix.arch }}-preview
@@ -101,11 +159,14 @@ jobs:
             ${{ runner.temp }}/torto-linux/*/result.json
 
   arch-recipe:
-    needs: package
+    needs: [source, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: linux-*-preview
@@ -130,3 +191,33 @@ jobs:
           path: target/arch/
           include-hidden-files: true
           if-no-files-found: error
+
+  publish:
+    name: Publish Linux packages to GitHub
+    if: >-
+      github.repository == 'TortoTech/torto' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''))
+    needs: [source, tests, package, smoke, arch-recipe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*-preview
+          path: dist/linux
+          merge-multiple: true
+      - name: Publish verified installers and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_COMMIT: ${{ needs.source.outputs.tag_commit }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$TAG_COMMIT"
+          python3 scripts/publish_linux_release.py "$RELEASE_TAG" --directory dist/linux

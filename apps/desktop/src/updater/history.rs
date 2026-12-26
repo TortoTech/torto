@@ -95,6 +95,7 @@ async fn fetch_entries(client: &reqwest::Client, url: String) -> Result<Vec<Entr
     Err("Release history exceeds the page limit".into())
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 async fn with_fallback<F, Fut>(mut fetch: F) -> Result<Vec<Entry>, String>
 where
     F: FnMut(String) -> Fut,
@@ -121,7 +122,10 @@ pub(super) async fn fetch(
     // A slow mirror cannot hold a history job indefinitely across all pages.
     let entries = tokio::time::timeout(
         Duration::from_secs(25),
+        #[cfg(not(target_os = "linux"))]
         with_fallback(|url| fetch_entries(&client, url)),
+        #[cfg(target_os = "linux")]
+        fetch_entries(&client, github::TORTO.releases_url()),
     )
     .await
     .map_err(|_| "Release history timed out".to_string())??;
