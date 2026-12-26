@@ -4,11 +4,14 @@ use super::*;
 use std::path::PathBuf;
 
 pub(super) struct WindowCheck {
+    pub(super) first: Option<PathBuf>,
     other: PathBuf,
     phase: Phase,
 }
 
 enum Phase {
+    InShelf,
+    Returning,
     Start,
     Both(WindowKey),
     Minimized(WindowKey, Instant),
@@ -23,8 +26,9 @@ impl WindowCheck {
             return None;
         }
         Some(Self {
+            first: None,
             other: std::env::var_os("TORTO_SMOKE_SECOND_BOOK")?.into(),
-            phase: Phase::Start,
+            phase: Phase::InShelf,
         })
     }
 
@@ -34,12 +38,40 @@ impl WindowCheck {
         events: &ActiveEventLoop,
     ) -> Result<bool, String> {
         match self.phase {
+            Phase::InShelf => {
+                if !app.readers.is_empty() || app.shelf_reader.is_none() {
+                    return Err("default open did not stay in the shelf window".into());
+                }
+                if !app.app.has_reader() {
+                    return Ok(false);
+                }
+                let first = self.first.as_ref().ok_or("missing initial book path")?;
+                app.app.open_book_in_new_window(first);
+                app.handle_launches(events);
+                if !app.readers.is_empty() || app.shelf_reader.is_none() {
+                    return Err("a detached reader duplicated the shelf reader".into());
+                }
+                app.leave_shelf_reader(false);
+                self.phase = Phase::Returning;
+            }
+            Phase::Returning => {
+                if app.shelf_reader.is_some() {
+                    return Ok(false);
+                }
+                if app.app.reader_expected() || app.shelf_hidden {
+                    return Err("return to the original shelf failed".into());
+                }
+                crate::smoke::stage("shelf-reader-passed");
+                app.app.open_book_in_new_window(self.first.as_ref().unwrap());
+                app.handle_launches(events);
+                self.phase = Phase::Start;
+            }
             Phase::Start => {
                 let Some(&first) = app.readers.keys().next() else {
                     return Ok(false);
                 };
-                app.app.open_book(&self.other);
-                app.app.open_book(&self.other);
+                app.app.open_book_in_new_window(&self.other);
+                app.app.open_book_in_new_window(&self.other);
                 app.handle_launches(events);
                 if app.readers.len() != 2 || app.next_key != first + 1 {
                     return Err(
@@ -83,6 +115,7 @@ impl WindowCheck {
                 let second = window.id();
                 // Some CI desktops do not grant focus to the test process.
                 let had_focus = app.host.window.as_ref().unwrap().window.has_focus();
+                // A normal click must restore the existing detached window.
                 app.app.open_book(&self.other);
                 app.handle_launches(events);
                 if app.key_for(second) != Some(key) || app.next_key != key {
@@ -125,7 +158,7 @@ impl WindowCheck {
                         return Err("Wayland shelf was not detached".into());
                     }
                 }
-                app.app.open_book(&self.other);
+                app.app.open_book_in_new_window(&self.other);
                 app.handle_launches(events);
                 if app.next_key == old || !app.readers.contains_key(&first) {
                     return Err("reader was not reopened independently".into());

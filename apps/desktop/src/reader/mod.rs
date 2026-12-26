@@ -69,6 +69,7 @@ static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CHAT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 mod assistant;
+mod pdf_fonts;
 mod pdf_zoom;
 mod title_translations;
 #[cfg(test)]
@@ -397,12 +398,12 @@ pub(crate) fn open_reader_staged(
             std::io::Error::new(std::io::ErrorKind::Interrupted, "superseded book open").into(),
         );
     };
-    let reader_fonts = if reader_fonts.is_empty() {
-        crate::fonts::store::directory().map_or_else(|_| Arc::default(), |root| {
-            let custom = crate::fonts::custom::scan(&root, crate::fonts::custom::Alias::Desktop);
-            crate::fonts::selected_fonts(&root, &reader_preferences.typography,
-                canonical_source.book().metadata.writing_system(), &custom)
-        })
+    let original_pdf = format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original;
+    // Original pages and text coordinates come from Hayro. Translation (also
+    // when restored at startup) requests its own fonts before drawing text.
+    let reader_fonts = if reader_fonts.is_empty() && !original_pdf {
+        pdf_fonts::load_selected(&reader_preferences.typography,
+            canonical_source.book().metadata.writing_system())
     } else {
         reader_fonts
     };
@@ -636,6 +637,9 @@ pub(crate) fn open_reader_staged(
             source_path: path.to_path_buf(),
         },
     );
+    // Keep the user's configured names even when the no-font session had
+    // to repair an unregistered custom family for its temporary layout.
+    desktop.pdf_fonts.typography = reader_preferences.typography;
     desktop.scroll_section = scroll_section;
     desktop.canvas_size = Some((viewport.width, viewport.height));
     if publish_toc(
@@ -898,6 +902,7 @@ pub(super) struct DesktopReader {
     completion: Option<completion::CompletionPage>,
     semantic_layout: semantic_layout::SemanticLayoutState,
     footnote_layout: footnote_layout::FootnoteRenderer,
+    pdf_fonts: pdf_fonts::PdfFonts,
     statistics: crate::statistics::Tracker,
     reader: ReaderSession,
     images: images::ImageLoader,
@@ -3549,6 +3554,14 @@ impl DesktopReader {
     }
 
     pub(crate) fn font_selection_changed(&self, typography: &rebook_layout::ReaderTypography) -> bool {
+        if self.original_pdf() {
+            // An empty snapshot is deliberate, not evidence of a different
+            // selection. Loaded fonts still follow global family changes.
+            let script = self.source.book().metadata.writing_system();
+            return self.pdf_fonts.loaded
+                && self.pdf_fonts.typography.selected_families(script)
+                    != typography.selected_families(script);
+        }
         if !self.focus_mode_allowed(){return false}
         let style = self.reader.style();
         style.typography.selected_families(style.writing_system)
@@ -3556,6 +3569,9 @@ impl DesktopReader {
     }
 
     pub(crate) fn needs_available_fonts(&self, statuses: &[crate::fonts::Status]) -> bool {
+        if self.original_pdf() && (!self.translation.enabled || !self.pdf_fonts.loaded) {
+            return self.missing_font_resources();
+        }
         let style = self.reader.style();
         let current = self.reader.font_snapshot();
         self.missing_font_resources()
@@ -3937,6 +3953,7 @@ pub(crate) enum PdfOcrTaskMessage {
 
 #[derive(Clone)]
 struct PdfOriginalTask {
+    typography: rebook_layout::ReaderTypography,
     controller: Arc<PdfOcrSourceController>,
     target: Option<PublicationUrl>,
     mode: PdfOcrViewMode,
@@ -3992,7 +4009,7 @@ pub(crate) enum PdfNativeTaskMessage {
 pub(crate) struct PdfOriginalTaskMessage {
     pub(crate) book_id: String,
     pub(crate) controller: Arc<PdfOcrSourceController>,
-    pub(crate) message: TaskResult<()>,
+    pub(crate) message: TaskResult<Option<Box<rebook_reader::PreparedReaderFonts>>>,
 }
 
 struct PdfOcrUiState {
@@ -4536,6 +4553,8 @@ impl DesktopReader {
         }
         let search = SearchUiState::default();
         let footnote_fonts = reader.font_snapshot();
+        let pdf_fonts = pdf_fonts::PdfFonts::new(reader.style().typography,
+            pdf_ocr.mode == PdfOcrViewMode::Reflow || !footnote_fonts.is_empty());
         let configured_layout = ReadingLayout { mode: reading_mode, spread: reader.style().spread };
         let mut view = Self {
             reader,
@@ -4545,6 +4564,7 @@ impl DesktopReader {
             semantic_layout: Default::default(),
             statistics: crate::statistics::Tracker::new(&book_id),
             footnote_layout: footnote_layout::FootnoteRenderer::with_fonts(footnote_fonts),
+            pdf_fonts,
             source,
             rewrite_source,
             translation_source,

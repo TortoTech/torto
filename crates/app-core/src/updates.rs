@@ -136,8 +136,8 @@ pub async fn check_release_with_channel(
 ) -> Result<Option<UpdateRelease>, String> {
     let current = AppVersion::parse(current)?;
     let client = crate::http::builder()
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|error| error.to_string())?;
     match source {

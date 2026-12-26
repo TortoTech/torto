@@ -29,6 +29,7 @@ pub(crate) struct AppliedSettings {
     pub(crate) spread: SpreadMode,
     pub(crate) reading_mode: ReadingMode,
     pub(crate) focus_style: FocusStyle,
+    pub(crate) open_books_in_new_window: bool,
     pub(crate) hide_cursor_in_focus_mode: bool,
     pub(crate) interface_typography: InterfaceTypography,
     pub(crate) typography: ReaderTypography,
@@ -74,6 +75,7 @@ pub(crate) struct SettingsFeature {
     draft_spread: SpreadMode,
     draft_reading_mode: ReadingMode,
     draft_focus_style: FocusStyle,
+    draft_open_books_in_new_window: bool,
     draft_auto_hide_cursor: bool,
     draft_interface_typography: InterfaceTypography,
     draft_typography: ReaderTypography,
@@ -144,6 +146,7 @@ impl SettingsFeature {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
             focus_style: preferences.focus_style,
+            open_books_in_new_window: preferences.open_books_in_new_window,
             hide_cursor_in_focus_mode: preferences.hide_cursor_in_focus_mode,
             interface_typography: preferences.interface_typography,
             typography: preferences.typography,
@@ -180,6 +183,7 @@ impl SettingsFeature {
             profiles: Default::default(),theme_writer:None,save_themes:false,
             draft_reading_mode: applied.reading_mode,
             draft_focus_style: applied.focus_style,
+            draft_open_books_in_new_window: applied.open_books_in_new_window,
             draft_auto_hide_cursor: applied.hide_cursor_in_focus_mode,
             draft_interface_typography: applied.interface_typography.clone(),
             draft_typography: applied.typography.clone(),
@@ -223,6 +227,7 @@ impl SettingsFeature {
         self.draft_spread = self.applied.spread;
         self.draft_reading_mode = self.applied.reading_mode;
         self.draft_focus_style = self.applied.focus_style;
+        self.draft_open_books_in_new_window = self.applied.open_books_in_new_window;
         self.draft_auto_hide_cursor = self.applied.hide_cursor_in_focus_mode;
         self.draft_interface_typography
             .clone_from(&self.applied.interface_typography);
@@ -519,6 +524,7 @@ impl SettingsFeature {
                 spread: self.applied.spread,
                 reading_mode: self.applied.reading_mode,
                 focus_style: self.applied.focus_style,
+                open_books_in_new_window: self.applied.open_books_in_new_window,
                 hide_cursor_in_focus_mode: self.applied.hide_cursor_in_focus_mode,
                 theme: self.applied.theme,
                 reader_theme: self.applied.reader_theme,
@@ -558,6 +564,7 @@ impl SettingsFeature {
             spread: self.applied.spread,
             reading_mode: self.applied.reading_mode,
             focus_style: self.applied.focus_style,
+            open_books_in_new_window: self.applied.open_books_in_new_window,
             hide_cursor_in_focus_mode: self.applied.hide_cursor_in_focus_mode,
             theme: self.applied.theme,
             reader_theme: self.applied.reader_theme,
@@ -635,6 +642,7 @@ impl SettingsFeature {
         }
         let values_unchanged = profiles==self.profiles && preferences.spread == self.applied.spread
             && preferences.reading_mode == self.applied.reading_mode
+            && preferences.open_books_in_new_window == self.applied.open_books_in_new_window
             && preferences.hide_cursor_in_focus_mode == self.applied.hide_cursor_in_focus_mode
             && preferences.theme == self.applied.theme
             && preferences.reader_theme == self.applied.reader_theme
@@ -665,6 +673,7 @@ impl SettingsFeature {
         self.applied.spread = preferences.spread;
         self.applied.reading_mode = preferences.reading_mode;
         self.applied.focus_style = preferences.focus_style;
+        self.applied.open_books_in_new_window = preferences.open_books_in_new_window;
         self.applied.hide_cursor_in_focus_mode = preferences.hide_cursor_in_focus_mode;
         self.applied.theme = preferences.theme;
         self.applied.reader_theme = preferences.reader_theme;
@@ -699,6 +708,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
+            open_books_in_new_window: self.draft_open_books_in_new_window,
             hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             interface_typography: self.draft_interface_typography.clone(),
             typography: self.draft_typography.clone(),
@@ -776,6 +786,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
+            open_books_in_new_window: self.draft_open_books_in_new_window,
             hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             selection_granularity: self.applied.selection_granularity,
             shortcuts: self.draft_shortcuts.clone(),
@@ -798,6 +809,7 @@ impl SettingsFeature {
             spread: self.draft_spread,
             reading_mode: self.draft_reading_mode,
             focus_style: self.draft_focus_style,
+            open_books_in_new_window: self.draft_open_books_in_new_window,
             hide_cursor_in_focus_mode: self.draft_auto_hide_cursor,
             interface_typography,
             typography,
@@ -918,6 +930,7 @@ enum ShortcutAction {
     ShelfForward,
     OpenSettings,
     OpenFeedback,
+    OpenBookNewWindow,
     ImportBooks,
     PreviousSection,
     NextSection,
@@ -938,7 +951,8 @@ enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
+        Self::OpenBookNewWindow,
         Self::Fullscreen,
         Self::ToggleLeftSidebar,
         Self::ToggleRightSidebar,
@@ -980,6 +994,7 @@ impl ShortcutAction {
             Self::ShelfForward => language.text("前进", "Forward"),
             Self::OpenSettings => language.text("打开设置", "Open settings"),
             Self::OpenFeedback => language.text("反馈问题", "Report an issue"),
+            Self::OpenBookNewWindow => language.text("新窗口打开书", "Open book in new window"),
             Self::ImportBooks => language.text("导入书籍", "Import books"),
             Self::PreviousSection => language.text("上一节", "Previous section"),
             Self::NextSection => language.text("下一节", "Next section"),
@@ -1021,6 +1036,7 @@ impl ShortcutAction {
             Self::ShelfForward => &shortcuts.shelf_forward,
             Self::OpenSettings => &shortcuts.open_settings,
             Self::OpenFeedback => &shortcuts.open_feedback,
+            Self::OpenBookNewWindow => &shortcuts.new_window_keys,
             Self::ImportBooks => &shortcuts.import_books,
             Self::PreviousSection => &shortcuts.previous_section,
             Self::NextSection => &shortcuts.next_section,
@@ -1056,6 +1072,7 @@ impl ShortcutAction {
             Self::ShelfForward => &mut shortcuts.shelf_forward,
             Self::OpenSettings => &mut shortcuts.open_settings,
             Self::OpenFeedback => &mut shortcuts.open_feedback,
+            Self::OpenBookNewWindow => &mut shortcuts.new_window_keys,
             Self::ImportBooks => &mut shortcuts.import_books,
             Self::PreviousSection => &mut shortcuts.previous_section,
             Self::NextSection => &mut shortcuts.next_section,
@@ -1086,12 +1103,53 @@ impl ShortcutAction {
             .find(|&other| other != self && other.bindings(shortcuts).contains(&candidate))
     }
 
+    // Mouse bindings occupy the leading slots of the same editable row.
+    fn mouse_bindings(self, shortcuts: &ShortcutPreferences) -> &[crate::preferences::BookMouseShortcut] {
+        match self {
+            Self::OpenBookNewWindow => &shortcuts.new_window_mouse,
+            _ => &[],
+        }
+    }
+
+    fn set_mouse_binding(
+        self,
+        shortcuts: &mut ShortcutPreferences,
+        slot: Option<usize>,
+        binding: crate::preferences::BookMouseShortcut,
+    ) {
+        if self != Self::OpenBookNewWindow || shortcuts.new_window_mouse.contains(&binding) {
+            return;
+        }
+        if let Some(index) = slot {
+            self.remove_binding(shortcuts, index);
+        }
+        if shortcuts.new_window_mouse.len() + shortcuts.new_window_keys.len()
+            < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION
+        {
+            let index = slot.unwrap_or(usize::MAX).min(shortcuts.new_window_mouse.len());
+            shortcuts.new_window_mouse.insert(index, binding);
+        }
+    }
+
     fn set_binding(
         self,
         shortcuts: &mut ShortcutPreferences,
         slot: Option<usize>,
         binding: egui::KeyboardShortcut,
     ) {
+        let mouse_count = self.mouse_bindings(shortcuts).len();
+        let slot = match slot {
+            Some(index) if index < mouse_count => {
+                if self.bindings(shortcuts).contains(&binding) {
+                    return;
+                }
+                shortcuts.new_window_mouse.remove(index);
+                None
+            }
+            Some(index) => Some(index - mouse_count),
+            None => None,
+        };
+        let mouse_count = self.mouse_bindings(shortcuts).len();
         let list = &mut self.bindings_mut(shortcuts).0;
         if let Some(index) = slot {
             if index < list.len() {
@@ -1102,13 +1160,19 @@ impl ShortcutAction {
             }
         }
         if !list.contains(&binding)
-            && list.len() < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION
+            && list.len() + mouse_count < crate::preferences::MAX_SHORTCUT_BINDINGS_PER_ACTION
         {
             list.push(binding);
         }
     }
 
     fn remove_binding(self, shortcuts: &mut ShortcutPreferences, index: usize) {
+        let mouse_count = self.mouse_bindings(shortcuts).len();
+        if index < mouse_count {
+            shortcuts.new_window_mouse.remove(index);
+            return;
+        }
+        let index = index - mouse_count;
         let list = &mut self.bindings_mut(shortcuts).0;
         if index < list.len() {
             list.remove(index);
@@ -1128,6 +1192,27 @@ enum UpdateCheckStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_window_shortcut_migration_rebinding_and_reset() {
+        use crate::preferences::BookMouseShortcut::{MiddleClick, ShiftClick};
+        let mut keys: ShortcutPreferences = serde_json::from_str("{}").unwrap();
+        let action = ShortcutAction::OpenBookNewWindow;
+        assert_eq!(keys.new_window_mouse, [ShiftClick, MiddleClick]);
+        let key = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+        action.set_binding(&mut keys, Some(0), key);
+        assert_eq!(keys.new_window_mouse, [MiddleClick]);
+        assert_eq!(action.bindings(&keys).primary(), Some(key));
+        assert_eq!(ShortcutAction::OpenFeedback.find_conflict(&keys, key), Some(action));
+        action.remove_binding(&mut keys, 0);
+        let restored: ShortcutPreferences = serde_json::from_str(&serde_json::to_string(&keys).unwrap()).unwrap();
+        assert!(restored.new_window_mouse.is_empty());
+        assert_eq!(action.bindings(&restored).primary(), Some(key));
+        action.set_mouse_binding(&mut keys, Some(0), ShiftClick);
+        assert!(action.bindings(&keys).is_empty());
+        assert_eq!(keys.new_window_mouse, [ShiftClick]);
+        assert_eq!(ShortcutPreferences::default().new_window_mouse, [ShiftClick, MiddleClick]);
+    }
 
     #[test]
     fn table_chart_shortcut_defaults_migrates_and_detects_conflicts() {
@@ -1193,6 +1278,7 @@ mod tests {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
             focus_style: preferences.focus_style,
+            open_books_in_new_window: preferences.open_books_in_new_window,
             hide_cursor_in_focus_mode: preferences.hide_cursor_in_focus_mode,
             interface_typography: preferences.interface_typography,
             typography: preferences.typography,

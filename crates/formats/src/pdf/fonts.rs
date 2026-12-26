@@ -42,29 +42,24 @@ fn system_font() -> Option<Arc<Face>> {
         }) else {
             continue;
         };
-        let face = db
-            .with_face_data(id, |bytes, index| {
-                let font = skrifa::FontRef::from_index(bytes, index).ok()?;
-                let charmap = font.charmap();
-                if !"中文阅读".chars().all(|ch| charmap.map(ch).is_some())
-                    || font.table_data(skrifa::Tag::new(b"glyf")).is_none()
-                        && font.table_data(skrifa::Tag::new(b"CFF ")).is_none()
-                        && font.table_data(skrifa::Tag::new(b"CFF2")).is_none()
-                {
-                    return None;
-                }
-                Some(Arc::new(Face {
-                    data: rebook_layout::managed_font_blob(
-                        Arc::new(bytes.to_vec()),
-                        None,
-                        rebook_layout::FontUsage::Pdf,
-                    ),
-                    index,
-                }))
-            })
-            .flatten();
-        if face.is_some() {
-            return face;
+        let Some((source, index)) = db.face_source(id) else { continue };
+        let data = match source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                rebook_layout::shared_system_font(&path, rebook_layout::FontUsage::Pdf)
+            }
+            fontdb::Source::Binary(bytes) => Some(rebook_layout::managed_font_blob(
+                Arc::new(bytes.as_ref().as_ref().to_vec()), None, rebook_layout::FontUsage::Pdf,
+            )),
+        };
+        let Some(data) = data else { continue };
+        let Ok(font) = skrifa::FontRef::from_index(data.as_ref(), index) else { continue };
+        let charmap = font.charmap();
+        if "中文阅读".chars().all(|ch| charmap.map(ch).is_some())
+            && (font.table_data(skrifa::Tag::new(b"glyf")).is_some()
+                || font.table_data(skrifa::Tag::new(b"CFF ")).is_some()
+                || font.table_data(skrifa::Tag::new(b"CFF2")).is_some())
+        {
+            return Some(Arc::new(Face { data, index }));
         }
     }
     None

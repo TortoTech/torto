@@ -850,6 +850,25 @@ pub struct ReaderCacheStats {
     pub segments: usize,
 }
 
+/// Constructed on a worker, never during a UI frame. A fixed PDF page can
+/// swap these registrations without changing its original pixels or geometry.
+pub struct PreparedReaderFonts {
+    engine: LayoutEngine,
+    fonts: Arc<[ReaderFontBlob]>,
+}
+
+impl PreparedReaderFonts {
+    pub fn new(fonts: Arc<[ReaderFontBlob]>) -> Self {
+        let engine = LayoutEngine::with_fonts(fonts.iter().cloned());
+        Self { engine, fonts }
+    }
+
+    fn inherit_layout_options(&mut self, engine: &LayoutEngine) {
+        self.engine.set_raster_cache_generation(engine.raster_cache_generation());
+        self.engine.set_deferred_images(engine.deferred_images());
+    }
+}
+
 pub struct ReaderRefreshRequest {
     page_text_start: Option<PageTextStart>,
     source: Arc<dyn BookSource>,
@@ -1142,6 +1161,32 @@ impl ReaderSession {
 
     pub fn style(&self) -> ReaderStyle {
         self.style.clone()
+    }
+
+    /// Only valid for original PDF pages without rendered replacement text.
+    /// Already composed pages remain usable. Future layout and prefetch must
+    /// both use the new generation, including after a switch to text reflow.
+    pub fn replace_pdf_fonts(
+        &mut self,
+        mut prepared: PreparedReaderFonts,
+        typography: rebook_layout::ReaderTypography,
+    ) -> Result<(), ReaderError> {
+        prepared.inherit_layout_options(&self.layout_engine);
+        let PreparedReaderFonts { engine, fonts } = prepared;
+        let worker = PrefetchWorker::spawn(
+            self.source.clone(),
+            self.repository.clone(),
+            fonts.clone(),
+            engine.raster_cache_generation(),
+            engine.deferred_images(),
+        )?;
+        self.prefetch_worker = worker;
+        self.prefetch_inflight.clear();
+        self.prefetch_failures.clear();
+        self.fonts = fonts;
+        self.layout_engine = engine;
+        self.style.typography = typography;
+        Ok(())
     }
 
     pub fn font_snapshot(&self) -> Arc<[ReaderFontBlob]> {
@@ -3004,8 +3049,19 @@ impl ReaderSession {
     /// number or identity of spine sections, such as PDF OCR reflow.
     pub fn refresh_source_with_style_at_href(
         &mut self,
+        style: ReaderStyle,
+        target: Option<&PublicationUrl>,
+    ) -> Result<ReaderSnapshot, ReaderError> {
+        self.refresh_source_with_fonts_at_href(style, target, None)
+    }
+
+    /// Stage the new source and registrations together. Failed PDF mode changes
+    /// keep the previous layout, fonts and prefetch worker intact.
+    pub fn refresh_source_with_fonts_at_href(
+        &mut self,
         mut style: ReaderStyle,
         target: Option<&PublicationUrl>,
+        mut prepared: Option<Box<PreparedReaderFonts>>,
     ) -> Result<ReaderSnapshot, ReaderError> {
         if self.source.book().is_fixed_epub() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
@@ -3071,6 +3127,12 @@ impl ReaderSession {
             section_index,
             segment_index,
         };
+        let (engine, fonts) = if let Some(next) = &mut prepared {
+            next.inherit_layout_options(&self.layout_engine);
+            (&mut next.engine, &next.fonts)
+        } else {
+            (&mut self.layout_engine, &self.fonts)
+        };
         let segment = compile_segment(
             repository.as_ref(),
             self.source.as_ref(),
@@ -3078,15 +3140,15 @@ impl ReaderSession {
             key,
             self.viewport,
             &style,
-            &mut self.layout_engine,
+            engine,
             &self.display_compiler,
         )?;
         let prefetch_worker = PrefetchWorker::spawn(
             Arc::clone(&self.source),
             Arc::clone(&repository),
-            Arc::clone(&self.fonts),
-            self.layout_engine.raster_cache_generation(),
-            self.layout_engine.deferred_images(),
+            Arc::clone(fonts),
+            engine.raster_cache_generation(),
+            engine.deferred_images(),
         )?;
         let target_page = target
             .and_then(PublicationUrl::fragment)
@@ -3101,6 +3163,10 @@ impl ReaderSession {
                 })
             });
 
+        if let Some(next) = prepared {
+            self.layout_engine = next.engine;
+            self.fonts = next.fonts;
+        }
         self.repository = repository;
         self.prefetch_worker = prefetch_worker;
         self.toc_items = toc_items;

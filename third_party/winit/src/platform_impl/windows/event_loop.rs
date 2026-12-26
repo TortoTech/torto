@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::Input::Touch::{
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    GetMenu, IsIconic, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
@@ -2178,7 +2178,15 @@ unsafe fn public_window_callback_inner(
                     unsafe { lose_active_focus(window, userdata) };
                 }
             }
-            result = ProcResult::DefWindowProc(wparam);
+            // Torto's custom frame passes -1 to suppress non-client painting.
+            // DefWindowProc can still draw a classic caption over the GPU surface.
+            // Acknowledge activation after focus bookkeeping, leaving minimized
+            // windows and ordinary native captions to Windows.
+            result = if lparam == -1 && unsafe { IsIconic(window) == 0 } {
+                ProcResult::Value(1)
+            } else {
+                ProcResult::DefWindowProc(wparam)
+            };
         },
 
         WM_SETFOCUS => {

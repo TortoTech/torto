@@ -92,8 +92,18 @@ pub(crate) struct ReaderPane {
     covers: covers::CoverCache,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpenTarget {
+    #[default]
+    CurrentWindow,
+    NewWindow,
+}
+
 pub(crate) struct ShelfFeature {
-    launches: VecDeque<LibraryBook>,
+    launches: VecDeque<(LibraryBook, OpenTarget)>,
+    default_target: OpenTarget,
+    new_window_mouse: Vec<crate::preferences::BookMouseShortcut>,
+    new_window_keys: crate::preferences::ShortcutBindings,
     open_books: BTreeSet<String>,
     statistics: crate::statistics::Page,
     shelf: ShelfState,
@@ -547,6 +557,9 @@ impl ShelfFeature {
             },
             imports: import::ImportState::new(shelf_ui_state.import_formats),
             launches: VecDeque::new(),
+            default_target: OpenTarget::CurrentWindow,
+            new_window_mouse: crate::preferences::ShortcutPreferences::default().new_window_mouse,
+            new_window_keys: Default::default(),
             open_books: BTreeSet::new(),
             pane: Box::new(ReaderPane { opening, ..Default::default() }),
             reader_ui,
@@ -603,8 +616,12 @@ impl ShelfFeature {
     }
 
     pub(crate) fn open_book(&mut self, path: &Path) {
+        self.open_book_at(path, self.default_target);
+    }
+
+    pub(crate) fn open_book_at(&mut self, path: &Path, target: OpenTarget) {
         if self.imports.writing() {
-            self.imports.deferred_opens.push(path.to_owned());
+            self.imports.deferred_opens.push((path.to_owned(), target));
             return;
         }
         if self.local_store.is_none() {
@@ -627,10 +644,10 @@ impl ShelfFeature {
             self.pane.covers.clear();
         }
         crate::statistics::register_book(&book);
-        self.launches.push_back(book);
+        self.launches.push_back((book, target));
     }
 
-    pub(crate) fn take_launch(&mut self) -> Option<LibraryBook> {
+    pub(crate) fn take_launch(&mut self) -> Option<(LibraryBook, OpenTarget)> {
         self.launches.pop_front()
     }
 
@@ -655,6 +672,14 @@ impl ShelfFeature {
         }
     }
 
+    pub(crate) fn leave_shelf_reader(&mut self, id: &str) -> Option<DesktopReader> {
+        self.pane.opening.cancel();
+        self.reader_closed(id);
+        self.last_opened_book_id = Some(id.to_owned());
+        self.resume();
+        self.pane.pending_reader.take()
+    }
+
     pub(crate) fn reader_closed(&mut self, id: &str) {
         self.open_books.remove(id);
         if let Some(store) = &self.local_store {
@@ -677,10 +702,7 @@ impl ShelfFeature {
         &mut self, runtime: &tokio::runtime::Runtime, proxy: &crate::platform::WindowProxy,
     ) {
         self.pane.opening.spawn(Arc::clone(&self.reader_fonts), runtime, proxy);
-        let wake = proxy.clone();
-        self.pane.covers.spawn(runtime, move || {
-            let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
-        });
+
     }
 
     fn remove_book(&mut self, id: &str) {
@@ -747,6 +769,13 @@ impl ShelfFeature {
             || self.sync.settings.enabled != settings.sync_settings.enabled
             || self.sync.settings.device_id != settings.sync_settings.device_id;
         self.language = settings.language;
+        self.default_target = if settings.open_books_in_new_window {
+            OpenTarget::NewWindow
+        } else {
+            OpenTarget::CurrentWindow
+        };
+        self.new_window_mouse.clone_from(&settings.shortcuts.new_window_mouse);
+        self.new_window_keys.clone_from(&settings.shortcuts.new_window_keys);
         self.search_shortcut = settings.shortcuts.search.clone();
         self.import_books_shortcut = settings.shortcuts.import_books.clone();
         self.return_to_shelf_shortcut = settings.shortcuts.return_to_shelf.clone();
@@ -1795,12 +1824,15 @@ impl ShelfFeature {
             .as_ref()
             .and_then(|selected| list.positions.get(selected).copied())
             .unwrap_or(0);
-        let keyboard_action = if !interaction_blocked && self.shelf.remove_confirmation.is_none() {
+        let can_open = !interaction_blocked && self.shelf.remove_confirmation.is_none();
+        let shortcut = can_open && !search_has_focus && !self.shelf.multi_select_mode
+            && !books.is_empty() && ui.input_mut(|input| self.new_window_keys.consume(input));
+        let keyboard_action = if can_open && !shortcut {
             shelf_keyboard_action(ui, search_has_focus)
         } else {
             None
         };
-        let mut open_path = None;
+        let mut open_path = shortcut.then(|| (books[selected_index].path.clone(), OpenTarget::NewWindow));
         match keyboard_action {
             Some(ShelfKeyboardAction::Move(direction)) => {
                 selected_index =
@@ -1812,7 +1844,7 @@ impl ShelfFeature {
                 self.shelf.focus_selected_book = true;
             }
             Some(ShelfKeyboardAction::Open) => {
-                open_path = Some(books[selected_index].path.clone());
+                open_path = Some((books[selected_index].path.clone(), self.default_target));
             }
             None => {}
         }
@@ -1827,7 +1859,7 @@ impl ShelfFeature {
             |ui, index| {
                 let book = &books[index];
                 let selected = selected_id.as_deref() == Some(book.id.as_str());
-                if ui
+                if let Some(target) = ui
                     .push_id(&book.id, |ui| {
                         self.book_card(
                             ui,
@@ -1841,7 +1873,7 @@ impl ShelfFeature {
                     .inner
                 {
                     self.shelf.selected_book_id = Some(book.id.clone());
-                    open_path = Some(book.path.clone());
+                    open_path = Some((book.path.clone(), target));
                 }
             },
         );
@@ -1849,8 +1881,8 @@ impl ShelfFeature {
             self.shelf.focus_selected_book = true;
             ui.ctx().request_repaint();
         }
-        if let Some(path) = open_path {
-            self.open_book(&path);
+        if let Some((path, target)) = open_path {
+            self.open_book_at(&path, target);
         }
     }
 
@@ -1862,7 +1894,7 @@ impl ShelfFeature {
         selected: bool,
         request_focus: bool,
         interaction_blocked: bool,
-    ) -> bool {
+    ) -> Option<OpenTarget> {
         let (rect, response) =
             ui.allocate_exact_size(metrics.card_size(), egui::Sense::click());
         let response = if interaction_blocked {
@@ -1945,16 +1977,21 @@ impl ShelfFeature {
             palette().text,
         );
 
-        let mut clicked = !interaction_blocked
+        let mut open = None;
+        let clicked = !interaction_blocked
             && shelf_book_clicked(&response, self.shelf.ignore_book_release);
-        if clicked {
+        let middle = !interaction_blocked && response.clicked_by(egui::PointerButton::Middle);
+        if clicked || middle {
             let modifier_multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-            if self.shelf.multi_select_mode || modifier_multi {
+            if clicked && (self.shelf.multi_select_mode || modifier_multi) {
                 self.shelf.multi_select_mode = true;
                 if !self.shelf.selected_book_ids.remove(&book.id) {
                     self.shelf.selected_book_ids.insert(book.id.clone());
                 }
-                clicked = false;
+            } else if !self.shelf.multi_select_mode {
+                let button = if middle { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
+                open = book_click_target(button, response.ctx.input(|i| i.modifiers),
+                    self.default_target, &self.new_window_mouse);
             }
         }
         painter.text(
@@ -1975,6 +2012,16 @@ impl ShelfFeature {
                 .frame(crate::ui::popup_frame(ui.style(), 1.0))
                 .show(|ui| {
                     prepare_book_menu(ui, self.language);
+                    if navigation_button(
+                        ui,
+                        Icon::ExternalLink,
+                        self.language.text("在新窗口打开", "Open in new window"),
+                        false,
+                    ).clicked() {
+                        open = Some(OpenTarget::NewWindow);
+                        ui.close();
+                    }
+                    shelf_context_menu_separator(ui);
 
                     if in_to_read {
                         if navigation_button(
@@ -2097,7 +2144,7 @@ impl ShelfFeature {
                 });
             response.on_hover_text(&book.title);
         }
-        clicked
+        open
     }
 
     fn cover_texture(&mut self, ctx: &egui::Context, book: &LibraryBook) -> Option<TextureHandle> {
@@ -3558,6 +3605,21 @@ fn shelf_book_long_pressed(response: &egui::Response) -> bool {
     }
 }
 
+fn book_click_target(
+    button: egui::PointerButton,
+    modifiers: egui::Modifiers,
+    default: OpenTarget,
+    shortcuts: &[crate::preferences::BookMouseShortcut],
+) -> Option<OpenTarget> {
+    if crate::preferences::BookMouseShortcut::from_click(button, modifiers)
+        .is_some_and(|binding| shortcuts.contains(&binding))
+    {
+        Some(OpenTarget::NewWindow)
+    } else {
+        (button == egui::PointerButton::Primary).then_some(default)
+    }
+}
+
 fn shelf_book_clicked(response: &egui::Response, ignored_release: Option<egui::Id>) -> bool {
     response.clicked()
         && !(ignored_release == Some(response.id) && response.clicked_by(egui::PointerButton::Primary))
@@ -3861,6 +3923,22 @@ mod tests {
         let (_, recovering_ink, _) = frame(0.32, vec![], "Cancel", None);
         assert!(recovering_ink > pressed_ink && recovering_ink < 255);
         assert_eq!(frame(0.45, vec![egui::Event::PointerMoved(egui::pos2(200.0, 60.0))], "Cancel", None), (false, 255, false));
+    }
+
+    #[test]
+    fn book_clicks_follow_window_preference_and_explicit_shortcuts() {
+        use egui::{Modifiers, PointerButton::{Middle, Primary, Secondary}};
+        use OpenTarget::{CurrentWindow, NewWindow};
+        let bindings = crate::preferences::ShortcutPreferences::default().new_window_mouse;
+        for target in [CurrentWindow, NewWindow] {
+            let click = |button, modifiers| book_click_target(button, modifiers, target, &bindings);
+            assert_eq!(click(Primary, Modifiers::NONE), Some(target));
+            assert_eq!(click(Primary, Modifiers::SHIFT), Some(NewWindow));
+            assert_eq!(click(Middle, Modifiers::NONE), Some(NewWindow));
+            assert_eq!(click(Secondary, Modifiers::NONE), None);
+            assert_eq!(book_click_target(Middle, Modifiers::NONE, target, &[]), None);
+            assert_eq!(book_click_target(Primary, Modifiers::SHIFT, target, &[]), Some(target));
+        }
     }
 
     #[test]

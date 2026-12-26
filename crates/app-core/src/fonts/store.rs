@@ -132,19 +132,18 @@ pub fn load_cached_for(
 ) -> Option<Face> {
     let path = path(root, asset);
     let stamp = cache_stamp(&path, asset)?;
-    let bytes = fs::read(&path).ok()?;
-    match validate_for(asset, bytes, true, Some(&asset.family), Some(usage)) {
-        Ok(face) => Some(face),
-        Err(_) => {
-            // Keep filenames intact and let the next download atomically repair
-            // this cache entry. A concurrent replacement has a different stamp.
-            INVALID
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(path, stamp);
-            None
+    let (data, index) = rebook_layout::shared_font_file(&path, Some(&asset.family), || {
+        let bytes = fs::read(&path).ok()?;
+        match validate_for(asset, bytes, true, Some(&asset.family), Some(usage)) {
+            Ok(face) => Some((face.data, face.index)),
+            Err(_) => {
+                // Allow a concurrent replacement with a different stamp.
+                INVALID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), stamp);
+                None
+            }
         }
-    }
+    })?;
+    Some(Face { data, index })
 }
 
 pub fn write_licenses(root: &Path) {

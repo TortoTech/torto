@@ -483,6 +483,10 @@ impl DesktopReader {
                 }
                 self.configured_layout=ReadingLayout{mode:settings.reading_mode,spread:settings.spread};
                 self.configured_typesetting.clone_from(&settings.typesetting);
+                if self.format == BookFormat::Pdf && self.pdf_fonts.typography != settings.typography {
+                    self.pdf_fonts.task.cancel();
+                    self.pdf_fonts.typography.clone_from(&settings.typography);
+                }
                 let content_changed = mode_changed
                     || self.reader.style() != previous_style
                     || citation_mode_changed

@@ -182,13 +182,12 @@ pub fn load(root: &Path, font: &CustomFont) -> Option<peniko::Blob<u8>> {
     if stamp(&path)? != (font.size, font.modified) {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
-    if stamp(&path)? != (font.size, font.modified) {
-        return None;
-    }
-    Some(rebook_layout::managed_font_blob(
-        Arc::new(bytes),
-        Some(&font.id),
-        rebook_layout::FontUsage::Reader,
-    ))
+    let (blob, _) = rebook_layout::shared_font_file(&path, Some(&font.id), || {
+        let bytes = fs::read(&path).ok()?;
+        let data = rebook_layout::managed_font_blob(
+            Arc::new(bytes), Some(&font.id), rebook_layout::FontUsage::Reader,
+        );
+        Some((data, 0))
+    })?;
+    (stamp(&path)? == (font.size, font.modified)).then_some(blob)
 }

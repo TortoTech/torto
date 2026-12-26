@@ -35,7 +35,7 @@ struct ReadingFrame: Sendable {
         if let previous, previous.raster.id == page.rasterId() {
             raster = previous.raster
         } else {
-            raster = try ReaderRaster(page)
+            raster = try ReaderRaster(page, retaining: previous?.raster)
         }
         info = page.info()
         self.viewport = viewport
@@ -892,28 +892,26 @@ final class ReaderModel: ObservableObject {
     }
 
     private var scrollTask: Task<Void, Never>?
-    private var pendingDelta: Float = 0
+    private var pendingScroll: (target: Double, velocity: Float)?
 
-    // One native request in flight. Accumulate movement while a strip is rasterizing.
-    func scroll(_ delta: Float) {
+    // Keep only the newest position while a tile is being rasterized.
+    func scroll(_ context: UInt64, _ target: Double, _ velocity: Float) {
         guard let reader, let current = frame, current.info.vertical, !closing,
-              operation == nil, selectionTask == nil, !finished, delta != 0 else { return }
+              operation == nil, selectionTask == nil, !finished, context == current.info.scrollContext else { return }
         showingChrome = false
-        pendingDelta += delta
+        pendingScroll = (target, velocity)
         guard scrollTask == nil else { return }
-        let context = current.info.scrollContext
         scrollTask = Task {
             defer {
-                pendingDelta = 0
+                pendingScroll = nil
                 scrollTask = nil
                 reconcile()
             }
             do {
-                while !closing, pendingDelta != 0, context == frame?.info.scrollContext {
-                    let amount = pendingDelta
-                    pendingDelta = 0
-                    let page = try await reader.scrollBy(delta: amount)
-                    guard !closing, context == frame?.info.scrollContext else { return }
+                while !closing, let request = pendingScroll, context == frame?.info.scrollContext {
+                    pendingScroll = nil
+                    guard let page = try await reader.scrollTo(context: context, target: request.target, velocity: request.velocity),
+                          !closing, context == frame?.info.scrollContext else { return }
                     frame = try ReadingFrame(page, viewport: current.viewport, retaining: frame)
                     if selection != nil { selection = try await reader.selection() }
                 }

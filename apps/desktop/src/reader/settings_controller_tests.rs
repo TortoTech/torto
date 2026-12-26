@@ -164,6 +164,7 @@ fn unchanged_settings_keep_prepared_pages_focus_units_and_restore_target() {
         spread: style.spread,
         reading_mode: reader.reading_mode,
         focus_style: reader.focus_style,
+        open_books_in_new_window: false,
         hide_cursor_in_focus_mode: reader.hide_cursor_in_focus_mode,
         interface_typography: Default::default(),
         typography: style.typography,

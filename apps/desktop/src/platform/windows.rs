@@ -39,6 +39,35 @@ impl Application {
             .find_map(|(&key, reader)| matches(&reader.host).then_some(key))
     }
 
+    // A theme draft belongs to a single editor, including an inline reader.
+    // Check only when a panel opens, never on every pointer move.
+    fn keep_theme_editor(&mut self, key: WindowKey, was_editing: bool) {
+        if was_editing {
+            return;
+        }
+        if key == SHELF {
+            if !self.app.editing_reading_theme() {
+                return;
+            }
+        } else if !self.readers[&key].view.editing_reading_theme() {
+            return;
+        } else if self.app.editing_reading_theme() {
+            self.readers.get_mut(&key).unwrap().view.dismiss_reading_panel();
+            self.restore_and_focus();
+            return;
+        }
+        if let Some(owner) = self.readers.iter().find_map(|(&other, window)| {
+            (other != key && !window.saving && window.view.editing_reading_theme()).then_some(other)
+        }) {
+            if key == SHELF {
+                self.app.dismiss_reading_panel();
+            } else {
+                self.readers.get_mut(&key).unwrap().view.dismiss_reading_panel();
+            }
+            self.with_reader(owner, |this| this.restore_and_focus());
+        }
+    }
+
     fn redraw_all(&self) {
         for host in std::iter::once(&self.host).chain(self.readers.values().map(|r| &r.host)) {
             if let Some(state) = &host.window {
@@ -80,8 +109,17 @@ impl Application {
 
     pub(super) fn handle_launches(&mut self, event_loop: &ActiveEventLoop) {
         while self.shelf_gpu().is_some()
-            && let Some(book) = self.app.take_launch()
+            && let Some((book, target)) = self.app.take_launch()
         {
+            // Identity wins over the requested destination, even while the
+            // opening worker is running or a close is saving progress.
+            if let Some(reader) = &mut self.shelf_reader
+                && reader.book_id == book.id
+            {
+                reader.reactivate = reader.saving;
+                self.show_shelf(event_loop);
+                continue;
+            }
             if let Some((&key, reader)) =
                 self.readers.iter_mut().find(|(_, r)| r.book_id == book.id)
             {
@@ -90,6 +128,25 @@ impl Application {
                 } else {
                     self.with_reader(key, |this| this.restore_and_focus());
                 }
+                continue;
+            }
+            // A second file opened by the OS must not replace a live reader.
+            if target == crate::shelf::OpenTarget::CurrentWindow && self.shelf_reader.is_none() {
+                self.show_shelf(event_loop);
+                if let Some(check) = &mut self.window_check {
+                    check.first = Some(book.path.clone());
+                }
+                self.shelf_reader = Some(ShelfReader {
+                    book_id: book.id.clone(),
+                    saving: false,
+                    hide_after_save: false,
+                    reactivate: false,
+                });
+                if let Some(state) = &self.host.window {
+                    state.window.set_title(&format!("{} — Torto", book.title));
+                }
+                self.app.start_reader(book);
+                self.host.egui_ctx.request_repaint();
                 continue;
             }
             let gpu = self.shelf_gpu().unwrap().shared();
@@ -135,7 +192,7 @@ impl Application {
         drop(reader.host);
         self.runtime
             .spawn_blocking(move || drop((reader.view, reader.pane)));
-        if self.readers.is_empty() {
+        if self.readers.is_empty() && self.shelf_reader.is_none() {
             rebook_layout::clear_raster_cache();
             if self.shelf_hidden {
                 self.exit_requested = true;
@@ -153,6 +210,20 @@ impl Application {
         }
         let job = self.with_reader(key, |this| this.app.update_save_job());
         self.readers.get_mut(&key).unwrap().saving = true;
+        self.save_reader(key, job);
+    }
+
+    pub(super) fn leave_shelf_reader(&mut self, hide: bool) {
+        let Some(reader) = &mut self.shelf_reader else { return };
+        reader.hide_after_save |= hide;
+        if !reader.saving {
+            reader.saving = true;
+            let job = self.app.update_save_job();
+            self.save_reader(SHELF, job);
+        }
+    }
+
+    fn save_reader(&self, key: WindowKey, job: SaveJob) {
         let proxy = self.host.proxy.global.clone();
         self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(job)
@@ -163,7 +234,31 @@ impl Application {
         });
     }
 
-    fn reader_saved(&mut self, key: WindowKey, result: Result<(), String>) {
+    fn reader_saved(&mut self, event_loop: &ActiveEventLoop, key: WindowKey, result: Result<(), String>) {
+        if key == SHELF {
+            let Some(reader) = self.shelf_reader.as_mut() else { return };
+            if result.is_err() || reader.reactivate {
+                reader.saving = false;
+                reader.reactivate = false;
+                reader.hide_after_save = false;
+                self.app.close_failed(result.err());
+                self.show_shelf(event_loop);
+                return;
+            }
+            let reader = self.shelf_reader.take().unwrap();
+            self.app.finish_shelf_reader(&reader.book_id, &self.runtime);
+            if self.readers.is_empty() {
+                rebook_layout::clear_raster_cache();
+            }
+            if let Some(state) = &self.host.window {
+                state.window.set_title("Torto");
+                state.window.request_redraw();
+            }
+            if reader.hide_after_save {
+                self.handle_shelf_close(event_loop);
+            }
+            return;
+        }
         let Some(reader) = self.readers.get_mut(&key) else {
             return;
         };
@@ -270,7 +365,7 @@ impl ApplicationHandler<UserEvent> for Application {
                     self.runtime.spawn_blocking(move || drop(event));
                 }
             }
-            UserEvent::ReaderSaved(key, result) => self.reader_saved(key, result),
+            UserEvent::ReaderSaved(key, result) => self.reader_saved(event_loop, key, result),
             event => {
                 let refresh = match &event {
                     UserEvent::ShelfSync(m) => Some(m.result.is_ok()),
@@ -311,9 +406,18 @@ impl ApplicationHandler<UserEvent> for Application {
         match self.key_for(id) {
             None => return,
             Some(SHELF) => {
+                let editing = self.app.editing_reading_theme();
                 self.handle_window_event(event_loop, id, event);
+                self.keep_theme_editor(SHELF, editing);
                 if self.host.close_requested {
-                    self.handle_shelf_close(event_loop);
+                    if self.shelf_reader.is_some() && !self.readers.is_empty() {
+                        self.host.close_requested = false;
+                        self.leave_shelf_reader(true);
+                    } else {
+                        self.handle_shelf_close(event_loop);
+                    }
+                } else if self.app.shelf_return_requested() {
+                    self.leave_shelf_reader(false);
                 }
             }
             Some(key) => {
@@ -322,22 +426,14 @@ impl ApplicationHandler<UserEvent> for Application {
                 }
                 let editing = self.readers[&key].view.editing_reading_theme();
                 self.with_reader(key, |this| this.handle_window_event(event_loop, id, event));
-                // One global draft, one editor. Never lose an open rename or save
-                // dialog when the toolbar is clicked in a second book window.
-                if !editing && self.readers[&key].view.editing_reading_theme()
-                    && let Some(owner) = self.readers.iter().find_map(|(&other, window)| {
-                        (other != key && !window.saving && window.view.editing_reading_theme()).then_some(other)
-                    })
-                {
-                    self.readers.get_mut(&key).unwrap().view.dismiss_reading_panel();
-                    self.with_reader(owner, |this| this.restore_and_focus());
-                }
+                self.keep_theme_editor(key, editing);
                 let reader = &self.readers[&key];
                 if reader.host.close_requested {
                     self.close_reader(event_loop, key);
                 } else if reader.view.back_to_shelf {
                     if self.with_reader(key, |this| this.app.has_reader()) {
                         self.readers.get_mut(&key).unwrap().view.back_to_shelf = false;
+                        self.leave_shelf_reader(false);
                         self.show_shelf(event_loop);
                     } else {
                         self.close_reader(event_loop, key);

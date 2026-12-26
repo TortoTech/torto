@@ -10,6 +10,7 @@ pub(super) enum Cleanup {
     Trim,
     Clear,
     ClearAndEvictOffscreen,
+    ClearHiddenLayers,
 }
 
 #[derive(Default)]
@@ -72,8 +73,13 @@ impl ReaderCleanup {
     pub(super) fn pressure(&mut self, now: Instant) -> Cleanup {
         self.activity = Activity::Clean;
         self.last_clear = Some(now);
-        self.evicted = true;
-        Cleanup::ClearAndEvictOffscreen
+        // Visible windows still need a separate eviction if hidden later.
+        self.evicted = self.hidden_since.is_some();
+        if self.evicted {
+            Cleanup::ClearHiddenLayers
+        } else {
+            Cleanup::ClearAndEvictOffscreen
+        }
     }
 
     pub(super) fn take_due(&mut self, now: Instant) -> Option<Cleanup> {
@@ -147,7 +153,7 @@ mod tests {
         state.set_hidden(at(33), true);
         assert_eq!(
             state.take_due(at(39)),
-            Some(Cleanup::ClearAndEvictOffscreen)
+            Some(Cleanup::ClearHiddenLayers)
         );
         assert_eq!(state.deadline(), None);
         state.set_hidden(at(41), false);
@@ -160,11 +166,13 @@ mod tests {
         let start = Instant::now();
         state.frame(start, true, true, false);
         state.set_hidden(start, true);
-        assert_eq!(state.pressure(start), Cleanup::ClearAndEvictOffscreen);
+        assert_eq!(state.pressure(start), Cleanup::ClearHiddenLayers);
         assert_eq!(state.deadline(), None);
         state.set_hidden(start, false);
         state.frame(start, true, false, false);
         assert_eq!(state.pressure(start), Cleanup::ClearAndEvictOffscreen);
         assert_eq!(state.deadline(), None);
+        state.set_hidden(start, true);
+        assert_eq!(state.take_due(start + HIDDEN_AFTER), Some(Cleanup::ClearHiddenLayers));
     }
 }

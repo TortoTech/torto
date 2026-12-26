@@ -55,6 +55,7 @@ class ReaderView(context: Context) : View(context) {
     var onUnitTurn: ((Boolean) -> Unit)? = null
     var onSelect: ((Float, Float, Float, Float) -> Unit)? = null
     var onScroll: ((Float) -> Unit)? = null
+    var onViewportScroll: ((ULong, Double, Float) -> Unit)? = null
     var onSentenceGesture: ((Boolean,String) -> Unit)? = null
     var onFocusHighlightGesture: ((Boolean) -> Unit)? = null
     var onFocusNoteGesture: ((Boolean) -> Unit)? = null
@@ -181,6 +182,38 @@ class ReaderView(context: Context) : View(context) {
     private var stoppedFling = false
     private var startedAtEnd = false
     private var verticalStartY = 0f
+    // The display follows the finger even while the worker is painting the next tile.
+    // Retain the latest absolute target until the matching native frame arrives.
+    private var verticalTarget: Double? = null
+    private var sentTarget: Double? = null
+    private var sentAt = 0L
+
+    private fun boundedTarget(value: Double): Double {
+        val info = frame?.info ?: return value
+        return value.coerceAtLeast(info.scrollMin ?: Double.NEGATIVE_INFINITY)
+            .coerceAtMost(info.scrollMax ?: Double.POSITIVE_INFINITY)
+    }
+    private fun moveVertical(delta: Float, speed: Float) {
+        val info = frame?.info ?: return
+        val limit = 1.5 * height / density
+        val target = boundedTarget(((verticalTarget ?: displayPosition) + delta)
+            .coerceIn(info.scrollDistance - limit, info.scrollDistance + limit))
+        verticalTarget = target
+        setPosition(target)
+        if (abs(target - (sentTarget ?: info.scrollDistance)) >= 0.10 * height / density ||
+            android.os.SystemClock.uptimeMillis() - sentAt >= 50) flushVertical(speed)
+    }
+    private fun flushVertical(speed: Float = 0f) {
+        val target = verticalTarget ?: return
+        val info = frame?.info ?: return
+        if (target == (sentTarget ?: info.scrollDistance)) {
+            if (sentTarget == null) verticalTarget = null
+            return
+        }
+        sentTarget = target
+        sentAt = android.os.SystemClock.uptimeMillis()
+        onViewportScroll?.invoke(info.scrollContext, target, speed)
+    }
     private var flingY = 0
     private val flingFrame = object : Runnable {
         override fun run() {
@@ -190,14 +223,21 @@ class ReaderView(context: Context) : View(context) {
             }
             val dy = fling.currY - flingY
             flingY = fling.currY
-            if (dy > 0 && frame?.info?.atScrollEnd == true) { stopFling(); return }
-            if (dy != 0) onScroll?.invoke(dy / density)
-            postOnAnimation(this)
+            if (dy != 0) {
+                val speed = fling.currVelocity / density
+                moveVertical(dy / density, if (dy > 0) speed else -speed)
+                val edge = if (dy > 0) frame?.info?.scrollMax else frame?.info?.scrollMin
+                if (edge != null && (verticalTarget ?: displayPosition) == edge) { stopFling(); return }
+            }
+            // OverScroller may return one last offset after marking itself finished.
+            // Flush it before a frame publication can report idle.
+            if (fling.isFinished) stopFling() else postOnAnimation(this)
         }
     }
     private fun stopFling() {
         removeCallbacks(flingFrame)
         fling.forceFinished(true)
+        flushVertical()
         reportMotion()
     }
 
@@ -297,7 +337,7 @@ class ReaderView(context: Context) : View(context) {
         displayPosition=value.coerceIn(low,high)
         if(motion!=null&&abs(value-displayPosition)>.25)motionClipped=true
         val offset = pendingOffset
-        if (offset != lastReportedInlineOffset) {
+        if ((!current.info.vertical || inlineGaps.isNotEmpty()) && offset != lastReportedInlineOffset) {
             lastReportedInlineOffset = offset
             onInlineOffsetChange?.invoke(offset)
         }
@@ -453,7 +493,7 @@ class ReaderView(context: Context) : View(context) {
                 draggingVertical = true
                 parent?.requestDisallowInterceptTouchEvent(true)
                 reportMotion()
-                if(distance!=0f) onScroll?.invoke(distance/density)
+                if (distance != 0f) moveVertical(distance / density, -releaseVelocityY / density)
                 return true
             }
             if(!current.info.isScroll){
@@ -532,7 +572,16 @@ class ReaderView(context: Context) : View(context) {
                 }
             }else if(next.info.vertical){
                 frame=next
-                displayPosition=next.info.scrollDistance
+                val target = verticalTarget?.let(::boundedTarget)
+                if (target == null || (abs(target - next.info.scrollDistance) < 0.01 &&
+                        (sentTarget == verticalTarget || target != verticalTarget))) {
+                    verticalTarget = null
+                    sentTarget = null
+                    displayPosition = next.info.scrollDistance
+                } else {
+                    verticalTarget = target
+                    setPosition(target)
+                }
                 navigationPending=false
             }else{
                 if(old.rasterId!=next.rasterId&&(motion!=null||pending||draggingFocus))previousFrame=old
@@ -691,7 +740,22 @@ class ReaderView(context: Context) : View(context) {
     private fun drawRaster(canvas:Canvas,f:ReaderFrame){
         // Keep retained text on physical pixels, including after a fractional stop.
         val top=((f.info.rasterTop+f.info.scrollDistance-displayPosition).toFloat()*density).roundToInt().toFloat()
-        canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
+        drawStrip(canvas, f, top)
+    }
+    private fun drawStrip(canvas: Canvas, frame: ReaderFrame, top: Float) {
+        if (frame.tiles.isEmpty()) {
+            val bitmap = frame.bitmap
+            canvas.drawBitmap(bitmap, null, RectF(0f, top, bitmap.width.toFloat(), top + bitmap.height), paint)
+            return
+        }
+        var y = top
+        for (tile in frame.tiles) {
+            val bitmap = tile.bitmap
+            if (y + bitmap.height > 0 && y < height) {
+                canvas.drawBitmap(bitmap, null, RectF(0f, y, bitmap.width.toFloat(), y + bitmap.height), paint)
+            }
+            y += bitmap.height
+        }
     }
     override fun onDraw(canvas:Canvas){
         super.onDraw(canvas)
@@ -721,7 +785,7 @@ class ReaderView(context: Context) : View(context) {
                         drawMergedRects(canvas, f.info.marks, savedHighlight)
                         canvas.restore()
                         val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
-                        canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
+                        drawStrip(canvas, f, top)
                         canvas.translate(0f,-shift)
                     }else{
                         drawUnderlayFills(canvas, f.info.underlayFills)
@@ -731,7 +795,7 @@ class ReaderView(context: Context) : View(context) {
                 }else{
                     if(f.info.isScroll){
                         val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
-                        canvas.drawBitmap(f.bitmap,null,RectF(0f,top,f.bitmap.width.toFloat(),top+f.bitmap.height),paint)
+                        drawStrip(canvas, f, top)
                         canvas.translate(0f,-shift)
                     }else canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
                     drawMergedRects(canvas, f.info.marks, savedHighlight)
@@ -813,10 +877,11 @@ class ReaderView(context: Context) : View(context) {
                 val cancel=MotionEvent.obtain(event);cancel.action=MotionEvent.ACTION_CANCEL;gestures.onTouchEvent(cancel);cancel.recycle()
                 if(draggingHandle)onHandleEnd?.invoke()
                 removeCallbacks(edgeScroll);finishContentTransition();cancelAnimation()
+                flushVertical()
                 draggingVertical=false;draggingFocus=false;draggingPage=false;draggingUnit=false;draggingHandle=false;selecting=false
                 pageDirection=0;pageOffset=0f;pageDistance=0f;unitDistance=0f;turnNeighbour=null;focusPreview=null
                 queuedFocusRelease=false;queuedFocusTurn=null;queuedUnitTurn=null
-                setPosition(frame?.info?.scrollDistance ?: 0.0)
+                setPosition(verticalTarget ?: frame?.info?.scrollDistance ?: 0.0)
                 velocity?.recycle();velocity=null
                 pinchConsuming=true;focusMultiEligible=focusOk;pinchSource=source
                 threeFingerIds.fill(-1);threeFingerPeakDx=0f;threeFingerPeakDy=0f;threeFingerFrozen=false;threeFingerCanceled=false
@@ -938,6 +1003,7 @@ class ReaderView(context: Context) : View(context) {
         if(selecting&&(event.actionMasked==MotionEvent.ACTION_MOVE||event.actionMasked==MotionEvent.ACTION_UP))onSelect?.invoke(anchorX,anchorY,event.x/density,(event.y+pendingOffset)/density)
         if(event.actionMasked==MotionEvent.ACTION_UP||event.actionMasked==MotionEvent.ACTION_CANCEL){
             if (draggingVertical) {
+                flushVertical()
                 draggingVertical = false
                 // Only a separate deliberate upward drag at the end opens completion.
                 if(startedAtEnd && frame?.info?.atScrollEnd == true && event.actionMasked == MotionEvent.ACTION_UP &&
@@ -955,6 +1021,8 @@ class ReaderView(context: Context) : View(context) {
     private fun stopMotion(preserveGesture:Boolean=false){
         draggingVertical=false
         stopFling()
+        verticalTarget = null
+        sentTarget = null
         val hadHandle=draggingHandle
         cancelContentFade()
         cancelAnimation();navigationPending=false;blockedGesture=false;pageDirection=0;pageDistance=0f;pageOffset=0f;draggingHandle=false;selecting=false

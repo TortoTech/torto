@@ -15,12 +15,26 @@ pub struct MobilePage {
     width: u32,
     height: u32,
     pub(crate) pixels: Arc<Vec<u8>>,
+    // Only continuous pages carry a strip. Its first tile also backs the
+    // ordinary pixel handle; the strip itself never allocates a flat copy.
+    pub(crate) tiles: Vec<Arc<MobilePage>>,
     raster_id: u64,
     info: PageInfo,
 }
 impl MobilePage {
     pub(crate) fn new(width: u32, height: u32, pixels: Vec<u8>, info: PageInfo) -> Arc<Self> {
-        Self::assemble(width, height, Arc::new(pixels), None, info)
+        Self::assemble(width, height, Arc::new(pixels), None, info, Vec::new())
+    }
+    pub(crate) fn tiled(tiles: Vec<Arc<Self>>) -> Arc<Self> {
+        let first = &tiles[0];
+        Self::assemble(
+            first.width,
+            first.height,
+            Arc::clone(&first.pixels),
+            None,
+            PageInfo::default(),
+            tiles,
+        )
     }
     fn assemble(
         width: u32,
@@ -28,6 +42,7 @@ impl MobilePage {
         pixels: Arc<Vec<u8>>,
         raster_id: Option<u64>,
         info: PageInfo,
+        tiles: Vec<Arc<Self>>,
     ) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -36,6 +51,7 @@ impl MobilePage {
             width,
             height,
             pixels,
+            tiles,
             raster_id: raster_id.unwrap_or(id),
             info,
         });
@@ -53,6 +69,7 @@ impl MobilePage {
             Arc::clone(&raster.pixels),
             Some(raster.raster_id),
             info,
+            raster.tiles.clone(),
         )
     }
 }
@@ -63,6 +80,9 @@ impl MobilePage {
     }
     pub fn raster_id(&self) -> u64 {
         self.raster_id
+    }
+    pub fn raster_tiles(&self) -> Vec<Arc<Self>> {
+        self.tiles.clone()
     }
     pub fn width(&self) -> u32 {
         self.width

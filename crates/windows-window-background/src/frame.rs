@@ -45,6 +45,8 @@ struct State {
     hovered: AtomicU32,
     header_hovered: AtomicBool,
     pressed: AtomicU32,
+    restore_border: AtomicBool,
+    maximized: AtomicBool,
 }
 
 pub struct WindowPlacement(WINDOWPLACEMENT);
@@ -161,7 +163,10 @@ impl WindowFrame {
         }
         self.state.pressed.store(0, Ordering::Relaxed);
         self.state.hovered.store(0, Ordering::Relaxed);
-        apply_dwm_frame(self.hwnd as HWND, fullscreen);
+        apply_dwm_frame(
+            self.hwnd as HWND,
+            fullscreen || self.state.maximized.load(Ordering::Relaxed),
+        );
         unsafe {
             ReleaseCapture();
             SetWindowPos(
@@ -186,28 +191,28 @@ impl WindowFrame {
     }
 }
 
-fn apply_dwm_frame(hwnd: HWND, fullscreen: bool) {
+fn apply_dwm_frame(hwnd: HWND, flush: bool) {
     // Winit's client-drawn window can disable non-client rendering. Extending
     // the frame alone cannot restore a shadow while that policy is disabled.
-    let policy = if fullscreen {
+    let policy = if flush {
         DWMNCRP_DISABLED
     } else {
         DWMNCRP_ENABLED
     };
     // The empty non-client area from WM_NCCALCSIZE can prevent DWM's automatic
     // rounding heuristic. Opt the whole HWND in, including the two bottom corners.
-    // Our Windows fullscreen is a borderless window rather than native fullscreen,
-    // so explicitly keep its corners square and restore rounding when leaving it.
-    let preference = if fullscreen {
+    // A maximized frame ends exactly at the work area. As with borderless
+    // fullscreen, keep its corners square and its border off the content.
+    let preference = if flush {
         DWMWCP_DONOTROUND
     } else {
         DWMWCP_ROUND
     };
     // A single composited edge keeps the native border/shadow after we remove
     // the system caption. This extends into existing client pixels: it does not
-    // reserve space or move the shelf/reader. Fullscreen needs a flush edge.
+    // reserve space or move the shelf/reader.
     let margins = MARGINS {
-        cyBottomHeight: i32::from(!fullscreen),
+        cyBottomHeight: i32::from(!flush),
         ..Default::default()
     };
     unsafe {
@@ -219,7 +224,7 @@ fn apply_dwm_frame(hwnd: HWND, fullscreen: bool) {
         );
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         // Windows 10 does not support this attribute; failure must not prevent
-        // the window from opening. DWM retains control over maximized/Snap shapes.
+        // the window from opening.
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -290,6 +295,45 @@ fn redraw_hover(hwnd: HWND, state: &State, hovered: u32) {
     }
 }
 
+fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let handle = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (unsafe { GetMonitorInfoW(handle, &mut monitor) } != 0).then_some(monitor)
+}
+
+fn rect_edges(rect: RECT) -> [i32; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom]
+}
+
+// Windows 11 can expand an exact work-area placement by the resize border
+// *after* WM_WINDOWPOSCHANGING, even with custom WM_GETMINMAXINFO. Suppress
+// that adjustment only until Windows has computed the outer rectangle. Keep
+// WS_THICKFRAME throughout and restore the caption for dragging and Snap.
+fn prepare_maximized_frame(hwnd: HWND, state: &State, pos: &mut WINDOWPOS) {
+    if pos.flags & (SWP_NOSIZE | SWP_NOMOVE) != 0 || unsafe { IsZoomed(hwnd) } == 0 {
+        return;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if style & WS_CAPTION == WS_CAPTION
+        && unsafe { SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_BORDER) as i32) } != 0
+    {
+        state.restore_border.store(true, Ordering::Relaxed);
+        pos.flags |= SWP_FRAMECHANGED;
+    }
+}
+
+fn restore_maximized_frame(hwnd: HWND, state: &State) {
+    if state.restore_border.swap(false, Ordering::Relaxed) {
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(hwnd, GWL_STYLE, (style | WS_BORDER) as i32);
+        }
+    }
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -314,26 +358,66 @@ unsafe extern "system" fn procedure(
     // The graphics surface is initialized while the HWND is hidden and can
     // change DWM policy. Reapply when exposing it, as well as after composition
     // changes, without doing this work on every redraw or resize.
-    if message == WM_DWMCOMPOSITIONCHANGED || (message == WM_SHOWWINDOW && wparam != 0) {
-        apply_dwm_frame(hwnd, layout.fullscreen);
+    let zoom_changed =
+        if message == WM_SIZE && matches!(wparam as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
+            let maximized = wparam as u32 == SIZE_MAXIMIZED;
+            state.maximized.swap(maximized, Ordering::Relaxed) != maximized
+        } else {
+            false
+        };
+    if zoom_changed
+        || message == WM_DWMCOMPOSITIONCHANGED
+        || (message == WM_SHOWWINDOW && wparam != 0)
+    {
+        apply_dwm_frame(
+            hwnd,
+            layout.fullscreen || state.maximized.load(Ordering::Relaxed),
+        );
+    }
+    if message == WM_WINDOWPOSCHANGING && !layout.fullscreen {
+        let state = Arc::clone(state);
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        prepare_maximized_frame(hwnd, &state, unsafe { &mut *(lparam as *mut WINDOWPOS) });
+        return result;
+    }
+    if matches!(message, WM_NCCALCSIZE | WM_WINDOWPOSCHANGED) {
+        restore_maximized_frame(hwnd, state);
+    }
+    if message == WM_GETMINMAXINFO && !layout.fullscreen {
+        // Let winit apply its tracking constraints first. When minimized,
+        // taskbar Peek positions the saved surface by the outer bounds. An
+        // invisible resize border would shift the preview by its thickness.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        if let Some(monitor) = monitor_info(hwnd)
+            && let Some([x, y, width, height]) =
+                crate::maximize::bounds(rect_edges(monitor.rcMonitor), rect_edges(monitor.rcWork))
+        {
+            let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+            info.ptMaxPosition = POINT { x, y };
+            info.ptMaxSize = POINT {
+                x: width,
+                y: height,
+            };
+        }
+        return result;
     }
     if message == WM_NCCALCSIZE {
-        if wparam != 0 {
+        if wparam != 0
+            && !layout.fullscreen
+            && unsafe { IsZoomed(hwnd) } != 0
+            && let Some(monitor) = monitor_info(hwnd)
+        {
+            // Also cover a maximized placement restored by the shell with
+            // legacy overhanging borders. Never enlarge a transitional rect.
             let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
-            if !layout.fullscreen && unsafe { IsZoomed(hwnd) } != 0 {
-                let mut monitor = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if unsafe {
-                    GetMonitorInfoW(
-                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                        &mut monitor,
-                    )
-                } != 0
-                {
-                    params.rgrc[0] = monitor.rcWork;
-                }
+            let outer = params.rgrc[0];
+            let work = monitor.rcWork;
+            if outer.left <= work.left
+                && outer.top <= work.top
+                && outer.right >= work.right
+                && outer.bottom >= work.bottom
+            {
+                params.rgrc[0] = work;
             }
         }
         return 0;
@@ -488,11 +572,12 @@ unsafe extern "system" fn procedure(
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
-    // Never let DefWindowProc draw the old system caption on focus changes.
     if message == WM_NCPAINT {
         return 0;
     }
     if message == WM_NCACTIVATE {
+        // Forward activation for winit's focus tracking. Our Windows event
+        // loop honors the -1 no-paint request before calling DefWindowProc.
         return unsafe { DefSubclassProc(hwnd, message, wparam, -1) };
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
@@ -536,8 +621,7 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn custom_frame_removes_caption_and_restores_saved_bounds_on_a_real_hidden_window() {
+    fn hidden_window() -> HiddenWindow {
         let class = [83u16, 84, 65, 84, 73, 67, 0]; // Built-in STATIC class.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -556,7 +640,62 @@ mod tests {
             )
         };
         assert!(!hwnd.is_null());
-        let _window = HiddenWindow(hwnd);
+        HiddenWindow(hwnd)
+    }
+
+    #[test]
+    fn maximized_preview_and_client_share_the_final_work_area() {
+        let window = hidden_window();
+        let hwnd = window.0;
+        let _frame = WindowFrame::install(hwnd as isize).unwrap();
+        let monitor = monitor_info(hwnd).unwrap();
+        let work = monitor.rcWork;
+        let mut limits = MINMAXINFO::default();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut limits as *mut MINMAXINFO) as LPARAM,
+            );
+        }
+        assert_eq!(limits.ptMaxPosition.x + monitor.rcMonitor.left, work.left);
+        assert_eq!(limits.ptMaxPosition.y + monitor.rcMonitor.top, work.top);
+        assert_eq!(limits.ptMaxSize.x, work.right - work.left);
+        assert_eq!(limits.ptMaxSize.y, work.bottom - work.top);
+
+        // Exercise actual positioning without showing the test window. On
+        // Windows 11 the final rect can differ from the requested max size.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 | WS_MAXIMIZE;
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        unsafe {
+            SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    work.left,
+                    work.top,
+                    limits.ptMaxSize.x,
+                    limits.ptMaxSize.y,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                ),
+                0
+            );
+            assert_ne!(GetWindowRect(hwnd, &mut outer), 0);
+            assert_ne!(GetClientRect(hwnd, &mut client), 0);
+            assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32, style);
+        }
+        assert_eq!(rect_edges(outer), rect_edges(work));
+        assert_eq!(client.right, limits.ptMaxSize.x);
+        assert_eq!(client.bottom, limits.ptMaxSize.y);
+    }
+
+    #[test]
+    fn custom_frame_removes_caption_and_restores_saved_bounds_on_a_real_hidden_window() {
+        let window = hidden_window();
+        let hwnd = window.0;
         let frame = WindowFrame::install(hwnd as isize).unwrap();
         let supports_dwm = non_client_rendering(hwnd).is_some();
         if supports_dwm {

@@ -100,6 +100,7 @@ pub(crate) enum UserEvent {
     ReaderTocTranslation(crate::reader::TocTranslationTaskMessage),
     ReaderPdfToc(crate::reader::PdfTocTaskMessage),
     ReaderPdfOcr(crate::reader::PdfOcrTaskMessage),
+    ReaderPdfFonts(crate::async_task::TaskResult<Box<rebook_reader::PreparedReaderFonts>>),
     ReaderPdfOriginal(crate::reader::PdfOriginalTaskMessage),
     ReaderPdfNative(crate::reader::PdfNativeTaskMessage),
 }

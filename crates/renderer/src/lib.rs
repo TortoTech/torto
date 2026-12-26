@@ -31,6 +31,13 @@ const SYNTHETIC_EMBOLDEN_EM: f64 = 0.025;
 /// Inactive focus content is blended toward its paper on every platform.
 pub const FOCUS_INACTIVE_OPACITY: f64 = 0.45;
 
+/// Which out-of-focus markers survive the foreground pass.
+#[derive(Clone, Copy)]
+pub enum UnfocusedMarkers {
+    Websites(Color),
+    All(Color),
+}
+
 /// Pointer hit inside one retained text placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageTextHit {
@@ -1577,7 +1584,7 @@ impl PageDisplayList {
         scene: &mut impl PaintScene,
         ranges: &[SourceRange],
         color: Color,
-        unfocused_website_color: Option<Color>,
+        unfocused: Option<UnfocusedMarkers>,
         active: Option<(&SourceRange, u32, Color)>,
         offset_x: f32,
     ) {
@@ -1594,7 +1601,15 @@ impl PageDisplayList {
                 footnote.reference_owner
                     == Some(rebook_publication::source_block_identity(range))
             });
-            if footnote.website.is_none() && !in_focus {
+            if !in_focus {
+                let inactive = match unfocused {
+                    Some(UnfocusedMarkers::All(ink)) => ink,
+                    Some(UnfocusedMarkers::Websites(ink)) if footnote.website.is_some() => ink,
+                    _ if footnote.website.is_some() => color,
+                    _ => continue,
+                };
+                // The surrounding mask is applied once, after this pass.
+                paint_footnote_region(scene, footnote, inactive, transform);
                 continue;
             }
             let active_color = active
@@ -1604,14 +1619,7 @@ impl PageDisplayList {
                         && footnote.reference_number == *number
                 })
                 .map(|(_, _, color)| color);
-            let paint_color = if let Some(active) = active_color {
-                active
-            } else if footnote.website.is_some() && !in_focus {
-                unfocused_website_color.unwrap_or(color)
-            } else {
-                color
-            };
-            paint_footnote_region(scene, footnote, paint_color, transform);
+            paint_footnote_region(scene, footnote, active_color.unwrap_or(color), transform);
         }
     }
 

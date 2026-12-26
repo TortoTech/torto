@@ -1,4 +1,6 @@
 //! Bounded retained scroll strips; gesture frames translate pixels and overlays independently.
+mod tiles;
+
 use crate::*;
 use anyrender::PaintScene;
 use kurbo::{Affine, Rect as KRect};
@@ -308,6 +310,34 @@ pub(crate) struct Cache {
     regions: Vec<TextRegion>,
     underlay_fills: Vec<UnderlayFill>,
 }
+impl Cache {
+    fn covers(&self, distance: f64, viewport: f32, velocity: f32) -> bool {
+        let delta = (distance - self.distance) as f32;
+        if self.raster.tiles.is_empty() {
+            let guard = (-self.top * 0.2).min(64.0);
+            return delta >= self.top + guard && delta + viewport <= self.top + self.height - guard;
+        }
+        // Refill on the moving side only. Allow for the next coalesced
+        // request and the time to draw, copy and upload the incoming tile.
+        let margin = ((self.height - viewport) * 0.5).max(0.);
+        let ahead = (velocity * 0.085).clamp(-margin * 0.5, margin * 0.5);
+        let guard = margin * 0.23;
+        // Only suppress prefetch when the actual edge fits inside the raster.
+        // The surrounding layout can include an extra page above the strip.
+        let end = self.top + self.height - viewport;
+        let back = if self.min.is_some_and(|min| min >= self.top) {
+            0.
+        } else {
+            guard + (-ahead).max(0.)
+        };
+        let front = if self.max.is_some_and(|max| max <= end) {
+            0.
+        } else {
+            guard + ahead.max(0.)
+        };
+        delta >= self.top + back && delta <= end - front
+    }
+}
 pub(crate) fn context_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -412,8 +442,18 @@ fn strip_size(s: &ReaderState) -> (u32, u32, f32, f32) {
         (viewport + 2 * pad) as f32 / scale,
     )
 }
-fn build_cache(s: &mut ReaderState) -> Result<Cache> {
-    let (width, height, top, logical_height) = strip_size(s);
+fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
+    let (width, height, mut top, mut logical_height) = strip_size(s);
+    let v = s.session.viewport();
+    let scale = v.raster_scale;
+    let viewport = (v.height as f32 * scale).ceil() as u32;
+    let plan = s.vertical().then(|| {
+        tiles::Strip::plan(height, viewport, scale, s.scroll_distance, previous.as_ref())
+    });
+    if let Some(strip) = &plan {
+        top = strip.top;
+        logical_height = strip.height as f32 / scale;
+    }
     let vertical::Window {slices, min, max} = if s.vertical() {
         vertical::window(s, top, top + logical_height)?
     } else {
@@ -453,7 +493,6 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
             });
         }
     }
-    let scale = s.session.viewport().raster_scale;
     let transparent = s.session.book().metadata.layout
         != rebook_publication::RenditionLayout::PrePaginated;
     let mut underlay_fills = Vec::new();
@@ -500,6 +539,37 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
             }
         }
     }
+    let raster = if let Some(strip) = plan {
+        strip.rasterize(previous.as_ref(), &slices, s.scroll_distance, scale, |y, rows| {
+            paint_band(s, &slices, transparent, width, rows, y)
+        })
+    } else {
+        paint_band(s, &slices, transparent, width, height, top)
+    };
+    let units=interactions::arrange_focus_units(units,s.session.viewport().height as f32);
+    Ok(Cache {
+        raster,
+        distance: s.scroll_distance,
+        top,
+        height: logical_height,
+        slices,
+        min, max,
+        marks: None,
+        units,
+        regions,
+        underlay_fills,
+    })
+}
+fn paint_band(
+    s: &ReaderState,
+    slices: &[Slice],
+    transparent: bool,
+    width: u32,
+    height: u32,
+    top: f32,
+) -> Arc<MobilePage> {
+    let scale = s.session.viewport().raster_scale;
+    let logical_height = height as f32 / scale;
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
     let mut pixels = Vec::new();
     rasterizer.render_to_vec(
@@ -520,27 +590,31 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
                 );
             }
             for (index, p) in slices.iter().enumerate() {
-                if p.top > top + logical_height || p.top + p.height < top {
+                if p.top > top + logical_height {
                     continue;
                 }
-                if !transparent {
-                    if let Some(next) = slices.get(index + 1) {
-                        if let Some(bridge) = p.page.quote_bridge_to(&next.page) {
-                            let bottom = p.top + extent(&p.page).1;
-                            scene.fill(
-                                Fill::NonZero,
-                                Affine::scale(f64::from(scale)),
-                                bridge.color,
-                                None,
-                                &KRect::new(
-                                    f64::from(bridge.x),
-                                    f64::from(bottom - top),
-                                    f64::from(bridge.x + bridge.width),
-                                    f64::from(next.top - top),
-                                ),
-                            );
-                        }
-                    }
+                // The background between adjacent quote fragments can cross a tile edge.
+                if !transparent
+                    && let Some(next) = slices.get(index + 1)
+                    && next.top >= top
+                    && let Some(bridge) = p.page.quote_bridge_to(&next.page)
+                {
+                    let bottom = p.top + extent(&p.page).1;
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::scale(f64::from(scale)),
+                        bridge.color,
+                        None,
+                        &KRect::new(
+                            f64::from(bridge.x),
+                            f64::from(bottom - top),
+                            f64::from(bridge.x + bridge.width),
+                            f64::from(next.top - top),
+                        ),
+                    );
+                }
+                if p.top + p.height < top {
+                    continue;
                 }
                 scene.push_clip_layer(
                     Fill::NonZero,
@@ -569,25 +643,15 @@ fn build_cache(s: &mut ReaderState) -> Result<Cache> {
         },
         &mut pixels,
     );
-    let raster = MobilePage::new(width, height, pixels, PageInfo::default());
-    let units=interactions::arrange_focus_units(units,s.session.viewport().height as f32);
-    Ok(Cache {
-        raster,
-        distance: s.scroll_distance,
-        top,
-        height: logical_height,
-        slices,
-        min, max,
-        marks: None,
-        units,
-        regions,
-        underlay_fills,
-    })
+    MobilePage::new(width, height, pixels, PageInfo::default())
 }
 pub(crate) fn render(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
     render_with_progress(s,true)
 }
 pub(super) fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>> {
+    render_moving(s, persist, 0.)
+}
+pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -> Result<Arc<MobilePage>> {
     if s.vertical() && s.scroll_center {
         vertical::reset(s);
     } else if s.scroll_center {
@@ -605,23 +669,14 @@ pub(super) fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<
         if let Some(min) = cache.min { s.scroll_distance = s.scroll_distance.max(cache.distance + f64::from(min)); }
         if let Some(max) = cache.max { s.scroll_distance = s.scroll_distance.min(cache.distance + f64::from(max)); }
     }
-    let reuse = s.scroll_cache.as_ref().is_some_and(|cache| {
-        let delta = (s.scroll_distance - cache.distance) as f32;
-        let guard = (-cache.top * 0.2).min(64.0);
+    let previous = s.scroll_cache.take().filter(|cache| {
         let page = s.session.current_page_arc();
-        delta >= cache.top + guard
-            && delta + viewport.height as f32 <= cache.top + cache.height - guard
-            && cache
-                .slices
-                .iter()
-                .any(|p| p.position == position(s) && Arc::ptr_eq(&p.page, &page))
+        let current = position(s);
+        cache.slices.iter().any(|p| p.position == current && Arc::ptr_eq(&p.page, &page))
     });
-    let previous = s.scroll_cache.take();
-    let mut cache = if reuse {
-        previous.unwrap()
-    } else {
-        drop(previous);
-        build_cache(s)?
+    let mut cache = match previous {
+        Some(cache) if cache.covers(s.scroll_distance, viewport.height as f32, velocity) => cache,
+        other => build_cache(s, other.filter(|c| s.vertical() && !c.raster.tiles.is_empty()))?,
     };
     let delta = (s.scroll_distance - cache.distance) as f32;
     s.scroll_slices = cache.slices.clone();
@@ -700,6 +755,8 @@ pub(super) fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<
     }
     let mut info = finish_page_info(s, regions, marks, thought_marks, index, true, persist)?;
     info.at_scroll_end = cache.max.is_some_and(|max| delta >= max - 0.01);
+    info.scroll_min = cache.min.map(|v| cache.distance + f64::from(v));
+    info.scroll_max = cache.max.map(|v| cache.distance + f64::from(v));
     info.raster_top = cache.top - delta;
     info.raster_height = cache.height;
     info.underlay_fills = cache
@@ -844,26 +901,46 @@ fn scroll(s: &mut ReaderState, delta: f32, follow_center: bool) -> Result<Arc<Mo
     }
     render(s)
 }
+impl MobileReader {
+    fn apply_scroll(self: &Arc<Self>, s: &mut ReaderState, delta: f32, velocity: f32) -> Result<Arc<MobilePage>> {
+        s.store.wake().allow_progress(&s.book_id);
+        // A small drag within the same passages must not regenerate just-deleted content.
+        let before = s.auto_paused.then(|| vertical::visible_demand(s));
+        let page = if s.vertical() {
+            let page = vertical::advance(s, delta, false, velocity)?;
+            vertical::defer_save(self, s);
+            Ok(page)
+        } else if s.focus() { scroll(s, delta, true) } else { render(s) }?;
+        if let Some(previous) = before {
+            s.auto_paused = !vertical::visible_demand(s).iter().any(|(index, ranges)| {
+                ranges.iter().any(|range| !rebook_app_core::reading_ai::relevant(
+                    *index, std::slice::from_ref(range), &previous,
+                ))
+            });
+        }
+        Ok(page)
+    }
+}
 #[uniffi::export]
 impl MobileReader {
     pub async fn scroll_by(self: Arc<Self>, delta: f32) -> Result<Arc<MobilePage>> {
+        work(move || self.with(|s| self.apply_scroll(s, delta, 0.))).await
+    }
+
+    // Requests can supersede one another while rendering. Absolute positions
+    // keep the latest request accurate even when intermediate events are skipped.
+    pub async fn scroll_to(
+        self: Arc<Self>,
+        context: u64,
+        target: f64,
+        velocity: f32,
+    ) -> Result<Option<Arc<MobilePage>>> {
         work(move || self.with(|s| {
-            s.store.wake().allow_progress(&s.book_id);
-            // A small drag within the same passages must not regenerate just-deleted content.
-            let before = s.auto_paused.then(|| vertical::visible_demand(s));
-            let page = if s.vertical() {
-                let page = vertical::advance(s,delta,false)?;
-                vertical::defer_save(&self,s);
-                Ok(page)
-            } else if s.focus() { scroll(s, delta, true) } else { render(s) }?;
-            if let Some(previous) = before {
-                s.auto_paused = !vertical::visible_demand(s).iter().any(|(index, ranges)| {
-                    ranges.iter().any(|range| !rebook_app_core::reading_ai::relevant(
-                        *index, std::slice::from_ref(range), &previous,
-                    ))
-                });
+            if !s.vertical() || s.scroll_context != context {
+                return Ok(None);
             }
-            Ok(page)
+            let delta = (target - s.scroll_distance) as f32;
+            self.apply_scroll(s, delta, velocity).map(Some)
         })).await
     }
     pub async fn selection(self: Arc<Self>) -> Result<Option<SelectedText>> {

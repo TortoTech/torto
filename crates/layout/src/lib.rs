@@ -1710,6 +1710,8 @@ pub fn svg_font_database() -> Arc<resvg::usvg::fontdb::Database> {
 }
 
 mod font_backing;
+mod font_files;
+pub use font_files::{shared_font_file, shared_system_font};
 pub use font_backing::{FontUsage, FontBackingStats, managed_font_blob, font_backing_stats};
 pub use font_backing::font_blob_family_override as managed_font_family;
 
@@ -1719,9 +1721,11 @@ impl LayoutEngine {
         static FONT_CONTEXT: std::sync::OnceLock<FontContext> = std::sync::OnceLock::new();
         let font_context = FONT_CONTEXT
             .get_or_init(|| {
-                // Keep mutable registrations and byte-cache locks private to
-                // each engine; cloning reuses immutable system discovery.
-                FontContext::new()
+                // Each engine owns registrations and a local cache. Fontique's
+                // secondary weak cache shares live system file mappings.
+                let mut context = FontContext::new();
+                context.source_cache.make_shared();
+                context
             })
             .clone();
         let svg_options = resvg::usvg::Options {

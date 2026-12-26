@@ -260,6 +260,10 @@ pub struct PageInfo {
     pub vertical: bool,
     #[uniffi(default = false)]
     pub at_scroll_end: bool,
+    #[uniffi(default = None)]
+    pub scroll_min: Option<f64>,
+    #[uniffi(default = None)]
+    pub scroll_max: Option<f64>,
     pub scroll_distance: f64,
     pub scroll_context: u64,
     pub raster_top: f32,
@@ -723,7 +727,7 @@ fn turn_result(s: &mut ReaderState, forward: bool, whole_unit: bool) -> Result<R
         clear_selection_state(s);
         let before = s.scroll_distance;
         let step = s.session.viewport().height as f32 * if forward { 0.9 } else { -0.9 };
-        let page = vertical::advance(s, step, true)?;
+        let page = vertical::advance(s, step, true, 0.)?;
         return Ok(ReaderTurn { reached_end: forward && (s.scroll_distance-before).abs()<0.01 && page.info().at_scroll_end, page });
     }
     if whole_unit {
@@ -1187,6 +1191,8 @@ fn finish_page_info(
         is_scroll,
         vertical: s.vertical(),
         at_scroll_end: false,
+        scroll_min: None,
+        scroll_max: None,
         scroll_distance: s.scroll_distance,
         scroll_context: s.scroll_context,
         raster_top: 0.0,

@@ -74,17 +74,46 @@ pub fn pack_section_archive(entry_name: &str, content: &[u8]) -> Option<SectionA
     pack_entries(&[(entry_name, content)])
 }
 
+// The feedback API counts UTF-16 code units, including the outer .zip suffix.
+const ARCHIVE_NAME_LIMIT: usize = 200;
+const ZIP_SUFFIX: &str = ".zip";
+
+fn archive_entry_name(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("section.xhtml");
+    let limit = ARCHIVE_NAME_LIMIT - ZIP_SUFFIX.len();
+    if name.encode_utf16().count() <= limit {
+        return name.to_owned();
+    }
+
+    // Keep the compound section suffix and the PDF marker used by includes_pdf_page.
+    let suffix = [".subsection.json", ".pdf"]
+        .into_iter()
+        .find(|suffix| name.ends_with(suffix))
+        .unwrap_or("");
+    let mut remaining = limit - suffix.len();
+    let mut stem = String::new();
+    for cluster in name[..name.len() - suffix.len()].graphemes(true) {
+        let Some(left) = remaining.checked_sub(cluster.encode_utf16().count()) else {
+            break;
+        };
+        stem.push_str(cluster);
+        remaining = left;
+    }
+    if stem.is_empty() {
+        stem.push_str("section");
+    }
+    stem.push_str(suffix);
+    stem
+}
+
 fn pack_entries(entries: &[(&str, &[u8])]) -> Option<SectionArchive> {
     use base64::Engine as _;
     use std::io::Write as _;
-    let clean = |name: &str| {
-        name.rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("section.xhtml")
-            .to_owned()
-    };
-    let clean_name = clean(entries.first()?.0);
+    let mut filename = None;
     let mut remaining = 10 * 1024 * 1024usize;
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -96,7 +125,9 @@ fn pack_entries(entries: &[(&str, &[u8])]) -> Option<SectionArchive> {
                 return None;
             }
             remaining = remaining.checked_sub(content.len())?;
-            writer.start_file(clean(name), options).ok()?;
+            let name = archive_entry_name(name);
+            filename.get_or_insert_with(|| format!("{name}{ZIP_SUFFIX}"));
+            writer.start_file(name, options).ok()?;
             writer.write_all(content).ok()?;
         }
         writer.finish().ok()?;
@@ -105,9 +136,8 @@ fn pack_entries(entries: &[(&str, &[u8])]) -> Option<SectionArchive> {
     if zip_bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
-    let filename = format!("{clean_name}.zip");
     Some(SectionArchive {
-        filename,
+        filename: filename?,
         data: base64::engine::general_purpose::STANDARD.encode(zip_bytes),
     })
 }
@@ -355,6 +385,33 @@ mod archive_tests {
         let mut names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn section_filename_budget_includes_zip_and_preserves_the_entry_suffix() {
+        for length in [179, 180, 181, 1000] {
+            let path = format!(r"OPS\text/{}.subsection.json", "章".repeat(length));
+            let archive = pack_section_archive(&path, b"[]").unwrap();
+            let expected = format!("{}.subsection.json", "章".repeat(length.min(180)));
+            assert_eq!(archive.filename, format!("{expected}.zip"));
+            assert!(archive.filename.encode_utf16().count() <= 200);
+            assert_eq!(names(archive), [expected]);
+        }
+    }
+
+    #[test]
+    fn archive_names_keep_whole_graphemes_and_pdf_detection() {
+        let prefix = "📚".repeat(89);
+        let name = format!("{prefix}👩‍💻.subsection.json");
+        let archive = pack_section_archive(&name, b"[]").unwrap();
+        assert_eq!(archive.filename, format!("{prefix}.subsection.json.zip"));
+        assert_eq!(names(archive), [format!("{prefix}.subsection.json")]);
+
+        let name = format!("{}.pdf", "📖".repeat(100));
+        let archive = pack_section_archive(&name, b"%PDF-test").unwrap();
+        assert!(archive.includes_pdf_page());
+        assert_eq!(archive.filename.encode_utf16().count(), 200);
+        assert_eq!(names(archive), [format!("{}.pdf", "📖".repeat(96))]);
     }
 
     #[test]

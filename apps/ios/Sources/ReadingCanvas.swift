@@ -6,7 +6,7 @@ struct ReadingCanvas: UIViewRepresentable {
     let selection: SelectedText?
     let enabled: Bool
     let turn: (Bool, Bool, Bool) -> Void
-    let scroll: (Float) -> Void
+    let scroll: (UInt64, Double, Float) -> Void
     let activate: (CGPoint) -> Void
     let select: (CGPoint, CGPoint) -> Void
     let splitSentences: (Bool, String) -> Void
@@ -94,6 +94,11 @@ struct ReadingCanvas: UIViewRepresentable {
             let changed = previous?.frame.info != value.frame.info ||
                           previous?.frame.raster.id != value.frame.raster.id ||
                           previous?.frame.viewport != value.frame.viewport
+            if previous?.frame.info.scrollContext != value.frame.info.scrollContext || !value.frame.info.vertical {
+                if verticalTarget != nil { panOffset = .zero }
+                verticalTarget = nil
+                sentTarget = nil
+            }
             input = value
             if flingLink != nil && (!value.enabled || previous?.frame.info.scrollContext != value.frame.info.scrollContext) {
                 stopFling()
@@ -114,6 +119,16 @@ struct ReadingCanvas: UIViewRepresentable {
                 resetOffset(animated: true)
             } else if changed && !dragActive && handle == nil && pendingOffset == nil && animation == nil {
                 panOffset = .zero
+            }
+            if changed, let requested = verticalTarget {
+                let target = boundedTarget(requested, in: value.frame)
+                if abs(target - value.frame.info.scrollDistance) < 0.01 && (sentTarget == requested || target != requested) {
+                    verticalTarget = nil
+                    sentTarget = nil
+                    panOffset = .zero
+                } else {
+                    position(target, in: value.frame)
+                }
             }
             let gapsChanged = previous?.chatGaps != value.chatGaps
             if changed || gapsChanged { setNeedsLayout() }
@@ -182,7 +197,8 @@ struct ReadingCanvas: UIViewRepresentable {
                     .applying(CGAffineTransform(scaleX: sx, y: sy))
                 let offset = input.chatGaps.first.map { $0.top - $0.anchor } ?? 0
                 let extra = input.chatGaps.filter { $0.anchor < rect.midY }.reduce(offset) { $0 + $1.height }
-                rect = rect.offsetBy(dx: 0, dy: extra).intersection(bounds)
+                let shift = input.frame.info.vertical ? panOffset.y * sy : 0
+                rect = rect.offsetBy(dx: 0, dy: extra + shift).intersection(bounds)
                 guard !rect.isEmpty, !rect.isNull, !region.text.isEmpty else { return nil }
                 let element = UIAccessibilityElement(accessibilityContainer: self)
                 element.accessibilityLabel = region.text
@@ -270,6 +286,22 @@ struct ReadingCanvas: UIViewRepresentable {
             // continues above and below the viewport while it moves vertically.
             ctx.clip(to: viewport.offsetBy(dx: offset.x, dy: 0))
             ctx.translateBy(x: offset.x, y: offset.y)
+            func drawRaster() {
+                if frame.raster.tiles.isEmpty {
+                    UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
+                                                                       width: width, height: CGFloat(info.rasterHeight)))
+                    return
+                }
+                let scale = CGFloat(frame.viewport.scale)
+                var row = ((CGFloat(info.rasterTop) + offset.y) * scale).rounded()
+                let clip = ctx.boundingBoxOfClipPath
+                for tile in frame.raster.tiles {
+                    let rows = CGFloat(tile.image.height)
+                    let rect = CGRect(x: 0, y: row / scale - offset.y, width: width, height: rows / scale)
+                    if clip.intersects(rect) { UIImage(cgImage: tile.image).draw(in: rect) }
+                    row += rows
+                }
+            }
             if info.transparentBackground {
                 let paper = (info.focusFadeColor & 0x00FF_FFFF) | 0xFF00_0000
                 ctx.setFillColor(Self.color(paper).cgColor)
@@ -297,11 +329,9 @@ struct ReadingCanvas: UIViewRepresentable {
                     for area in selection.bounds { ctx.addRect(rectangle(area)) }
                     ctx.fillPath(using: .winding)
                 }
-                UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
-                                                                   width: width, height: CGFloat(info.rasterHeight)))
+                drawRaster()
             } else {
-                UIImage(cgImage: frame.raster.image).draw(in: CGRect(x: 0, y: CGFloat(info.rasterTop),
-                                                                   width: width, height: CGFloat(info.rasterHeight)))
+                drawRaster()
                 if !info.marks.isEmpty {
                     ctx.setFillColor(Self.color(annotationHighlightColor()).cgColor)
                     ctx.beginPath()
@@ -369,7 +399,51 @@ struct ReadingCanvas: UIViewRepresentable {
             if motion != lastReportedMotion { lastReportedMotion = motion; input?.moving(motion) }
         }
 
+        private var verticalTarget: Double?
+        private var sentTarget: Double?
+        private var sentAt: CFTimeInterval = 0
+
+        private func boundedTarget(_ target: Double, in frame: ReadingFrame) -> Double {
+            min(frame.info.scrollMax ?? .infinity, max(frame.info.scrollMin ?? -.infinity, target))
+        }
+
+        // Keep the finger and inertia independent of the worker. Never show
+        // unpainted rows if the requested position outruns the strip.
+        private func position(_ target: Double, in frame: ReadingFrame) {
+            verticalTarget = target
+            let info = frame.info
+            let top = info.scrollDistance + Double(info.rasterTop)
+            let last = max(top, top + Double(info.rasterHeight) - Double(frame.viewport.height))
+            panOffset.y = CGFloat(info.scrollDistance - min(last, max(top, target)))
+            if UIAccessibility.isVoiceOverRunning { setNeedsLayout() }
+            setNeedsDisplay()
+        }
+
+        private func moveVertical(_ delta: CGFloat, speed: CGFloat) {
+            guard let frame = input?.frame else { return }
+            let distance = frame.info.scrollDistance
+            let height = Double(frame.viewport.height)
+            let desired = (verticalTarget ?? distance) + Double(delta)
+            let target = boundedTarget(min(distance + 1.5 * height, max(distance - 1.5 * height, desired)), in: frame)
+            position(target, in: frame)
+            if abs(target - (sentTarget ?? distance)) >= 0.10 * height || CACurrentMediaTime() - sentAt >= 0.05 {
+                flushVertical(speed)
+            }
+        }
+
+        private func flushVertical(_ speed: CGFloat = 0) {
+            guard let input, let target = verticalTarget else { return }
+            if target == (sentTarget ?? input.frame.info.scrollDistance) {
+                if sentTarget == nil { verticalTarget = nil }
+                return
+            }
+            sentTarget = target
+            sentAt = CACurrentMediaTime()
+            input.scroll(input.frame.info.scrollContext, target, Float(speed))
+        }
+
         private func stopFling() {
+            flushVertical()
             guard let link = flingLink else { return }
             link.invalidate()
             flingLink = nil
@@ -387,10 +461,12 @@ struct ReadingCanvas: UIViewRepresentable {
         @objc private func flingTick(_ link: CADisplayLink) {
             guard let input, input.enabled, input.frame.info.vertical, window != nil,
                   window?.windowScene?.activationState == .foregroundActive,
-                  abs(flingVelocity) > 12, !(flingVelocity > 0 && input.frame.info.atScrollEnd)
+                  abs(flingVelocity) > 12
             else { stopFling(); return }
             let dt = min(0.05, link.targetTimestamp - link.timestamp)
-            input.scroll(Float(flingVelocity * dt))
+            moveVertical(flingVelocity * dt, speed: flingVelocity)
+            let edge = flingVelocity > 0 ? input.frame.info.scrollMax : input.frame.info.scrollMin
+            if let edge, (verticalTarget ?? input.frame.info.scrollDistance) == edge { stopFling(); return }
             flingVelocity *= pow(UIScrollView.DecelerationRate.normal.rawValue, 1000 * dt)
         }
 
@@ -417,7 +493,7 @@ struct ReadingCanvas: UIViewRepresentable {
                 for gap in gaps where y > gap.top { point.y -= min(y - gap.top, gap.height) }
             }
             return CGPoint(x: point.x * CGFloat(viewport.width) / bounds.width,
-                           y: point.y * CGFloat(viewport.height) / bounds.height)
+                           y: point.y * CGFloat(viewport.height) / bounds.height - (input?.frame.info.vertical == true ? panOffset.y : 0))
         }
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
             if stoppedFling { return }
@@ -491,7 +567,7 @@ struct ReadingCanvas: UIViewRepresentable {
                     input.beginHandle()
                     moveHandle(current)
                 } else {
-                    if !input.turnPending { stopAnimation() }
+                    if !input.turnPending && verticalTarget == nil { stopAnimation() }
                     axis = nil
                     lastPanY = 0
                     startedAtEnd = f.info.atScrollEnd
@@ -509,7 +585,7 @@ struct ReadingCanvas: UIViewRepresentable {
                     if axis == .vertical {
                         let delta = (lastPanY - motion.y) * CGFloat(f.viewport.height) / bounds.height
                         lastPanY = motion.y
-                        input.scroll(Float(delta))
+                        moveVertical(delta, speed: -speed.y * CGFloat(f.viewport.height) / bounds.height)
                     }
                     return
                 }
@@ -541,6 +617,10 @@ struct ReadingCanvas: UIViewRepresentable {
                 axis = nil
                 dragActive = false
                 defer { reportMotion() }
+                if f.info.vertical {
+                    flushVertical()
+                    if gesture.state != .ended { return }
+                }
                 guard gesture.state == .ended, input.enabled || input.turnPending else {
                     if !input.turnPending { resetOffset(animated: true) }
                     return

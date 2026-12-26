@@ -37,9 +37,9 @@ impl Face {
                 if let Some(bytes) = files.get(path) {
                     bytes.clone()
                 } else {
-                    let bytes = Arc::new(rebook_layout::managed_font_blob(
-                        Arc::new(std::fs::read(path).ok()?), None, rebook_layout::FontUsage::Ui,
-                    ));
+                    let bytes = Arc::new(rebook_layout::shared_system_font(
+                        path, rebook_layout::FontUsage::Ui,
+                    )?);
                     files.insert(path.clone(), bytes.clone());
                     bytes
                 }

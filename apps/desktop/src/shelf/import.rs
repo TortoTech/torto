@@ -96,7 +96,7 @@ pub(super) struct ImportState {
     pub(super) saved_formats: Vec<String>,
     progress: Option<(usize, usize, String)>,
     pub(super) deferred_metadata: Vec<LibraryMetadataUpdate>,
-    pub(super) deferred_opens: Vec<PathBuf>,
+    pub(super) deferred_opens: Vec<(PathBuf, super::OpenTarget)>,
     pub(super) deferred_removals: Vec<String>,
     queue: VecDeque<(u64, Commit)>,
     writer: Option<u64>,
@@ -556,8 +556,8 @@ impl ShelfFeature {
             for id in std::mem::take(&mut self.imports.deferred_removals) {
                 self.remove_book(&id);
             }
-            for path in std::mem::take(&mut self.imports.deferred_opens) {
-                self.open_book(&path);
+            for (path, target) in std::mem::take(&mut self.imports.deferred_opens) {
+                self.open_book_at(&path, target);
             }
         }
     }

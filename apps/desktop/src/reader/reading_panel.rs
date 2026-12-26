@@ -1758,7 +1758,11 @@ mod tests {
             controller,
             message: crate::async_task::TaskResult {
                 id: task.id,
-                result: Ok(()),
+                result: Ok((task.payload.mode == PdfOcrViewMode::Reflow).then(|| {
+                    Box::new(rebook_reader::PreparedReaderFonts::new(
+                        crate::fonts::embedded_reader_fonts(),
+                    ))
+                })),
             },
         });
         assert_eq!(reader.pdf_ocr.mode, task.payload.mode, "{:?}", reader.error);
@@ -1780,9 +1784,14 @@ mod tests {
         let settings = crate::settings::SettingsFeature::new();
         let open = |env| {
             let path = std::path::PathBuf::from(std::env::var_os(env).unwrap());
+            let fonts = if env == "TORTO_PDF_ZOOM_BOOK" {
+                Arc::default()
+            } else {
+                crate::fonts::embedded_reader_fonts()
+            };
             let mut reader = open_reader(
                 &path,
-                crate::fonts::embedded_reader_fonts(),
+                fonts,
                 None,
                 None,
                 store.clone(),
@@ -1849,7 +1858,9 @@ mod tests {
 
         let mut pdf = open("TORTO_PDF_ZOOM_BOOK");
 
+        assert_eq!(pdf.active_font_count(), 0);
         switch_pdf(&mut pdf);
+        assert_eq!(pdf.active_font_count(), 3);
         assert!(pdf.is_focus_mode());
         let mut global = settings.applied().clone();
         global.reading_mode = ReadingMode::Classic;

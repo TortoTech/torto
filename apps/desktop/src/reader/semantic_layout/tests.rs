@@ -35,6 +35,22 @@ impl TestViewportReflow {
 }
 
 #[test]
+fn pdf_translation_change_discards_pending_pages_and_requeues_resize() {
+    let (mut reader, _, _) = fixture();
+    reader.format = rebook_formats::BookFormat::Pdf;
+    reader.pdf_ocr.mode = PdfOcrViewMode::Original;
+    assert!(reader.set_translation_rendering(true));
+    let viewport = reader.reader.viewport();
+    reader.semantic_layout.pending_viewport = Some(viewport);
+    reader.semantic_layout.reflow_receiver = Some(std::sync::mpsc::channel().1);
+    reader.semantic_layout.reflow_dirty = false;
+    assert!(reader.set_translation_rendering(false));
+    assert!(reader.semantic_layout.reflow_receiver.is_none());
+    assert_eq!(reader.semantic_layout.pending_viewport, Some(viewport));
+    assert!(reader.semantic_layout.reflow_dirty);
+}
+
+#[test]
 #[ignore = "requires TORTO_OPEN_BOOK and optional TORTO_OPEN_LOCATOR; read-only book/progress profiling"]
 fn local_book_open_performance() {
     let path = PathBuf::from(std::env::var("TORTO_OPEN_BOOK").unwrap());

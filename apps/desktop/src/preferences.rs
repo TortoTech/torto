@@ -187,6 +187,7 @@ pub(crate) struct ReaderPreferences {
     pub(crate) spread: SpreadMode,
     pub(crate) reading_mode: ReadingMode,
     pub(crate) focus_style: FocusStyle,
+    pub(crate) open_books_in_new_window: bool,
     pub(crate) hide_cursor_in_focus_mode: bool,
     pub(crate) theme: AppTheme,
     pub(crate) reader_theme: Option<ReaderTheme>,
@@ -204,6 +205,7 @@ impl Default for ReaderPreferences {
             spread: SpreadMode::Double,
             reading_mode: ReadingMode::Focus,
             focus_style: FocusStyle::default(),
+            open_books_in_new_window: false,
             hide_cursor_in_focus_mode: false,
             theme: AppTheme::default(),
             reader_theme: None,
@@ -465,8 +467,39 @@ fn shortcut_key_display(key: egui::Key) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum BookMouseShortcut {
+    ShiftClick,
+    MiddleClick,
+}
+
+impl BookMouseShortcut {
+    pub(crate) fn from_click(button: egui::PointerButton, modifiers: egui::Modifiers) -> Option<Self> {
+        match button {
+            egui::PointerButton::Primary if modifiers == egui::Modifiers::SHIFT => Some(Self::ShiftClick),
+            egui::PointerButton::Middle if modifiers.is_none() => Some(Self::MiddleClick),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self, language: AppLanguage) -> &'static str {
+        match self {
+            Self::ShiftClick => language.text("Shift + 鼠标左键", "Shift + Left click"),
+            Self::MiddleClick => language.text("鼠标中键", "Middle click"),
+        }
+    }
+}
+
+fn default_book_mouse_shortcuts() -> Vec<BookMouseShortcut> {
+    vec![BookMouseShortcut::ShiftClick, BookMouseShortcut::MiddleClick]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ShortcutPreferences {
+    #[serde(default = "default_book_mouse_shortcuts")]
+    pub(crate) new_window_mouse: Vec<BookMouseShortcut>,
+    #[serde(default)]
+    pub(crate) new_window_keys: ShortcutBindings,
     #[serde(default = "default_fullscreen_shortcut")]
     pub(crate) fullscreen: ShortcutBindings,
     #[serde(default = "default_toggle_left_sidebar_shortcut")]
@@ -546,8 +579,9 @@ impl ShortcutPreferences {
             .any(|binding| shortcut_chord_key_count(binding.modifiers) > MAX_SHORTCUT_KEYS)
     }
 
-    fn active_binding_groups(&self) -> [&ShortcutBindings; 27] {
+    fn active_binding_groups(&self) -> [&ShortcutBindings; 28] {
         [
+            &self.new_window_keys,
             &self.fullscreen,
             &self.toggle_left_sidebar,
             &self.toggle_right_sidebar,
@@ -743,6 +777,8 @@ pub(crate) fn shortcut_chord_key_count(modifiers: egui::Modifiers) -> usize {
 impl Default for ShortcutPreferences {
     fn default() -> Self {
         Self {
+            new_window_mouse: default_book_mouse_shortcuts(),
+            new_window_keys: ShortcutBindings::default(),
             fullscreen: default_fullscreen_shortcut(),
             toggle_left_sidebar: default_toggle_left_sidebar_shortcut(),
             toggle_right_sidebar: default_toggle_right_sidebar_shortcut(),
@@ -1049,6 +1085,8 @@ struct StoredReaderPreferences {
     #[serde(default)]
     focus_style: FocusStyle,
     #[serde(default)]
+    open_books_in_new_window: bool,
+    #[serde(default)]
     hide_cursor_in_focus_mode: bool,
     #[serde(default)]
     selection_granularity: StoredSelectionGranularity,
@@ -1239,6 +1277,7 @@ fn load_from(path: PathBuf) -> PreferencesResult<ReaderPreferences> {
         spread: stored.spread.into(),
         reading_mode: stored.reading_mode.into(),
         focus_style: stored.focus_style,
+        open_books_in_new_window: stored.open_books_in_new_window,
         hide_cursor_in_focus_mode: stored.hide_cursor_in_focus_mode,
         theme: stored.theme.into(),
         reader_theme: stored.reader_theme,
@@ -1279,6 +1318,7 @@ fn save_to(path: &Path, preferences: &ReaderPreferences) -> PreferencesResult<()
         spread: preferences.spread.into(),
         reading_mode: preferences.reading_mode.into(),
         focus_style: preferences.focus_style,
+        open_books_in_new_window: preferences.open_books_in_new_window,
         hide_cursor_in_focus_mode: preferences.hide_cursor_in_focus_mode,
         theme: preferences.theme.into(),
         reader_theme: preferences.reader_theme,
@@ -1374,6 +1414,7 @@ mod tests {
             spread: SpreadMode::Single,
             reading_mode: ReadingMode::Focus,
             focus_style: FocusStyle::SurroundingDim,
+            open_books_in_new_window: true,
             hide_cursor_in_focus_mode: true,
             theme: AppTheme::Dark,
             reader_theme: None,
@@ -1418,6 +1459,7 @@ mod tests {
         assert_eq!(loaded.language, AppLanguage::English);
         assert_eq!(loaded.spread, SpreadMode::Single);
         assert_eq!(loaded.reading_mode, ReadingMode::Focus);
+        assert!(loaded.open_books_in_new_window);
         assert!(loaded.hide_cursor_in_focus_mode);
         assert_eq!(loaded.focus_style, FocusStyle::SurroundingDim);
         assert_eq!(loaded.theme, AppTheme::Dark);
@@ -1441,6 +1483,7 @@ mod tests {
         assert_eq!(stored.typesetting.mode, TypesettingMode::Unified);
         assert!(matches!(stored.spread, StoredSpreadMode::Double));
         assert!(matches!(stored.reading_mode, StoredReadingMode::Focus));
+        assert!(!stored.open_books_in_new_window);
         assert!(!stored.hide_cursor_in_focus_mode);
         assert_eq!(stored.focus_style, FocusStyle::SurroundingDim);
         assert!(matches!(stored.theme, StoredAppTheme::System));

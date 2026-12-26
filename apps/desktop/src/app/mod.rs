@@ -78,7 +78,7 @@ impl DesktopApp {
         std::mem::swap(&mut self.view, other);
     }
 
-    pub(crate) fn take_launch(&mut self) -> Option<crate::library::LibraryBook> {
+    pub(crate) fn take_launch(&mut self) -> Option<(crate::library::LibraryBook, crate::shelf::OpenTarget)> {
         self.shelf.take_launch()
     }
 
@@ -89,7 +89,33 @@ impl DesktopApp {
 
     pub(crate) fn has_reader(&self) -> bool { self.view.reader.is_some() }
 
-    pub(crate) fn is_reader_window(&self) -> bool { self.view.key != crate::platform::SHELF }
+    pub(crate) fn shelf_return_requested(&self) -> bool { self.view.back_to_shelf }
+
+    pub(crate) fn editing_reading_theme(&self) -> bool {
+        self.view.editing_reading_theme()
+    }
+
+    pub(crate) fn dismiss_reading_panel(&mut self) {
+        self.view.dismiss_reading_panel();
+    }
+
+    pub(crate) fn finish_shelf_reader(&mut self, book_id: &str, runtime: &tokio::runtime::Runtime) {
+        debug_assert_eq!(self.view.key, crate::platform::SHELF);
+        self.remember_reader_sidebar();
+        let pending = self.shelf.leave_shelf_reader(book_id);
+        let reader = self.view.reader.take();
+        self.view.back_to_shelf = false;
+        self.view.presented = false;
+        self.view.cloud_resume = None;
+        self.view.cloud_resume_accept = None;
+        self.view.cloud_resume_check = false;
+        self.view.reading_panel_restore = None;
+        self.view.reopen_text_settings_open = false;
+        self.view.pending_reader_notice = None;
+        self.view.pending_reader_error = None;
+        self.pending_font_apply = None;
+        runtime.spawn_blocking(move || drop((reader, pending)));
+    }
 
     pub(crate) fn reader_closed(&mut self, id: &str, key: crate::platform::WindowKey) {
         if self.settings_owner == key { self.settings_owner = crate::platform::SHELF; }
@@ -194,6 +220,10 @@ impl DesktopApp {
         }
     }
 
+    pub(crate) fn open_book_in_new_window(&mut self, path: &Path) {
+        self.shelf.open_book_at(path, crate::shelf::OpenTarget::NewWindow);
+    }
+
     pub(crate) fn open_book(&mut self, path: &Path) {
         self.shelf.open_book(path);
     }
@@ -272,10 +302,12 @@ impl DesktopApp {
         let interaction_blocked = self.settings_visible() || self.view.feedback.is_open() || feedback_shortcut_requested;
         let plan = if self.shelf.opening_visible() {
             self.shelf.opening_ui(ui, interaction_blocked);
-            if !self.shelf.opening_visible()
-                && let Some(reader) = &mut self.view.reader
-            {
-                reader.cancel_open_and_return();
+            if !self.shelf.opening_visible() {
+                if let Some(reader) = &mut self.view.reader {
+                    reader.cancel_open_and_return();
+                } else {
+                    self.view.back_to_shelf = true;
+                }
             }
             None
         } else if let Some(reader) = self.view.reader.as_mut() {
@@ -625,9 +657,8 @@ impl DesktopApp {
         if self.fonts.initialized {
             if self.view.key == crate::platform::SHELF {
                 self.shelf.spawn_pending_tasks(runtime, global);
-            } else {
-                self.shelf.spawn_reader_tasks(runtime, proxy);
             }
+            self.shelf.spawn_reader_tasks(runtime, proxy);
         }
         let shelf_finished = started.elapsed();
         if self.view.key == crate::platform::SHELF { self.settings.spawn_pending_tasks(runtime, global); }
@@ -853,6 +884,21 @@ impl DesktopApp {
     pub(crate) fn complete_reader_pdf_ocr(&mut self, message: PdfOcrTaskMessage) {
         if let Some(reader) = self.view.reader.as_mut() {
             reader.complete_pdf_ocr(message);
+        }
+    }
+
+    pub(crate) fn complete_reader_pdf_fonts(
+        &mut self,
+        message: crate::async_task::TaskResult<Box<rebook_reader::PreparedReaderFonts>>,
+    ) {
+        if let Some(reader) = self.view.reader.as_mut() {
+            reader.complete_pdf_fonts(message);
+        }
+    }
+
+    pub(crate) fn release_unused_pdf_fonts(&mut self) {
+        if let Some(reader) = self.view.reader.as_mut() {
+            reader.release_unused_pdf_fonts();
         }
     }
 

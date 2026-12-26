@@ -769,27 +769,35 @@ impl DesktopReader {
                         Color::from_rgba8(color.r(), color.g(), color.b(), 255),
                     )
                 });
-            let ranges = unit
-                .list_group
-                .as_ref()
-                .map_or(&unit.paint_ranges, |group| &group.paint_ranges);
+            let clear_ranges = self.clear_marker_ranges(unit);
+            let dim = !self.focus_background_highlight();
+            let ranges = if dim {
+                clear_ranges.as_ref()
+            } else {
+                unit.list_group.as_ref().map_or(&unit.paint_ranges, |group| &group.paint_ranges)
+            };
             // Both indicators are foreground paint with one color, so green
             // activation and annotation fills cannot tint either of them.
             let body_color = {
                 let text = crate::ui::palette().text;
                 Color::from_rgba8(text.r(), text.g(), text.b(), 255)
             };
-            page.paint_focus_unfocused_links_at(scene, &unit.paint_ranges, body_color, offset_x);
+            let (links, inactive) = if dim {
+                (ranges, rebook_renderer::UnfocusedMarkers::All(body_color))
+            } else {
+                (unit.paint_ranges.as_slice(), rebook_renderer::UnfocusedMarkers::Websites(body_color))
+            };
+            page.paint_focus_unfocused_links_at(scene, links, body_color, offset_x);
             page.paint_focus_footnote_icons_with_unfocused(
                 scene,
                 ranges,
                 focus_footnote_icon_color(),
-                Some(body_color),
+                Some(inactive),
                 active,
                 offset_x,
             );
             page.paint_focus_footnote_activation_bars(scene, ranges, active, offset_x);
-        } else if !self.is_focus_mode() {
+        } else if !self.focus_background_highlight() {
             page.paint_all_footnote_icons(scene, focus_footnote_icon_color(), offset_x);
         }
         if self.focus_background_highlight()

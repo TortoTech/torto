@@ -165,6 +165,21 @@ mod tests {
         partial.end.text_offset = 8;
         let yellow = Color::from_rgba8(250, 204, 21, 255);
         let normal = Color::from_rgba8(37, 99, 235, 255);
+        // An out-of-focus bilingual pair keeps both markers per language.
+        let body = Color::from_rgba8(30, 30, 30, 255);
+        let mut inactive = anyrender::Scene::new();
+        display.paint_focus_footnote_icons_with_unfocused(
+            &mut inactive, &[], normal, Some(UnfocusedMarkers::All(body)),
+            Some((&owner, 0x2000_0001, yellow)), 17.0,
+        );
+        let mut plain = anyrender::Scene::new();
+        display.paint_all_footnote_icons(&mut plain, body, 17.0);
+        assert_eq!(inactive.commands, plain.commands);
+        let mut highlight = anyrender::Scene::new();
+        display.paint_focus_footnote_icons_with_unfocused(
+            &mut highlight, &[], normal, Some(UnfocusedMarkers::Websites(body)), None, 17.0,
+        );
+        assert!(highlight.commands.is_empty());
         let mut actual = anyrender::Scene::new();
         display.paint_focus_footnote_icons(
             &mut actual,

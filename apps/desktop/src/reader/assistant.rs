@@ -314,7 +314,9 @@ impl DesktopReader {
             self.pdf_ocr.availability_task.attach_worker(worker);
         }
         let tick_started = std::time::Instant::now();
-        let deadline = self.tick_semantic_layout(runtime, proxy);
+        let font_deadline = self.tick_pdf_fonts(runtime, proxy);
+        let deadline = self.tick_semantic_layout(runtime, proxy)
+            .into_iter().chain(font_deadline).min();
         if tick_started.elapsed().as_millis() >= 100 {
             crate::diagnostics::log(
                 "reader.background_tick_slow",
@@ -770,10 +772,11 @@ impl DesktopReader {
                                 .position(|section| section.href.path() == target.path())
                         })
                         .unwrap_or(0);
-                    source
-                        .parse_section(index)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
+                    source.parse_section(index).map_err(|error| error.to_string())?;
+                    Ok::<_, String>((request.payload.mode == PdfOcrViewMode::Reflow).then(|| {
+                        super::pdf_fonts::prepare(&request.payload.typography,
+                            source.book().metadata.writing_system(), true)
+                    }))
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -1104,6 +1107,7 @@ impl DesktopReader {
                 .and_then(|fragment| controller.original_target_for_reflow_anchor(&fragment)),
         };
         self.pdf_ocr.original_task.begin(PdfOriginalTask {
+            typography: self.pdf_fonts.typography.clone(),
             controller,
             target: navigation_target,
             mode,
@@ -1132,8 +1136,14 @@ impl DesktopReader {
             return;
         }
         match message.message.result {
-            Ok(()) => {
-                if !self.apply_pdf_ocr_view(request.mode, request.target) {
+            Ok(prepared) => {
+                if request.mode == PdfOcrViewMode::Reflow
+                    && request.typography != self.pdf_fonts.typography
+                {
+                    self.toggle_pdf_ocr_view();
+                    return;
+                }
+                if !self.apply_pdf_ocr_view(request.mode, request.target, prepared) {
                     self.pdf_ocr
                         .retired_sources
                         .extend(request.controller.retire_inactive());
@@ -1156,6 +1166,7 @@ impl DesktopReader {
         &mut self,
         mode: PdfOcrViewMode,
         navigation_target: Option<rebook_publication::PublicationUrl>,
+        fonts: Option<Box<rebook_reader::PreparedReaderFonts>>,
     ) -> bool {
         let Some(controller) = self.pdf_ocr_controller.clone() else {
             return false;
@@ -1191,12 +1202,23 @@ impl DesktopReader {
                     !fixed_page
                         && style.typesetting.mode == rebook_layout::TypesettingMode::Unified,
                 );
-                match self
-                    .reader
-                    .refresh_source_with_style_at_href(style, navigation_target.as_ref())
-                {
+                if fonts.is_some() {
+                    style.typography.clone_from(&self.pdf_fonts.typography);
+                }
+                match self.reader.refresh_source_with_fonts_at_href(
+                    style, navigation_target.as_ref(), fonts,
+                ) {
                     Ok(snapshot) => {
                         self.pdf_ocr.mode = mode;
+                        if !fixed_page {
+                            self.sync_pdf_font_snapshot(true);
+                        }
+                        self.pdf_fonts.task.cancel();
+                        self.pdf_fonts.release_at = None;
+                        if self.translation.enabled && !self.translation.render_enabled {
+                            self.set_translation_rendering(true);
+                            self.refresh_semantic_layout();
+                        }
                         self.invalidate_semantic_plan("pdf_ocr_mode_changed");
                         self.reset_layout_anchors();
                         self.finish_mode_change(layout.mode);
@@ -2588,6 +2610,7 @@ impl DesktopReader {
         self.translation.clear_error();
         if self.translation.enabled {
             self.translation.enabled = false;
+            self.pdf_fonts.task.cancel();
             if let Some(paths) = rebook_app_core::environment::paths() {
                 let _ = rebook_app_core::reading::save_book_translation_enabled(
                     paths.data_dir(),
@@ -2632,6 +2655,7 @@ impl DesktopReader {
             return;
         }
         self.translation.enabled = true;
+        self.pdf_fonts.release_at = None;
         self.resume_content_after_navigation();
         if let Some(paths) = rebook_app_core::environment::paths() {
             let _ = rebook_app_core::reading::save_book_translation_enabled(
@@ -2640,7 +2664,9 @@ impl DesktopReader {
                 true,
             );
         }
-        if self.set_translation_rendering(true) {
+        // Translation requests and cached results may arrive while fonts load.
+        // Only switch the display source once the replacement text can be shaped.
+        if (!self.original_pdf() || self.pdf_fonts.loaded) && self.set_translation_rendering(true) {
             self.refresh_translation_view();
         }
         self.queue_visible_section_translation();
@@ -2936,7 +2962,7 @@ impl DesktopReader {
         self.reader.current_visible_content_sources()
     }
 
-    fn set_translation_rendering(&mut self, enabled: bool) -> bool {
+    pub(super) fn set_translation_rendering(&mut self, enabled: bool) -> bool {
         if self.translation.render_enabled == enabled {
             return true;
         }
@@ -2945,6 +2971,14 @@ impl DesktopReader {
             return false;
         }
         self.translation.render_enabled = enabled;
+        if self.original_pdf() {
+            // A delayed resize can still hold a page from the opposite display
+            // state, including translated glyphs after translation is disabled.
+            self.discard_prepared_layout();
+            if self.semantic_layout.pending_viewport.is_some() {
+                self.refresh_semantic_layout();
+            }
+        }
         true
     }
 }

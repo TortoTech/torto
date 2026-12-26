@@ -1934,7 +1934,19 @@ async fn continuous_reading(reader: &Arc<MobileReader>) {
     let small = reader.clone().scroll_by(20.).await.unwrap();
     assert_eq!(first.raster_id(),small.raster_id());
     assert_eq!(small.info().scroll_distance,20.);
-    let moved = reader.clone().scroll_by(400.).await.unwrap().info();
+    let tiles = first.raster_tiles();
+    assert!(tiles.len() > 1);
+    assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), info.raster_height as u32);
+    assert!(tiles.iter().map(|t| t.pixels.len()).sum::<usize>() <= 24 * 1024 * 1024);
+    assert_eq!(info.scroll_min, Some(0.));
+    let fling = reader.clone().scroll_to(info.scroll_context, 420., 4500.).await.unwrap().unwrap();
+    let reused = fling.raster_tiles().iter().filter(|t| tiles.iter().any(|old| Arc::ptr_eq(old, t))).count();
+    assert_ne!(fling.raster_id(), first.raster_id());
+    assert!(reused >= tiles.len() / 2, "only {reused} tiles retained");
+    let reverse = reader.clone().scroll_to(info.scroll_context, 20., -4500.).await.unwrap().unwrap();
+    assert_eq!(reverse.info().scroll_distance, 20.);
+    let moved = reader.clone().scroll_to(info.scroll_context, 420., 0.).await.unwrap().unwrap().info();
+    assert_eq!(moved.scroll_distance, 420.);
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     reader.with(|s| {
         assert!(s.pending_save.is_none());
@@ -1950,12 +1962,14 @@ async fn continuous_reading(reader: &Arc<MobileReader>) {
     assert!(selected.bounds.iter().any(|r|r.y<=y && r.y+r.height>=y));
     let changed = reader.clone().configure(22.,false,false).await.unwrap().info();
     assert!(changed.vertical && changed.section==2);
+    assert!(reader.clone().scroll_to(info.scroll_context, 800., 4000.).await.unwrap().is_none());
     let mut last = changed;
     for _ in 0..80 {
         last=reader.clone().scroll_by(540.).await.unwrap().info();
         if last.at_scroll_end { break; }
     }
     assert!(last.at_scroll_end && last.section==3);
+    assert_eq!(last.scroll_max, Some(last.scroll_distance));
     assert!(last.regions.iter().any(|r|r.text.contains("B block 9:")));
     assert!(reader.clone().turn_with_result(true,false).await.unwrap().reached_end);
     for _ in 0..80 {

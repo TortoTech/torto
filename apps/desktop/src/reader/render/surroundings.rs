@@ -60,6 +60,26 @@ impl DesktopReader {
         self.is_focus_mode() && self.focus_style == FocusStyle::BackgroundHighlight
     }
 
+    fn clear_focus_units(&self) -> impl Iterator<Item = &FocusUnit> {
+        let selected = self.selection.as_ref()
+            .filter(|_| self.focus_selection_anchor.is_none())
+            .into_iter()
+            .flat_map(|selection| self.focus_units.iter().filter(move |unit| {
+                selection.ranges.iter().any(|range| focus_unit_contains_source_range(unit, range))
+            }));
+        self.focus_action_units().iter().chain(selected)
+    }
+
+    pub(super) fn clear_marker_ranges<'a>(
+        &'a self, unit: &'a FocusUnit,
+    ) -> std::borrow::Cow<'a, [rebook_publication::SourceRange]> {
+        if self.selection.is_none() {
+            return std::borrow::Cow::Borrowed(&unit.paint_ranges);
+        }
+        std::borrow::Cow::Owned(self.clear_focus_units()
+            .flat_map(|unit| unit.paint_ranges.iter().cloned()).collect())
+    }
+
     pub(super) fn paint_focus_surroundings(
         &self,
         scene: &mut Scene,
@@ -87,31 +107,12 @@ impl DesktopReader {
                 f64::from(rect.bottom() + padding - viewport.offset_y),
             )
         };
-        let clear = self
-            .focus_action_units()
-            .iter()
+        let clear = self.clear_focus_units()
             .flat_map(clear_unit_rects)
-            .map(translate);
-        let selected = self
-            .selection
-            .as_ref()
-            .filter(|_| self.focus_selection_anchor.is_none())
-            .into_iter()
-            .flat_map(|selection| {
-                self.focus_units
-                    .iter()
-                    .filter(move |unit| {
-                        selection
-                            .ranges
-                            .iter()
-                            .any(|range| focus_unit_contains_source_range(unit, range))
-                    })
-                    .flat_map(clear_unit_rects)
-            })
             .map(translate)
             .filter(|rect| rect.intersect(bounds).area() > 0.0);
         let mut path = BezPath::new();
-        for region in surrounding_regions(bounds, clear.chain(selected)) {
+        for region in surrounding_regions(bounds, clear) {
             path.extend(region.path_elements(0.1));
         }
         let paper = self.reader.style().background;

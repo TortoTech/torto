@@ -21,6 +21,71 @@ class ReaderPagingTest {
     @Test fun focusUnitDragUsesPreparedPagesAndOldAppSlide()=verifyPaging(true)
     @Test fun classicBookEndReleasesNavigationAndAllowsGoingBack()=verifyBookBoundary(false)
     @Test fun focusBookEndReleasesNavigationAndAllowsGoingBack()=verifyBookBoundary(true)
+    @Test fun verticalDragDrawsBeforeTheWorkerAndIgnoresAnOlderPosition() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val view = ReaderView(instrumentation.targetContext)
+            val density = view.resources.displayMetrics.density
+            val size = Math.round(96 * density)
+            view.layout(0, 0, size, size)
+            val tiles = listOf(Color.RED, Color.BLUE, Color.GREEN).mapIndexed { index, color ->
+                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(color)
+                ReaderTile(index.toULong(), bitmap)
+            }
+            val rendered = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            try {
+                val info = PageInfo(
+                    section = 0u, sectionCount = 1u, page = 0u, pageCount = 1u, progress = 0.0,
+                    regions = emptyList(), marks = emptyList(), thoughtMarks = emptyList(), focusBounds = emptyList(),
+                    focusFadeColor = 0u, focusHighlight = false, isScroll = true, vertical = true,
+                    scrollDistance = 0.0, scrollContext = 7uL, rasterTop = -96f, rasterHeight = 288f,
+                    previousFocus = null, nextFocus = null, controls = emptyList(),
+                    activeTocId = null, activeTocPath = emptyList(), focusIndex = 0u, focusCount = 0u,
+                    canGoBack = false, focusChatKey = "", focusChatBadges = emptyList(),
+                    transparentBackground = false, underlayFills = emptyList(),
+                )
+                val requests = mutableListOf<Double>()
+                view.onViewportScroll = { context, target, _ ->
+                    assertEquals(info.scrollContext, context)
+                    requests.add(target)
+                }
+                fun present(distance: Double) {
+                    val page = info.copy(scrollDistance = distance, rasterTop = -96f - distance.toFloat())
+                    view.present(ReaderFrame(tiles.first().bitmap, page, 1uL, tiles), null)
+                }
+                fun sample(): Int {
+                    view.draw(Canvas(rendered))
+                    return rendered.getPixel(size / 2, size * 2 / 3)
+                }
+                val start = android.os.SystemClock.uptimeMillis()
+                fun send(action: Int, elapsed: Long, y: Float) {
+                    val event = MotionEvent.obtain(start, start + elapsed, action, size * 0.5f, y * density, 0)
+                    try { view.onTouchEvent(event) } finally { event.recycle() }
+                }
+                present(0.0)
+                assertEquals(Color.BLUE, sample())
+                send(MotionEvent.ACTION_DOWN, 0, 90f)
+                send(MotionEvent.ACTION_MOVE, 30, 24f)
+                assertEquals(Color.GREEN, sample())
+                val first = requests.single()
+                send(MotionEvent.ACTION_MOVE, 45, 70f)
+                send(MotionEvent.ACTION_MOVE, 50, 73f)
+                send(MotionEvent.ACTION_CANCEL, 55, 73f)
+                val last = requests.last()
+                assertTrue(last < first)
+                assertEquals(Color.BLUE, sample())
+                present(first)
+                assertEquals(Color.BLUE, sample())
+                present(last)
+                assertEquals(Color.BLUE, sample())
+            } finally {
+                rendered.recycle()
+                tiles.forEach { it.bitmap.recycle() }
+            }
+        }
+    }
+
     private fun verifyBookBoundary(focus:Boolean){
         val instrumentation=InstrumentationRegistry.getInstrumentation()
         val monitor=instrumentation.addMonitor(MainActivity::class.java.name,null,false)

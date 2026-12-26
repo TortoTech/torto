@@ -28,7 +28,11 @@ internal val readingSizeStops by lazy { readingFontSizes() }
 internal fun readingFontSize(value:Float) = readingSizeStops[readingFontSizeIndex(value)]
 
 data class ReaderInteraction(val kind:String,val text:String,val target:String,val frame:ReaderFrame?=null,val markup:String="",val marker:String="",val indicator:Rect?=null,val revision:ULong=0u)
-data class ReaderFrame(val bitmap: Bitmap, val info: PageInfo, val rasterId: ULong = 0uL)
+data class ReaderTile(val id: ULong, val bitmap: Bitmap)
+data class ReaderFrame(
+    val bitmap: Bitmap, val info: PageInfo, val rasterId: ULong = 0uL,
+    val tiles: List<ReaderTile> = emptyList(),
+)
 data class DocumentFrame(val id:String,val index:UInt,val total:UInt,val frame:ReaderFrame,val controls:List<ReadingControl>,val firstTextBaseline:Float?=null,val contentHeight:Float=0f)
 data class ReadingCompletion(val statistics:BookStatistics,val finishedBooks:UInt)
 data class ShelfPreferences(
@@ -134,6 +138,8 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var aiDemandJob:Job?=null
     private var aiUiBlocked=false
     private var manualLayout=false
+    private data class ViewportScroll(val context: ULong, val target: Double, val velocity: Float)
+    private var viewportPending: ViewportScroll? = null
     private var scrollPending=0f
     private var scrollJob:Job?=null
     private var selectionPending:FloatArray?=null
@@ -846,7 +852,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun open(book: BookSummary) {
         completionJob?.cancel();completionJob=null
         clearTurnPreviews()
-        cancelChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;viewportPending=null;selectionPending=null;selectionHandle=false
         generation++
         mutable.update {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
@@ -906,13 +912,24 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private suspend fun nativeFrame(page:MobilePage):ReaderFrame = withContext(Dispatchers.Default) {
         page.use {
             val rasterId=page.rasterId()
-            val retained=state.value.frame?.takeIf { it.rasterId==rasterId }
-            val bitmap=retained?.bitmap ?: Bitmap.createBitmap(page.width().toInt(),page.height().toInt(),Bitmap.Config.ARGB_8888).also {
-                check(NativePixels.copyPage(page.id().toLong(),it)){"页面绘制失败"}
-                // Upload new pixels before publishing; reused bitmaps are already warm.
-                it.prepareToDraw()
+            val old = state.value.frame
+            val info = page.info()
+            if (old?.rasterId == rasterId) return@use old.copy(info = info)
+            fun upload(source: MobilePage) =
+                Bitmap.createBitmap(source.width().toInt(), source.height().toInt(), Bitmap.Config.ARGB_8888).also {
+                    check(NativePixels.copyPage(source.id().toLong(), it)) { "页面绘制失败" }
+                    it.prepareToDraw()
+                }
+            val sources = if (info.vertical) page.rasterTiles() else emptyList()
+            val tiles = try {
+                sources.map { tile ->
+                    val id = tile.rasterId()
+                    old?.tiles?.firstOrNull { it.id == id } ?: ReaderTile(id, upload(tile))
+                }
+            } finally {
+                sources.forEach { it.close() }
             }
-            ReaderFrame(bitmap,page.info(),rasterId)
+            ReaderFrame(tiles.firstOrNull()?.bitmap ?: upload(page), info, rasterId, tiles)
         }
     }
     private suspend fun publish(page: MobilePage, token: Long = generation,expectedViewport:Viewport?=null) {
@@ -1091,6 +1108,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             return
         }
         scrollPending = 0f
+        viewportPending = null
         readerOperation { session ->
             val page = session.pageTurnMode(mode)
             val selection = selectionFor(enabled)
@@ -1144,9 +1162,20 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         } }
     }
     fun readerContentLoading(active:Boolean){mutable.update {it.copy(readerContentLoading=active&&it.active!=null)}}
+    private var settlingScroll: Job? = null
     fun readerMotion(active: Boolean) {
-        if(active)cancelAi()
-        mutable.update { it.copy(readerMoving=active) }
+        settlingScroll?.cancel()
+        if (active) cancelAi()
+        val pending = scrollJob
+        if (!active && state.value.frame?.info?.vertical == true && pending?.isActive == true) {
+            // Keep AI and other idle observers paused until the final position is published.
+            settlingScroll = viewModelScope.launch {
+                pending.join()
+                mutable.update { it.copy(readerMoving = false) }
+            }
+        } else {
+            mutable.update { it.copy(readerMoving = active) }
+        }
     }
     fun turn(forward:Boolean){
         if(state.value.focusChatKey!=null)closeFocusChat()
@@ -1193,6 +1222,12 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }}
         }
     }
+    fun scrollTo(context: ULong, target: Double, velocity: Float) {
+        val info = state.value.frame?.info ?: return
+        if (state.value.chatWorking || !info.vertical || info.scrollContext != context) return
+        viewportPending = ViewportScroll(context, target, velocity)
+        scroll(0f)
+    }
     fun scroll(delta:Float){
         if(state.value.chatWorking)return
         val info = state.value.frame?.info ?: return
@@ -1202,12 +1237,19 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if(scrollJob?.isActive==true)return
         val token=generation
         scrollJob=viewModelScope.launch {
-            while(scrollPending!=0f&&token==generation){
-                val amount=scrollPending;scrollPending=0f
+            while ((scrollPending != 0f || viewportPending != null) && token == generation) {
+                // A fling supersedes intermediate positions. Selection edge drags are relative.
+                val request = viewportPending
+                viewportPending = null
+                val context = request?.context ?: state.value.frame?.info?.scrollContext
+                val amount = if (request == null) scrollPending.also { scrollPending = 0f } else 0f
                 operations.withLock {withContext(NonCancellable){reader?.let {session->
                     try {
-                        if(token!=generation || state.value.frame?.info?.scrollContext != info.scrollContext) return@let
-                        val frame=nativeFrame(session.scrollBy(amount))
+                        if(token!=generation || state.value.frame?.info?.scrollContext != context) return@let
+                        val page = if (request != null) {
+                            session.scrollTo(request.context, request.target, request.velocity) ?: return@let
+                        } else session.scrollBy(amount)
+                        val frame = nativeFrame(page)
                         val selected=if(state.value.selected != null) session.selection() else null
                         if(token==generation){
                             val movedAway=state.value.focusChatKey!=null&&frame.info.focusChatKey!=state.value.focusChatKey
@@ -1284,7 +1326,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     fun back() {
         completionJob?.cancel();completionJob=null
         clearTurnPreviews()
-        cancelChat();cancelFocusChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelFocusChat();cancelAi();aiVersion=0uL;manualLayout=false;scrollJob?.cancel();scrollJob=null;scrollPending=0f;viewportPending=null;selectionPending=null;selectionHandle=false
         generation++
         resizeJob?.cancel(); viewport = null
         mutable.update {
@@ -1651,7 +1693,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         clearTurnPreviews()
         // ViewModel survives rotation; closing the owning activity releases the
         // native session on a worker, not in the UI lifecycle callback.
-        cancelChat();cancelFocusChat();cancelAi();cancelUpdate();scrollJob?.cancel();scrollJob=null;scrollPending=0f;selectionPending=null;selectionHandle=false
+        cancelChat();cancelFocusChat();cancelAi();cancelUpdate();scrollJob?.cancel();scrollJob=null;scrollPending=0f;viewportPending=null;selectionPending=null;selectionHandle=false
         generation++
         CoroutineScope(Dispatchers.IO).launch {
             operations.withLock { reader?.shutdown(); reader?.close(); reader = null }

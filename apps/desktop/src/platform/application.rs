@@ -474,6 +474,13 @@ impl WindowHost {
     }
 }
 
+struct ShelfReader {
+    book_id: String,
+    saving: bool,
+    hide_after_save: bool,
+    reactivate: bool,
+}
+
 struct ReaderWindow {
     book_id: String,
     host: WindowHost,
@@ -489,6 +496,7 @@ struct Application {
     instance_server: Option<Arc<crate::instance::InstanceServer>>,
     app: DesktopApp,
     host: WindowHost,
+    shelf_reader: Option<ShelfReader>,
     readers: BTreeMap<WindowKey, ReaderWindow>,
     next_key: WindowKey,
     shelf_hidden: bool,
@@ -595,6 +603,7 @@ impl Application {
                 &runtime,
             ),
             app,
+            shelf_reader: None,
             readers: BTreeMap::new(),
             next_key: SHELF,
             shelf_hidden: false,
@@ -826,6 +835,7 @@ impl Application {
 
 impl Application {
     fn handle_pressure(&mut self) {
+        self.app.release_unused_pdf_fonts();
         if let Some(state) = &mut self.host.window {
             state.gpu.reader_memory_warning();
             state
@@ -959,6 +969,7 @@ impl Application {
             }
             UserEvent::ReaderPdfToc(message) => self.app.complete_reader_pdf_toc(message),
             UserEvent::ReaderPdfOcr(message) => self.app.complete_reader_pdf_ocr(message),
+            UserEvent::ReaderPdfFonts(message) => self.app.complete_reader_pdf_fonts(message),
             UserEvent::ReaderPdfOriginal(message) => self.app.complete_reader_pdf_original(message),
             UserEvent::ReaderPdfNative(message) => self.app.complete_reader_pdf_native(message),
         }

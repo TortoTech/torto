@@ -338,6 +338,8 @@ fn selected_font_changes_do_not_load_cached_wenkai_as_a_fallback() {
     settings.default_cjk_font = "sans-serif".into();
     let new = selected_fonts(&root, &settings, writing_system, &[]);
     assert_eq!(new.len(), 2);
+    assert_eq!(old[1].id(), new[0].id());
+    assert_eq!(old[2].id(), new[1].id());
     let worker = old.clone();
     drop(old);
     assert!(rebook_layout::managed_font_family(old_wenkai).is_some());
@@ -376,9 +378,38 @@ fn indexed_import_retains_alias_and_does_not_register_until_selected() {
         &first,
     );
     assert_eq!(selected.len(), 1);
+    let again = custom::load(&root, &first[0]).unwrap();
+    assert_eq!(selected[0].id(), again.id());
     assert_eq!(
         rebook_layout::managed_font_family(selected[0].id()).as_deref(),
         Some(first[0].id.as_str())
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn concurrent_readers_and_pdf_share_one_revision_until_last_drop() {
+    let root = root();
+    let asset = &catalog::catalog().fonts[1];
+    store::save(&root, asset, fixture(1)).unwrap();
+    let start = Arc::new(std::sync::Barrier::new(4));
+    let workers: Vec<_> = (0..4).map(|_| {
+        let start = start.clone();
+        let root = root.clone();
+        thread::spawn(move || {
+            start.wait();
+            store::load_cached(&root, asset).unwrap().data
+        })
+    }).collect();
+    let readers: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    let first = readers[0].id();
+    assert!(readers.iter().all(|b| b.id() == first));
+    let fallback = store::load_cached_for(&root, asset, rebook_layout::FontUsage::Pdf).unwrap();
+    assert_eq!(fallback.data.id(), first);
+    drop(readers);
+    assert!(rebook_layout::managed_font_family(first).is_some());
+    drop(fallback);
+    assert!(rebook_layout::managed_font_family(first).is_none());
+    assert_ne!(store::load_cached(&root, asset).unwrap().data.id(), first);
     fs::remove_dir_all(root).unwrap();
 }

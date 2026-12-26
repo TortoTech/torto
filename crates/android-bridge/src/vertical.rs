@@ -292,15 +292,15 @@ impl Anchor {
     }
 }
 
-pub(super) fn advance(s: &mut ReaderState, delta: f32, persist: bool) -> Result<Arc<MobilePage>> {
-    if !delta.is_finite() {
+pub(super) fn advance(s: &mut ReaderState, delta: f32, persist: bool, velocity: f32) -> Result<Arc<MobilePage>> {
+    if !delta.is_finite() || !velocity.is_finite() {
         return Err(error("Invalid scroll distance"));
     }
     let limit = 2. * s.session.viewport().height as f32;
     let delta = delta.clamp(-limit, limit);
     s.scroll_distance += f64::from(delta);
     s.scroll_offset += delta;
-    scroll::render_with_progress(s, persist)
+    scroll::render_moving(s, persist, velocity)
 }
 
 pub(super) fn flush(s: &mut ReaderState) -> Result<()> {

@@ -7,7 +7,24 @@ struct ReaderRaster: @unchecked Sendable {
     let image: CGImage
     let id: UInt64
 
-    init(_ page: MobilePage) throws {
+    struct Tile {
+        let id: UInt64
+        let image: CGImage
+    }
+    let tiles: [Tile]
+
+    init(_ page: MobilePage, retaining previous: ReaderRaster? = nil) throws {
+        id = page.rasterId()
+        let parts = try page.rasterTiles().map { tile -> Tile in
+            let id = tile.rasterId()
+            if let cached = previous?.tiles.first(where: { $0.id == id }) { return cached }
+            return Tile(id: id, image: try Self.makeImage(tile))
+        }
+        tiles = parts
+        image = try parts.first?.image ?? Self.makeImage(page)
+    }
+
+    private static func makeImage(_ page: MobilePage) throws -> CGImage {
         let width = Int(page.width()), height = Int(page.height())
         guard width > 0, height > 0, width <= 16_384, height <= 16_384 else {
             throw RasterError.invalidFrame
@@ -33,8 +50,7 @@ struct ReaderRaster: @unchecked Sendable {
                                   bitmapInfo: [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)],
                                   provider: provider, decode: nil, shouldInterpolate: true,
                                   intent: .defaultIntent) else { throw RasterError.invalidFrame }
-        self.image = image
-        self.id = page.rasterId()
+        return image
     }
 
     enum RasterError: LocalizedError {

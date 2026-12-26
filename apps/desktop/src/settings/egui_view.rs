@@ -310,6 +310,10 @@ fn shortcut_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         language.text("系统", "System"),
         &[
             (
+                ShortcutAction::OpenBookNewWindow,
+                ShortcutAction::OpenBookNewWindow.label(language),
+            ),
+            (
                 ShortcutAction::ImportBooks,
                 language.text("导入书籍", "Import books"),
             ),
@@ -494,13 +498,17 @@ fn shortcut_binding_row(
     label_width: f32,
 ) {
     let language = state.draft_language;
-    let bindings = action.bindings(&state.draft_shortcuts).as_slice().to_vec();
+    let bindings = action.mouse_bindings(&state.draft_shortcuts)
+        .iter().map(|binding| binding.label(language).to_owned())
+        .chain(action.bindings(&state.draft_shortcuts).iter()
+            .map(|&key| shortcut_display_label(ui.ctx(), key)))
+        .collect::<Vec<_>>();
     let mut remove_index = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 24.0;
         settings_row_label_sized(ui, label, label_width, SHORTCUT_CONTROL_HEIGHT);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-        for (index, shortcut) in bindings.iter().copied().enumerate() {
+        for (index, shortcut) in bindings.iter().enumerate() {
             let target = ShortcutCaptureTarget {
                 action,
                 slot: Some(index),
@@ -510,7 +518,7 @@ fn shortcut_binding_row(
                 let modifiers = ui.input(|input| canonical_shortcut_modifiers(input.modifiers));
                 shortcut_capture_label(ui.ctx(), language, modifiers)
             } else {
-                shortcut_display_label(ui.ctx(), shortcut)
+                shortcut.clone()
             };
             let response = ui
                 .add_sized(
@@ -543,7 +551,8 @@ fn shortcut_binding_row(
                 language.text("移除此快捷键", "Remove shortcut"),
             ).is_some_and(|badge| badge.clicked()) {
                 remove_index = Some(index);
-            } else if response.clicked() {
+            } else if response.clicked() && !(action == ShortcutAction::OpenBookNewWindow
+                && ui.input(|i| i.modifiers.shift)) {
                 state.capturing_shortcut = if capturing { None } else { Some(target) };
                 state.error = None;
             }
@@ -630,6 +639,20 @@ fn capture_shortcut_input(ui: &mut egui::Ui, state: &mut SettingsFeature) {
         return;
     };
     let action = target.action;
+    if action == ShortcutAction::OpenBookNewWindow
+        && let Some(binding) = ui.input(|input| input.events.iter().find_map(|event| {
+            if let egui::Event::PointerButton { button, modifiers, pressed: false, .. } = event {
+                crate::preferences::BookMouseShortcut::from_click(*button, *modifiers)
+            } else {
+                None
+            }
+        }))
+    {
+        action.set_mouse_binding(&mut state.draft_shortcuts, target.slot, binding);
+        state.capturing_shortcut = None;
+        state.error = None;
+        return;
+    }
     let captured = ui.input_mut(|input| {
         let captured = input.events.iter().find_map(|event| {
             let egui::Event::Key {
@@ -911,20 +934,25 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     " px",
                 );
 
-                let label = state.draft_language.text("自动隐藏鼠标", "Auto-hide cursor");
-                settings_row_label(ui, label);
-                settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
-                    let toggle = toggle_switch(ui, &mut state.draft_auto_hide_cursor);
-                    toggle.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Switch,
-                            ui.is_enabled(),
-                            state.draft_auto_hide_cursor,
-                            label,
-                        )
+                for (label, value) in [
+                    (
+                        state.draft_language.text("在新窗口打开书籍", "Open books in a new window"),
+                        &mut state.draft_open_books_in_new_window,
+                    ),
+                    (
+                        state.draft_language.text("自动隐藏鼠标", "Auto-hide cursor"),
+                        &mut state.draft_auto_hide_cursor,
+                    ),
+                ] {
+                    settings_row_label(ui, label);
+                    settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
+                        let toggle = toggle_switch(ui, value);
+                        toggle.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *value, label)
+                        });
                     });
-                });
-                ui.end_row();
+                    ui.end_row();
+                }
             });
     });
 }
@@ -2294,6 +2322,7 @@ mod tests {
             spread: preferences.spread,
             reading_mode: preferences.reading_mode,
             focus_style: preferences.focus_style,
+            open_books_in_new_window: preferences.open_books_in_new_window,
             hide_cursor_in_focus_mode: preferences.hide_cursor_in_focus_mode,
             interface_typography: preferences.interface_typography,
             typography: preferences.typography,
@@ -2308,6 +2337,73 @@ mod tests {
             sync_password: String::new(),
         };
         SettingsFeature::from_applied(applied)
+    }
+
+    #[test]
+    fn new_window_switch_is_opt_in_after_interface_size() {
+        let mut state = settings_fixture();
+        state.open();
+        assert!(!state.draft_settings().open_books_in_new_window);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |state: &mut SettingsFeature, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput { events, ..Default::default() },
+                |ui| system_settings(ui, state),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let _ = frame(&mut state, vec![]);
+        let output = frame(&mut state, vec![]);
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let row = |name| labels.iter().position(|text| *text == name).unwrap();
+        let label = "Open books in a new window";
+        assert!(row("Interface font size") < row(label) && row(label) < row("Auto-hide cursor"));
+        let rect = output.platform_output.accesskit_update.unwrap().nodes.into_iter()
+            .find(|(_, n)| n.role() == egui::Role::Switch && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds()).unwrap();
+        let pos = egui::pos2(((rect.x0 + rect.x1) / 2.) as f32, ((rect.y0 + rect.y1) / 2.) as f32);
+        let _ = frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(&mut state, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(state.draft_settings().open_books_in_new_window);
+        assert!(!state.applied.open_books_in_new_window);
+    }
+
+    #[test]
+    fn new_window_shortcuts_are_first_in_system_and_mouse_input_can_be_rebound() {
+        use crate::preferences::BookMouseShortcut::{MiddleClick, ShiftClick};
+        let mut state = settings_fixture();
+        state.open();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| shortcut_settings(ui, &mut state));
+        output.textures_delta.clear();
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let system = labels.iter().rposition(|s| *s == "System").unwrap();
+        assert_eq!(&labels[system + 1..system + 4], &["Open book in new window", "Shift + Left click", "Middle click"]);
+        let action = ShortcutAction::OpenBookNewWindow;
+        action.remove_binding(&mut state.draft_shortcuts, 1);
+        assert_eq!(action.mouse_bindings(&state.draft_shortcuts), &[ShiftClick]);
+        state.capturing_shortcut = Some(ShortcutCaptureTarget { action, slot: None });
+        let event = egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO, button: egui::PointerButton::Middle,
+            pressed: false, modifiers: egui::Modifiers::NONE,
+        };
+        let mut captured = ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() },
+            |ui| capture_shortcut_input(ui, &mut state));
+        captured.textures_delta.clear();
+        assert!(state.capturing_shortcut.is_none());
+        assert_eq!(action.mouse_bindings(&state.draft_shortcuts), &[ShiftClick, MiddleClick]);
     }
 
     #[test]

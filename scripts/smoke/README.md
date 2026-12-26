@@ -10,7 +10,9 @@ checks below keep their independent profiles and in-memory credentials.
 
 Runs the bundled executable against a fresh shelf, an original generated EPUB
 (Chinese/English text and PNG) and PDF (text and vector graphics), then opens
-both books in separate native windows. This exercises duplicate opens during
+the first book in the shelf window, checks that an explicit new-window request
+for the same book reuses it, returns to the shelf, then opens both books in
+separate native windows. This exercises duplicate opens during
 loading and after presentation, shelf hide/restore, reactivation of a minimized
 reader, and closing and reopening one book without losing the other. Run just that scenario with
 `TORTO_SMOKE_SECOND_BOOK=/path/to/B torto --smoke-test OUTPUT /path/to/A`.
@@ -50,3 +52,23 @@ window minimized, restores it, and requires five seconds of successful rendering
 afterward. `OUTPUT` must be a fresh absolute directory. The report includes
 `minimize_check` and `minimize_restored` so a startup-only pass cannot be mistaken
 for a minimize/restore pass.
+
+# Windows taskbar preview
+
+On a desktop with taskbar previews enabled, maximize the shelf, then minimize
+it. Hover over its taskbar thumbnail until Windows shows the full-size preview.
+Click the thumbnail and compare the positions of the toolbar and book covers
+before and after activation. They should stay in place, without an inset along
+the top or left edge.
+
+Repeat with a book in the shelf window and with a separate reader opened by
+Shift-clicking a book. Compare a line of text in the preview and restored
+window. As a control, cover the maximized reader with another window without
+minimizing it and repeat. This checks the saved preview that Windows uses for
+minimized windows in addition to the live preview of a background window.
+
+With the shelf visible, Shift-click a book and close the separate reader.
+Repeat with the shelf restored and maximized. Watch the exposed top edge
+as focus moves in both directions. No system title bar or duplicate caption
+buttons should appear, even for one frame. Verify that keyboard navigation
+works in the newly focused window after each transition.

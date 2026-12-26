@@ -868,7 +868,7 @@ impl GpuState {
                     timeout: Some(std::time::Duration::from_secs(10)),
                 })
                 .map_err(|error| error.to_string())?;
-            if app.is_reader_window() == crate::smoke::expects_book() || app.startup_error().is_some() {
+            if app.reader_expected() == crate::smoke::expects_book() || app.startup_error().is_some() {
                 crate::smoke::presented(reader_ready, app.startup_error())?;
             }
         }
@@ -1018,15 +1018,20 @@ impl GpuState {
             .as_mut()
             .map_or(0, |renderer| match action {
                 Cleanup::Trim => renderer.trim_buffer_pool(),
-                Cleanup::Clear | Cleanup::ClearAndEvictOffscreen => renderer.clear_buffer_pool(),
+                Cleanup::Clear | Cleanup::ClearAndEvictOffscreen | Cleanup::ClearHiddenLayers => {
+                    renderer.clear_buffer_pool()
+                }
             });
-        let tiles = if action == Cleanup::ClearAndEvictOffscreen {
-            self.layer_renderer
-                .as_mut()
-                .map_or(0, LayerRenderer::release_offscreen)
-        } else {
-            0
-        };
+        let tiles = self.layer_renderer.as_mut().map_or(0, |layers| match action {
+            Cleanup::ClearHiddenLayers => {
+                // Keep the composited page and both renderers for instant restore.
+                let released = layers.cache_bytes() + layers.atlas_bytes();
+                layers.clear();
+                released
+            }
+            Cleanup::ClearAndEvictOffscreen => layers.release_offscreen(),
+            _ => 0,
+        });
         if buffers != 0 || tiles != 0 {
             // No redraw or blocking wait. The current page stays compositable.
             let _ = self.device.poll(wgpu::PollType::Poll);
