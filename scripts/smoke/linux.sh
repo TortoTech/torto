@@ -28,9 +28,18 @@ grep -q 'protocol=x11' "$out/x11.log"
 grep -q 'multi-window-passed' "$out/x11.log"
 
 # Ordinary startup uses the data lock and IPC, unlike --smoke-test.
-"$bin" "$book" >"$out/normal.log" 2>&1 &
-primary=$!
-trap 'kill "$primary" "$wm" 2>/dev/null || true' EXIT
+start_primary() {
+    log="$out/$1.log"
+    "$bin" "$book" >"$log" 2>&1 &
+    primary=$!
+    trap 'kill "$primary" "$wm" 2>/dev/null || true' EXIT
+}
+close_window() { wmctrl -ic "$(printf '0x%x' "$1")"; }
+wait_for_exit() {
+    timeout 15 tail --pid="$primary" -f /dev/null
+    wait "$primary"
+    trap 'kill "$wm" 2>/dev/null || true' EXIT
+}
 windows() { xdotool search --onlyvisible --class '^org\.tortotech\.torto$' | sort -n || true; }
 await_count() {
     for _ in {1..200}; do
@@ -38,10 +47,46 @@ await_count() {
         if [[ $(windows | wc -l) == "$1" ]]; then return; fi
         sleep 0.1
     done
-    cat "$out/normal.log" >&2
+    cat "$log" >&2
     echo "Expected $1 visible Torto windows" >&2
     exit 1
 }
+await_active() {
+    # IPC returns before the window manager processes the activation request.
+    for _ in {1..100}; do
+        if [[ $(xdotool getactivewindow) == "$1" ]]; then return; fi
+        sleep 0.05
+    done
+    echo "Expected active window $1" >&2
+    exit 1
+}
+# The first book replaces the shelf by default. Wait for its title so a
+# transient shelf during import cannot satisfy the single-window check.
+start_primary inline
+await_count 1
+inline=$(windows)
+for _ in {1..200}; do
+    if [[ $(xdotool getwindowname "$inline") == *" — Torto" ]]; then break; fi
+    sleep 0.1
+done
+[[ $(xdotool getwindowname "$inline") == *" — Torto" ]]
+timeout 8 "$bin" "$book"
+timeout 8 "$bin" "$pdf"
+await_count 2
+windows | grep -Fx "$inline" >/dev/null
+timeout 8 "$bin" "$book"
+await_active "$inline"
+await_count 2
+for id in $(windows); do
+    close_window "$id"
+done
+wait_for_exit
+
+# With separate windows enabled, keep the original shelf activation,
+# close and recreation checks, including reuse of the existing reader.
+mkdir -p "$XDG_CONFIG_HOME/torto"
+printf '%s\n' '{"version":1,"open_books_in_new_window":true}' >"$XDG_CONFIG_HOME/torto/reader-settings.json"
+start_primary normal
 await_count 2
 before=$(windows)
 timeout 8 "$bin" "$book"
@@ -52,13 +97,7 @@ timeout 8 "$bin"
 shelf=$(xdotool search --onlyvisible --class '^org\.tortotech\.torto$' | while read -r id; do
     if [[ $(xdotool getwindowname "$id") == Torto ]]; then echo "$id"; fi
 done)
-# IPC returns before the window manager processes the activation request.
-for _ in {1..100}; do
-    if [[ $(xdotool getactivewindow) == "$shelf" ]]; then break; fi
-    sleep 0.05
-done
-[[ $(xdotool getactivewindow) == "$shelf" ]]
-close_window() { wmctrl -ic "$(printf '0x%x' "$1")"; }
+await_active "$shelf"
 close_window "$shelf"
 await_count 2
 timeout 8 "$bin"
@@ -66,8 +105,7 @@ await_count 3
 for id in $(windows); do
     close_window "$id"
 done
-timeout 15 tail --pid="$primary" -f /dev/null
-wait "$primary"
+wait_for_exit
 X11
 
 # No XWayland. A Wayland surface must actually present the book.
