@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createArtifactSource, createAssetDownloader, artifactName } from './sync-gitee-release.mjs';
-import { mirrorRelease, requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
+import { isBetaTag, mirrorRelease, requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
 import { gitPushDiagnostics } from './sync-gitee-release.mjs';
 import { macosUpdateManifest, androidUpdateManifest } from './sync-gitee-release.mjs';
 import { cleanupAttachments, listPages, retentionWindow } from './sync-gitee-release.mjs';
@@ -365,6 +365,15 @@ test('does not mirror incomplete multi-platform releases', () => {
   assert.throws(() => validateRelease({ ...release(), draft: true }));
 });
 
+test('beta builds skip all mirror operations, including tag aliases and attachment cleanup', async () => {
+  const unexpected = () => assert.fail('beta sync must not access assets or Gitee');
+  for (const tag_name of ['v0.12.0-beta.3', '0.13.0-beta.1', 'v1.0.0-beta.49']) {
+    assert.equal(isBetaTag(tag_name), true);
+    await syncRelease({tag_name, prerelease: true}, unexpected, unexpected, [{}]);
+  }
+  for (const tag of ['v0.12.0', 'v0.12.0-rc.1', 'latest']) assert.equal(isBetaTag(tag), false);
+});
+
 test('prereleases require the full platform set and retain their artifact versions', () => {
   const tag = 'v0.11.0-beta.2';
   const version = tag.slice(1);
@@ -486,7 +495,15 @@ function history() {
   return { source, mirrors };
 }
 
-test('the newest three mirrored releases include Beta, RC and the incoming version in publication order', () => {
+test('unmirrored betas do not displace older Gitee downloads', () => {
+  const { source, mirrors } = history();
+  const withoutBeta = mirrors.filter(m => !isBetaTag(m.tag_name));
+  const plan = retentionWindow(source, withoutBeta, 'v0.9.0', 3);
+  assert.deepEqual(plan.retained, ['v0.9.0', 'v0.9.0-rc.1', 'v0.8.0']);
+  assert.deepEqual(plan.expired.map(r => r.target.id), [11]);
+});
+
+test('retention still accounts for historical beta mirrors in publication order', () => {
   const { source, mirrors } = history();
   const incoming = source.at(-1).tag_name;
   const plan = retentionWindow(source.reverse(), mirrors.reverse(), incoming, 3);

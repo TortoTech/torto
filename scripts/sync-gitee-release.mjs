@@ -11,6 +11,12 @@ const gitee = 'https://gitee.com/api/v5/repos/TortoTech/torto';
 const releaseVersion = String.raw`(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:beta|rc)\.(?:[1-9]|[1-4][0-9]))?`;
 const releaseTag = new RegExp(`^v?${releaseVersion}$`);
 
+// Keep beta tags recognizable for historical retention and validation, but
+// never create or update a beta on Gitee, including from a manual rebuild.
+export function isBetaTag(tag) {
+  return releaseTag.test(tag) && tag.includes('-beta.');
+}
+
 // Linux previews and their checksums stay on GitHub. Apply this before
 // validation, download planning, retention staging and remote verification.
 const linuxAsset = new RegExp(String.raw`^Torto-${releaseVersion}-linux-`, 'i');
@@ -485,6 +491,7 @@ async function mirrorTag(tag, token, directory) {
 }
 
 export async function syncRelease(source, api, download, expired = []) {
+  if (isBetaTag(source.tag_name)) return;
   const release = mirrorRelease(source);
   const incomplete = validateRelease(release);
   if (incomplete.length) throw new Error(`Release is not complete: ${incomplete.join(', ')}`);
@@ -562,7 +569,7 @@ async function main() {
   if (commit) {
     if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('Invalid workflow commit');
     // Only tags on the completed build commit are eligible; ordinary main builds do nothing.
-    const tags = execFileSync('git', ['tag', '--points-at', commit], { encoding: 'utf8' }).trim().split('\n').filter(tag => releaseTag.test(tag));
+    const tags = execFileSync('git', ['tag', '--points-at', commit], { encoding: 'utf8' }).trim().split('\n').filter(tag => releaseTag.test(tag) && !isBetaTag(tag));
     for (const tag of tags) {
       release = await request(`${github}/releases/tags/${encodeURIComponent(tag)}`, { token: githubToken, optional: true });
       if (release && !release.draft && release.prerelease === tag.includes('-')) break;
@@ -571,8 +578,13 @@ async function main() {
     if (!release) { console.log('No matching published release for this build; skipping'); return; }
   } else {
     const tag = value('--tag') || 'latest';
+    if (isBetaTag(tag)) {
+      console.log(`Skipping Gitee mirror for GitHub-only beta ${tag}`);
+      return;
+    }
     release = await request(`${github}/releases/${tag === 'latest' ? 'latest' : `tags/${encodeURIComponent(tag)}`}`, { token: githubToken });
   }
+  if (isBetaTag(release.tag_name)) return;
   release = mirrorRelease(release);
   const missing = validateRelease(release);
   if (missing.length) {

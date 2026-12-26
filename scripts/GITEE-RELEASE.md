@@ -1,11 +1,13 @@
 # Gitee release mirror
 
-`Sync releases to Gitee` copies published stable and prerelease builds from GitHub
+`Sync releases to Gitee` copies published stable and RC builds from GitHub
 `TortoTech/torto` to Gitee `TortoTech/torto`. It runs after successful Windows,
 macOS or Android tag builds and on published/edited release events. Manual macOS
 and Android rebuilds call the same workflow under the same concurrency group.
-Ordinary branch builds
-have no eligible release and are skipped. The workflow must be on GitHub `main`
+Beta releases stay on GitHub. The workflow skips beta tags on publication, edits,
+and manual rebuilds. The script also excludes them when resolving a build commit,
+before any uploads, tag pushes or retention cleanup. Ordinary branch builds
+without a matching release are skipped. The workflow must be on GitHub `main`
 before automatic triggers or manual dispatch become available.
 
 Configure GitHub Actions repository secret `GITEE_TOKEN` with a Gitee personal
@@ -36,8 +38,8 @@ release tag and installer name. The manifest contains no credentials.
 
 The workflow passes `--keep-releases 3`. Among mirrored releases and the incoming
 tag, the three most recently published on GitHub share one window across stable,
-Beta and RC builds. An edit or rebuild of an older tag cannot push a newer release
-out of the window. A sync targeting a tag outside the window is skipped.
+RC and historically mirrored Beta builds. An edit or rebuild of an older tag
+cannot push a newer release out of the window. A sync targeting a tag outside the window is skipped.
 
 Before uploading, the script verifies missing inputs, then removes expired Gitee
 attachments starting with the oldest release. It removes generated update
@@ -63,8 +65,8 @@ the selected installer's size and SHA-256. If only Gitee's release check
 succeeds, its verified attachment remains the primary source, with the ordinary
 GitHub release URL as fallback; no GitHub asset ID is guessed.
 
-To retry a recent version, use Actions → Sync releases to Gitee → Run workflow
-and enter its tag or `latest` for the latest stable version.
+To retry a recent stable or RC version, use Actions → Sync releases to Gitee
+→ Run workflow and enter its tag or `latest` for the latest stable version.
 
 Local read-only validation (Node.js 22+):
 

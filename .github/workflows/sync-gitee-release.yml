@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Recent stable or prerelease tag to mirror (or latest stable)
+        description: Recent stable or RC tag to mirror (or latest stable)
         default: latest
         required: true
         type: string
@@ -40,6 +40,9 @@ jobs:
   sync:
     if: >-
       github.repository == 'TortoTech/torto' &&
+      !contains(inputs.tag, '-beta.') &&
+      !contains(github.event.release.tag_name, '-beta.') &&
+      !contains(github.event.workflow_run.head_branch, '-beta.') &&
       (github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
