@@ -1,3 +1,4 @@
+use super::chrome::ReadingTab as Tab;
 use super::DesktopReader;
 use crate::ui::{Icon, palette};
 use egui::Ui;
@@ -23,14 +24,6 @@ fn theme_icon(theme: &Theme) -> Icon {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
-enum Tab {
-    Theme,
-    Fonts,
-    #[default]
-    Layout,
-    Colors,
-}
 #[derive(Clone, Copy, PartialEq)]
 enum After {
     Stay,
@@ -308,6 +301,16 @@ pub(crate) struct PanelRestore {
     paused: bool,
 }
 impl DesktopReader {
+    pub(crate) fn prepare_reading_tab(&mut self, last: Tab) {
+        if !self.is_text_settings_open() {
+            self.panel.tab = last;
+        }
+    }
+
+    pub(crate) fn reading_tab(&self) -> Tab {
+        self.panel.tab
+    }
+
     pub(crate) fn reading_panel_snapshot(&self) -> PanelRestore {
         PanelRestore {
             book: self.book_id.clone(),
@@ -1012,6 +1015,30 @@ mod tests {
     use super::*;
     use crate::reader::{PdfOcrViewMode, PdfOriginalTaskMessage, open_reader};
     use egui::{Pos2, Rect};
+    #[test]
+    fn last_tab_follows_the_reader_across_books_without_sharing_dialogs() {
+        let mut prefs = super::super::chrome::ReaderUiPreferences::default();
+        let (mut first, _, _) = crate::reader::semantic_layout::tests::fixture();
+        let (mut second, _, _) = crate::reader::semantic_layout::tests::fixture();
+        second.book_id = "other-book".into();
+        for tab in [Tab::Fonts, Tab::Theme, Tab::Colors, Tab::Layout] {
+            first.prepare_reading_tab(prefs.reading_tab());
+            first.set_overlay(ReaderOverlay::TextSettings);
+            first.panel.tab = tab;
+            first.panel.managing_themes = tab == Tab::Theme;
+            first.prepare_reading_tab(prefs.reading_tab());
+            assert_eq!(first.reading_tab(), tab);
+            prefs.remember_tab(first.reading_tab());
+            first.close_overlay();
+            second.prepare_reading_tab(prefs.reading_tab());
+            second.set_overlay(ReaderOverlay::TextSettings);
+            assert_eq!(second.reading_tab(), tab);
+            assert!(!second.panel.managing_themes && second.panel.dialog.is_none());
+            second.dismiss_reading_panel();
+            std::mem::swap(&mut first, &mut second);
+        }
+    }
+
     #[test]
     fn reading_tabs_settle_without_repaints_and_keep_the_tab_across_font_reload() {
         let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();

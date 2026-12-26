@@ -415,8 +415,8 @@ impl Drop for Opening {
 
 impl ShelfFeature {
     pub(crate) fn remember_reader_sidebar(&mut self, sidebar: crate::reader::chrome::SidebarState) {
-        self.sidebar_preferences.remember(sidebar);
-        self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
+        self.reader_ui.remember_sidebar(sidebar);
+        self.pane.opening.classic_sidebar = self.reader_ui.classic();
     }
     pub(crate) fn opening_error(&self) -> Option<&str> {
         self.pane.opening
@@ -457,8 +457,8 @@ impl ShelfFeature {
         if let Some(shell) = &self.pane.opening.shell
             && shell.mode == crate::preferences::ReadingMode::Classic
         {
-            self.sidebar_preferences.remember(shell.sidebar);
-            self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
+            self.reader_ui.remember_sidebar(shell.sidebar);
+            self.pane.opening.classic_sidebar = self.reader_ui.classic();
         }
         // A pinned sidebar toggle changes the worker's initial content width.
         // Replace preparation before accepting any result for the old geometry.

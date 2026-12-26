@@ -441,52 +441,86 @@ impl SidebarState {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadingTab {
+    Theme,
+    Fonts,
+    Colors,
+    #[default]
+    #[serde(other)]
+    Layout,
+}
+
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredChrome {
     classic_sidebar: SidebarState,
+    reading_tab: ReadingTab,
 }
 
 #[derive(Default)]
-pub(crate) struct SidebarPreferences {
-    pub classic: SidebarState,
+pub(crate) struct ReaderUiPreferences {
+    state: StoredChrome,
     path: Option<PathBuf>,
     pending: bool,
-    writer: Option<tokio::sync::watch::Sender<SidebarState>>,
+    writer: Option<tokio::sync::watch::Sender<StoredChrome>>,
 }
 
-impl SidebarPreferences {
+impl ReaderUiPreferences {
     pub fn load() -> Self {
         let path =
             crate::smoke::project_dirs().map(|dirs| dirs.config_dir().join("reader-ui.json"));
-        let classic = path
+        Self::load_from(path)
+    }
+
+    fn load_from(path: Option<PathBuf>) -> Self {
+        let state = path
             .as_ref()
             .and_then(|path| match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<StoredChrome>(&bytes) {
-                    Ok(stored) => Some(stored.classic_sidebar.constrained(f32::MAX)),
+                    Ok(mut stored) => {
+                        stored.classic_sidebar = stored.classic_sidebar.constrained(f32::MAX);
+                        Some(stored)
+                    }
                     Err(error) => {
-                        tracing::warn!(%error, "failed to load reader sidebar preferences");
+                        tracing::warn!(%error, "failed to load reader UI preferences");
                         None
                     }
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
-                    tracing::warn!(%error, "failed to read reader sidebar preferences");
+                    tracing::warn!(%error, "failed to read reader UI preferences");
                     None
                 }
             })
             .unwrap_or_default();
         Self {
-            classic,
+            state,
             path,
             ..Default::default()
         }
     }
 
-    pub fn remember(&mut self, state: SidebarState) {
+    pub fn classic(&self) -> SidebarState {
+        self.state.classic_sidebar
+    }
+
+    pub fn reading_tab(&self) -> ReadingTab {
+        self.state.reading_tab
+    }
+
+    pub fn remember_tab(&mut self, tab: ReadingTab) {
+        if self.state.reading_tab != tab {
+            self.state.reading_tab = tab;
+            self.pending = true;
+        }
+    }
+
+    pub fn remember_sidebar(&mut self, state: SidebarState) {
         let state = state.constrained(f32::MAX);
-        if self.classic != state {
-            self.classic = state;
+        if self.state.classic_sidebar != state {
+            self.state.classic_sidebar = state;
             self.pending = true;
         }
     }
@@ -499,28 +533,23 @@ impl SidebarPreferences {
             return;
         };
         if let Some(writer) = &self.writer {
-            writer.send_replace(self.classic);
+            writer.send_replace(self.state);
             return;
         }
         // One latest-value slot and one serial writer: rapid changes cannot queue
         // unbounded writes or let an older write overwrite the latest preference.
-        let (sender, mut receiver) = tokio::sync::watch::channel(self.classic);
+        let (sender, mut receiver) = tokio::sync::watch::channel(self.state);
         self.writer = Some(sender);
         runtime.spawn(async move {
             loop {
                 let state = *receiver.borrow_and_update();
                 let path = path.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    crate::persistence::write_json_atomic(
-                        &path,
-                        &StoredChrome {
-                            classic_sidebar: state,
-                        },
-                    )
+                    crate::persistence::write_json_atomic(&path, &state)
                 })
                 .await;
                 if !matches!(result, Ok(Ok(()))) {
-                    tracing::warn!(?result, "failed to save reader sidebar preferences");
+                    tracing::warn!(?result, "failed to save reader UI preferences");
                 }
                 if receiver.changed().await.is_err() {
                     break;
@@ -621,22 +650,40 @@ mod tests {
     }
 
     #[test]
+    fn old_or_unknown_reading_tab_preserves_sidebar_and_defaults_to_layout() {
+        for json in [
+            r#"{"classic_sidebar":{"width":310}}"#,
+            r#"{"classic_sidebar":{"width":310},"reading_tab":"unknown"}"#,
+        ] {
+            let state: StoredChrome = serde_json::from_str(json).unwrap();
+            assert_eq!(state.classic_sidebar.width, 310.);
+            assert_eq!(state.reading_tab, ReadingTab::Layout);
+        }
+    }
+
+    #[test]
     fn background_writer_saves_latest_state_across_reopen() {
         let path = std::env::temp_dir().join(format!("reader-ui-{}.json", uuid::Uuid::new_v4()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let mut preferences = SidebarPreferences {
+        let mut preferences = ReaderUiPreferences {
             path: Some(path.clone()),
             ..Default::default()
         };
-        for width in [260.0, 280.0, 320.0] {
-            preferences.remember(SidebarState {
+        for (width, tab) in [
+            (260., ReadingTab::Theme),
+            (280., ReadingTab::Fonts),
+            (320., ReadingTab::Colors),
+        ] {
+            preferences.remember_tab(tab);
+            preferences.spawn_pending(&runtime);
+            preferences.remember_sidebar(SidebarState {
                 open: false,
                 pinned: false,
                 width,
             });
             preferences.spawn_pending(&runtime);
         }
-        let expected = preferences.classic;
+        let expected = preferences.classic();
         let sender = preferences.writer.take().unwrap();
         drop(sender);
         runtime.block_on(async {
@@ -645,7 +692,9 @@ mod tests {
                     if std::fs::read(&path)
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<StoredChrome>(&bytes).ok())
-                        .is_some_and(|stored| stored.classic_sidebar == expected)
+                        .is_some_and(|stored| {
+                            stored.classic_sidebar == expected && stored.reading_tab == ReadingTab::Colors
+                        })
                     {
                         break;
                     }
@@ -655,6 +704,11 @@ mod tests {
             .await
             .unwrap();
         });
+        let mut reopened = ReaderUiPreferences::load_from(Some(path.clone()));
+        assert_eq!(reopened.classic(), expected);
+        assert_eq!(reopened.reading_tab(), ReadingTab::Colors);
+        reopened.remember_tab(ReadingTab::Colors);
+        assert!(!reopened.pending);
         std::fs::remove_file(path).unwrap();
     }
 }

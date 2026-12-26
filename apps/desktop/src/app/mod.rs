@@ -300,7 +300,13 @@ impl DesktopApp {
             let covers = self.shelf.reader_cover_cache();
             reader.prepare_sidebar_cover(ui.ctx(), covers);
             covers.trim_for_reader();
+            // An already-open book may have been idle while another window changed tabs.
+            reader.prepare_reading_tab(self.shelf.reader_ui.reading_tab());
             let plan = Some(reader.ui(ui, page_texture, interaction_blocked));
+            // Keep the last selection even when the window closes with the popup open.
+            if reader.is_text_settings_open() {
+                self.shelf.reader_ui.remember_tab(reader.reading_tab());
+            }
             if switched {
                 crate::ui::set_active_dark(interface_dark);
                 crate::ui::apply_visuals(ui.ctx(), &crate::ui::palette());
@@ -612,6 +618,8 @@ impl DesktopApp {
                 runtime.spawn_blocking(move||{let offer=store.resume_offer(&book,&baseline).ok().flatten();let _=wake.send_event(UserEvent::CloudResume {account,offer});});
             }
         }
+        // Reader windows can stay active while the shelf is hidden.
+        self.shelf.reader_ui.spawn_pending(runtime);
         // A pending open waits only for local discovery, never for a download.
         // Cached fonts therefore apply on the first open after a restart.
         if self.fonts.initialized {

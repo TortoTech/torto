@@ -99,7 +99,7 @@ pub(crate) struct ShelfFeature {
     shelf: ShelfState,
     imports: import::ImportState,
     pane: Box<ReaderPane>,
-    sidebar_preferences: crate::reader::chrome::SidebarPreferences,
+    pub(crate) reader_ui: crate::reader::chrome::ReaderUiPreferences,
     /// Book most recently handed to the reader. Reading activity is refreshed
     /// asynchronously, so on return the shelf cannot yet re-derive the
     /// highlight from the order without lagging one book behind.
@@ -509,9 +509,9 @@ impl ShelfFeature {
         let initial_error_dismiss_at = initial_error
             .as_ref()
             .map(|_| Instant::now() + NOTICE_AUTO_DISMISS_DELAY);
-        let sidebar_preferences = crate::reader::chrome::SidebarPreferences::load();
+        let reader_ui = crate::reader::chrome::ReaderUiPreferences::load();
         let mut opening = opening::Opening::default();
-        opening.classic_sidebar = sidebar_preferences.classic;
+        opening.classic_sidebar = reader_ui.classic();
         let shelf_ui_state = crate::preferences::load_shelf_ui_state();
         let active_filter = ShelfFilter::from_stored(&shelf_ui_state.active_filter);
         let mut nav_history = vec![ShelfNavEntry::Shelf(active_filter.clone())];
@@ -549,7 +549,7 @@ impl ShelfFeature {
             launches: VecDeque::new(),
             open_books: BTreeSet::new(),
             pane: Box::new(ReaderPane { opening, ..Default::default() }),
-            sidebar_preferences,
+            reader_ui,
             last_opened_book_id: None,
             reader_fonts,
             local_store,
@@ -640,7 +640,7 @@ impl ShelfFeature {
 
     pub(crate) fn start_reader(&mut self, book: LibraryBook, settings: &AppliedSettings) {
         self.open_books.insert(book.id.clone());
-        self.pane.opening.classic_sidebar = self.sidebar_preferences.classic;
+        self.pane.opening.classic_sidebar = self.reader_ui.classic();
         self.pane.opening.restart(settings, self.local_store.clone());
         if let Some(store) = self.local_store.clone() {
             self.pane.opening.begin_at(book, store, std::time::Instant::now());
@@ -1009,7 +1009,6 @@ impl ShelfFeature {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<crate::platform::UserEvent>,
     ) {
-        self.sidebar_preferences.spawn_pending(runtime);
         if !self.shelf_edit_job.is_running()
             && let Some(edit) = self.shelf_edits.pop_front()
         {
