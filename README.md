@@ -9,98 +9,86 @@
 <h1 id="torto" align="center">Torto</h1>
 
 <p align="center">
-  A local-first ebook reader built around Focus Mode—one meaningful passage at a time.<br>
-  Native Rust rendering, no WebView, and your library stays under your control.
+  Read one passage at a time or keep the original page design.<br>
+  A local-first, open-source reader for Windows, macOS, Linux, Android, iPhone and iPad.
 </p>
 
 <p align="center">
   <a href="https://github.com/TortoTech/torto/releases/latest"><img src="https://img.shields.io/github/v/release/TortoTech/torto?display_name=tag&sort=semver" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue" alt="AGPL-3.0-only License"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Android-5b6ee1" alt="Windows, macOS and Android">
-  <img src="https://img.shields.io/badge/UI-egui%20%7C%20Compose-7c3aed" alt="Built with egui and Compose">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-5b6ee1" alt="Windows, macOS, Linux, Android and iOS">
+  <img src="https://img.shields.io/badge/UI-egui%20%7C%20Compose%20%7C%20SwiftUI-7c3aed" alt="Built with egui, Compose and SwiftUI">
   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg" alt="LINUX DO"></a>
 </p>
 
 <p align="center">
-  <a href="#focus-mode">Focus Mode</a> •
-  <a href="#features">Features</a> •
-  <a href="#screenshots">Screenshots</a> •
-  <a href="#download">Download</a> •
-  <a href="#privacy">Privacy</a> •
-  <a href="#development">Development</a> •
-  <a href="#project-status">Project status</a> •
-  <a href="#license">License</a>
+  <a href="https://tortotech.github.io/en/">Website</a> ·
+  <a href="https://tortotech.github.io/en/download/">Downloads</a> ·
+  <a href="https://tortotech.github.io/en/docs/">Guides</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#development">Development</a>
 </p>
 
 ## About
 
-Torto is an open-source ebook reader for Windows, macOS and Android, designed around **Focus Mode**. Instead of treating a book as a static stack of pages, Focus Mode parses its structure into meaningful reading units—paragraphs, nested lists, quotations, code blocks, tables, and figures—and anchors the active unit at a steady reading line. Navigation, highlights, notes, footnotes, formula notes, table charts, translation, and AI conversations all stay attached to that context.
+Click **+** on desktop or tap **Import** on mobile. Pick individual files, or choose **Import from folder** and select the formats to include. Desktop and mobile both search subfolders. Your library stays on your device. No account is required. Connect your own WebDAV service to continue reading on another device.
 
-On desktop, classic single-column, two-column, and vertical-scroll layouts remain available whenever you want a traditional page or chapter view. Unlike browser-based readers, Torto parses, lays out, paginates, and renders content through a native Rust pipeline built on `egui`, `Parley`, `Vello`, and `wgpu`, downloading default reading fonts on demand in the background to keep the installer lightweight.
+![Desktop bookshelf with cover thumbnails, search and import controls](assets/screenshots/library-en.jpg)
+
+Books open in the current desktop window by default. To compare two books, Shift-click, middle-click or right-click a book and choose **Open in new window**. If the book is already open, Torto brings its window forward. Change the default under **Settings → System → Open books in a new window**.
 
 ## Focus Mode
 
-Focus Mode is Torto's default close-reading experience:
+Open a reflowable book and select **Focus** under **Layout → Page turning** in the reading panel. The active passage stays at a steady reading position. Preview footnotes, figures and tables in context. Choose a highlighted background or dim the surrounding text. On mobile, tap the page and open **Page turning** in the bottom reading controls.
 
-- **Read by meaning, not by page.** One semantic unit is active at a time. Lists stay grouped with their introductory paragraph, and oversized tables or media scroll internally instead of being skipped.
-- **Steady reading line.** Short units start at a fixed centered baseline and expand only when needed, eliminating vertical eye jumps between paragraphs of different lengths. Choose between **Background highlight** and **Dim surroundings** for the focus style.
-- **Keyboard-first passage actions on desktop.** Press `Space` to open the action toolbar, `Tab` to open the chat panel, `1` to highlight the paragraph, `2` to open the note panel, `3` to **Split by sentence**, `4` to **Visualize table** (switch between a table and its AI chart), `0` to preview a figure or table, and `Left Alt` to **Preview annotations** (footnotes and formula notes). All shortcuts are configurable.
-- **Attached context & reference previews.** Each passage has its own chat session while highlights and notes persist at durable source locations. Preview referenced figures, tables, and equations in place and cycle through multiple references in reading order.
-- **PDFs in the same workflow on desktop.** Text-based PDFs can reflow locally; scanned PDFs can enter Focus Mode once cloud OCR generates a reflowable layer. Android supports reading PDFs in their original layout.
+| Desktop action | Default shortcut |
+| --- | --- |
+| Previous or next passage | `↑` / `↓` or mouse wheel |
+| Passage actions, ask about a passage | `Space`, `Tab` |
+| Highlight, add a note, split by sentence | `1`, `2`, `3` |
+| Toggle table chart, preview media, show footnotes or formula notes | `4`, `0`, left `Alt` |
 
 ## Features
 
-| **Feature** | **Description** | **Status** |
-| --- | --- | --- |
-| **Focus Mode** | Read one semantic unit at a stable centered baseline with sentence splitting (`3`), dimmed surroundings, and context-bound actions. | ✅ Core |
-| **Multi-format & library** | Read DRM-free EPUB, MOBI, AZW, AZW3/KF8, FB2, FBZ, CBZ, CHM, TXT, LIT, and PDF files; browse covers, track reading statistics, and detect duplicates. | ✅ |
-| **Native Rust rendering** | Parse, typeset, paginate, and render natively without a browser or WebView; download default reading fonts in the background. | ✅ |
-| **Classic layouts & themes** | Choose unified or book-authored styles and light, dark, or system themes. Desktop offers single-column, two-column, and vertical-scroll layouts. | ✅ |
-| **Media & reference previews** | Inspect zoomable images, tables, and rendered LaTeX formulas (`0` or click); preview figures/tables/equations from inline references; copy tables as Markdown. | ✅ |
-| **AI layout, formulas & charts** | Recognize quotes, code blocks, captions, and image-based tables; explain formula symbols and generate charts for suitable tables. Headings are recognized from the book’s structure and styling. | ✅ Optional |
-| **AI reading assistant** | Ask about a passage or the whole book and follow citations to the source. Desktop supports a resizable sidebar, image questions, and `/` skills; Android offers a full-screen book chat. | ✅ Optional |
-| **Translation & glossary** | Read in replacement or bilingual mode (including TOC), with optional **Expert translation** that maintains a per-book terminology glossary. | ✅ Optional |
-| **PDF local reflow & OCR** | On desktop, reflow text-based PDFs locally, discover metadata and the table of contents with AI, or convert scanned PDFs via PaddleOCR or MinerU. | ✅ Desktop |
-| **WebDAV sync** | Sync books, progress, highlights, notes, and reading statistics through your own WebDAV storage. The current book syncs first, followed by other recently read books. | ✅ Optional |
-| **Feedback & updates** | Send feedback with optional screenshots and reading context, and check for updates from within the app. | ✅ |
+| Feature | How it works |
+| --- | --- |
+| Formats | Read DRM-free EPUB, MOBI, AZW, AZW3/KF8, FB2, FBZ, CBZ, CHM, TXT, LIT and PDF files. |
+| Navigation and themes | Desktop offers Focus, one or two columns, and continuous scrolling. Save fonts, text size and colors as a theme. Mobile offers Focus, horizontal swipes and vertical scrolling. |
+| Book formatting | Leave Focus to use the publisher’s styles in reflowable books, including embedded fonts, backgrounds, text wrapping and ruby annotations. |
+| Fixed-layout EPUB and original PDF pages | View one or two pages, scroll, zoom, select available text and translate it on desktop while preserving the original page design. |
+| PDF reflow | Reflow text PDFs locally on desktop or use PaddleOCR or MinerU for scans. Reflowed PDFs support Focus Mode. |
+| Highlights and notes | Find annotations in the left sidebar. Hover to reveal the delete button or right-click an item. Review the passage before confirming. |
+| WebDAV sync | Sync books, progress, highlights, notes and reading statistics. Desktop can import books while sync runs. |
 
-### AI & PDF workflow highlights
+### Optional AI features
 
-- **Supported AI providers:** OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, SiliconFlow, xAI, Groq, Mistral, Moonshot, MiniMax, Z.ai, Ollama, llama.cpp, and custom OpenAI-compatible endpoints.
-- **Smart scheduling:** AI layout and translation prioritize the active reading area in stable subsection batches and apply related updates together to avoid layout jumps. Chart labels and formula notes follow your translation target language even when body translation is off.
-- **PDF intelligence:** Text PDFs reflow locally with automatic quality checks, running-header removal, and hyphenation joining. When configured, a tool-using vision model discovers book metadata, printed vs. physical page numbers, and the table of contents.
+- **Layout**. Configure a model under **Settings → AI layout**. Open a reflowable book or reflowed PDF, turn off book formatting and enable AI layout. Torto can identify footnotes, quotations and code blocks, convert formula images to LaTeX and turn tables into charts.
+- **Translation and chat**. Switch between original, translated and bilingual text. Keep a per-book glossary, ask about a passage or the whole book and follow citations back to the text.
+- **Cache deletion**. Deleting a book’s AI layout cache also deletes cached body translations and manually generated passage visualizations. Translated table of contents entries and the glossary remain. See the [layout and themes guide](https://tortotech.github.io/en/guides/reading-layout/).
 
 ## Screenshots
 
-Desktop screenshots from the [Torto introduction on LINUX DO](https://linux.do/t/topic/3104255).
-
 ### Focus Mode
 
-Keep the current passage clear while dimming the surrounding text.
+![The active passage in full contrast with surrounding text dimmed](assets/screenshots/focus-mode-en.jpg)
 
-![Torto Focus Mode with the active paragraph in full contrast and surrounding passages dimmed](assets/screenshots/focus-mode.jpg)
+### Reading layout
 
-### Local bookshelf
-
-Import books, browse covers, search by title or author, review reading statistics, and continue where you left off.
-
-![Torto bookshelf with book covers, reading progress, and a search field](assets/screenshots/library.jpg)
+![Page turning, focus style, book formatting and AI layout in the reader](assets/screenshots/reading-layout-en.jpg)
 
 ### Footnote previews
 
-Read the footnotes beside the active passage without leaving your place in the book.
-
-![Torto showing two footnotes in a panel next to the active passage](assets/screenshots/reference-preview.jpg)
+![Footnotes beside the current passage](assets/screenshots/reference-preview.jpg)
 
 ### Table visualization
 
-Switch between a table and its generated chart while keeping the caption and surrounding text in view.
+![A grouped bar chart generated from a book table](assets/screenshots/table-chart.jpg)
 
-![Torto displaying a grouped bar chart generated from a book table](assets/screenshots/table-chart.jpg)
+The footnote and chart examples are from the [Torto introduction on LINUX DO](https://linux.do/t/topic/3104255).
 
 ## Download
 
-Download the latest build from [GitHub Releases](https://github.com/TortoTech/torto/releases/latest).
+Choose your platform on the [download page](https://tortotech.github.io/en/download/). Desktop and Android packages are also available on [GitHub Releases](https://github.com/TortoTech/torto/releases/latest).
 
 | **Platform** | **Package** | **Requirements** |
 | --- | --- | --- |
@@ -109,6 +97,7 @@ Download the latest build from [GitHub Releases](https://github.com/TortoTech/to
 | macOS, Apple silicon | `Torto-*-macos-arm64.dmg` | macOS 15 or later |
 | macOS, Intel | `Torto-*-macos-x86_64.dmg` | macOS 15 or later |
 | Linux preview, amd64 and arm64 | [DEB, RPM, AppImage, Flatpak and tar.gz](docs/linux.md) | X11 or Wayland, glibc 2.35+, Vulkan |
+| iPhone and iPad | [App Store](https://apps.apple.com/app/id6840539891) · [TestFlight public beta](https://testflight.apple.com/join/XTuNEY4Y) | iOS or iPadOS 18+. Store availability varies by region. |
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 
@@ -120,12 +109,9 @@ macOS also supports [portable mode](docs/macos-portable.md) using the same app:
 create `torto-portable-data` beside the `.app` in a writable folder. Move the
 whole folder to carry its library and settings; the outer folder can have any name.
 
-Import a book from the shelf to start reading. On Android, tap the page to show the reader controls. For setup and platform-specific features, see the [Android guide](docs/android.md).
+Linux packages and checksums are available on GitHub only. If you installed the first Linux build of 0.12.0 or an older version, install the refreshed package manually once to enable update checks.
 
-In desktop Focus Mode:
-- Move between reading units with `↑` / `↓`, the mouse wheel, or the scrollbar.
-- Press `Space` for actions, `Tab` for passage chat, `1` / `2` for highlights and notes, `3` to split sentences, `4` to toggle table charts, and `Left Alt` for footnotes and formula symbol notes.
-- Press `Ctrl + F` to search the book and `Ctrl + ,` to configure layout, typography, translation, AI, OCR, shortcuts, and WebDAV sync.
+Press `Ctrl + F` to search a book and `Ctrl + ,` to open Settings. On macOS use `⌘` for these two shortcuts.
 
 ## Privacy
 
@@ -136,6 +122,8 @@ In desktop Focus Mode:
 - Submitting in-app feedback publishes your description, optional screenshots, and the reading context shown in the dialog to a public GitHub Issue via TortoTech's feedback service. See the [privacy policy](PRIVACY.md).
 
 ## Development
+
+The apps share a Rust core for parsing, layout and sync. Desktop uses egui, Android uses Kotlin and Jetpack Compose, and iOS uses SwiftUI and UIKit.
 
 Torto uses Rust `1.97.1`. The workspace package is `rebook-desktop`, producing the `Torto` application (`torto.exe` on Windows).
 
@@ -150,6 +138,7 @@ cargo test --locked --workspace
 
 The core reading pipeline is `parser → Reading IR → layout → renderer`. Architecture notes live in `docs/`:
 
+- [iOS and iPadOS builds](docs/ios.md) and [Linux packaging](docs/linux.md)
 - [Android app: Rust core + Kotlin, build and feature coverage](docs/android.md)
 - [Native rendering ADR](docs/adr-0001-native-epub-renderer.md) & [Parley evaluation](docs/parley-engine-evaluation.md)
 - [AI semantic layout](docs/ai-semantic-layout.md), [batching](docs/ai-layout-batching.md), and [scheduling](docs/ai-layout-scheduling.md)
@@ -183,7 +172,7 @@ Set `TORTO_FEEDBACK_URL` (ending in `/api/feedback`) at build time or runtime to
 
 ## Project status
 
-Torto is under active development. DRM-protected books are not supported. Original-layout PDFs use Classic Mode until local reflow or OCR content is available. The native renderer does not aim for full browser HTML/CSS compatibility, so complex fixed layouts, vertical writing, Ruby annotations, and interactive scripts may not render completely yet.
+Fixed-layout EPUBs and original PDF pages do not support Focus Mode. Complex positioning, vertical writing and scripts may render differently from the publisher’s design.
 
 Report reproducible issues in [GitHub Issues](https://github.com/TortoTech/torto/issues) with the book format, screenshots, and steps (please do not upload complete copyrighted books).
 

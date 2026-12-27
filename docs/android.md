@@ -2,6 +2,14 @@
 
 Android 已纳入 `torto` workspace；独立的 `torto-app` Flutter 仓库仅作为功能与交互参考。本次不迁移旧 App 的本地数据库、缓存、配置和密钥，也不保留 Dart/Flutter 桥接层。桌面端的现有文件名、同步协议和凭据标识保持兼容。
 
+## 安装与阅读
+
+在[官方下载页](https://tortotech.github.io/download/)选择 Android 安装包。系统要求 Android 8 或更高版本，常见手机选 ARM64，x86_64 设备选对应版本。
+
+- 书架的「导入」可选择文件或文件夹。选择文件夹后，按勾选的格式扫描所有子文件夹。
+- 轻点正文打开底部排版面板。流式阅读支持专注模式、左右滑动和上下滚动。
+- 在「布局样式」中切换书籍排版和 AI 排版。专注模式使用内置排版。AI 排版仅对使用内置排版的流式内容生效，详见[排版与主题](https://tortotech.github.io/guides/reading-layout/)。
+
 ## 边界
 
 ```text
