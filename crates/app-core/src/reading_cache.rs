@@ -253,12 +253,14 @@ impl Ticket {
         ACTIVE.sync_scope(self.clone(), f)
     }
     pub(crate) fn path(&self, group: &str, name: impl AsRef<Path>) -> PathBuf {
-        self.book
-            .0
-            .root
-            .join(self.generation.to_string())
-            .join(group)
-            .join(name)
+        let directory = self.book.0.root.join(self.generation.to_string()).join(group);
+        // Joining "" adds a trailing separator. Windows can reject a directory
+        // rename to that path with ERROR_INVALID_PARAMETER.
+        if name.as_ref().as_os_str().is_empty() {
+            directory
+        } else {
+            directory.join(name)
+        }
     }
     pub(crate) fn paths(&self) -> &AppPaths {
         &self.book.0.paths
@@ -507,6 +509,7 @@ mod tests {
                 ("terms", root.0.data_dir().join("translation-glossary-v1")),
             ] {
                 let dest = if v1 { old } else { id.path(group, "") };
+                assert_eq!(dest.as_os_str(), dest.parent().unwrap().join(dest.file_name().unwrap()).as_os_str());
                 fs::create_dir_all(dest.parent().unwrap()).unwrap();
                 fs::rename(book.0.root.join(group), dest).unwrap();
             }
