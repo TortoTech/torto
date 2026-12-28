@@ -644,9 +644,14 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
     let focus = reader.clone().focus_mode(true).await.unwrap();
     assert!(focus.info().focus_count >= 2);
     assert!(!focus.info().focus_bounds.is_empty());
+    let has_color = |page: &MobilePage| page.pixels.chunks_exact(4).any(|p| p == [30, 120, 70, 255]);
+    let has_gray = |page: &MobilePage| page.pixels.chunks_exact(4).any(|p| p == [97, 97, 97, 255]);
+    assert!(has_gray(&focus) && !has_color(&focus), "inactive image uses desktop luminance before the native fade");
     let next = reader.clone().turn(true).await.unwrap();
     assert_eq!(next.info().focus_index, 1);
+    assert!(has_gray(&next) && !has_color(&next));
     let image_focus = reader.clone().turn(true).await.unwrap();
+    assert!(has_color(&image_focus), "focusing the image restores the original pixels");
     assert_eq!(
         image_focus.info().focus_index,
         2,
@@ -655,7 +660,8 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
     reader.clone().turn(false).await.unwrap();
     let previous = reader.clone().turn(false).await.unwrap();
     assert_eq!(previous.info().focus_index, 0);
-    reader.clone().focus_mode(false).await.unwrap();
+    assert!(has_gray(&previous) && !has_color(&previous));
+    assert!(has_color(&reader.clone().focus_mode(false).await.unwrap()));
     let (x,y)=reader.with(|s|{
         let section=s.source.parse_section(0).map_err(error)?;
         let text=section.blocks.iter().flat_map(rebook_publication::Block::text_blocks).find(|b|b.content.iter().any(|i|matches!(i,rebook_publication::Inline::Text(t) if t.text.contains("Jump internally")))).unwrap();

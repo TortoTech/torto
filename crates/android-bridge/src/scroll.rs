@@ -299,6 +299,8 @@ pub(crate) fn visible_ranges(s: &ReaderState) -> Vec<SourceRange> {
 const RASTER_BUDGET: usize = 24 * 1024 * 1024;
 pub(crate) struct Cache {
     raster: Arc<MobilePage>,
+    sensitive: std::collections::HashSet<u64>,
+    colored: Option<Vec<u64>>,
     distance: f64,
     top: f32,
     height: f32,
@@ -358,17 +360,21 @@ fn bounds(unit: &interactions::FocusUnit) -> (f32, f32) {
     (rect.y,rect.y+rect.height)
 }
 pub(crate) fn active(s: &ReaderState) -> usize {
+    active_in(s, &s.focus_units)
+}
+
+fn active_in(s: &ReaderState, units: &[interactions::FocusUnit]) -> usize {
     s.focus_anchor
         .as_ref()
         .and_then(|a| {
-            s.focus_units.iter().position(|u| {
+            units.iter().position(|u| {
                 u.ranges
                     .iter()
                     .any(|r| r.start.spine == a.start.spine && r.start.node == a.start.node)
             })
         })
         .unwrap_or_else(|| {
-            s.focus_units
+            units
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
@@ -442,6 +448,22 @@ fn strip_size(s: &ReaderState) -> (u32, u32, f32, f32) {
         (viewport + 2 * pad) as f32 / scale,
     )
 }
+// Focus geometry and the dimming mask move on the host. A retained strip
+// only changes when an image, accent link or reference gains/loses focus.
+fn colored_owners(
+    unit: Option<&interactions::FocusUnit>,
+    sensitive: &std::collections::HashSet<u64>,
+) -> Option<Vec<u64>> {
+    let unit = unit?;
+    Some(
+        unit.ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .filter(|id| sensitive.contains(id))
+            .collect(),
+    )
+}
+
 fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
     let (width, height, mut top, mut logical_height) = strip_size(s);
     let v = s.session.viewport();
@@ -539,16 +561,24 @@ fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
             }
         }
     }
+    let units = interactions::arrange_focus_units(units, s.session.viewport().height as f32);
+    let sensitive = if s.focus() {
+        slices.iter().flat_map(|p| p.page.focus_color_owners()).collect()
+    } else {
+        Default::default()
+    };
+    let colored = colored_owners(units.get(active_in(s, &units)), &sensitive);
     let raster = if let Some(strip) = plan {
         strip.rasterize(previous.as_ref(), &slices, s.scroll_distance, scale, |y, rows| {
-            paint_band(s, &slices, transparent, width, rows, y)
+            paint_band(s, &slices, transparent, width, rows, y, None)
         })
     } else {
-        paint_band(s, &slices, transparent, width, height, top)
+        paint_band(s, &slices, transparent, width, height, top, colored.as_deref())
     };
-    let units=interactions::arrange_focus_units(units,s.session.viewport().height as f32);
     Ok(Cache {
         raster,
+        sensitive,
+        colored,
         distance: s.scroll_distance,
         top,
         height: logical_height,
@@ -567,7 +597,10 @@ fn paint_band(
     width: u32,
     height: u32,
     top: f32,
+    colored: Option<&[u64]>,
 ) -> Arc<MobilePage> {
+    let text = s.session.style().foreground;
+    let focus = colored.map(|owners| (owners, Color::from_rgba8(text.red, text.green, text.blue, 255)));
     let scale = s.session.viewport().raster_scale;
     let logical_height = height as f32 / scale;
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
@@ -636,8 +669,8 @@ fn paint_band(
                     f64::from(p.left + s.session.viewport().width as f32 / p.scale),
                     f64::from(p.origin + (top + logical_height - p.top).min(p.height) / p.scale),
                 );
-                p.page.paint_on_worker(scene, transform, clip, transparent, |request| resolve_image(s, request));
-                p.page.paint_footnote_icons_transformed(scene, reference_ink(s), transform);
+                p.page.paint_worker_content(scene, transform, clip, transparent, focus, |request| resolve_image(s, request));
+                p.page.paint_worker_markers(scene, reference_ink(s), transform, focus);
                 scene.pop_layer();
             }
         },
@@ -717,6 +750,15 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -
     shift_bounds(&mut marks, delta);
     shift_bounds(&mut thought_marks, delta);
     let index = active(s);
+    if s.focus() {
+        let colored = colored_owners(s.focus_units.get(index), &cache.sensitive);
+        if colored != cache.colored {
+            let transparent = s.session.book().metadata.layout != rebook_publication::RenditionLayout::PrePaginated;
+            cache.raster = paint_band(s, &cache.slices, transparent, cache.raster.width(),
+                cache.raster.height(), cache.top, colored.as_deref());
+            cache.colored = colored;
+        }
+    }
     s.focus_anchor = s
         .focus_units
         .get(index)

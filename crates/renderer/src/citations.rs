@@ -175,6 +175,17 @@ mod tests {
         let mut plain = anyrender::Scene::new();
         display.paint_all_footnote_icons(&mut plain, body, 17.0);
         assert_eq!(inactive.commands, plain.commands);
+        let mut mobile = anyrender::Scene::new();
+        let transform = Affine::translate((17.0, 0.0));
+        display.paint_worker_markers(&mut mobile, normal, transform, Some((&[], body)));
+        assert_eq!(mobile.commands, inactive.commands);
+        let mut mobile_active = anyrender::Scene::new();
+        let owners = [source_block_identity(&partial)];
+        display.paint_worker_markers(&mut mobile_active, normal, transform, Some((&owners, body)));
+        let mut full_color = anyrender::Scene::new();
+        display.paint_all_footnote_icons(&mut full_color, normal, 17.0);
+        assert_eq!(mobile_active.commands, full_color.commands);
+        assert_ne!(mobile_active.commands, mobile.commands);
         let mut highlight = anyrender::Scene::new();
         display.paint_focus_footnote_icons_with_unfocused(
             &mut highlight, &[], normal, Some(UnfocusedMarkers::Websites(body)), None, 17.0,
