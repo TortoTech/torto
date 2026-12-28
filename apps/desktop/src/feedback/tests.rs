@@ -12,6 +12,7 @@ fn draft() -> Draft {
             description: "统一版式下出现重复的表格背景。".into(),
             screenshots: Vec::new(),
             section_archive: None,
+            ebook: None,
             context: seed.context,
         },
     }
@@ -70,7 +71,7 @@ fn opening_waits_for_context_and_restored_images_before_painting_a_stable_form()
             assert!(!render(&mut feature).0, "restored screenshot placeholders must not resize the visible dialog");
         }
         let pending = feature.image_task.take_pending().unwrap();
-        feature.complete_images(TaskResult { id: pending.id, result: Ok(vec![image]) });
+        feature.complete_images(TaskResult { id: pending.id, result: Ok(screenshots::Attachments { images: vec![image], ebook: None }) });
         let mut first_visible = None;
         for _ in 0..10 {
             let (painted, rect) = render(&mut feature);
@@ -499,14 +500,14 @@ fn screenshot_batches_share_the_three_image_limit_and_reject_stale_completions()
     let first = feature.image_task.take_pending().unwrap();
     feature.complete_images(TaskResult {
         id: first.id,
-        result: Ok(vec![make(), make(), make()]),
+        result: Ok(screenshots::Attachments { images: vec![make(), make(), make()], ebook: None }),
     });
     assert_eq!(feature.draft.as_ref().unwrap().payload.screenshots.len(), 3);
     feature.begin_paste_images(crate::platform::ClipboardContent::Images(Vec::new()));
     let extra = feature.image_task.take_pending().unwrap();
     feature.complete_images(TaskResult {
         id: extra.id,
-        result: Ok(vec![make()]),
+        result: Ok(screenshots::Attachments { images: vec![make()], ebook: None }),
     });
     assert_eq!(feature.image_error.as_deref(), Some("limit"));
     assert_eq!(feature.draft.as_ref().unwrap().payload.screenshots.len(), 3);
@@ -519,7 +520,7 @@ fn screenshot_batches_share_the_three_image_limit_and_reject_stale_completions()
     feature.open(OpenContext::shelf(&egui::Context::default()));
     feature.complete_images(TaskResult {
         id: old.id,
-        result: Ok(vec![make()]),
+        result: Ok(screenshots::Attachments { images: vec![make()], ebook: None }),
     });
     assert!(feature.prepared_images.is_empty());
 }
@@ -858,4 +859,37 @@ fn reopening_an_unsent_draft_refreshes_context_but_preserves_the_description() {
     assert_eq!(ready.payload.description, original.payload.description);
     assert_eq!(ready.payload.context.app.version, "new-context");
     assert!(!feature.locked);
+}
+
+#[test]
+fn mixed_attachments_round_trip_in_a_feature_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("screen.png");
+    image::RgbaImage::new(8, 8).save(&png).unwrap();
+    let epub = dir.path().join("broken.epub");
+    std::fs::write(&epub, b"corrupt").unwrap();
+    let mut draft = draft();
+    draft.payload.kind = Kind::Feature;
+    let mut feature = FeedbackFeature {
+        draft: Some(draft),
+        ..Default::default()
+    };
+    feature.image_task.begin(screenshots::Source::Pick);
+    let pending = feature.image_task.take_pending().unwrap();
+    feature.complete_images(TaskResult {
+        id: pending.id,
+        result: screenshots::prepare_files(&[png, epub.clone()]),
+    });
+    let path = dir.path().join("editor.json");
+    let store = feature.draft.unwrap();
+    rebook_app_core::feedback::store::save(&path, &store).unwrap();
+    let restored = rebook_app_core::feedback::store::load(&path, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.payload.kind, Kind::Feature);
+    assert_eq!(restored.payload.screenshots.len(), 1);
+    assert_eq!(restored.payload.ebook.unwrap().format, "epub");
+    assert!(
+        matches!(screenshots::prepare_files(&[epub.clone(), epub]), Err(code) if code == "ebook_limit")
+    );
 }

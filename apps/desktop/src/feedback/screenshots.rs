@@ -11,48 +11,72 @@ pub(super) enum Source {
     Restore(Vec<Screenshot>),
 }
 
-pub(crate) type Message = TaskResult<Vec<Prepared>>;
+#[derive(Default)]
+pub(crate) struct Attachments {
+    pub(super) images: Vec<Prepared>,
+    pub(super) ebook: Option<rebook_app_core::feedback::ebook::Ebook>,
+}
+
+pub(crate) type Message = TaskResult<Attachments>;
 pub(crate) type PreviewMessage = TaskResult<egui::ColorImage>;
 pub(crate) struct Prepared {
     pub(super) screenshot: Screenshot,
     pub(super) thumbnail: egui::ColorImage,
 }
 
-pub(super) async fn prepare(source: Source) -> Result<Vec<Prepared>, String> {
-    if let Source::Pick = source {
-        let paths = rfd::AsyncFileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-            .pick_files()
-            .await;
-        return tokio::task::spawn_blocking(move || {
-            let Some(paths) = paths else {
-                return Ok(Vec::new());
-            };
-            if paths.len() > MAX_IMAGES {
-                return Err("limit".into());
+pub(super) fn prepare_files(paths: &[std::path::PathBuf]) -> Result<Attachments, String> {
+    use rebook_app_core::feedback::ebook::Ebook;
+    let mut result = Attachments::default();
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("image")?;
+        if rebook_formats::BookFormat::from_file_name(name).is_some() {
+            if result.ebook.is_some() {
+                return Err("ebook_limit".into());
             }
-            paths
-                .into_iter()
-                .map(|path| {
-                    if std::fs::metadata(path.path()).map_err(|_| "image")?.len() > 20 * 1024 * 1024
-                    {
-                        return Err("image".into());
-                    }
-                    let mut reader = image::ImageReader::open(path.path())
-                        .map_err(|_| "image")?
-                        .with_guessed_format()
-                        .map_err(|_| "image")?;
-                    let mut limits = image::Limits::default();
-                    limits.max_alloc = Some(64 * 1024 * 1024);
-                    limits.max_image_width = Some(8192);
-                    limits.max_image_height = Some(8192);
-                    reader.limits(limits);
-                    encode(reader.decode().map_err(|_| "image")?)
-                })
-                .collect()
-        })
-        .await
-        .map_err(|_| "image".to_owned())?;
+            result.ebook = Some(Ebook::read(path, name)?);
+            continue;
+        }
+        if result.images.len() >= MAX_IMAGES {
+            return Err("limit".into());
+        }
+        if std::fs::metadata(path).map_err(|_| "image")?.len() > 20 * 1024 * 1024 {
+            return Err("image".into());
+        }
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|_| "image")?
+            .with_guessed_format()
+            .map_err(|_| "image")?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        reader.limits(limits);
+        result
+            .images
+            .push(encode(reader.decode().map_err(|_| "image")?)?);
+    }
+    Ok(result)
+}
+
+pub(super) async fn prepare(source: Source) -> Result<Attachments, String> {
+    if let Source::Pick = source {
+        let mut extensions = vec!["png", "jpg", "jpeg", "webp", "bmp"];
+        extensions.extend_from_slice(rebook_app_core::feedback::ebook::EXTENSIONS);
+        let paths = rfd::AsyncFileDialog::new()
+            .add_filter("Images & ebooks", &extensions)
+            .pick_files()
+            .await
+            .unwrap_or_default();
+        let paths: Vec<_> = paths
+            .into_iter()
+            .map(|file| file.path().to_owned())
+            .collect();
+        return tokio::task::spawn_blocking(move || prepare_files(&paths))
+            .await
+            .map_err(|_| "image".to_owned())?;
     }
     tokio::task::spawn_blocking(move || match source {
         Source::Clipboard(crate::platform::ClipboardContent::Images(images)) => {
@@ -76,6 +100,10 @@ pub(super) async fn prepare(source: Source) -> Result<Vec<Prepared>, String> {
     })
     .await
     .map_err(|_| "image".to_owned())?
+    .map(|images| Attachments {
+        images,
+        ebook: None,
+    })
 }
 
 /// Encode clipboard pixels as feedback screenshots.

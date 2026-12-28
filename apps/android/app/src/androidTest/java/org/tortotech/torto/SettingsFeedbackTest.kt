@@ -75,6 +75,13 @@ class SettingsFeedbackTest {
             click("返回");await("settings returns from about"){label("关于")!=null}
             click("返回");await("profile returns"){label("反馈问题")!=null}
             click("反馈问题");await("feedback loads"){feedback!!.state.value.visible&&!feedback!!.state.value.loading};assertFalse(feedback!!.state.value.valid)
+            await("feedback entry is visible") { label("添加附件") != null }
+            instrumentation.waitForIdleSync()
+            shot("feedback-bug-hint.png")
+            click("添加附件")
+            await("one menu offers both images and ebooks") { label("图片") != null && label("电子书") != null }
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            await("attachment menu closes without dismissing feedback") { label("添加附件") != null && label("电子书") == null }
             // A blocked storage queue must never delay character counts or button feedback.
             val native=FeedbackModel::class.java.getDeclaredField("session").apply {isAccessible=true}.get(feedback) as org.tortotech.torto.core.MobileFeedback
             val stale=native.snapshot()
@@ -129,8 +136,23 @@ class SettingsFeedbackTest {
             assertNull(label("附带信息"))
             assertNull(label("设备"))
             assertEquals("shelf",org.json.JSONObject(feedback!!.state.value.context).getString("source"));shot("feedback-form-light.png")
+            click("功能")
+            await("feature feedback selected") { feedback!!.state.value.kind == "feature" }
+            val attachment = File.createTempFile("unreadable-", ".epub", context.cacheDir)
+            try {
+                attachment.writeText("damaged")
+                instrumentation.runOnMainSync {
+                    feedback!!.setEbook(context, android.net.Uri.fromFile(attachment))
+                }
+                await("feature accepts a damaged book") { feedback!!.state.value.ebookLabel != null && !feedback!!.state.value.working }
+            } finally { attachment.delete() }
+            click("缺陷")
+            await("switching to bug retains ebook") { feedback!!.state.value.kind == "bug" && label("移除电子书") != null }
             click("返回");await("feedback closes"){!feedback!!.state.value.visible}
             click("反馈问题");await("draft restores"){feedback!!.state.value.visible&&!feedback!!.state.value.loading&&feedback!!.state.value.description==description}
+            await("draft restores attachment") { label("移除电子书") != null }
+            click("移除电子书")
+            await("remove clears the attachment") { feedback!!.state.value.ebookLabel == null && !feedback!!.state.value.working }
             click("返回");await("feedback closes again"){!feedback!!.state.value.visible}
             val fixture=File(context.cacheDir,"feedback-location.fb2");fixture.writeText("""<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Feedback location fixture</book-title><lang>en</lang></title-info></description><body><section><title><p>Chapter one</p></title><p>Reading position remains unchanged when reporting a problem.</p><p>A second paragraph is available for focus navigation.</p></section></body></FictionBook>""")
             val book=core.importBook(fixture.absolutePath).first {it.title=="Feedback location fixture"};imported=book.id;fixture.delete()

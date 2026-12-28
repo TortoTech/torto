@@ -37,6 +37,7 @@ pub fn new_draft(context: Context) -> Result<Draft, String> {
             description: String::new(),
             screenshots: vec![],
             section_archive: None,
+            ebook: None,
             context,
         },
     })
@@ -47,6 +48,7 @@ pub fn validate(draft: &Draft, submitted: bool) -> Result<(), String> {
         || uuid::Uuid::parse_str(&draft.payload.request_id).is_err()
         || draft.payload.description.encode_utf16().count() > 10000
         || submitted && !super::model::valid_description(&draft.payload.description)
+        || draft.payload.ebook.as_ref().is_some_and(|book| !book.valid())
         || draft.payload.screenshots.len() > images::MAX_IMAGES
     {
         return Err("storage".into());
@@ -59,7 +61,7 @@ pub fn validate(draft: &Draft, submitted: bool) -> Result<(), String> {
 pub fn load(path: &Path, submitted: bool) -> Result<Option<Draft>, String> {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.len() <= 12 * 1024 * 1024 => {}
+        Ok(m) if m.len() <= super::MAX_REQUEST_BYTES as u64 => {}
         _ => return Err("storage".into()),
     }
     let draft = serde_json::from_slice(&std::fs::read(path).map_err(|_| "storage")?)

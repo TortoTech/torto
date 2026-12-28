@@ -13,6 +13,8 @@ pub struct Payload {
     pub screenshots: Vec<Screenshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_archive: Option<SectionArchive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebook: Option<super::ebook::Ebook>,
     pub context: Context,
 }
 

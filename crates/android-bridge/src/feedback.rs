@@ -41,6 +41,7 @@ pub struct FeedbackState {
     pub has_section_archive: bool,
     pub includes_pdf_page: bool,
     pub include_section_archive: bool,
+    pub ebook_label: Option<String>,
     pub images: Vec<FeedbackImage>,
     pub context: String,
     pub status: String,
@@ -102,6 +103,7 @@ fn record(s: &State) -> FeedbackState {
         has_section_archive: s.available_section_archive.is_some(),
         includes_pdf_page: s.available_section_archive.as_ref().is_some_and(data::SectionArchive::includes_pdf_page),
         include_section_archive: s.include_section_archive,
+        ebook_label: s.draft.payload.ebook.as_ref().map(|book| book.label()),
         images: s
             .thumbnails
             .iter()
@@ -391,6 +393,31 @@ impl MobileFeedback {
         })
         .await
     }
+    pub async fn set_ebook(
+        self: Arc<Self>,
+        path: Option<String>,
+        name: String,
+    ) -> Result<FeedbackState> {
+        work(move || {
+            let ebook = path
+                .as_deref()
+                .map(|path| {
+                    rebook_app_core::feedback::ebook::Ebook::read(std::path::Path::new(path), &name)
+                })
+                .transpose()
+                .map_err(error)?;
+            let mut state = self.state.lock().map_err(error)?;
+            if !state.locked && !state.busy && state.issue.is_none() {
+                let mut draft = state.draft.clone();
+                draft.payload.ebook = ebook;
+                store::save(&self.root.join("editor.json"), &draft).map_err(error)?;
+                state.draft = draft;
+                state.error = None;
+            }
+            Ok(record(&state))
+        })
+        .await
+    }
     pub async fn add_image(self: Arc<Self>, path: String) -> Result<FeedbackState> {
         work(move || {
             {
@@ -617,6 +644,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(edited.valid);
+        let path = root.join("confidential.epub");
+        std::fs::write(&path, b"broken").unwrap();
+        let selected = form.clone()
+            .set_ebook(Some(path.to_string_lossy().into()), "confidential.epub".into())
+            .await.unwrap();
+        assert!(selected.ebook_label.is_some());
+        for kind in ["bug", "feature"] {
+            let changed = form.clone().edit(kind.into(), edited.description.clone()).await.unwrap();
+            assert_eq!(changed.ebook_label, selected.ebook_label);
+        }
+        std::fs::remove_file(path).unwrap();
         let image = root.join("feedback-source.png");
         image::RgbaImage::from_pixel(40, 30, image::Rgba([7, 193, 96, 255]))
             .save(&image)
@@ -646,6 +684,7 @@ pub(crate) mod tests {
         let draft = restored.clone().snapshot().await.unwrap();
         assert_eq!(draft.description, edited.description);
         assert_eq!(draft.images.len(), 2);
+        assert_eq!(draft.ebook_label, selected.ebook_label);
         let context: serde_json::Value = serde_json::from_str(&draft.context).unwrap();
         assert_eq!(context["source"], "shelf");
         assert!(context.get("book").is_none());
@@ -686,10 +725,13 @@ pub(crate) mod tests {
                         size = value.trim().parse::<usize>().unwrap();
                     }
                 }
-                assert!(size <= 9 * 1024 * 1024);
+                assert!(size <= rebook_app_core::feedback::MAX_REQUEST_BYTES);
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
                 let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["type"], "feature");
+                assert_eq!(payload["ebook"], serde_json::json!({"format":"epub","data":"YnJva2Vu"}));
+                assert_eq!(payload["screenshots"].as_array().unwrap().len(), 2);
                 copies.lock().unwrap().push(body);
                 let result=if index==0 {serde_json::json!({"requestId":payload["requestId"],"status":"pending"})}else{serde_json::json!({"requestId":payload["requestId"],"status":"submitted","issue":{"number":12345,"url":"https://github.com/TortoTech/torto/issues/12345"}})}.to_string();
                 let status = if index == 0 { "202 Accepted" } else { "200 OK" };

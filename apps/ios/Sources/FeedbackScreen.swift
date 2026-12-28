@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import PhotosUI
 import SwiftUI
 import ImageIO
@@ -14,6 +15,8 @@ struct FeedbackScreen: View {
     @State private var report: FeedbackState?
     @State private var kind = "bug"
     @State private var draft = ""
+    @State private var choosingPhotos = false
+    @State private var choosingEbook = false
     @State private var photos: [PhotosPickerItem] = []
     @State private var busy = false
     @State private var error: String?
@@ -41,13 +44,22 @@ struct FeedbackScreen: View {
                             category("feature", mobileText("功能", "Feature"))
                         }.disabled(report.locked || busy)
                         VStack(alignment: .leading, spacing: 4) {
-                            TextField(kind == "bug" ? mobileText("发生了什么？如何重现？", "What happened? How can we reproduce it?") :
-                                        mobileText("希望增加什么功能？", "What feature would help?"), text: $draft, axis: .vertical)
-                                .font(.system(size: 16)).focused($focused).lineLimit(1...12).padding(16)
+                            let hint = kind == "bug" ? mobileText("发生了什么？如何重现？\n若涉及电子书打开问题、加载问题，请在附件添加电子书，这样问题会被更快解决。", "What happened? How can we reproduce it?\nIf a book won’t open or load, attach it to help us resolve the issue faster.") :
+                                mobileText("希望增加什么功能？", "What feature would help?")
+                            TextField("", text: $draft, axis: .vertical)
+                                .focused($focused).lineLimit(1...12)
+                                .overlay(alignment: .topLeading) {
+                                    if draft.isEmpty {
+                                        Text(hint).foregroundStyle(.placeholder).fixedSize(horizontal: false, vertical: true)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .font(.system(size: 16)).padding(16)
                                 .frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
                                 .background(palette.surface, in: .rect(cornerRadius: 5))
                                 .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(focused ? palette.accent : palette.controlOutline) }
                                 .accessibilityLabel(mobileText("反馈内容", "Feedback description"))
+                                .accessibilityHint(draft.isEmpty ? hint : "")
                                 .disabled(report.locked || busy)
                             Text(mobileText("至少 10 个非空白字符", "At least 10 non-whitespace characters") + " · \(validation.count)/5000")
                                 .font(.system(size: 12)).foregroundStyle(validation.count > 5000 ? .red : palette.secondary)
@@ -60,7 +72,7 @@ struct FeedbackScreen: View {
                                 perform { try await $0.setIncludeSectionArchive(include: include) }
                             })).disabled(report.locked || busy)
                         }
-                        screenshots(report)
+                        attachments(report)
                     }
                 }
                 VStack(spacing: 8) {
@@ -107,6 +119,19 @@ struct FeedbackScreen: View {
         } message: {
             Text(publicationNotice)
         }
+        .fileImporter(isPresented: $choosingEbook, allowedContentTypes: [.data]) { result in
+            switch result {
+            case .success(let url):
+                perform { session in
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do { return try await session.setEbook(path: url.path, name: url.lastPathComponent) }
+                    catch { throw NSError(domain: "Feedback", code: 1, userInfo: [NSLocalizedDescriptionKey: feedbackError("ebook")]) }
+                }
+            case .failure(let failure):
+                if (failure as NSError).code != NSUserCancelledError { error = feedbackError("ebook") }
+            }
+        }
         .task(id: previewIndex) {
             guard let index = previewIndex, let session else { return }
             do {
@@ -139,6 +164,8 @@ struct FeedbackScreen: View {
         }
         .onChange(of: draft) { _, _ in scheduleDraft() }
         .onChange(of: kind) { _, _ in scheduleDraft() }
+        .photosPicker(isPresented: $choosingPhotos, selection: $photos,
+                      maxSelectionCount: max(1, 3 - (report?.images.count ?? 0)), matching: .images)
         .onChange(of: photos) { _, chosen in if !chosen.isEmpty { addPhotos(chosen) } }
     }
 
@@ -153,7 +180,7 @@ struct FeedbackScreen: View {
         }.buttonStyle(MobileInkButtonStyle()).accessibilityAddTraits(kind == id ? .isSelected : [])
     }
 
-    private func screenshots(_ report: FeedbackState) -> some View {
+    private func attachments(_ report: FeedbackState) -> some View {
         let palette = MobilePalette(scheme)
         return ScrollView(.horizontal) {
             HStack(spacing: 12) {
@@ -174,12 +201,27 @@ struct FeedbackScreen: View {
                         }
                     }
                 }
-                if !report.locked, report.images.count < 3 {
-                    PhotosPicker(selection: $photos, maxSelectionCount: 3 - report.images.count, matching: .images) {
-                        HStack(spacing: 8) {
-                            MobileIcon("image", size: 24)
-                            Text(mobileText("添加截图", "Add screenshots")).font(.system(size: 14, weight: .medium))
-                        }.padding(.horizontal, 14).frame(minHeight: 40)
+                if let label = report.ebookLabel {
+                    VStack {
+                        Text(label)
+                        if !report.locked {
+                            Button(mobileText("移除电子书", "Remove ebook")) {
+                                perform { try await $0.setEbook(path: nil, name: "") }
+                            }.font(.system(size: 13))
+                        }
+                    }
+                }
+                if !report.locked, report.images.count < 3 || report.ebookLabel == nil {
+                    Menu {
+                        if report.images.count < 3 {
+                            Button(mobileText("图片", "Images")) { focused = false; choosingPhotos = true }
+                        }
+                        if report.ebookLabel == nil {
+                            Button(mobileText("电子书", "Ebook")) { focused = false; choosingEbook = true }
+                        }
+                    } label: {
+                        Text(mobileText("添加附件", "Add attachment")).font(.system(size: 14, weight: .medium))
+                            .padding(.horizontal, 14).frame(minHeight: 40)
                             .overlay { Capsule().strokeBorder(palette.controlOutline) }.contentShape(Capsule())
                     }.buttonStyle(MobileInkButtonStyle())
                 }
@@ -222,8 +264,8 @@ struct FeedbackScreen: View {
 
     private var publicationNotice: String {
         let details = mobileText(
-            "Torto 会公开发布反馈、所选截图、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
-            "Torto will publish your report, selected screenshots, device and app details. Reader reports also include book details and reading position. Remove private information first."
+            "Torto 会公开发布反馈、所选附件、设备和应用信息。阅读页反馈还包含书籍信息和阅读位置。请先移除私人信息。",
+            "Torto will publish your report, selected attachments, device and app details. Reader reports also include book details and reading position. Remove private information first."
         )
         guard report?.includeSectionArchive == true, kind == "bug" else { return details }
         if report?.includesPdfPage == true {
@@ -237,6 +279,7 @@ struct FeedbackScreen: View {
         case "network": mobileText("无法连接反馈服务，内容已保留，请检查网络后重试", "Cannot connect. Your report was saved. Check your connection and try again.")
         case "rate_limited": mobileText("提交过于频繁，请稍后重试", "Too many submissions. Please try again later.")
         case "invalid": mobileText("请修改反馈内容后重新提交", "Please check your report and submit it again.")
+        case "ebook": mobileText("请选择支持的电子书文件，大小不超过 32 MiB。", "Choose a supported ebook up to 32 MiB.")
         case "image": mobileText("请选择不超过 20 MiB 的有效图片", "Choose a valid image up to 20 MiB.")
         case "limit": mobileText("最多添加三张截图", "Attach up to three screenshots.")
         case "storage": mobileText("无法保存或读取反馈草稿", "Could not save or restore the draft.")
