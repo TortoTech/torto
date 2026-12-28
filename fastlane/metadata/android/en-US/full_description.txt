@@ -1,0 +1,10 @@
+Torto is an ebook reader built in Rust. Import your own books from a file or folder and start reading without an account.
+
+In Focus mode, a swipe brings the next paragraph into focus and dims the surrounding text. Short passages stay near the middle of the screen. If a paragraph runs longer than the screen, scroll through it before moving on. For a dense passage, put each sentence on its own line without changing the rest of the book.
+
+• Switch between Focus mode, horizontal pages and vertical scrolling in reflowable books.
+• Look up footnotes, highlight passages and revisit notes in context.
+• Read fixed-layout EPUBs and PDFs in their original layout.
+• Sync your library and reading progress with a WebDAV server you choose.
+
+Optional translation and AI features send selected content to the service you configure. You can read your books without setting up these services.

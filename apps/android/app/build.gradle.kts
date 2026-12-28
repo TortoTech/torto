@@ -10,9 +10,18 @@ fun releaseVersionField(field: String) = providers.exec {
 }.standardOutput.asText.get().trim()
 val appVersion = releaseVersionField("version")
 val verifierVersion=Regex("""name = "rustls-platform-verifier-android"\s+version = ["]([^"]+)["]""").find(repositoryRoot.resolve("Cargo.lock").readText())!!.groupValues[1]
+require(verifierVersion == "0.2.0") { "Refresh third_party/rustls-platform-verifier from the locked Android verifier source" }
+val fdroid = providers.gradleProperty("fdroid").orElse("false").get().toBooleanStrict()
 val appVersionCode = releaseVersionField("android").toInt()
 val rustAbis = providers.gradleProperty("rustAbis").orElse("arm64-v8a").get().split(",")
 require(rustAbis.isNotEmpty() && rustAbis.distinct().size == rustAbis.size && rustAbis.all { it in setOf("arm64-v8a", "x86_64") }) { "Unsupported or duplicate Android ABI" }
+if (fdroid) {
+    require(rustAbis.size == 1) { "Build one F-Droid ABI at a time" }
+    require('-' !in appVersion) { "F-Droid only distributes stable versions" }
+    require(providers.gradleProperty("fdroidVersionCode").get().toInt() == appVersionCode) {
+        "Run python3 scripts/release_version.py fdroid to refresh the F-Droid version code"
+    }
+}
 // Exercise the production Rust library in the isolated, debug-signed preview.
 val releaseNativePreview = providers.gradleProperty("releaseNativePreview").orElse("false").get().toBooleanStrict()
 // Optional direct-download artifact; default mmap loading avoids a second copy
@@ -43,18 +52,23 @@ val notices = tasks.register<Exec>("generateOpenSourceNotices") {
     val metadataFile=layout.buildDirectory.file("generated/notices/artifacts.json")
     val outputFile=layout.buildDirectory.file("generated/notices/assets/open-source.json")
     inputs.file(repositoryRoot.resolve("scripts/android-notices.py"))
-    inputs.dir(rootProject.file("third_party/material-symbols"))
+    inputs.dir(rootProject.file("third_party"))
     inputs.files(repositoryRoot.resolve("Cargo.lock"),repositoryRoot.resolve("Cargo.toml"),repositoryRoot.resolve("LICENSE"),repositoryRoot.resolve("crates/math/LICENSE-NEWCM"),file("build.gradle.kts"))
     outputs.file(outputFile)
     workingDir(repositoryRoot)
     doFirst {
-        val artifacts=configurations.getByName("releaseRuntimeClasspath").resolvedConfiguration.resolvedArtifacts.map {artifact->mapOf("group" to artifact.moduleVersion.id.group,"name" to artifact.moduleVersion.id.name,"version" to artifact.moduleVersion.id.version,"file" to artifact.file.absolutePath)}
+        val artifacts = configurations.getByName("releaseRuntimeClasspath").incoming.artifactView {
+            componentFilter { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+        }.artifacts.artifacts.map { artifact ->
+            val id = artifact.id.componentIdentifier as org.gradle.api.artifacts.component.ModuleComponentIdentifier
+            mapOf("group" to id.group, "name" to id.module, "version" to id.version, "file" to artifact.file.absolutePath)
+        }
         metadataFile.get().asFile.apply {parentFile.mkdirs();writeText(JsonOutput.toJson(artifacts))}
         commandLine("python3","scripts/android-notices.py","--artifacts",metadataFile.get().asFile.absolutePath,"--gradle-home",gradle.gradleUserHomeDir.absolutePath,"--output",outputFile.get().asFile.absolutePath)
     }
 }
 tasks.named("preBuild").configure {dependsOn(notices)}
-val signingFile = providers.environmentVariable("TORTO_ANDROID_KEYSTORE").orNull
+val signingFile = if (fdroid) null else providers.environmentVariable("TORTO_ANDROID_KEYSTORE").orNull
 android {
     namespace = "org.tortotech.torto"
     compileSdk = 37
@@ -65,8 +79,10 @@ android {
         resValue("string", "app_name", "Torto")
         minSdk = 26
         targetSdk = 36
-        versionCode = appVersionCode
+        // F-Droid indexes each ABI separately. Match its VercodeOperation for stable tags.
+        versionCode = if (fdroid && rustAbis.single() == "x86_64") appVersionCode - 1 else appVersionCode
         versionName = appVersion
+        buildConfigField("boolean", "FDROID", fdroid.toString())
         if (rustAbis.size == 1) ndk { abiFilters += rustAbis }
         testInstrumentationRunner = "org.tortotech.torto.TortoTestRunner"
     }
@@ -96,11 +112,12 @@ android {
         }
     }
 
-    buildFeatures { compose = true; resValues = true }
+    buildFeatures { buildConfig = true; compose = true; resValues = true }
     androidResources { localeFilters += setOf("zh", "en") }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/notices/assets").get().asFile)
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/brand").get().asFile)
     listOf("debug", "release").forEach { variant ->
+        if (!fdroid) sourceSets[variant].manifest.srcFile("src/direct/AndroidManifest.xml")
         val native = nativeVariant(variant)
         sourceSets[variant].kotlin.directories += layout.buildDirectory.dir("generated/rust/$native/kotlin").get().asFile.absolutePath
         sourceSets[variant].jniLibs.srcDir(layout.buildDirectory.dir("generated/rust/$native/jniLibs").get().asFile)
@@ -121,7 +138,7 @@ dependencies {
     implementation("androidx.customview:customview:1.2.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
-    implementation("org.rustls:rustls-platform-verifier:$verifierVersion")
+    implementation(project(":rustls-platform-verifier"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.7.0")

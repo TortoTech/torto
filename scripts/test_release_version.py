@@ -17,6 +17,19 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertGreater(android[1], 11000)
         self.assertGreater(msi[1], (0, 11, 0))
 
+    def test_fdroid_stable_tag_matches_gradle_code(self):
+        version = release.workspace_version()
+        if release.version_parts(version)[-1] == 99:
+            text = (release.ROOT / 'apps/android/gradle.properties').read_text(encoding='utf-8')
+            self.assertEqual(text, release.fdroid_properties(text, version),
+                             "Run python3 scripts/release_version.py fdroid before tagging")
+        sample = 'other=value\nfdroidVersionCode=1200099\n'
+        self.assertEqual(release.fdroid_properties(sample, '0.12.1'),
+                         'other=value\nfdroidVersionCode=1200199\n')
+        for bad in ('', sample * 2):
+            with self.assertRaises(ValueError):
+                release.fdroid_properties(bad, '0.12.1')
+
     def test_macos_bundle_keeps_numeric_metadata_and_exact_prerelease(self):
         with tempfile.TemporaryDirectory() as temp:
             info = Path(temp) / 'Info.plist'

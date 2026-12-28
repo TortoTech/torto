@@ -48,6 +48,16 @@ def android_version_code(version):
     return code
 
 
+def fdroid_properties(properties, version):
+    """Expose a literal code for fdroid checkupdates without executing upstream code."""
+    updated, count = re.subn(r"^fdroidVersionCode=[0-9]+$",
+                             f"fdroidVersionCode={android_version_code(version)}",
+                             properties, flags=re.M)
+    if count != 1:
+        raise ValueError("Expected one fdroidVersionCode in apps/android/gradle.properties")
+    return updated
+
+
 def msi_version(version):
     major, minor, patch, stage = version_parts(version)
     build = patch * 100 + stage
@@ -78,7 +88,7 @@ def set_macos_version(info_plist, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("field", choices=["version", "android", "msi", "msix", "macos"])
+    parser.add_argument("field", choices=["version", "android", "fdroid", "msi", "msix", "macos"])
     parser.add_argument("--tag")
     parser.add_argument("--plist", type=Path)
     args = parser.parse_args()
@@ -87,7 +97,10 @@ def main():
         version_parts(version)
         if args.tag and release_version(args.tag) != version:
             raise ValueError(f"Tag {args.tag} must match workspace version v{version}")
-        if args.field == "macos":
+        if args.field == "fdroid":
+            path = ROOT / "apps/android/gradle.properties"
+            path.write_text(fdroid_properties(path.read_text(encoding="utf-8"), version), encoding="utf-8")
+        elif args.field == "macos":
             if args.plist is None:
                 raise ValueError("Expected --plist for macOS bundle metadata")
             set_macos_version(args.plist, version)
