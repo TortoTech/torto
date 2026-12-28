@@ -1,6 +1,5 @@
 use kurbo::{Affine, BezPath, Rect, RoundedRect, Shape};
 use peniko::{Color, Fill};
-use vello::Scene;
 
 use crate::preferences::FocusStyle;
 use crate::reader::{
@@ -82,7 +81,7 @@ impl DesktopReader {
 
     pub(super) fn paint_focus_surroundings(
         &self,
-        scene: &mut Scene,
+        scene: &mut impl anyrender::PaintScene,
         viewport: ScrollViewportState,
         padding: f32,
     ) {

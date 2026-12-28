@@ -581,7 +581,7 @@ impl DesktopReader {
                 f64::from(viewport.size.y),
             );
             let mut backdrop = Scene::new();
-            let bounds = self.paint_scroll_backdrop(&mut backdrop, viewport, padding);
+            let bounds = self.paint_scroll_backdrop(&mut VelloScene::new(&mut backdrop), viewport, padding);
             result.dynamic(
                 backdrop,
                 measured_clip(window, Some(bounds)),
@@ -639,7 +639,7 @@ impl DesktopReader {
                 foreground_layers.dynamic(foreground, foreground_clip, offset);
             }
             let mut overlays = Scene::new();
-            let bounds = self.paint_scroll_overlays(&mut overlays, &layout, viewport, padding);
+            let bounds = self.paint_scroll_overlays(&mut VelloScene::new(&mut overlays), &layout, viewport, padding);
             result.dynamic(
                 overlays,
                 measured_clip(window, Some(bounds)),
@@ -648,14 +648,14 @@ impl DesktopReader {
             result.layers.extend(text_layers.layers);
             result.layers.extend(foreground_layers.layers);
             let mut bridges = Scene::new();
-            let bounds = self.paint_scroll_bridges(&mut bridges, &layout, viewport, padding);
+            let bounds = self.paint_scroll_bridges(&mut VelloScene::new(&mut bridges), &layout, viewport, padding);
             result.dynamic(
                 bridges,
                 measured_clip(window, Some(bounds)),
                 (preview_x, 0.0),
             );
             let mut surroundings = Scene::new();
-            self.paint_focus_surroundings(&mut surroundings, viewport, padding);
+            self.paint_focus_surroundings(&mut VelloScene::new(&mut surroundings), viewport, padding);
             result.dynamic(surroundings, window, (preview_x, 0.0));
         } else {
             let cached = self.page_scene_layers();

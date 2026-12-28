@@ -829,28 +829,24 @@ fn save_draft(path:&std::path::Path,draft:&Draft)->std::io::Result<()> {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let (width, height, scale) = rebook_windows_window_background::graphics::display();
+    #[cfg(not(windows))]
+    let (width, height, scale) = (1, 1, 1.0);
     let context = model::Context {
         source: "shelf".into(),
         app: model::App {
             version: env!("CARGO_PKG_VERSION").into(),
         },
-        os: model::Os {
-            name: std::env::consts::OS.into(),
-            version: "unknown".into(),
-            arch: std::env::consts::ARCH.into(),
-        },
-        display: model::Display {
-            width: 1,
-            height: 1,
-            scale: 1.0,
-        },
+        os: collect_os(),
+        display: model::Display { width, height, scale },
         book: None,
         location: None,
         reader: None,
     };
     let mut draft = rebook_app_core::feedback::store::new_draft(context)?;
     draft.payload.kind = model::Kind::Bug;
-    draft.payload.description = format!("Startup failure: {error}");
+    draft.payload.description = clipped(&format!("Startup failure: {error}"), 5000);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

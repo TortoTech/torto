@@ -72,3 +72,16 @@ Repeat with the shelf restored and maximized. Watch the exposed top edge
 as focus moves in both directions. No system title bar or duplicate caption
 buttons should appear, even for one frame. Verify that keyboard navigation
 works in the newly focused window after each transition.
+
+## Windows software rendering
+
+Use a new, absolute output directory for each run. With the generated books from
+`node scripts/smoke/fixtures.mjs C:\tmp\books`, run
+`torto.exe --smoke-test C:\tmp\cpu-check C:\tmp\books\startup.epub` from Command Prompt.
+Set one of these environment variables in that prompt before launching the test.
+
+- `set TORTO_GPU_BACKEND=cpu` bypasses wgpu entirely. Use `warp` to test DXGI WARP presentation with CPU-rendered book pages.
+- With `TORTO_GPU_BACKEND=auto`, `set TORTO_SMOKE_NO_ADAPTERS=1` simulates adapter selection failure for each backend. Check that the log reaches `gpu.cpu_fallback` and then `gpu.first_present` with `backend=Cpu`.
+- `set TORTO_SMOKE_CPU_CAPTURE=1` also writes a composited frame to `cpu.png` in the smoke output directory. Use generated test publications only.
+
+The two `TORTO_SMOKE_*` flags above have no effect outside smoke tests. Close the prompt to discard its settings.

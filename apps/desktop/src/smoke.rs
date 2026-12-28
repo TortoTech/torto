@@ -242,6 +242,31 @@ pub(crate) fn validate_presentation(
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn check_cpu_frame(pixels: &[u32], width: u32, height: u32) -> Result<(), String> {
+    let Some(check) = CHECK.get() else { return Ok(()) };
+    // After startup, ensure a reported CPU presentation actually contains
+    // composited content. A blank frame must never satisfy a smoke check.
+    if check.state.lock().unwrap().frames != 2 {
+        return Ok(());
+    }
+    if pixels.first().is_none_or(|first| pixels.iter().all(|pixel| pixel == first)) {
+        return Err("empty software frame".into());
+    }
+    if std::env::var_os("TORTO_SMOKE_CPU_CAPTURE").is_some() {
+        let rgba: Vec<u8> = pixels.iter().flat_map(|pixel| {
+            let [b, g, r, _] = pixel.to_le_bytes();
+            [r, g, b, 255]
+        }).collect();
+        use image::ImageEncoder as _;
+        let file = std::fs::File::create(check.output.join("cpu.png")).map_err(|e| e.to_string())?;
+        image::codecs::png::PngEncoder::new(std::io::BufWriter::new(file))
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn presented(reader_ready: bool, error: Option<&str>) -> Result<(), String> {
     let Some(check) = CHECK.get() else {
         return Ok(());

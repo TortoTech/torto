@@ -13,6 +13,17 @@ use wgpu::{TextureFormat, TextureUsages};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
+#[cfg(windows)]
+mod cpu;
+#[cfg(any(windows, test))]
+mod raster;
+#[cfg(windows)]
+pub(super) use cpu::{WindowRenderer, SharedRenderer};
+#[cfg(not(windows))]
+pub(super) type WindowRenderer = GpuState;
+#[cfg(not(windows))]
+pub(super) type SharedRenderer = SharedGpu;
+
 use super::gpu_startup::{Backend, Stage, Startup};
 use super::reader_cleanup::{Cleanup, ReaderCleanup};
 use super::reader_layers::LayerRenderer;
@@ -123,6 +134,8 @@ pub(super) struct GpuState {
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     egui_renderer: Renderer,
+    #[cfg(windows)]
+    software_adapter: bool,
     vello_renderer: Option<VelloRenderer>,
     layer_renderer: Option<LayerRenderer>,
     prewarm_id: Option<u64>,
@@ -153,9 +166,72 @@ impl WindowFrameState {
     }
 }
 
+// GPU and CPU must evaluate input, including TSF edits and viewport commands,
+// exactly once per frame. Only the final rasterization and presentation differ.
+struct UiFrame {
+    output: egui::FullOutput,
+    plan: Option<ReaderFramePlan>,
+    pixels_per_point: f32,
+    ui_finished: Duration,
+    fonts_finished: Duration,
+    platform_finished: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_ui(
+    window: &Window,
+    app: &mut DesktopApp,
+    egui_ctx: &egui::Context,
+    egui_state: &mut egui_winit::State,
+    previous_texture: Option<ReaderPageTexture>,
+    max_texture_side: Option<usize>,
+    frame_started: Instant,
+    #[cfg(target_os = "linux")] frame_state: WindowFrameState,
+    #[cfg(windows)] native_input: &mut Option<rebook_windows_text_input::TextInput>,
+) -> UiFrame {
+    let mut raw_input = egui_state.take_egui_input(window);
+    raw_input.max_texture_side = max_texture_side;
+    #[cfg(target_os = "windows")]
+    if let Some(native) = native_input { native.begin_frame(egui_ctx, &mut raw_input); }
+    let mut viewport_info = root_viewport_info(&raw_input);
+    let mut plan = None;
+    let mut output = egui_ctx.run_ui(raw_input, |ui| {
+        #[cfg(target_os = "linux")]
+        super::linux::begin_frame(ui.ctx(), frame_state.maximized, window.fullscreen().is_some());
+        plan = app.ui(ui, previous_texture);
+        #[cfg(target_os = "linux")]
+        super::linux::resize_cursor(ui.ctx());
+    });
+    let ui_finished = frame_started.elapsed();
+    crate::ui::resolve_interface_font_fallbacks(egui_ctx, &output.shapes);
+    let fonts_finished = frame_started.elapsed();
+    // ScaleFactorChanged is applied by begin_pass, so read this only after
+    // run_ui instead of using the previous frame's scale.
+    let pixels_per_point = egui_ctx.pixels_per_point();
+    #[cfg(target_os = "windows")]
+    if let Some(native) = native_input {
+        if native.end_frame(egui_ctx, pixels_per_point) {
+            output.platform_output.ime = None;
+            // TextInput owns native IME enable/disable while TSF is active.
+            // This changes only egui-winit's bookkeeping, so its None output
+            // cannot disable IME or re-associate IMM during composition.
+            egui_state.set_allow_ime(false);
+        }
+    }
+    egui_state.handle_platform_output(window, std::mem::take(&mut output.platform_output));
+    process_root_viewport_commands(window, egui_ctx, &mut viewport_info, &mut output);
+    let platform_finished = frame_started.elapsed();
+
+    UiFrame { output, plan, pixels_per_point, ui_finished, fonts_finished, platform_finished }
+}
+
 impl GpuState {
+    #[cfg(not(windows))]
     pub(super) async fn new(window: Arc<Window>) -> Result<Self, String> {
-        let backend = Backend::configured()?;
+        Self::start(window, Backend::configured()?).await
+    }
+
+    async fn start(window: Arc<Window>, backend: Backend) -> Result<Self, String> {
         let mut startup = Startup::new();
         let result = Self::initialize(window.clone(), backend, &mut startup).await;
         #[cfg(windows)]
@@ -167,6 +243,14 @@ impl GpuState {
                     .map_err(|retry| format!("{error}\nDX12 重试失败：{retry}"))
             }
             other => other,
+        };
+        #[cfg(windows)]
+        let result = {
+            let details = rebook_windows_window_background::graphics::take_diagnostics();
+            for detail in &details {
+                startup.log("gpu.driver", detail.clone());
+            }
+            result.map_err(|error| format!("{}\n{error}", details.join("\n")))
         };
         let mut gpu = result?;
         gpu.startup = Some(startup);
@@ -197,6 +281,12 @@ impl GpuState {
             .await
         {
             Ok(gpu) => gpu,
+            #[cfg(windows)]
+            Err(primary) => {
+                rebook_windows_window_background::graphics::inventory(&instance);
+                return Err(primary);
+            }
+            #[cfg(not(windows))]
             Err(primary) => {
                 tracing::warn!(%primary, "GPU initialization failed, trying software fallback");
                 startup
@@ -264,9 +354,18 @@ impl GpuState {
         surface_config.usage = TextureUsages::RENDER_ATTACHMENT;
         surface_config.view_formats = super::egui_surface::view_formats(format);
         surface_config.desired_maximum_frame_latency = 1;
+        // In a remote session the adapter can pass every capability check
+        // yet DXGI may refuse to create a swap chain. Catch the actual error
+        // here, before get_current_texture would panic on an unconfigured surface.
+        #[cfg(windows)]
+        let scopes = startup_error_scopes(&device);
         surface.configure(&device, &surface_config);
+        #[cfg(windows)]
+        check_startup_errors(scopes, "surface.configure")?;
 
         startup.record(Stage::Renderer, String::new());
+        #[cfg(windows)]
+        let scopes = startup_error_scopes(&device);
         let egui_renderer = Renderer::new(
             &device,
             super::egui_surface::paint_format(format),
@@ -274,7 +373,13 @@ impl GpuState {
         );
         // Compile this tiny compositor with the other startup pipelines, rather
         // than on the user's first scroll or first selection after opening.
-        let layer_renderer = Some(LayerRenderer::new(&device));
+        // d3d10warp.dll 10.0.26100.9711 can access-violate in the Vello
+        // compute path even after successfully drawing the shelf. Only use
+        // WARP for egui compositing and presentation when explicitly forced.
+        let software_adapter = cfg!(windows) && info.device_type == wgpu::DeviceType::Cpu;
+        let layer_renderer = (!software_adapter).then(|| LayerRenderer::new(&device));
+        #[cfg(windows)]
+        check_startup_errors(scopes, "renderer")?;
         Ok(Self {
             startup: None,
             shared,
@@ -283,6 +388,8 @@ impl GpuState {
             queue,
             surface_config,
             egui_renderer,
+            #[cfg(windows)]
+            software_adapter,
             vello_renderer: None,
             layer_renderer,
             prewarm_id: None,
@@ -310,6 +417,10 @@ impl GpuState {
         runtime: &tokio::runtime::Runtime,
         proxy: &crate::platform::WindowProxy,
     ) {
+        #[cfg(windows)]
+        if self.software_adapter {
+            return;
+        }
         if !app.opening_drawn() || self.vello_renderer.is_some() || self.prewarm_id.is_some() {
             return;
         }
@@ -400,17 +511,6 @@ impl GpuState {
 
     pub(super) fn set_clear_color(&mut self, color: wgpu::Color) {
         self.clear_color = color;
-    }
-
-    fn take_egui_input(
-        &self,
-        window: &Window,
-        egui_state: &mut egui_winit::State,
-    ) -> egui::RawInput {
-        let mut input = egui_state.take_egui_input(window);
-        input.max_texture_side =
-            usize::try_from(self.device.limits().max_texture_dimension_2d).ok();
-        input
     }
 
     fn acquire_surface_frame(
@@ -516,38 +616,16 @@ impl GpuState {
         let frame_state = WindowFrameState::capture(window);
         self.resize(frame_state.size);
 
-        let mut raw_input = self.take_egui_input(window, egui_state);
-        #[cfg(target_os = "windows")]
-        if let Some(native) = native_input { native.begin_frame(egui_ctx, &mut raw_input); }
-        let mut viewport_info = root_viewport_info(&raw_input);
-        let mut plan = None;
         let previous_texture = self.page_texture();
-        let mut output = egui_ctx.run_ui(raw_input, |ui| {
-            #[cfg(target_os = "linux")]
-            super::linux::begin_frame(ui.ctx(), frame_state.maximized, window.fullscreen().is_some());
-            plan = app.ui(ui, previous_texture);
-            #[cfg(target_os = "linux")]
-            super::linux::resize_cursor(ui.ctx());
-        });
-        let ui_finished = frame_started.elapsed();
-        crate::ui::resolve_interface_font_fallbacks(egui_ctx, &output.shapes);
-        let fonts_finished = frame_started.elapsed();
-        // ScaleFactorChanged is applied by begin_pass, so read this only after
-        // run_ui instead of using the previous frame's scale.
-        let pixels_per_point = egui_ctx.pixels_per_point();
-        #[cfg(target_os = "windows")]
-        if let Some(native) = native_input {
-            if native.end_frame(egui_ctx, pixels_per_point) {
-                output.platform_output.ime = None;
-                // TextInput owns native IME enable/disable while TSF is active.
-                // This changes only egui-winit's bookkeeping, so its None output
-                // cannot disable IME or re-associate IMM during composition.
-                egui_state.set_allow_ime(false);
-            }
-        }
-        egui_state.handle_platform_output(window, std::mem::take(&mut output.platform_output));
-        process_root_viewport_commands(window, egui_ctx, &mut viewport_info, &mut output);
-        let platform_finished = frame_started.elapsed();
+        let UiFrame {
+            mut output, plan, pixels_per_point, ui_finished, fonts_finished, platform_finished,
+        } = prepare_ui(
+            window, app, egui_ctx, egui_state, previous_texture,
+            usize::try_from(self.device.limits().max_texture_dimension_2d).ok(),
+            frame_started,
+            #[cfg(target_os = "linux")] frame_state,
+            #[cfg(windows)] native_input,
+        );
 
         // Maximize/restore commands run after egui has laid out this frame.
         // Windows may already have moved the HWND to its new bounds while the
@@ -646,7 +724,14 @@ impl GpuState {
                     .as_ref()
                     .is_some_and(|target| target.rendered_scene.is_none());
                 let encoding_started = Instant::now();
-                rendered = self.render_reader_layers(app, plan, pixels_per_point)?;
+                #[cfg(windows)]
+                if self.software_adapter {
+                    self.upload_software_page(app, plan, pixels_per_point)?;
+                    rendered = true;
+                }
+                if !rendered {
+                    rendered = self.render_reader_layers(app, plan, pixels_per_point)?;
+                }
                 if !rendered && let Some(scene) = app.reader_scene() {
                     let encoding_ms = encoding_started.elapsed().as_secs_f32() * 1000.0;
                     if cfg!(debug_assertions) && capture_timings {
@@ -1077,6 +1162,14 @@ impl GpuState {
         })
     }
 
+    fn page_texture_usage(&self) -> TextureUsages {
+        #[cfg(windows)]
+        if self.software_adapter {
+            return TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
+        }
+        TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT
+    }
+
     fn ensure_page_target(&mut self, plan: ReaderFramePlan, pixels_per_point: f32) -> bool {
         let size = [
             physical_dimension(plan.rect.width(), pixels_per_point),
@@ -1101,9 +1194,7 @@ impl GpuState {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::STORAGE_BINDING
-                | TextureUsages::TEXTURE_BINDING
-                | TextureUsages::RENDER_ATTACHMENT,
+            usage: self.page_texture_usage(),
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1129,6 +1220,25 @@ impl GpuState {
             self.retired_page_textures.push(previous.texture_id);
         }
         true
+    }
+
+    #[cfg(windows)]
+    fn upload_software_page(&mut self, app: &mut DesktopApp, plan: ReaderFramePlan, scale: f32) -> Result<(), String> {
+        let target = self.page_target.as_mut().ok_or("Missing page target")?;
+        let [width, height] = target.size;
+        let image = cpu::page_image(app, plan, scale, target.size, None)?;
+        self.queue.write_texture(
+            target._texture.as_image_copy(),
+            bytemuck::cast_slice(&image.pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            target._texture.size(),
+        );
+        target.rendered_scene = Some((plan.scene_id, plan.scene_revision));
+        Ok(())
     }
 
     fn render_reader_layers(
@@ -1256,6 +1366,23 @@ impl GpuState {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn startup_error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
+    use wgpu::ErrorFilter::*;
+    [Internal, OutOfMemory, Validation].map(|filter| device.push_error_scope(filter))
+}
+
+#[cfg(windows)]
+fn check_startup_errors(scopes: [wgpu::ErrorScopeGuard; 3], stage: &str) -> Result<(), String> {
+    let mut error = None;
+    for scope in scopes.into_iter().rev() {
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            error = Some(format!("{stage}: {err}"));
+        }
+    }
+    error.map_or(Ok(()), Err)
 }
 
 fn root_viewport_info(input: &egui::RawInput) -> egui::ViewportInfo {

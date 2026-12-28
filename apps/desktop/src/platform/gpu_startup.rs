@@ -7,6 +7,10 @@ pub(crate) enum Backend {
     Auto,
     Dx12,
     Vulkan,
+    #[cfg(any(windows, test))]
+    Warp,
+    #[cfg(any(windows, test))]
+    Cpu,
 }
 
 impl Backend {
@@ -15,7 +19,11 @@ impl Backend {
             "" | "auto" => Ok(Self::Auto),
             "dx12" => Ok(Self::Dx12),
             "vulkan" => Ok(Self::Vulkan),
-            _ => Err("TORTO_GPU_BACKEND 仅支持 auto、dx12 或 vulkan".into()),
+            #[cfg(any(windows, test))]
+            "warp" => Ok(Self::Warp),
+            #[cfg(any(windows, test))]
+            "cpu" => Ok(Self::Cpu),
+            _ => Err("TORTO_GPU_BACKEND 仅支持 auto、dx12、vulkan、warp 或 cpu".into()),
         }
     }
 
@@ -37,10 +45,23 @@ impl Backend {
         self == Self::Auto && !tried_dx12
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn allows_fallback(self) -> bool {
+        self == Self::Auto
+    }
+
     fn descriptor(self) -> wgpu::InstanceDescriptor {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         match self {
             Self::Auto => {}
+            #[cfg(any(windows, test))]
+            Self::Warp => {
+                descriptor.backends = wgpu::Backends::DX12;
+                // Old system WARP drivers may lack the shader model required by DXC.
+                descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+            }
+            #[cfg(any(windows, test))]
+            Self::Cpu => unreachable!("CPU presentation never creates a wgpu instance"),
             Self::Dx12 => descriptor.backends = wgpu::Backends::DX12,
             Self::Vulkan => descriptor.backends = wgpu::Backends::VULKAN,
         }
@@ -48,6 +69,9 @@ impl Backend {
     }
 
     pub(super) fn instance(self) -> wgpu::Instance {
+        #[cfg(windows)]
+        return rebook_windows_window_background::graphics::instance(self.descriptor());
+        #[cfg(not(windows))]
         wgpu::Instance::new(self.descriptor())
     }
 }
@@ -80,16 +104,20 @@ impl Stage {
 }
 
 pub(super) struct Startup {
-    tx: mpsc::Sender<(Stage, String, u64)>,
+    tx: mpsc::Sender<(&'static str, String, u64)>,
     started: std::time::Instant,
     pub(super) tried_dx12: bool,
+    #[cfg(windows)]
+    backend: Backend,
+    #[cfg(windows)]
+    automatic: bool,
 }
 
 impl Startup {
     pub(super) fn new() -> Self {
         diagnostics::startup_step("window_setup_ms");
         let timings = diagnostics::take_startup_timings();
-        let (tx, rx) = mpsc::channel::<(Stage, String, u64)>();
+        let (tx, rx) = mpsc::channel::<(&'static str, String, u64)>();
         // The last sender is dropped after presentation or error.
         let _ = std::thread::Builder::new()
             .name("gpu-startup-log".into())
@@ -97,9 +125,9 @@ impl Startup {
                 if !timings.is_empty() {
                     diagnostics::log("startup.timing", &timings);
                 }
-                for (stage, detail, elapsed_ms) in rx {
+                for (event, detail, elapsed_ms) in rx {
                     diagnostics::log(
-                        stage.event(),
+                        event,
                         &[
                             Field::U64("elapsed_ms", elapsed_ms),
                             Field::Detail("detail", &detail),
@@ -111,20 +139,35 @@ impl Startup {
             tx,
             started: std::time::Instant::now(),
             tried_dx12: false,
+            #[cfg(windows)]
+            backend: Backend::Auto,
+            #[cfg(windows)]
+            automatic: false,
         }
     }
 
     pub(super) fn begin(&mut self, backend: Backend) {
         self.tried_dx12 |= backend == Backend::Dx12;
+        #[cfg(windows)]
+        {
+            self.backend = backend;
+            self.automatic |= backend == Backend::Auto;
+            self.tried_dx12 |= backend == Backend::Warp;
+        }
         self.record(Stage::Instance, format!("requested={backend:?}"));
     }
 
     pub(super) fn record(&self, stage: Stage, detail: String) {
         #[cfg(windows)]
         crate::startup_watch::record(stage, &detail, self.tried_dx12);
+        self.log(stage.event(), detail);
+    }
+
+    // Driver details don't belong in the bounded crash-observer pipe.
+    pub(super) fn log(&self, event: &'static str, detail: String) {
         let _ = self
             .tx
-            .send((stage, detail, self.started.elapsed().as_millis() as u64));
+            .send((event, detail, self.started.elapsed().as_millis() as u64));
     }
 
     pub(super) async fn request(
@@ -134,29 +177,57 @@ impl Startup {
         descriptor: &wgpu::DeviceDescriptor<'_>,
         fallback: bool,
     ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-        self.record(Stage::Adapter, format!("fallback={fallback}"));
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: if fallback {
-                    wgpu::PowerPreference::LowPower
-                } else {
-                    wgpu::PowerPreference::HighPerformance
-                },
-                compatible_surface: Some(surface),
-                force_fallback_adapter: fallback,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| format!("adapter: {e}"))?;
+        #[cfg(windows)]
+        let warp = self.backend == Backend::Warp;
+        #[cfg(not(windows))]
+        let warp = false;
+        self.record(Stage::Adapter, format!("fallback={fallback} warp={warp}"));
+        // Isolated smoke profiles can exercise the complete recovery chain
+        // on a machine with working drivers. Never change regular launches.
+        #[cfg(windows)]
+        if crate::smoke::enabled() && std::env::var_os("TORTO_SMOKE_NO_ADAPTERS").is_some() {
+            return Err("adapter: simulated empty adapter list".into());
+        }
+        let adapter = async {
+            #[cfg(windows)]
+            if warp {
+                return rebook_windows_window_background::graphics::warp(instance, surface).await;
+            }
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: if fallback {
+                        wgpu::PowerPreference::LowPower
+                    } else {
+                        wgpu::PowerPreference::HighPerformance
+                    },
+                    compatible_surface: Some(surface),
+                    force_fallback_adapter: fallback,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("adapter: {e}"))
+        }
+        .await?;
         let info = adapter.get_info();
         self.tried_dx12 |= info.backend == wgpu::Backend::Dx12;
         self.record(
             Stage::Selected,
             format!(
-                "backend={:?} type={:?} fallback={fallback} adapter={} driver={} {}",
-                info.backend, info.device_type, info.name, info.driver, info.driver_info
+                "backend={:?} type={:?} fallback={} adapter={} driver={} {}",
+                info.backend,
+                info.device_type,
+                fallback || warp,
+                info.name,
+                info.driver,
+                info.driver_info
             ),
         );
+        // Some systems expose WARP even to a regular high-performance
+        // request. Prefer native CPU rendering over a software GPU.
+        #[cfg(windows)]
+        if self.automatic && info.device_type == wgpu::DeviceType::Cpu {
+            return Err(format!("software adapter: {}", info.name));
+        }
         self.record(Stage::Device, String::new());
         let (device, queue) = adapter
             .request_device(descriptor)
@@ -188,5 +259,17 @@ mod tests {
         );
         assert!(Backend::parse("dx12,vulkan").is_err());
         assert!(Backend::parse("unknown").is_err());
+        assert_eq!(Backend::parse(" CPU ").unwrap(), Backend::Cpu);
+        let warp = Backend::parse("warp").unwrap().descriptor();
+        assert_eq!(warp.backends, wgpu::Backends::DX12);
+        assert!(matches!(
+            warp.backend_options.dx12.shader_compiler,
+            wgpu::Dx12Compiler::Fxc
+        ));
+        assert!(Backend::Auto.allows_fallback());
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Warp, Backend::Cpu] {
+            assert!(!backend.allows_fallback());
+            assert!(!backend.can_retry_dx12(false));
+        }
     }
 }

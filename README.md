@@ -103,7 +103,9 @@ Choose your platform on the [download page](https://tortotech.github.io/en/downl
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 
-If Torto crashes during graphics startup on Windows, quit all instances and open Command Prompt in the folder containing `torto.exe`. Run `set "TORTO_GPU_BACKEND=dx12"` followed by `torto.exe`. Close that prompt to discard the override. Builds with this option also accept `auto` (default) and `vulkan`. Version 0.11.0 ignores this setting.
+Torto on Windows uses hardware acceleration by default. If no usable hardware adapter is found, Torto automatically draws the window on the CPU. Scrolling may be slower on high-resolution displays in software mode.
+
+If Torto crashes during startup, quit all instances and open Command Prompt in the folder containing `torto.exe`. Run `set "TORTO_GPU_BACKEND=cpu"` followed by `torto.exe` to skip graphics driver initialization. Close that prompt to discard the override. For diagnostics, `dx12` and `vulkan` select a particular backend. `warp` uses Windows software rendering for the interface and CPU rendering for book pages.
 
 If your existing GitHub macOS installation uses the previous bundle ID, [install the new DMG once](docs/mac-app-store.md) to resume in-app updates.
 

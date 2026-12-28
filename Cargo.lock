@@ -4879,6 +4879,8 @@ dependencies = [
 name = "rebook-windows-window-background"
 version = "0.12.0"
 dependencies = [
+ "wgpu",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

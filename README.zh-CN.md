@@ -103,7 +103,9 @@ Markdown 文件（`.md`、`.markdown`）使用内置排版。图片请放在文�
 | Android，ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 或更高版本 |
 | Android，x86_64 | `Torto-*-android-x86_64.apk` | Android 8 或更高版本 |
 
-如 Windows 版在初始化显卡时闪退，请完全退出 Torto，在 `torto.exe` 所在目录打开命令提示符，依次运行 `set "TORTO_GPU_BACKEND=dx12"` 和 `torto.exe`。关闭该命令提示符即可取消设置。此选项还支持 `auto`（默认）和 `vulkan`。已发布的 v0.11.0 不支持此选项。
+Windows 版默认使用硬件加速。如果没有可用的硬件设备，Torto 会自动切换到纯 CPU 绘制。软件绘制在高分辨率屏幕上滚动时可能较慢。
+
+如果 Windows 版在启动时闪退，请完全退出 Torto，在 `torto.exe` 所在目录打开命令提示符，依次运行 `set "TORTO_GPU_BACKEND=cpu"` 和 `torto.exe`。这会跳过显卡初始化。关闭该命令提示符即可取消设置。排查问题时也可指定 `dx12` 或 `vulkan`。`warp` 会使用 Windows 软件渲染器显示界面，书页由 CPU 绘制。
 
 如果现有 GitHub macOS 版使用旧 Bundle ID，请[手动安装一次新 DMG](docs/mac-app-store.md)，之后即可继续使用应用内更新。
 

@@ -607,6 +607,11 @@ impl DesktopApp {
             .is_some_and(DesktopReader::reader_animating)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cpu_reader_scene(&mut self) -> Option<anyrender::Scene> {
+        self.view.reader.as_mut().map(DesktopReader::cpu_page_scene)
+    }
+
     pub(crate) fn reader_scene(&mut self) -> Option<ReaderScene> {
         self.view.reader.as_mut().map(DesktopReader::page_scene)
     }

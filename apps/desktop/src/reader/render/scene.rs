@@ -209,7 +209,7 @@ impl DesktopReader {
         let content_padding = self.scroll_content_padding(viewport.size.y);
         let visible_bottom = viewport.offset_y + viewport.size.y;
         let mut scene = Scene::new();
-        self.paint_scroll_backdrop(&mut scene, viewport, content_padding);
+        self.paint_scroll_backdrop(&mut VelloScene::new(&mut scene), viewport, content_padding);
         let mut images = Vec::new();
         let mut text = Scene::new();
         let mut foreground = Scene::new();
@@ -272,11 +272,11 @@ impl DesktopReader {
             page_foreground.pop_layer();
             foreground.append(&page_foreground, Some(transform));
         }
-        self.paint_scroll_overlays(&mut scene, &layout, viewport, content_padding);
+        self.paint_scroll_overlays(&mut VelloScene::new(&mut scene), &layout, viewport, content_padding);
         scene.append(&text, None);
         scene.append(&foreground, None);
-        self.paint_scroll_bridges(&mut scene, &layout, viewport, content_padding);
-        self.paint_focus_surroundings(&mut scene, viewport, content_padding);
+        self.paint_scroll_bridges(&mut VelloScene::new(&mut scene), &layout, viewport, content_padding);
+        self.paint_focus_surroundings(&mut VelloScene::new(&mut scene), viewport, content_padding);
         let preview_x = f64::from(self.preview_offset_x(viewport.size.x));
         if preview_x != 0.0 {
             let mut positioned = Scene::new();
@@ -288,7 +288,7 @@ impl DesktopReader {
 
     pub(super) fn paint_scroll_overlays(
         &self,
-        scene: &mut Scene,
+        scene: &mut impl anyrender::PaintScene,
         layout: &super::super::ScrollSectionLayout,
         viewport: super::super::ScrollViewportState,
         padding: f32,
@@ -417,7 +417,7 @@ impl DesktopReader {
 
     pub(super) fn paint_scroll_backdrop(
         &self,
-        scene: &mut Scene,
+        scene: &mut impl anyrender::PaintScene,
         viewport: super::super::ScrollViewportState,
         content_padding: f32,
     ) -> Rect {
@@ -518,7 +518,7 @@ impl DesktopReader {
 
     pub(super) fn paint_scroll_bridges(
         &self,
-        scene: &mut Scene,
+        scene: &mut impl anyrender::PaintScene,
         layout: &super::super::ScrollSectionLayout,
         viewport: super::super::ScrollViewportState,
         content_padding: f32,
@@ -673,7 +673,7 @@ impl DesktopReader {
     pub(super) fn paint_page_overlays(
         &self,
         page: &PageDisplayList,
-        scene: &mut VelloScene<'_>,
+        scene: &mut impl anyrender::PaintScene,
         offset_x: f32,
     ) {
         let focus_unit = self
@@ -695,7 +695,6 @@ impl DesktopReader {
                 offset_x,
             );
         }
-        use anyrender::PaintScene as _;
         let thought_stroke = vello::kurbo::Stroke::new(1.0).with_dashes(0.0, [3.0, 2.0]);
         let thought_color = Color::from_rgba8(0x8c, 0x8c, 0x8e, 0xff);
         for highlight in &self.highlights {
@@ -750,7 +749,7 @@ impl DesktopReader {
     pub(super) fn paint_page_foreground(
         &self,
         page: &PageDisplayList,
-        scene: &mut VelloScene<'_>,
+        scene: &mut impl anyrender::PaintScene,
         offset_x: f32,
     ) {
         if self.is_focus_mode()

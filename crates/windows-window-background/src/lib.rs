@@ -202,3 +202,7 @@ pub use allocation::{CountingAllocator, rust_allocation_bytes};
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub mod startup;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod graphics;

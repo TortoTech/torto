@@ -41,6 +41,8 @@ mod imp {
                 | "memory.fonts"
                 | "memory.gpu"
                 | "gpu.observer_failed"
+                | "gpu.driver"
+                | "gpu.cpu_fallback"
                 | "gpu.instance"
                 | "gpu.surface"
                 | "gpu.adapter"
