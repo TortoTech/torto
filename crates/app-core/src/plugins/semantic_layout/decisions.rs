@@ -69,20 +69,35 @@ pub(super) fn supports_images(endpoint: &Endpoint<'_>) -> bool {
 
 type ProbeCell = std::sync::Arc<tokio::sync::OnceCell<super::LayoutModelProtocol>>;
 
-static PROBES: LazyLock<std::sync::Mutex<HashMap<String, ProbeCell>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+// UI reads must never block. A contended try_lock used to make a known
+// model briefly appear unconfirmed while an unrelated provider was probed.
+static PROBES: LazyLock<arc_swap::ArcSwap<HashMap<String, ProbeCell>>> =
+    LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashMap::new()));
+
+fn probe_cell(key: String, initial: Option<super::LayoutModelProtocol>) -> ProbeCell {
+    if let Some(cell) = PROBES.load().get(&key) {
+        return cell.clone();
+    }
+    let cell = std::sync::Arc::new(tokio::sync::OnceCell::new_with(initial));
+    let previous = PROBES.rcu(|current| {
+        if current.contains_key(&key) {
+            return current.clone();
+        }
+        let mut next = current.clone();
+        std::sync::Arc::make_mut(&mut next).insert(key.clone(), cell.clone());
+        next
+    });
+    // A concurrent writer may have published the cell first. All callers
+    // must await the same OnceCell so only one request is sent.
+    previous.get(&key).cloned().unwrap_or(cell)
+}
 
 fn probe_key(endpoint: &Endpoint<'_>) -> String {
     digest(format!("{}\n{}", endpoint.url, endpoint.model).as_bytes())
 }
 
 fn cached_protocol(endpoint: &Endpoint<'_>) -> Option<super::LayoutModelProtocol> {
-    PROBES
-        .try_lock()
-        .ok()?
-        .get(&probe_key(endpoint))?
-        .get()
-        .copied()
+    PROBES.load().get(&probe_key(endpoint))?.get().copied()
 }
 
 pub(super) fn model_protocol(
@@ -130,11 +145,7 @@ pub(super) fn restore_protocol(provider: &super::super::AiProvider, model: &str)
     else {
         return;
     };
-    if let Ok(mut probes) = PROBES.lock() {
-        probes.entry(probe_key(&endpoint)).or_insert_with(|| {
-            std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(protocol)))
-        });
-    }
+    probe_cell(probe_key(&endpoint), Some(protocol));
 }
 
 pub(super) async fn probe_model(
@@ -146,10 +157,7 @@ pub(super) async fn probe_model(
         return Unconfirmed;
     };
     restore_protocol(provider, model);
-    let cell = match PROBES.lock() {
-        Ok(mut probes) => probes.entry(probe_key(&endpoint)).or_default().clone(),
-        Err(_) => return Unconfirmed,
-    };
+    let cell = probe_cell(probe_key(&endpoint), None);
     let result = cell.get_or_try_init(|| async {
         let body = json!({
             "model": model,
@@ -1481,6 +1489,35 @@ mod tests {
             write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         (address, server)
+    }
+
+    #[test]
+    fn concurrent_probes_share_one_cell_and_keep_known_protocols_visible() {
+        use super::super::LayoutModelProtocol::Decision;
+        let provider = AiProvider {
+            base_url: "https://example.invalid/v1".into(),
+            ..Default::default()
+        };
+        let known = endpoint(&provider, "known-alias").unwrap();
+        probe_cell(probe_key(&known), Some(Decision));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| scope.spawn({
+                    let start = &start;
+                    let known = &known;
+                    move || {
+                        start.wait();
+                        let cell = probe_cell("concurrent-alias".into(), None);
+                        probe_cell(format!("parallel-{i}"), None);
+                        assert_eq!(cached_protocol(known), Some(Decision));
+                        cell
+                    }
+                }))
+                .collect();
+            let cells: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(cells.iter().all(|cell| std::sync::Arc::ptr_eq(cell, &cells[0])));
+        });
     }
 
     #[test]
