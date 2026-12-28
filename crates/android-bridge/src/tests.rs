@@ -482,6 +482,7 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         statistics_cloud_and_diagnostics(&core, &root, &books[0].id).await;
         focus_membership_and_heading_masks_follow_desktop_across_pages_and_resizes(&core,&root).await;
         documents::tests::image_reference_preview(&core,&root).await;
+        markdown_reader(&core, &root).await;
         drop(core);
         // The process-wide statistics worker can still own its SQLite handle
         // after MobileCore is dropped. Windows cannot unlink that open file;
@@ -1755,7 +1756,7 @@ fn local_mobile_reflow_images() {
                 .to_lowercase();
             if !matches!(
                 ext.as_str(),
-                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit"
+                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit" | "md" | "markdown" | "mdz"
             ) {
                 continue;
             }
@@ -1987,4 +1988,40 @@ async fn continuous_reading(reader: &Arc<MobileReader>) {
     assert_eq!(start.scroll_distance,reader.clone().scroll_by(-20.).await.unwrap().info().scroll_distance);
     let single=reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap().info();
     assert!(!single.vertical && !single.is_scroll);
+}
+
+async fn markdown_reader(core: &Arc<MobileCore>, root: &std::path::Path) {
+    let path = root.join("mobile.md");
+    std::fs::write(&path, "# Mobile markdown\n\n## One\n\nFirst chapter.\n\n## Two\n\nFind this sentence.").unwrap();
+    let books = core.clone().import_book(path.to_string_lossy().into_owned()).await.unwrap();
+    let book = books.iter().find(|b| b.title == "Mobile markdown").unwrap();
+    let viewport = Viewport { width: 360, height: 640, scale: 1.0 };
+    let reader = core.clone().open_book(book.id.clone(), viewport).await.unwrap();
+    assert!(reader.clone().is_markdown().await.unwrap());
+    assert!(reader.clone().focus_mode_available().await.unwrap());
+    assert_eq!(reader.clone().toc().await.unwrap().len(), 2);
+    for mode in [PageTurnMode::Horizontal, PageTurnMode::Vertical, PageTurnMode::Focus] {
+        reader.clone().page_turn_mode(mode).await.unwrap();
+        let page = reader.clone().configure(20.0, false, false).await.unwrap();
+        assert_eq!(page.info().vertical, mode == PageTurnMode::Vertical);
+        if mode == PageTurnMode::Vertical {
+            let tiles = page.raster_tiles();
+            assert!(!tiles.is_empty());
+            assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), page.info().raster_height as u32);
+            for tile in tiles {
+                assert_eq!(tile.pixels.len(), 360 * tile.height() as usize * 4);
+            }
+        } else {
+            assert_eq!(page.width(), 360);
+            assert!(page.height() >= 640);
+            assert_eq!(page.pixels.len(), 360 * page.height() as usize * 4);
+        }
+        reader.with(|s| {
+            assert_eq!(s.session.style().typesetting.mode, TypesettingMode::Unified);
+            Ok(())
+        }).unwrap();
+    }
+    let hit = reader.clone().search("Find this sentence".into()).await.unwrap().remove(0);
+    reader.clone().go_to_source(hit.source).await.unwrap();
+    reader.shutdown().await.unwrap();
 }

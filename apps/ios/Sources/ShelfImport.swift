@@ -108,7 +108,7 @@ struct ShelfImport: View {
             ImportScroll {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(mobileText("导入书籍", "Import books")).font(.system(size: 18, weight: .semibold))
-                    Text(mobileText("支持 ", "Supports ") + BookFormats.groups.flatMap { $0.split(separator: "/") }.joined(separator: " / ").lowercased())
+                    Text(mobileText("支持 ", "Supports ") + BookFormats.groups.flatMap { $0 == "Markdown" ? ["md", "markdown", "mdz", "zip"] : $0.split(separator: "/").map(String.init) }.joined(separator: " / ").lowercased())
                         .font(.system(size: 13)).foregroundStyle(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true).padding(.top, 8)
                     Rectangle().fill(palette.outline).frame(height: 0.5).padding(.top, 18).padding(.bottom, 6)

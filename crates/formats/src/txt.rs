@@ -142,7 +142,7 @@ fn invalid(message: &str) -> FormatError {
     conversion_error(BookFormat::Txt, message)
 }
 
-fn decode(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(b"\xff\xfe\0\0") || bytes.starts_with(b"\0\0\xfe\xff") {
         let little_endian = bytes[0] == 0xff;
         let mut text = String::new();
@@ -226,7 +226,7 @@ fn encoding_score(text: &str) -> i64 {
     score * 100 / total.max(1)
 }
 
-fn text_language(text: &str) -> Option<&'static str> {
+pub(crate) fn text_language(text: &str) -> Option<&'static str> {
     let mut han = 0;
     let mut kana = 0;
     let mut hangul = 0;

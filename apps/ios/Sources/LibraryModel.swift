@@ -130,7 +130,7 @@ final class LibraryModel: ObservableObject {
                 folderProgress = FolderProgress(done: index, total: urls.count, current: url.lastPathComponent)
             }
             do {
-                let staged = try await Task.detached(priority: .userInitiated) { try Self.stage(url) }.value
+                let staged = try await Task.detached(priority: .userInitiated) { try Self.stage(url, includeImages: unreadable != nil) }.value
                 defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
                 let result = try await core.importBookOutcome(path: staged.path)
                 latest = result.books
@@ -260,7 +260,37 @@ final class LibraryModel: ObservableObject {
         return total
     }
 
-    nonisolated private static func stage(_ url: URL) throws -> URL {
+    // Only a folder grant covers sidecars. Never follow a link outside the
+    // selected document's directory, even when the app can access that URL.
+    nonisolated private static func stageMarkdownImages(_ url: URL, staged: URL) throws {
+        let files = FileManager.default
+        let root = url.deletingLastPathComponent().resolvingSymlinksInPath()
+        let target = staged.deletingLastPathComponent()
+        var remaining = 256 * 1024 * 1024
+        for path in markdownImagePaths(path: staged.path) {
+            try Task.checkCancellation()
+            var src = root
+            var safe = true
+            for part in path.split(separator: "/") {
+                src.appendPathComponent(String(part))
+                if (try? src.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != false {
+                    safe = false
+                    break
+                }
+            }
+            guard safe, let values = try? src.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, let bytes = values.fileSize,
+                  bytes <= min(remaining, 32 * 1024 * 1024) else { continue }
+            let dest = target.appendingPathComponent(path)
+            do {
+                try files.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try files.copyItem(at: src, to: dest)
+                remaining -= bytes
+            } catch { continue }
+        }
+    }
+
+    nonisolated private static func stage(_ url: URL, includeImages: Bool) throws -> URL {
         guard BookFormats.matches(url, extensions: extensions) else {
             throw ImportError.unsupported
         }
@@ -286,6 +316,9 @@ final class LibraryModel: ObservableObject {
             if let coordinationError { throw coordinationError }
             guard let copyResult else { throw ImportError.unavailable }
             try copyResult.get()
+            if includeImages && ["md", "markdown"].contains(url.pathExtension.lowercased()) {
+                try stageMarkdownImages(url, staged: staged)
+            }
             return staged
         } catch {
             try? files.removeItem(at: folder)

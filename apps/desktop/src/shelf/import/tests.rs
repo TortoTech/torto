@@ -29,6 +29,7 @@ fn format_filters_match_reader_extensions_only_and_preserve_choices() {
         "FB2 fbZ fb2.zip",
         "cbz",
         "txt",
+        "MD markdown mdz md.zip markdown.zip",
         "chm",
         "lit",
     ]

@@ -6,6 +6,7 @@
 
 mod cbz;
 mod reading_cache;
+pub use reading_cache::open_kindle_for_import;
 mod chm;
 mod continuations;
 mod cover;
@@ -24,6 +25,8 @@ mod html_context;
 mod kf8;
 mod lit;
 mod markup;
+mod markdown;
+pub use markdown::{markdown_image_paths, read_markdown_for_import};
 mod mobi;
 mod numeric_attributes;
 mod pdf;
@@ -64,6 +67,8 @@ pub enum BookFormat {
     Chm,
     Lit,
     Txt,
+    Markdown,
+    MarkdownZip,
     Pdf,
 }
 
@@ -86,9 +91,15 @@ impl BookFormat {
             "chm" => Some(Self::Chm),
             "lit" => Some(Self::Lit),
             "txt" => Some(Self::Txt),
+            "md" | "markdown" => Some(Self::Markdown),
+            "mdz" | "zip" => Some(Self::MarkdownZip),
             "pdf" => Some(Self::Pdf),
             _ => None,
         }
+    }
+
+    pub fn is_markdown(self) -> bool {
+        matches!(self, Self::Markdown | Self::MarkdownZip)
     }
 
     /// Short display label used by the shelf and reader sidebar.
@@ -104,6 +115,7 @@ impl BookFormat {
             Self::Chm => "CHM",
             Self::Lit => "LIT",
             Self::Txt => "TXT",
+            Self::Markdown | Self::MarkdownZip => "Markdown",
             Self::Pdf => "PDF",
         }
     }
@@ -121,6 +133,8 @@ impl BookFormat {
             Self::Chm => "chm",
             Self::Lit => "lit",
             Self::Txt => "txt",
+            Self::Markdown => "md",
+            Self::MarkdownZip => "mdz",
             Self::Pdf => "pdf",
         }
     }
@@ -159,6 +173,12 @@ impl OpenedPublication {
 
 /// Opens a supported local e-book file.
 pub fn open_file(path: impl AsRef<Path>) -> Result<OpenedPublication, FormatError> {
+    let path = path.as_ref();
+    if let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && BookFormat::from_file_name(name).is_some_and(|format| format.is_markdown())
+    {
+        return open_bytes(read_markdown_for_import(path, || false)?, name);
+    }
     open_file_with_options(path, true, None)
 }
 
@@ -222,6 +242,11 @@ pub fn open_bytes(
     let format = BookFormat::from_file_name(file_name)
         .ok_or_else(|| FormatError::UnsupportedFormat(file_name.to_owned()))?;
     let bytes = bytes.into();
+    // A managed snapshot with local images keeps the user's original display
+    // name in the sync manifest, but carries a self-contained ZIP payload.
+    let format = if format == BookFormat::Markdown && bytes.starts_with(b"PK\x03\x04") {
+        BookFormat::MarkdownZip
+    } else { format };
     let source = match format {
         BookFormat::Chm => {
             Arc::new(chm::open_bytes(bytes.as_ref(), file_name)?) as Arc<dyn BookSource>
@@ -247,6 +272,7 @@ fn open_shared_source(
         BookFormat::Chm => Arc::new(chm::open_bytes(bytes.as_ref(), file_name)?),
         BookFormat::Lit => Arc::new(lit::open(&bytes, file_name)?),
         BookFormat::Txt => Arc::new(txt::open(&bytes, file_name)?),
+        BookFormat::Markdown | BookFormat::MarkdownZip => Arc::new(markdown::open(bytes, file_name, format)?),
         BookFormat::Pdf => unreachable!("PDF bytes use the zero-copy owned/shared paths"),
     };
     Ok(source)

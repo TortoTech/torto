@@ -103,7 +103,7 @@ impl LibraryImportBatch {
             original_len: 0,
             staging: None,
         };
-        let book = LocalLibrary::stage_remote(batch.staging_root()?, remote)?;
+        let book = LocalLibrary::stage_remote(batch.staging_root()?, root, remote)?;
         batch.library.books.push(book);
         Ok(batch)
     }
@@ -238,6 +238,20 @@ fn read_manifest(root: &Path) -> LibraryResult<StoredLibrary> {
         }
     };
     Ok(stored)
+}
+
+fn open_import_snapshot(
+    name: &str,
+    bytes: &Arc<Vec<u8>>,
+    id: &str,
+    library: &Path,
+) -> Result<rebook_formats::OpenedPublication, rebook_formats::FormatError> {
+    match BookFormat::from_file_name(name) {
+        Some(format @ (BookFormat::Mobi | BookFormat::Azw | BookFormat::Azw3)) => {
+            rebook_formats::open_kindle_for_import(name, format, Arc::clone(bytes), id, library)
+        }
+        _ => open_bytes(bytes.as_slice(), name),
+    }
 }
 
 impl LocalLibrary {
@@ -419,12 +433,18 @@ impl LocalLibrary {
                 }
                 (publication, id, None)
             } else {
-                let bytes = fs::read(source_path)?;
+                let bytes = if BookFormat::from_file_name(&file_name).is_some_and(|f| f.is_markdown()) {
+                    rebook_formats::read_markdown_for_import(source_path, &cancelled)?
+                } else {
+                    fs::read(source_path)?
+                };
                 let id = format!("{:x}", Sha256::digest(&bytes));
                 if let Some(book) = self.books.iter().find(|book| book.id == id) {
                     return Ok((book.clone(), false));
                 }
-                (open_bytes(bytes.clone(), &file_name)?, id, Some(bytes))
+                let bytes = Arc::new(bytes);
+                let publication = open_import_snapshot(&file_name, &bytes, &id, &self.root)?;
+                (publication, id, Some(bytes))
             };
         let metadata = &publication.book().metadata;
         let title = if metadata.title.trim().is_empty() {
@@ -461,19 +481,20 @@ impl LocalLibrary {
         if self.books.iter().any(|book| book.id == remote.id) {
             return Ok(false);
         }
-        let book = Self::stage_remote(&self.root, remote)?;
+        let book = Self::stage_remote(&self.root, &self.root, remote)?;
         self.commit_staged(&book)?;
         Ok(true)
     }
 
-    fn stage_remote(root: &Path, remote: RemoteLibraryBook) -> LibraryResult<LibraryBook> {
+    fn stage_remote(root: &Path, library: &Path, remote: RemoteLibraryBook) -> LibraryResult<LibraryBook> {
         let digest = format!("{:x}", Sha256::digest(&remote.content));
         if digest != remote.id || digest != remote.content_sha256 {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidData, "远端书籍内容哈希与清单不一致").into(),
             );
         }
-        let publication = open_bytes(remote.content.clone(), &remote.file_name)?;
+        let bytes = Arc::new(remote.content);
+        let publication = open_import_snapshot(&remote.file_name, &bytes, &remote.id, library)?;
         let metadata = &publication.book().metadata;
         let title = if remote.title.trim().is_empty() {
             metadata.title.trim().to_owned()
@@ -505,7 +526,7 @@ impl LocalLibrary {
             added_at: remote.added_at,
         };
         Self::write_assets(&book, cover, |path| {
-            write_bytes_atomic(path, &remote.content)
+            write_bytes_atomic(path, &bytes)
         })?;
         Ok(book)
     }
@@ -1090,6 +1111,49 @@ mod tests {
         library.adopt_imports(batch.finish().unwrap());
         assert_eq!(library.books().len(), 1);
         assert_eq!(LocalLibrary::load_from(data).unwrap().books().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn markdown_snapshots_only_references_and_survives_cloud_transfer() {
+        use rebook_publication::PublicationUrl;
+        let root = test_directory("markdown-images");
+        let source = root.join("notes.markdown");
+        let dir = root.join("images");
+        fs::create_dir_all(&dir).unwrap();
+        let body = "# Notes\n\n![map](images/my%20map.png)";
+        fs::write(&source, body).unwrap();
+        fs::write(dir.join("my map.png"), b"image data").unwrap();
+        fs::write(dir.join("irrelevant.png"), b"other").unwrap();
+        let mut library = LocalLibrary::load_from(root.join("local")).unwrap();
+        let (first, added) = library.import_for_open(&source).unwrap();
+        assert!(added);
+        assert_eq!(first.path.extension().unwrap(), "mdz");
+        assert_eq!(first.file_name, "notes.markdown");
+        let bytes = fs::read(&first.path).unwrap();
+        assert_eq!(zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap().len(), 2);
+        fs::write(dir.join("irrelevant.png"), b"modified").unwrap();
+        assert!(!library.import_for_open(&source).unwrap().1);
+        fs::write(dir.join("my map.png"), b"updated").unwrap();
+        assert_ne!(library.import_for_open(&source).unwrap().0.id, first.id);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(source).unwrap();
+
+        let mut remote = remote_fixture(bytes);
+        remote.file_name = first.file_name;
+        remote.cover = None;
+        let mut receiving = LocalLibrary::load_from(root.join("receiver")).unwrap();
+        assert!(receiving.import_remote(remote).unwrap());
+        let copy = &receiving.books()[0];
+        assert_eq!(copy.id, first.id);
+        {
+            let publication = rebook_formats::open_file_for_reading(&copy.path, Some(&copy.id)).unwrap();
+            assert_eq!(publication.format(), BookFormat::MarkdownZip);
+            let reader = publication.source();
+            assert!(!reader.parse_section(0).unwrap().blocks.is_empty());
+            let image = reader.resource(&PublicationUrl::parse("Text/image-1.png").unwrap()).unwrap();
+            assert_eq!(image.bytes.as_ref(), b"image data");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

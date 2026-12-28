@@ -1126,6 +1126,7 @@ pub struct TextBrush {
     pub media_reference: Option<rebook_publication::media_references::MediaKind>,
     pub color: Rgba,
     pub underline: bool,
+    pub strikethrough: bool,
     pub baseline: TextBaseline,
     pub footnote_reference: bool,
     /// Stable identifier for all glyph runs produced by one semantic footnote marker.
@@ -1148,6 +1149,7 @@ impl TextBrush {
             ruby_inset: 0.0,
             color,
             underline,
+            strikethrough: false,
             baseline,
             footnote_reference: footnote_reference_group != 0,
             footnote_reference_group,
@@ -4672,6 +4674,7 @@ impl LayoutEngine {
             builder.push(
                 StyleProperty::Brush(TextBrush {
                     paint: span.style.paint,
+                    strikethrough: span.style.strikethrough,
                     ruby_inset: span.ruby.as_ref().map_or(0.0, |ruby| ruby.inset),
                     ..TextBrush::new(
                         span.style.color,

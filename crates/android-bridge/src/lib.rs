@@ -187,6 +187,15 @@ pub fn reading_font_size_index(size: f32) -> i32 {
     rebook_app_core::reading::font_size_index(size) as i32
 }
 #[uniffi::export]
+pub fn markdown_image_paths(path: String) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new(); };
+    use std::io::Read;
+    let mut data = Vec::new();
+    if file.take(32 * 1024 * 1024 + 1).read_to_end(&mut data).is_err() { return Vec::new(); }
+    rebook_formats::markdown_image_paths(&data).unwrap_or_default()
+}
+
+#[uniffi::export]
 pub fn focus_motion_duration(distance: f32) -> u32 {
     rebook_app_core::focus_navigation::duration(distance).as_millis() as u32
 }
@@ -539,6 +548,7 @@ impl MobileCore {
             settings::apply_typography(&mut style, &options);
             apply_mobile_page_style(&mut style);
             style.writing_system = canonical.book().metadata.writing_system();
+            if publication.format().is_markdown() { style.typesetting.mode = TypesettingMode::Unified; }
             if canonical.book().is_fixed_epub() { style.typesetting.mode = TypesettingMode::Book; }
             let reader_fonts = settings::load_selected_reader_fonts(&self.root, &style);
             settings::log_font_memory(reader_fonts.len());
@@ -1010,6 +1020,7 @@ fn clear_selection_state(s: &mut ReaderState) {
 }
 fn apply_presentation_mode(s: &mut ReaderState, style: &mut ReaderStyle) -> Result<()> {
     style.typesetting = rebook_app_core::reading::effective_typesetting(s.focus(), &s.classic_typesetting);
+    if s.format.is_markdown() { style.typesetting.mode = TypesettingMode::Unified; }
     apply_mobile_page_style(style);
     let settings = rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
     s.pipeline.semantic.configure_desktop(

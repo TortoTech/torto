@@ -402,6 +402,9 @@ impl MobileReader {
         })
         .await
     }
+    pub async fn is_markdown(self: Arc<Self>) -> Result<bool> {
+        work(move || self.with(|s| Ok(s.format.is_markdown()))).await
+    }
     pub async fn focus_mode_available(self: Arc<Self>) -> Result<bool> {
         work(move || self.with(|s| Ok(focus_mode_allowed(s)))).await
     }

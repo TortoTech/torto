@@ -34,7 +34,7 @@ internal fun ShelfImportMenu(anchor: Rect?, dismiss: () -> Unit, files: () -> Un
         Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp)) {
             Text(tr("导入书籍", "Import books"), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
-            Text(tr("支持 ", "Supports ") + bookFormats.flatMap { it.split('/') }.joinToString(" / ").lowercase(),
+            Text(tr("支持 ", "Supports ") + bookFormats.flatMap { if (it == "Markdown") listOf("md", "markdown", "mdz", "zip") else it.split('/') }.joinToString(" / ").lowercase(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             HorizontalDivider(Modifier.padding(top = 18.dp, bottom = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }

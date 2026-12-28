@@ -439,6 +439,9 @@ impl DesktopReader {
         let mode_changed = self.reading_mode != layout.mode;
         let mut style = self.reader.style();
         layout.apply(&mut style, &settings.typesetting);
+        if self.format.is_markdown() {
+            style.typesetting.mode = rebook_layout::TypesettingMode::Unified;
+        }
         style.focus_footnote_icons =
             self.source.book().metadata.layout != RenditionLayout::PrePaginated;
         if self.focus_mode_allowed(){style.typography.clone_from(&settings.typography);}

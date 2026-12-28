@@ -17,7 +17,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const GROUPS: [(&str, &[BookFormat]); 8] = {
+const GROUPS: [(&str, &[BookFormat]); 9] = {
     use BookFormat::*;
     [
         ("EPUB", &[Epub]),
@@ -26,6 +26,7 @@ const GROUPS: [(&str, &[BookFormat]); 8] = {
         ("FB2/FBZ", &[Fb2, Fbz]),
         ("CBZ", &[Cbz]),
         ("TXT", &[Txt]),
+        ("Markdown", &[Markdown, MarkdownZip]),
         ("CHM", &[Chm]),
         ("LIT", &[Lit]),
     ]
@@ -64,6 +65,14 @@ impl Formats {
         else {
             return false;
         };
+        // Generic archives require explicit file selection. Do not claim
+        // arbitrary ZIPs while recursively scanning a user's folders.
+        if format == BookFormat::MarkdownZip {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".zip") && !name.ends_with(".md.zip") && !name.ends_with(".markdown.zip") {
+                return false;
+            }
+        }
         GROUPS
             .iter()
             .zip(self.0)
@@ -366,7 +375,7 @@ impl ShelfFeature {
                             "E-books",
                             &[
                                 "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit",
-                                "txt", "pdf",
+                                "txt", "md", "markdown", "mdz", "zip", "pdf",
                             ],
                         )
                         .pick_files()

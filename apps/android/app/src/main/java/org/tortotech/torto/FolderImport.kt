@@ -1,12 +1,13 @@
 package org.tortotech.torto
 
 import android.content.ContentResolver
+import org.tortotech.torto.core.markdownImagePaths
 import android.net.Uri
 import java.io.File
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 
-internal val bookFormats = listOf("EPUB", "PDF", "MOBI/AZW/AZW3", "FB2/FBZ", "CBZ", "TXT", "CHM", "LIT")
+internal val bookFormats = listOf("EPUB", "PDF", "MOBI/AZW/AZW3", "FB2/FBZ", "CBZ", "TXT", "Markdown", "CHM", "LIT")
 
 internal fun folderFormats(saved: Set<String>?) =
     bookFormats.filter { saved?.contains(it) == true }.ifEmpty { bookFormats.take(2) }
@@ -14,11 +15,12 @@ internal fun folderFormats(saved: Set<String>?) =
 internal fun bookSuffixes(groups: List<String>): Set<String> = buildSet {
     for (group in groups) {
         for (ext in group.split('/')) add("." + ext.lowercase())
+        if (group == "Markdown") addAll(listOf(".md", ".mdz", ".md.zip", ".markdown.zip"))
         if (group == "FB2/FBZ") add(".fb2.zip")
     }
 }
 
-internal data class BookDocument(val id: String, val name: String, val directory: Boolean)
+internal data class BookDocument(val id: String, val name: String, val directory: Boolean, val parentId: String? = null)
 internal data class FolderScan(val books: List<BookDocument>, val unreadable: Int)
 
 // Document IDs are opaque. Providers can expose the same directory through several parents.
@@ -53,7 +55,7 @@ internal fun scanBookTree(
                     if (seen.add(item.id)) pending.add(item)
                 } else if (extensions.any { item.name.length > it.length && item.name.endsWith(it, ignoreCase = true) }
                     && seen.add(item.id)) {
-                    books.add(item)
+                    books.add(item.copy(parentId = parent.id))
                 }
             }
         } catch (e: Exception) {
@@ -92,16 +94,19 @@ private fun ContentResolver.visitChildren(
 }
 
 // SAF has no filesystem path. Stage one bounded package for the shared EPUB importer.
-internal fun ContentResolver.stageBook(uri: Uri, target: File, directory: Boolean, stopped: () -> Boolean) {
+internal fun ContentResolver.stageBook(uri: Uri, target: File, directory: Boolean, parentId: String? = null, stopped: () -> Boolean) {
     var remaining = 256L * 1024 * 1024
     val buffer = ByteArray(64 * 1024)
-    fun copy(source: Uri, file: File) {
+    fun copy(source: Uri, file: File, limit: Long = remaining) {
+        var available = limit
         checkNotNull(openInputStream(source)) { "无法读取文件" }.use { input ->
             file.outputStream().use { out ->
                 while (true) {
                     check(!stopped()) { "已取消" }
                     val n = input.read(buffer)
                     if (n < 0) break
+                    available -= n
+                    require(available >= 0) { "文件过大" }
                     remaining -= n
                     require(remaining >= 0) { "书籍超过 256 MiB" }
                     out.write(buffer, 0, n)
@@ -109,7 +114,39 @@ internal fun ContentResolver.stageBook(uri: Uri, target: File, directory: Boolea
             }
         }
     }
-    if (!directory) return copy(uri, target)
+    if (!directory) {
+        copy(uri, target)
+        // A single SAF document grant cannot enumerate siblings. A tree grant
+        // can, but its opaque IDs must be resolved through the provider.
+        if (parentId != null && target.extension.lowercase() in setOf("md", "markdown")) {
+            val directories = mutableMapOf<String, Map<String, BookDocument>>()
+            for (path in markdownImagePaths(target.absolutePath)) {
+                check(!stopped()) { "已取消" }
+                val destination = File(target.parentFile, path)
+                if (destination.exists()) continue
+                try {
+                    var current = BookDocument(parentId, "", true)
+                    for (part in path.split('/')) {
+                        check(current.directory)
+                        val parent = current.id
+                        val children = directories.getOrPut(parent) {
+                            buildMap {
+                                visitChildren(uri, parent, stopped) { put(it.name, it) }
+                            }
+                        }
+                        current = checkNotNull(children[part])
+                    }
+                    if (current.directory) continue
+                    destination.parentFile?.mkdirs()
+                    copy(DocumentsContract.buildDocumentUriUsingTree(uri, current.id), destination, 32L * 1024 * 1024)
+                } catch (_: Exception) {
+                    destination.delete()
+                    check(!stopped()) { "已取消" }
+                }
+            }
+        }
+        return
+    }
     val root = DocumentsContract.getDocumentId(uri)
     val pending = ArrayDeque<Pair<String, File>>()
     pending.add(root to target)

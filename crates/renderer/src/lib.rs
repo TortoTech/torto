@@ -4015,19 +4015,24 @@ fn compile_text_commands(
                     && brush.color.blue > brush.color.green.saturating_add(10),
             }));
 
-            if brush.underline {
-                let metrics = run.font_metrics();
-                let y = f64::from(
-                    glyph_run.baseline() + baseline_offset - metrics.underline_offset
-                        + metrics.underline_size / 2.0,
-                ) + f64::from(text.origin_y);
+            let decoration = |offset: f32, size: f32| {
+                let y = f64::from(glyph_run.baseline() + baseline_offset - offset + size / 2.0)
+                    + f64::from(text.origin_y);
                 let x = f64::from(glyph_run.offset() + text.origin_x);
-                commands.push(DisplayCommand::Rule(RuleCommand {
+                DisplayCommand::Rule(RuleCommand {
                     start: (x, y),
                     end: (x + f64::from(glyph_run.advance()), y),
-                    width: f64::from(metrics.underline_size.max(1.0)),
+                    width: f64::from(size.max(1.0)),
                     color: color(brush.color),
-                }));
+                })
+            };
+            if brush.underline {
+                let metrics = run.font_metrics();
+                commands.push(decoration(metrics.underline_offset, metrics.underline_size));
+            }
+            if brush.strikethrough {
+                let metrics = run.font_metrics();
+                commands.push(decoration(metrics.strikethrough_offset, metrics.strikethrough_size));
             }
         }
     }
@@ -4345,6 +4350,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4356,6 +4362,7 @@ mod tests {
                 media_reference: None,
                 color: Rgba::BLACK,
                 underline: false,
+                strikethrough: false,
                 baseline: TextBaseline::Superscript,
                 footnote_reference: true,
                 footnote_reference_group: 1,
@@ -4487,6 +4494,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4587,6 +4595,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4650,6 +4659,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4749,6 +4759,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4836,6 +4847,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4928,6 +4940,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -5228,6 +5241,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -5424,6 +5438,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,

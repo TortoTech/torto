@@ -8,6 +8,15 @@ fn pre(id: &str, value: &str) -> Block {
     t.kind = TextBlockKind::Preformatted;
     Block::Text(t)
 }
+#[test]
+fn explicit_markdown_code_does_not_need_classification() {
+    let mut block = pre("code", "fn main() {}");
+    assert!(input(0, &block).is_some());
+    let Block::Text(text) = &mut block else { unreachable!() };
+    text.style.code_role = Some(CodeRole::Confirmed);
+    assert!(input(0, &block).is_none());
+}
+
 fn quotation(id: &str, value: &str) -> Block {
     let Block::Text(mut t) = text(id, value) else {
         unreachable!()

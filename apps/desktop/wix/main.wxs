@@ -183,6 +183,9 @@
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.chm' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.lit' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.txt' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.md' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.markdown' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.mdz' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.pdf' Type='string' Value='Torto.Book'/>
 
                         <RegistryValue Root='HKCR' Key='Torto.Book' Type='string' Value='Torto e-book'/>
@@ -199,6 +202,9 @@
                         <RegistryValue Root='HKCR' Key='.chm\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.lit\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.txt\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.md\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.markdown\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.mdz\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.pdf\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                     </Component>
                 </Directory>

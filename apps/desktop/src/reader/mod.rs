@@ -458,7 +458,9 @@ pub(crate) fn open_reader_staged(
         ..ReaderStyle::default()
     };
     layout.apply(&mut style, &reader_preferences.typesetting);
-    if fixed_epub || fixed_page {
+    if format.is_markdown() {
+        style.typesetting.mode = rebook_layout::TypesettingMode::Unified;
+    } else if fixed_epub || fixed_page {
         style.typesetting.mode = rebook_layout::TypesettingMode::Book;
     }
     if fixed_epub || fixed_page {

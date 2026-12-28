@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+pulldown-cmark.workspace = true
+mermaid-rs-renderer.workspace = true
+percent-encoding.workspace = true
 data-url = "0.3"
 anyrender.workspace = true
 arc-swap = "1.9.2"

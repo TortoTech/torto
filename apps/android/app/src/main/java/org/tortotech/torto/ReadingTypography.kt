@@ -369,9 +369,9 @@ private val ScreenState.pageTurnMode get() = when {
     ReadingPanelPage(tr("布局样式", "Layout style"), back, fill = false) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
             SettingsGroup {
-                SettingsSwitch(book, !state.focusAvailable || (!state.focus && !state.unified),
-                    enabled = !state.busy && !state.focus && state.focusAvailable,
-                    help = { LayoutHelp(book, if (state.focusAvailable) tr("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting.") else tr("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.")) }
+                SettingsSwitch(book, !state.markdown && (!state.focusAvailable || (!state.focus && !state.unified)),
+                    enabled = !state.markdown && !state.busy && !state.focus && state.focusAvailable,
+                    help = { LayoutHelp(book, if (state.markdown) tr("Markdown 仅使用内置排版", "Markdown uses built-in formatting only.") else if (state.focusAvailable) tr("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting.") else tr("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.")) }
                 ) { model.configure(state.fontSize, !it, state.dark) }
                 SettingsSwitch(ai, state.autoLayout, enabled = !state.busy,
                     help = { LayoutHelp(ai, tr("生效前提：\n1. 书籍为流式版式，如流式版式的epub和重排后的PDF\n2. 关闭「使用书籍排版」\n3. 在「设置 - AI排版」中，已配置排版模型\n\n功能说明：\n1. 补充未被识别的块（如脚注、引用、代码块等）\n2. 公式图片转latex、公式符号说明、可视化", "Requirements\n1. Reflowable text such as EPUB or reflowed PDF\n2. “Use book layout” is off\n3. A model in Settings → AI layout\n\nFeatures\n1. Identify missed footnotes, quotes and code blocks.\n2. Convert formula images to LaTeX, explain symbols and generate charts.")) },

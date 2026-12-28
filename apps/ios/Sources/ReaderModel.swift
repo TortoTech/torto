@@ -63,6 +63,7 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var working = false
     @Published private(set) var openFailed = false
     @Published private(set) var focusAvailable = false
+    @Published private(set) var markdown = false
     @Published private(set) var selection: SelectedText?
     @Published private(set) var toc: [TocItem] = []
     enum SearchState {
@@ -213,6 +214,7 @@ final class ReaderModel: ObservableObject {
                 let opened = try await core.openBook(id: book.id, viewport: viewport)
                 do {
                     let available = try await opened.focusModeAvailable()
+                    let isMarkdown = try await opened.isMarkdown()
                     let language = try await opened.bookLanguages()
                     let autoLayout = (try? await core.aiOptions().layoutEnabled) ?? false
                     let bookTranslated = opened.translationEnabled()
@@ -228,6 +230,7 @@ final class ReaderModel: ObservableObject {
                     }
                     reader = opened
                     focusAvailable = available
+                    markdown = isMarkdown
                     bookLanguages = language
                     selectionMode = mode
                     aiEnabled = autoLayout

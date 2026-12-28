@@ -1391,6 +1391,8 @@ pub struct TextStyle {
     #[serde(default)]
     pub citation: bool,
     pub underline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strikethrough: bool,
     /// Scale relative to the reader's base font size.
     pub size_scale: f32,
     /// Computed CSS keyword size from the source. Unified layout does not use
@@ -1442,6 +1444,7 @@ impl Default for TextStyle {
             alternate_voice: false,
             citation: false,
             underline: false,
+            strikethrough: false,
             size_scale: 1.0,
             keyword_size_scale: None,
             inline_size_scale: None,
@@ -1569,7 +1572,7 @@ pub enum ListMarkerFormat { LowerAlpha, UpperAlpha,
 pub enum CodeRole {
     /// A standalone code element in an otherwise ordinary paragraph.
     Candidate,
-    /// Semantic layout classified this block as code.
+    /// The author or semantic layout identified this block as code.
     Confirmed,
 }
 

@@ -544,20 +544,23 @@ impl DesktopReader {
             }
         }
         ui.add_space(LAYOUT_ROW_EXTRA_GAP);
-        let explanation = l.text(
+        let markdown = self.format.is_markdown();
+        let explanation = if markdown {
+            l.text("Markdown 仅使用内置排版", "Markdown uses built-in formatting only.")
+        } else { l.text(
             "当翻页模式选择「专注」时，仅能使用内置排版",
             "Focus mode only supports built-in formatting.",
-        );
+        ) };
         // Display the effective layout without overwriting the saved classic preference.
         let mut book =
-            fixed || (!focus && self.configured_typesetting.mode == TypesettingMode::Book);
+            fixed || (!markdown && !focus && self.configured_typesetting.mode == TypesettingMode::Book);
         let disabled_reason = if fixed {
             Some(l.text(
                 "固定版式仅能使用书籍排版",
                 "Fixed pages use the book’s formatting.",
             ))
         } else {
-            focus.then_some(explanation)
+            (focus || markdown).then_some(explanation)
         };
         if switch_row(
             ui,

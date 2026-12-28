@@ -10,6 +10,7 @@ const MAX_UNCOMPRESSED_TEXT: usize = 512 * 1024 * 1024;
 const INVALID_INDEX: u32 = u32::MAX;
 
 mod mobi6_toc;
+pub(crate) mod indexed;
 
 pub(crate) struct Kf8Book {
     pub sections: Vec<Kf8Section>,
@@ -43,7 +44,7 @@ pub(crate) struct Mobi6Section {
     pub html: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Header {
     compression: u16,
     text_records: usize,
@@ -91,8 +92,12 @@ pub(crate) fn is_kf8(bytes: &[u8]) -> bool {
     Context::open(bytes).is_ok()
 }
 
-pub(crate) fn parse(bytes: &[u8], format: BookFormat) -> Result<Kf8Book, FormatError> {
-    parse_inner(bytes).map_err(|error| conversion_error(format, error))
+pub(crate) fn parse(
+    bytes: &[u8],
+    format: BookFormat,
+    plan: Option<&mut indexed::Plan>,
+) -> Result<Kf8Book, FormatError> {
+    parse_inner(bytes, plan).map_err(|error| conversion_error(format, error))
 }
 
 pub(crate) fn metadata(bytes: &[u8], format: BookFormat) -> Result<MobiMetadata, FormatError> {
@@ -271,9 +276,9 @@ fn parse_mobi6_inner(bytes: &[u8]) -> Result<Mobi6Book, String> {
     })
 }
 
-fn parse_inner(bytes: &[u8]) -> Result<Kf8Book, String> {
+fn parse_inner(bytes: &[u8], mut plan: Option<&mut indexed::Plan>) -> Result<Kf8Book, String> {
     let context = Context::open(bytes)?;
-    let raw = context.load_text()?;
+    let raw = context.load_text_indexed(plan.as_deref_mut())?;
     let flow_table = context.load_fdst().unwrap_or_default();
     let skeletons = parse_skeletons(&context)?;
     let fragments = parse_fragments(&context)?;
@@ -301,7 +306,7 @@ fn parse_inner(bytes: &[u8]) -> Result<Kf8Book, String> {
 
     let mut resources = Vec::new();
     let mut resource_paths = HashMap::new();
-    load_embedded_resources(&context, &mut resources, &mut resource_paths)?;
+    load_embedded_resources(&context, &mut resources, &mut resource_paths, plan.as_deref_mut())?;
     load_flow_resources(
         &raw,
         &flow_table,
@@ -330,8 +335,10 @@ fn parse_inner(bytes: &[u8]) -> Result<Kf8Book, String> {
         resources.push(SourceResource { path, media_type: "image/svg+xml".into(),
             bytes: br##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="80"><rect x="1" y="1" width="158" height="78" fill="none" stroke="#aaa" stroke-dasharray="4 4"/></svg>"##.to_vec() });
     }
-    for section in &mut raw_sections {
-        section.html = replace_resource_uris(&section.html, &resource_paths);
+    if plan.is_none() {
+        for section in &mut raw_sections {
+            section.html = replace_resource_uris(&section.html, &resource_paths);
+        }
     }
     for resource in &mut resources {
         if resource.media_type == "text/css" {
@@ -339,6 +346,9 @@ fn parse_inner(bytes: &[u8]) -> Result<Kf8Book, String> {
             // CSS URLs resolve from Styles/, the same depth as Text/.
             resource.bytes = replace_resource_uris(&css, &resource_paths).into_bytes();
         }
+    }
+    if let Some(plan) = plan {
+        plan.finish(&context, skeletons, fragments, &section_map, resource_paths);
     }
     Ok(Kf8Book {
         sections: raw_sections,
@@ -405,6 +415,10 @@ impl<'a> Context<'a> {
     }
 
     fn load_text(&self) -> Result<Vec<u8>, String> {
+        self.load_text_indexed(None)
+    }
+
+    fn load_text_indexed(&self, mut plan: Option<&mut indexed::Plan>) -> Result<Vec<u8>, String> {
         let mut decompressor = Decompressor::new(self)?;
         let mut output = Vec::new();
         for index in 0..self.header.text_records {
@@ -418,7 +432,13 @@ impl<'a> Context<'a> {
             if next_length > MAX_UNCOMPRESSED_TEXT {
                 return Err("KF8 text exceeds the 512 MiB safety limit".to_owned());
             }
+            if let Some(plan) = plan.as_deref_mut() {
+                plan.decoded.push(output.len());
+            }
             output.extend_from_slice(&decoded);
+        }
+        if let Some(plan) = plan {
+            plan.decoded.push(output.len());
         }
         Ok(output)
     }
@@ -714,14 +734,14 @@ fn hybrid_boundary(record: &[u8]) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Skeleton {
     fragment_count: usize,
     offset: usize,
     length: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Fragment {
     insert_offset: usize,
     index: usize,
@@ -767,6 +787,64 @@ fn parse_fragments(context: &Context<'_>) -> Result<Vec<Fragment>, String> {
         .collect()
 }
 
+fn chapter_range(
+    skeleton: &Skeleton,
+    section_fragments: &[Fragment],
+) -> Result<std::ops::Range<usize>, String> {
+    let fragment_length = section_fragments.iter().try_fold(0usize, |sum, fragment| {
+        sum.checked_add(fragment.length)
+            .ok_or_else(|| "FRAG length overflow".to_owned())
+    })?;
+    let section_length = skeleton
+        .length
+        .checked_add(fragment_length)
+        .ok_or_else(|| "KF8 section length overflow".to_owned())?;
+    let section_end = skeleton
+        .offset
+        .checked_add(section_length)
+        .ok_or_else(|| "KF8 section range overflow".to_owned())?;
+    Ok(skeleton.offset..section_end)
+}
+
+fn assemble(
+    section_raw: &[u8],
+    skeleton: &Skeleton,
+    section_fragments: &[Fragment],
+    mut visit: impl FnMut(&Fragment, &[u8]),
+) -> Result<Vec<u8>, String> {
+    let mut document = section_raw
+        .get(..skeleton.length)
+        .ok_or_else(|| "truncated KF8 skeleton".to_owned())?
+        .to_vec();
+
+    for fragment in section_fragments {
+        let insert = fragment
+            .insert_offset
+            .checked_sub(skeleton.offset)
+            .ok_or_else(|| "FRAG insertion precedes its skeleton".to_owned())?;
+        if insert > document.len() {
+            return Err("FRAG insertion points outside its skeleton".to_owned());
+        }
+        let start = skeleton
+            .length
+            .checked_add(fragment.offset)
+            .ok_or_else(|| "FRAG data offset overflow".to_owned())?;
+        let end = start
+            .checked_add(fragment.length)
+            .ok_or_else(|| "FRAG data range overflow".to_owned())?;
+        let fragment_raw = section_raw
+            .get(start..end)
+            .ok_or_else(|| "FRAG data points outside its section".to_owned())?;
+        visit(fragment, fragment_raw);
+        if insert == document.len() {
+            document.extend_from_slice(fragment_raw);
+        } else {
+            document.splice(insert..insert, fragment_raw.iter().copied());
+        }
+    }
+    Ok(document)
+}
+
 fn reconstruct_sections(
     raw: &[u8],
     encoding: u32,
@@ -790,53 +868,22 @@ fn reconstruct_sections(
             continue;
         }
 
-        let fragment_length = section_fragments.iter().try_fold(0usize, |sum, fragment| {
-            sum.checked_add(fragment.length)
-                .ok_or_else(|| "FRAG length overflow".to_owned())
-        })?;
-        let section_length = skeleton
-            .length
-            .checked_add(fragment_length)
-            .ok_or_else(|| "KF8 section length overflow".to_owned())?;
-        let section_end = skeleton
-            .offset
-            .checked_add(section_length)
-            .ok_or_else(|| "KF8 section range overflow".to_owned())?;
         let section_raw = raw
-            .get(skeleton.offset..section_end)
+            .get(chapter_range(skeleton, section_fragments)?)
             .ok_or_else(|| "KF8 section points outside decompressed text".to_owned())?;
-        let mut document = section_raw
-            .get(..skeleton.length)
-            .ok_or_else(|| "truncated KF8 skeleton".to_owned())?
-            .to_vec();
-
-        for fragment in section_fragments {
-            let insert = fragment
-                .insert_offset
-                .checked_sub(skeleton.offset)
-                .ok_or_else(|| "FRAG insertion precedes its skeleton".to_owned())?;
-            if insert > document.len() {
-                return Err("FRAG insertion points outside its skeleton".to_owned());
-            }
-            let start = skeleton
-                .length
-                .checked_add(fragment.offset)
-                .ok_or_else(|| "FRAG data offset overflow".to_owned())?;
-            let end = start
-                .checked_add(fragment.length)
-                .ok_or_else(|| "FRAG data range overflow".to_owned())?;
-            let fragment_raw = section_raw
-                .get(start..end)
-                .ok_or_else(|| "FRAG data points outside its section".to_owned())?;
-            resolve_fragment_anchors(
-                fragment_raw,
-                encoding,
-                fragment_anchors.get(&fragment.index).map(Vec::as_slice),
-                resolved_anchors,
-            );
-            document.splice(insert..insert, fragment_raw.iter().copied());
-        }
-
+        let document = assemble(
+            section_raw,
+            skeleton,
+            section_fragments,
+            |fragment, fragment_raw| {
+                resolve_fragment_anchors(
+                    fragment_raw,
+                    encoding,
+                    fragment_anchors.get(&fragment.index).map(Vec::as_slice),
+                    resolved_anchors,
+                );
+            },
+        )?;
         let html = decode_text(&document, encoding).replace('\0', "");
         if html.trim().is_empty() || is_navigation_document(&html) {
             continue;
@@ -1320,9 +1367,9 @@ fn load_embedded_resources(
     context: &Context<'_>,
     resources: &mut Vec<SourceResource>,
     paths: &mut HashMap<ResourceKey, String>,
+    mut plan: Option<&mut indexed::Plan>,
 ) -> Result<(), String> {
-    let records = context
-        .image_records()?;
+    let records = context.image_records()?;
     let resource_start = records.start;
     let mut font_bytes = 0usize;
     let mut font_records = 0usize;
@@ -1331,15 +1378,23 @@ fn load_embedded_resources(
         let id = absolute_index - resource_start + 1;
         if record.starts_with(b"FONT") {
             font_records += 1;
-            if font_records > 128 || font_bytes >= 32 * 1024 * 1024 { continue; }
+            if font_records > 128 || font_bytes >= 32 * 1024 * 1024 {
+                continue;
+            }
             if let Some(bytes) = crate::font_data::kindle(record)
                 && let Some((extension, media_type)) = crate::font_data::media_type(&bytes)
             {
-                if font_bytes.saturating_add(bytes.len()) > 32 * 1024 * 1024 { continue; }
+                if font_bytes.saturating_add(bytes.len()) > 32 * 1024 * 1024 {
+                    continue;
+                }
                 font_bytes += bytes.len();
                 let path = format!("Fonts/kindle-{id}.{extension}");
                 paths.insert(ResourceKey::Embed(id), path.clone());
-                resources.push(SourceResource { path, media_type: media_type.into(), bytes });
+                resources.push(SourceResource {
+                    path,
+                    media_type: media_type.into(),
+                    bytes,
+                });
             }
             continue;
         }
@@ -1348,6 +1403,12 @@ fn load_embedded_resources(
         };
         let path = format!("Images/kindle-{id}.{extension}");
         paths.insert(ResourceKey::Embed(id), path.clone());
+        if let Some(plan) = plan.as_deref_mut() {
+            let start = context.pdb.offsets[absolute_index];
+            plan.images
+                .insert(path, (start..start + record.len(), media_type.into()));
+            continue;
+        }
         resources.push(SourceResource {
             path,
             media_type: media_type.to_owned(),
@@ -1392,7 +1453,7 @@ fn load_flow_resources(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum ResourceKey {
     Embed(usize),
     Flow(usize),
@@ -1512,7 +1573,7 @@ impl Decompressor {
 }
 
 fn decompress_palmdoc(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(4096);
     let mut index = 0usize;
     while index < data.len() {
         let byte = data[index];
@@ -1908,7 +1969,7 @@ mod tests {
         assert_eq!(context.relative_record(1).unwrap(), b"kf8 text");
         let mut images = vec![];
         let mut paths = HashMap::new();
-        load_embedded_resources(&context, &mut images, &mut paths).unwrap();
+        load_embedded_resources(&context, &mut images, &mut paths, None).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(paths[&ResourceKey::Embed(1)], "Images/kindle-1.jpg");
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 enum BookFormats {
-    static let groups = ["EPUB", "PDF", "MOBI/AZW/AZW3", "FB2/FBZ", "CBZ", "TXT", "CHM", "LIT"]
+    static let groups = ["EPUB", "PDF", "MOBI/AZW/AZW3", "FB2/FBZ", "CBZ", "TXT", "Markdown", "CHM", "LIT"]
     static let preference = "shelf.importFormats"
     static func selection(_ saved: [String]?) -> Set<String> {
         let valid = Set(groups).intersection(saved ?? [])
@@ -9,7 +9,7 @@ enum BookFormats {
     }
 
     static func extensions(_ selected: Set<String>) -> Set<String> {
-        Set(selected.flatMap { $0.lowercased().split(separator: "/").map(String.init) })
+        Set(selected.flatMap { $0 == "Markdown" ? ["md", "markdown", "mdz", "zip"] : $0.lowercased().split(separator: "/").map(String.init) })
     }
 
     static func isEpubDirectory(_ url: URL) -> Bool {
@@ -18,8 +18,8 @@ enum BookFormats {
     }
 
     static func matches(_ url: URL, extensions: Set<String>) -> Bool {
-        extensions.contains(url.pathExtension.lowercased()) ||
-            (extensions.contains("fbz") && url.lastPathComponent.lowercased().hasSuffix(".fb2.zip"))
+        if url.lastPathComponent.lowercased().hasSuffix(".fb2.zip") { return extensions.contains("fbz") }
+        return extensions.contains(url.pathExtension.lowercased())
     }
 }
 
@@ -57,6 +57,9 @@ struct FolderScan {
                         if values.isDirectory == true {
                             pending.append(url)
                         } else if values.isRegularFile == true && BookFormats.matches(url, extensions: extensions) {
+                            let name = url.lastPathComponent.lowercased()
+                            if name.hasSuffix(".zip") && !name.hasSuffix(".fb2.zip") &&
+                                !name.hasSuffix(".md.zip") && !name.hasSuffix(".markdown.zip") { continue }
                             result.books.append(url)
                         }
                     } catch { result.unreadable += 1 }

@@ -3601,6 +3601,7 @@ fn collect_inline_node_with_block_boundaries(
             style.citation = true;
         }
         "u" => style.underline = true,
+        "s" | "del" | "strike" => style.strikethrough = true,
         "small" => {
             style.size_scale *= 0.85;
             style.inline_size_scale = Some(style.inline_size_scale.unwrap_or(1.0) * 0.85);
@@ -5325,6 +5326,7 @@ fn apply_text_properties(
         .or_else(|| properties.get("text-decoration"))
     {
         style.underline = value.contains("underline");
+        style.strikethrough = value.contains("line-through");
     }
     if let Some(color) = properties.get("color").and_then(|value| css_color(value)) {
         style.color = color;

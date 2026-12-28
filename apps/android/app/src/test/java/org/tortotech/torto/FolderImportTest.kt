@@ -11,6 +11,16 @@ class FolderImportTest {
         assertEquals(setOf(".mobi", ".azw", ".azw3"), bookSuffixes(listOf("MOBI/AZW/AZW3")))
     }
 
+    @Test fun markdownScanOnlyPicksDocumentsAndNamedPackages() {
+        val scan = scanBookTree("root", listOf("Markdown"), { false }) { _, visit ->
+            listOf("a.MD", "b.markdown", "c.mdz", "d.md.zip", "ordinary.zip", "book.fb2.zip").forEach {
+                visit(BookDocument(it, it, false))
+            }
+        }
+        assertEquals(listOf("a.MD", "b.markdown", "c.mdz", "d.md.zip"), scan.books.map { it.name })
+        assertTrue(scan.books.all { it.parentId == "root" })
+    }
+
     @Test fun recursiveScanSkipsCyclesAndKeepsOtherBranchesAfterAnError() {
         val result = scanBookTree("root", listOf("EPUB", "FB2/FBZ"), { false }) { id, visit ->
             when (id) {

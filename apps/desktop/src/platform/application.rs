@@ -1437,7 +1437,7 @@ mod tests {
         assert!(wix.contains("Title='E-book file associations'"));
         assert!(wix.contains("Value='&quot;[APPLICATIONFOLDER]torto.exe&quot; &quot;%1&quot;'"));
         for extension in [
-            "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit", "txt", "pdf",
+            "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit", "txt", "md", "markdown", "mdz", "pdf",
         ] {
             assert!(
                 wix.contains(&format!(

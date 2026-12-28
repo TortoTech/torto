@@ -77,7 +77,7 @@ data class ScreenState(
     val changes: List<ChatChange> = emptyList(), val translated: Boolean = false,
     val selectionMode: String = "free",
     val wordSelectionAvailable:Boolean=true,
-    val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
+    val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val markdown:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
     val processing:Boolean=false,val enhancing:Boolean=false,val autoLayout:Boolean=false,
     val appTheme: String = "system", val language: String = "system",
     val fontSize: Float = DefaultReadingFontSize, val unified: Boolean = false, val dark: Boolean = false,
@@ -720,7 +720,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 app.getSharedPreferences("shelf", 0).edit().putStringSet("importFormats", groups.toSet()).apply()
                 app.contentResolver.scanBooks(tree, groups, stopImport::get)
             }
-            importDocuments(scan.books.size, scan.unreadable) { index ->
+            importDocuments(scan.books.size, scan.unreadable, scan.books) { index ->
                 val book = scan.books[index]
                 Triple(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id), book.name, book.directory)
             }
@@ -733,7 +733,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
     }
 
-    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Triple<Uri, String?, Boolean>) {
+    private suspend fun importDocuments(count: Int, unreadable: Int?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
         val app = getApplication<Application>()
         val folder = unreadable != null
         val language = state.value.language
@@ -757,7 +757,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                     check(dir.mkdirs())
                     val file = File(dir, safe)
                     try {
-                        app.contentResolver.stageBook(uri, file, directory) { folder && stopImport.get() }
+                        app.contentResolver.stageBook(uri, file, directory, documents?.get(index)?.parentId) { folder && stopImport.get() }
                         file
                     } catch (e: Exception) { dir.deleteRecursively(); throw e }
                 }
@@ -879,12 +879,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                             if (token != generation) { opened.shutdown(); opened.close(); return@withContext }
                             reader = opened; readerBook = book.id
                             val focusAvailable=opened.focusModeAvailable()
+                            val markdown = opened.isMarkdown()
                             val mode = if (!focusAvailable && preferredFocus) PageTurnMode.VERTICAL else preferredMode
                             val focus = mode == PageTurnMode.FOCUS
                             opened.pageTurnMode(mode).close()
                             if(token!=generation){opened.shutdown();opened.close();if(reader===opened){reader=null;readerBook=null};return@withContext}
                             val downloadedDuringOpen=ReadingFonts.state.value.let {it.revision!=fontRevision&&it.downloaded>0u}
-                            mutable.update {it.copy(focusAvailable=focusAvailable,focus=focus,fontApplyAvailable=downloadedDuringOpen)}
+                            mutable.update {it.copy(markdown=markdown,focusAvailable=focusAvailable,focus=focus,fontApplyAvailable=downloadedDuringOpen)}
                             val bookTranslated = opened.translationEnabled()
                             val toc = opened.toc()
                             val languages=opened.bookLanguages()
@@ -1325,7 +1326,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         resizeJob?.cancel(); viewport = null
         mutable.update {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
-            it.copy(active = null, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
+            it.copy(active = null, markdown=false, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
         }
         runOperation {
             reader?.shutdown()
