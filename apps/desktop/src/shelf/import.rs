@@ -203,6 +203,12 @@ fn scan(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        if rebook_formats::is_epub_directory(&dir) {
+            if formats.matches(&dir) {
+                paths.push(dir);
+            }
+            continue;
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -266,7 +272,8 @@ fn run(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match batch.add(path) {
+        match batch.add_cancellable(path, || cancel.load(Ordering::Relaxed)) {
+            Err(_) if cancel.load(Ordering::Relaxed) => break,
             Ok(true) => {}
             Ok(false) => report.duplicates += 1,
             Err(error) => {

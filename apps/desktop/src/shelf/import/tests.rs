@@ -407,3 +407,26 @@ fn prepared_local_batch_takes_priority_over_pending_cloud_writes() {
         Some((1, Commit::Cover(..)))
     ));
 }
+
+#[test]
+fn package_is_one_book_and_never_scanned_for_embedded_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("Book.EPUB");
+    fs::create_dir_all(package.join("META-INF")).unwrap();
+    fs::write(package.join("META-INF/container.xml"), "").unwrap();
+    fs::write(package.join("embedded.pdf"), "").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        scan(dir.path(), Formats::from_saved(&[]), &cancel, &mut 0),
+        [package]
+    );
+    assert!(
+        scan(
+            dir.path(),
+            Formats::from_saved(&["PDF".into()]),
+            &cancel,
+            &mut 0
+        )
+        .is_empty()
+    );
+}

@@ -25,9 +25,11 @@ use zip::{CompressionMethod, ZipArchive, ZipReadOptions};
 use crate::source::{TocHeadingHint, collect_toc_heading_hints, promote_toc_headings};
 
 use crate::continuations;
+pub(crate) mod directory;
 mod html_context;
 mod navigation;
 mod embedded;
+mod presentation;
 mod storage;
 pub(super) use storage::Storage;
 mod font_encryption;
@@ -193,7 +195,8 @@ impl EpubPublication {
         let rootfile_path = parse_container(&container)?;
         let package_url = PublicationUrl::from_archive_path(&rootfile_path)?.resource_url();
         let package = archive.read_xml(&package_url)?;
-        let package_model = parse_package(&package, &package_url)?;
+        let mut package_model = parse_package(&package, &package_url)?;
+        presentation::apply_legacy_options(&archive, &mut package_model);
         let font_decoders = font_encryption::read(&archive, &package);
         let cover_page = discover_cover_page(&archive, &package_model, &package, &package_url);
         let cover_candidates = covers::candidates(&archive, &package_model, &package, &package_url, cover_page.is_none());
@@ -209,20 +212,12 @@ impl EpubPublication {
         }
 
         let mut reading_order = build_reading_order(&package_model, &archive)?;
-        for item in &mut reading_order {
-            let fixed = item.properties.iter().find_map(|v| match v.as_str() {
-                "rendition:layout-pre-paginated" => Some(true),
-                "rendition:layout-reflowable" => Some(false),
-                _ => None,
-            }).unwrap_or(package_model.metadata.layout == RenditionLayout::PrePaginated);
-            if fixed {
-                item.properties.push(rebook_publication::FIXED_EPUB_PROPERTY.into());
-            }
-        }
         let (toc, toc_origin) = navigation::read(&archive, &package_model, &reading_order, &package_url);
         let navigation = navigation::auxiliary(&archive, &package_model, &package, &package_url);
         let table_of_contents = crate::source::publication_toc(toc, &package_model.metadata.title);
         navigation::add_nonspine_targets(&table_of_contents, &package_model, &archive, &mut reading_order);
+        presentation::annotate(&mut reading_order, &package_model,
+            navigation.page_progression == Some(rebook_publication::TextDirection::Rtl));
         let toc_heading_hints = collect_toc_heading_hints(&table_of_contents);
         let html_context =
             html_context::build(&package_model, &package, &package_url, &table_of_contents);
@@ -273,6 +268,11 @@ impl BookSource for EpubPublication {
         let Some(item) = self.book.sections.get(index).filter(|item| item.is_fixed_epub()) else {
             return Ok(None);
         };
+        if presentation::bitmap(&item.media_type) {
+            return Ok(Some(rebook_publication::FixedDocument::Image(
+                item.href.clone(),
+            )));
+        }
         if self.is_svg(&item.href) {
             return Ok(Some(rebook_publication::FixedDocument::Svg(item.href.clone())));
         }
@@ -389,7 +389,7 @@ impl EpubPublication {
         })?;
         let xml = match descriptor.media_type.as_str() {
             "application/xhtml+xml" | "text/html" => self.archive.read_content_xml(&descriptor.href)?,
-            "image/svg+xml" => "<html><body><img src=\"#\"/></body></html>".into(),
+            mime if mime == "image/svg+xml" || presentation::bitmap(mime) => "<html><body><img src=\"#\"/></body></html>".into(),
             _ => return Err(EpubError::Unsupported(format!("reflowable section media type: {}", descriptor.media_type))),
         };
         let linked_document = |href: &PublicationUrl| {
@@ -1226,6 +1226,9 @@ fn discover_cover_page(
 
 #[derive(Debug)]
 struct PackageModel {
+    explicit_layout: bool,
+    spread: Option<String>,
+    open_to_spread: Option<bool>,
     metadata: Metadata,
     cover: Option<PublicationUrl>,
     manifest: BTreeMap<String, ManifestItem>,
@@ -1420,7 +1423,23 @@ fn parse_package(xml: &str, package_url: &PublicationUrl) -> Result<PackageModel
         });
     }
 
+    let rendition = |key: &str| {
+        package
+            .children()
+            .find(|n| n.has_tag_name("metadata"))
+            .and_then(|m| {
+                m.children().find(|n| {
+                    n.has_tag_name("meta")
+                        && n.attribute("property") == Some(key)
+                        && !n.has_attribute("refines")
+                })
+            })
+            .and_then(normalized_node_text)
+    };
     Ok(PackageModel {
+        explicit_layout: rendition("rendition:layout").is_some(),
+        spread: rendition("rendition:spread"),
+        open_to_spread: None,
         metadata,
         cover,
         manifest,
@@ -1459,7 +1478,8 @@ fn resolve_manifest_item<'a>(package: &'a PackageModel, id: &str, archive: &Epub
     let mut item = package.manifest.get(id)?;
     let mut seen = std::collections::HashSet::new();
     for _ in 0..64 {
-        if matches!(item.media_type.as_str(), "application/xhtml+xml" | "text/html" | "image/svg+xml")
+        if (matches!(item.media_type.as_str(), "application/xhtml+xml" | "text/html" | "image/svg+xml")
+            || presentation::bitmap(&item.media_type))
             && archive.entries.contains_key(item.href.path()) {
             return Some(item);
         }

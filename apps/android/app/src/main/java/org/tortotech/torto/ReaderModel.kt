@@ -722,7 +722,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }
             importDocuments(scan.books.size, scan.unreadable) { index ->
                 val book = scan.books[index]
-                android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id) to book.name
+                Triple(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id), book.name, book.directory)
             }
         } finally {
             mutable.update { it.copy(folderProgress = null) }
@@ -730,10 +730,10 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importBooks(uris: List<Uri>) = runOperation {
-        if (uris.isNotEmpty()) importDocuments(uris.size, null) { uris[it] to null }
+        if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
     }
 
-    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Pair<Uri, String?>) {
+    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Triple<Uri, String?, Boolean>) {
         val app = getApplication<Application>()
         val folder = unreadable != null
         val language = state.value.language
@@ -745,27 +745,21 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         var attempted = 0
         for (index in 0 until count) {
             if (folder && stopImport.get()) break
-            val (uri, displayName) = document(index)
+            val (uri, displayName, directory) = document(index)
             if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, displayName.orEmpty())) }
             attempted++
             val imported = try {
                 withContext(Dispatchers.IO) {
                     val name = displayName ?: documentName(uri, "book.epub")
-                    val dir = File(app.cacheDir, "imports").apply { mkdirs() }
-                    val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+                    val safe = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" }
+                    require(safe != "." && safe != "..")
+                    val dir = File(app.cacheDir, "imports/" + java.util.UUID.randomUUID())
+                    check(dir.mkdirs())
+                    val file = File(dir, safe)
                     try {
-                        app.contentResolver.openInputStream(uri).use { input ->
-                            requireNotNull(input) { "无法读取文件" }
-                            file.outputStream().use { out ->
-                                val buffer = ByteArray(64 * 1024); var total = 0L
-                                while (true) {
-                                    val n = input.read(buffer); if (n < 0) break
-                                    total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
-                                    out.write(buffer, 0, n)
-                                }
-                            }
-                        }; file
-                    } catch (e: Exception) { file.delete(); throw e }
+                        app.contentResolver.stageBook(uri, file, directory) { folder && stopImport.get() }
+                        file
+                    } catch (e: Exception) { dir.deleteRecursively(); throw e }
                 }
             } catch (e: Exception) {
                 lastError = e.message ?: "导入失败"
@@ -778,7 +772,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 lastError = e.message ?: "导入失败"
             } finally {
-                withContext(Dispatchers.IO) { imported.delete() }
+                withContext(Dispatchers.IO) { imported.parentFile?.deleteRecursively() }
             }
         }
         latestBooks?.let { books ->

@@ -15,9 +15,13 @@ struct FolderImportSmoke {
         try files.createSymbolicLink(at: sub.appendingPathComponent("loop"), withDestinationURL: root)
         try files.createSymbolicLink(at: root.appendingPathComponent("link.pdf"),
                                      withDestinationURL: root.appendingPathComponent("book.PDF"))
+        let package = sub.appendingPathComponent("comic.epub")
+        try files.createDirectory(at: package.appendingPathComponent("META-INF"), withIntermediateDirectories: true)
+        try Data([1]).write(to: package.appendingPathComponent("META-INF/container.xml"))
+        try Data([1]).write(to: package.appendingPathComponent("hidden.txt"))
         let basic = try FolderScan.read(root, groups: BookFormats.selection(nil))
         precondition(basic.unreadable == 0)
-        precondition(basic.books.map(\.lastPathComponent).sorted() == ["book.PDF", "book.ePub"])
+        precondition(basic.books.map(\.lastPathComponent).sorted() == ["book.PDF", "book.ePub", "comic.epub"])
         let custom = try FolderScan.read(root, groups: BookFormats.selection(["FB2/FBZ", "TXT", "removed"]))
         precondition(custom.books.map(\.lastPathComponent).sorted() == ["book.txt", "story.FB2.ZIP"])
     }

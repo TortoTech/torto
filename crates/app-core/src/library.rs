@@ -76,8 +76,16 @@ impl LibraryImportBatch {
     }
 
     pub fn add(&mut self, source: &Path) -> LibraryResult<bool> {
+        self.add_cancellable(source, || false)
+    }
+
+    pub fn add_cancellable(
+        &mut self,
+        source: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> LibraryResult<bool> {
         let root = self.staging_root()?.to_owned();
-        let (book, added) = self.library.stage_local(source, &root)?;
+        let (book, added) = self.library.stage_local(source, &root, cancelled)?;
         if added {
             self.library.books.push(book);
         }
@@ -366,14 +374,19 @@ impl LocalLibrary {
     }
 
     pub fn import_for_open(&mut self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
-        let (book, added) = self.stage_local(source_path, &self.root)?;
+        let (book, added) = self.stage_local(source_path, &self.root, || false)?;
         if added {
             self.commit_staged(&book)?;
         }
         Ok((book, added))
     }
 
-    fn stage_local(&self, source_path: &Path, root: &Path) -> LibraryResult<(LibraryBook, bool)> {
+    fn stage_local(
+        &self,
+        source_path: &Path,
+        root: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> LibraryResult<(LibraryBook, bool)> {
         if let Some(book) = self.books.iter().find(|book| book.path == source_path) {
             return Ok((book.clone(), false));
         }
@@ -388,9 +401,18 @@ impl LocalLibrary {
         // EPUBs opened from Finder go through import before reaching the reader.
         // Reuse the file-backed parser and its content ID instead of retaining
         // the input and a second copy while extracting the cover.
+        let mut packed = None;
         let (publication, id, content) =
             if BookFormat::from_file_name(&file_name) == Some(BookFormat::Epub) {
-                let publication = rebook_formats::open_file(source_path)?;
+                if source_path.is_dir() {
+                    let directory = root.join(BOOKS_DIRECTORY);
+                    fs::create_dir_all(&directory)?;
+                    let mut file = tempfile::Builder::new().suffix(".epub").tempfile_in(directory)?;
+                    rebook_formats::pack_epub_directory(source_path, file.as_file_mut(), &cancelled)?;
+                    packed = Some(file.into_temp_path());
+                }
+                let input: &Path = packed.as_deref().unwrap_or(source_path);
+                let publication = rebook_formats::open_file(input)?;
                 let id = publication.book().id.to_string();
                 if let Some(book) = self.books.iter().find(|book| book.id == id) {
                     return Ok((book.clone(), false));
@@ -424,9 +446,13 @@ impl LocalLibrary {
             cover_path,
             added_at: unix_timestamp_millis(),
         };
-        Self::write_assets(&book, cover, |path| match content {
-            Some(bytes) => write_bytes_atomic(path, &bytes),
-            None => copy_epub_atomic(source_path, path, &book.id),
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        Self::write_assets(&book, cover, |path| match (packed, content) {
+            (Some(file), _) => file.persist(path).map_err(|e| e.error),
+            (_, Some(bytes)) => write_bytes_atomic(path, &bytes),
+            (None, None) => copy_epub_atomic(source_path, path, &book.id),
         })?;
         Ok((book, true))
     }
@@ -886,6 +912,60 @@ mod tests {
         assert!(library.books.is_empty());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn directory_epub_is_normalized_once_without_personal_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("book.epub");
+        let original = root.path().join("source.epub");
+        build_fixture(&original);
+        zip::ZipArchive::new(fs::File::open(&original).unwrap())
+            .unwrap()
+            .extract(&source)
+            .unwrap();
+        let apple = source.join("iTunesMetadata.plist");
+        fs::write(&apple, "private").unwrap();
+        fs::write(source.join("iTunesMetadata-original.plist"), "private").unwrap();
+        fs::write(source.join("META-INF/iTunesMetadata.plist"), "resource").unwrap();
+        fs::write(
+            source.join("META-INF/com.apple.ibooks.display-options.xml"),
+            "<display_options/>",
+        )
+        .unwrap();
+        let mut library = LocalLibrary::load_from(root.path().join("data")).unwrap();
+        assert!(
+            library
+                .begin_import_batch()
+                .add_cancellable(&source, || true)
+                .is_err()
+        );
+        let (book, added) = library.import_for_open(&source).unwrap();
+        assert!(added && book.path.is_file());
+        assert_eq!(book.file_name, "book.epub");
+        let mut archive = zip::ZipArchive::new(fs::File::open(&book.path).unwrap()).unwrap();
+        assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "mimetype");
+        assert_eq!(
+            archive.by_index(0).unwrap().compression(),
+            CompressionMethod::Stored
+        );
+        assert!(archive.by_name("iTunesMetadata.plist").is_err());
+        assert!(archive.by_name("iTunesMetadata-original.plist").is_err());
+        assert!(archive.by_name("META-INF/iTunesMetadata.plist").is_ok());
+        assert!(
+            archive
+                .by_name("META-INF/com.apple.ibooks.display-options.xml")
+                .is_ok()
+        );
+        assert_eq!(fs::read_to_string(&apple).unwrap(), "private");
+        fs::write(&apple, "changed").unwrap();
+        assert!(!library.begin_import_batch().add(&source).unwrap());
+        assert_eq!(library.books().len(), 1);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&original, source.join("link")).unwrap();
+            assert!(library.import_for_open(&source).is_err());
+        }
     }
 
     #[test]

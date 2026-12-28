@@ -5365,7 +5365,14 @@ fn insert_declarations(
         if name == "font-size" && FontSize::parse(&value).is_none() {
             continue;
         }
-        if name == "margin" {
+        if name == "inset" {
+            if let Some((top, right, bottom, left)) = box_sides(&value) {
+                properties.insert("top".into(), top.to_owned());
+                properties.insert("right".into(), right.to_owned());
+                properties.insert("bottom".into(), bottom.to_owned());
+                properties.insert("left".into(), left.to_owned());
+            }
+        } else if name == "margin" {
             if let Some((top, right, bottom, left)) = box_sides(&value) {
                 properties.insert("margin-top".into(), top.to_owned());
                 properties.insert("margin-right".into(), right.to_owned());

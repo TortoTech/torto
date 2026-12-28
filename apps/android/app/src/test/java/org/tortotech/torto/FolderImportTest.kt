@@ -34,6 +34,21 @@ class FolderImportTest {
         assertEquals(1, result.unreadable)
     }
 
+    @Test fun packageIsOneBookEvenWithEmbeddedBooks() {
+        fun scan(formats: List<String>) = scanBookTree("root", formats, { false }) { id, visit ->
+            when (id) {
+                "root" -> visit(BookDocument("package", "novel.EPUB", true))
+                "package" -> {
+                    visit(BookDocument("meta", "META-INF", true))
+                    visit(BookDocument("embedded", "embedded.pdf", false))
+                }
+                "meta" -> visit(BookDocument("xml", "container.xml", false))
+            }
+        }
+        assertEquals(listOf("package"), scan(bookFormats).books.map { it.id })
+        assertTrue(scan(listOf("PDF")).books.isEmpty())
+    }
+
     @Test fun cancellationStopsTraversal() {
         var cancelled = false
         val result = scanBookTree("root", bookFormats, { cancelled }) { id, visit ->

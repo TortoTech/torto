@@ -694,3 +694,113 @@ fn fixed_rotated_words_share_one_normalized_source() {
         r.center().y as f32
     ));
 }
+
+#[test]
+fn image_spine_uses_primary_images_and_respects_rtl_cover_and_pairs() {
+    use rebook_publication::{FIXED_EPUB_PAIR, FIXED_EPUB_RTL, FIXED_EPUB_SECOND, FixedDocument};
+    let opf = OPF
+        .replace(
+            "</manifest>",
+            r#"
+        <item id="a" href="a.png" media-type="image/png" fallback="body"/>
+        <item id="b" href="b.png" media-type="image/png" fallback="body"/>
+        <item id="c" href="c.png" media-type="image/png"/></manifest>"#,
+        )
+        .replace(
+            r#"<spine toc="ncx"><itemref idref="body"/>"#,
+            r#"<spine page-progression-direction="rtl">
+        <itemref idref="a" properties="page-spread-left"/>
+        <itemref idref="b" properties="page-spread-right"/>
+        <itemref idref="c" properties="page-spread-left"/>"#,
+        );
+    let image = png();
+    let source = EpubPublication::open_bytes(archive(
+        &opf,
+        BODY,
+        None,
+        &[("a.png", &image), ("b.png", &image), ("c.png", &image)],
+    ))
+    .unwrap();
+    let pages = &source.book().sections;
+    assert!(source.book().is_fixed_epub());
+    // The NCX also points at body.xhtml, retained as a non-linear link target.
+    assert_eq!(pages.iter().filter(|p| p.linear).count(), 3);
+    assert!(!pages[0].fixed_property(FIXED_EPUB_PAIR));
+    assert!(pages[1].fixed_property(FIXED_EPUB_PAIR));
+    assert!(pages[2].fixed_property(FIXED_EPUB_SECOND));
+    for (i, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        assert!(pages[i].fixed_property(FIXED_EPUB_RTL));
+        assert!(
+            matches!(source.fixed_document(i).unwrap(), Some(FixedDocument::Image(url)) if url.path() == *name)
+        );
+    }
+}
+
+#[test]
+fn legacy_display_options_are_only_a_fallback() {
+    let xml = br#"<display_options><platform name="*">
+        <option name="fixed-layout">true</option>
+        <option name="open-to-spread">false</option></platform></display_options>"#;
+    let open = |opf| {
+        EpubPublication::open_bytes(archive(
+            opf,
+            BODY,
+            None,
+            &[("META-INF/com.apple.ibooks.display-options.xml", xml)],
+        ))
+        .unwrap()
+    };
+    let book = open(OPF);
+    assert!(book.book().is_fixed_epub());
+    assert!(book.book().sections[0].fixed_property(rebook_publication::FIXED_EPUB_CENTER));
+    let explicit = OPF.replace(
+        "</metadata>",
+        r#"<meta property="rendition:layout">reflowable</meta></metadata>"#,
+    );
+    assert!(!open(&explicit).book().is_fixed_epub());
+}
+
+#[test]
+fn fixed_comic_images_survive_auto_height_clipping_and_inset() {
+    use rebook_layout::{LayoutEngine, LayoutViewport, PageItem, ReaderStyle, fixed::Paint};
+    let opf = OPF.replace(
+        "<itemref ",
+        "<itemref properties='rendition:layout-pre-paginated' ",
+    );
+    let mut engine = LayoutEngine::new();
+    for style in [
+        "overflow:hidden",
+        "position:absolute;inset:0",
+        "width:100%",
+        "height:0;overflow:hidden",
+    ] {
+        for media in [
+            r#"<img style="width:100%;height:100%" src="a.png"/>"#,
+            r#"<svg width="100%" height="100%" viewBox="0 0 200 300"><image width="100%" height="100%" href="a.png"/></svg>"#,
+        ] {
+            let body = format!(
+                r#"<html><head><meta name="viewport" content="width=200,height=300"/></head><body><div style="{style}">{media}</div></body></html>"#
+            );
+            let source =
+                EpubPublication::open_bytes(archive(&opf, &body, None, &[("a.png", &png())]))
+                    .unwrap();
+            let page = engine
+                .layout_fixed_document(
+                    &source,
+                    0,
+                    LayoutViewport::new(200, 300).unwrap(),
+                    &ReaderStyle::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let [PageItem::Fixed(canvas)] = page.pages[0].items.as_slice() else {
+                panic!()
+            };
+            let visible = canvas
+                .draws
+                .iter()
+                .any(|d| matches!(d.paint, Paint::Image(_, r, _) if r.height() == 300.));
+            assert_eq!(visible, !style.starts_with("height:0"), "{style} {media}");
+        }
+    }
+}

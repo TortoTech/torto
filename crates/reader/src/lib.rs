@@ -1442,19 +1442,38 @@ impl ReaderSession {
                 })
             })
             .ok_or(ReaderError::PageOutOfBounds(position))?;
-        let secondary = if visible_pages > 1 {
+        let secondary = if self.spread_count(position, visible_pages) > 1 {
             self.next_position(position)?
                 .map(|position| self.page_at(position))
                 .transpose()?
         } else {
             None
         };
-        let (primary_offset_x, secondary_offset_x) = resolve_spread_offsets(
-            &primary,
-            secondary.as_deref(),
-            secondary_offset_x,
-            self.style.column_gap == 0.0,
-        );
+        let item = &self.book().sections[position.section_index];
+        let rtl = item.fixed_property(rebook_publication::FIXED_EPUB_RTL);
+        let compact = self.style.column_gap == 0.0;
+        let (primary_offset_x, secondary_offset_x) = match secondary.as_deref() {
+            Some(left) if rtl => {
+                let (l, r) =
+                    resolve_spread_offsets(left, Some(&primary), secondary_offset_x, compact);
+                (r, l)
+            }
+            None if visible_pages > 1 && item.is_fixed_epub() => {
+                let right = item.fixed_property("page-spread-right")
+                    || item.fixed_property("rendition:page-spread-right");
+                let left = item.fixed_property("page-spread-left")
+                    || item.fixed_property("rendition:page-spread-left");
+                let x = if item.fixed_property(rebook_publication::FIXED_EPUB_CENTER) || left {
+                    0.0
+                } else if right {
+                    secondary_offset_x
+                } else {
+                    secondary_offset_x * 0.5
+                };
+                (x, secondary_offset_x)
+            }
+            other => resolve_spread_offsets(&primary, other, secondary_offset_x, compact),
+        };
         Ok(ReaderSpread {
             primary,
             secondary,
@@ -2187,7 +2206,7 @@ impl ReaderSession {
     }
 
     /// Returns the logical positions currently composed into the fixed-page
-    /// spread, in visual order from left to right.
+    /// spread, in logical reading order (including right-to-left books).
     pub fn current_spread_positions(&mut self) -> Result<Vec<ReaderPosition>, ReaderError> {
         Ok(self
             .current_spread_pages()?
@@ -3405,7 +3424,7 @@ impl ReaderSession {
     fn previous_page(&mut self) -> Result<NavigationResult, ReaderError> {
         let original = self.current_position();
         let mut destination = original;
-        for _ in 0..self.current_visible_pages() {
+        for _ in 0..self.previous_spread_steps() {
             let Some(previous) = self.previous_position(destination)? else {
                 break;
             };
@@ -3439,7 +3458,7 @@ impl ReaderSession {
     fn try_previous_page(&mut self) -> Result<NavigationAttempt, ReaderError> {
         let original = self.current_position();
         let mut destination = original;
-        for _ in 0..self.current_visible_pages() {
+        for _ in 0..self.previous_spread_steps() {
             match self.try_previous_position(destination)? {
                 PositionAttempt::Ready(Some(previous)) => destination = previous,
                 PositionAttempt::Ready(None) => break,
@@ -3469,7 +3488,7 @@ impl ReaderSession {
             .get(&key)
             .expect("ready layout segment must remain cached")
             .visible_pages;
-        if visible_pages <= 1 {
+        if self.spread_count(position, visible_pages) <= 1 {
             return Ok(true);
         }
         Ok(matches!(
@@ -3842,10 +3861,52 @@ impl ReaderSession {
         })
     }
 
+    fn spread_count(&self, pos: ReaderPosition, raw: usize) -> usize {
+        let page = &self.book().sections[pos.section_index];
+        if raw > 1
+            && page.is_fixed_epub()
+            && (!page.fixed_property(rebook_publication::FIXED_EPUB_PAIR)
+                || !self
+                    .next_visible_section(pos.section_index)
+                    .is_some_and(|next| {
+                        self.book().sections[next]
+                            .fixed_property(rebook_publication::FIXED_EPUB_SECOND)
+                    }))
+        {
+            return 1;
+        }
+        raw.max(1)
+    }
+
+    // The preceding spread can have a different page count (e.g. a solo cover).
+    fn previous_spread_steps(&self) -> usize {
+        let raw = self
+            .cache
+            .get(&self.current_key())
+            .map_or(1, |s| s.visible_pages.max(1));
+        if raw > 1
+            && self.current_page == 0
+            && self.current_segment == 0
+            && let Some(prev) = self.previous_visible_section(self.current_section)
+            && self.book().sections[prev].is_fixed_epub()
+        {
+            return if self.book().sections[prev]
+                .fixed_property(rebook_publication::FIXED_EPUB_SECOND)
+                && self.previous_visible_section(prev).is_some_and(|i| {
+                    self.book().sections[i].fixed_property(rebook_publication::FIXED_EPUB_PAIR)
+                }) {
+                2
+            } else {
+                1
+            };
+        }
+        raw
+    }
+
     fn current_visible_pages(&self) -> usize {
         self.cache
             .get(&self.current_key())
-            .map_or(1, |segment| segment.visible_pages.max(1))
+            .map_or(1, |segment| self.spread_count(self.current_position(), segment.visible_pages))
     }
 
     fn install_position(&mut self, position: ReaderPosition) {
@@ -6076,6 +6137,15 @@ mod tests {
                 height: 3,
                 pixels: vec![255; 2 * 3 * 4].into(),
             }))
+        }
+
+        fn fixed_document(
+            &self,
+            index: usize,
+        ) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
+            Ok(self.book.sections[index]
+                .is_fixed_epub()
+                .then(|| rebook_publication::FixedDocument::Image(Self::href(index))))
         }
 
         fn fixed_page_dimensions(
@@ -9222,6 +9292,52 @@ mod tests {
             reader.reading_unit_location(),
             ReadingUnitLocation { index: 1, count: 4 }
         );
+    }
+
+    #[test]
+    fn rtl_cover_and_pairs_keep_spine_order_when_turning_both_ways() {
+        use rebook_publication::{
+            FIXED_EPUB_PAIR, FIXED_EPUB_PROPERTY, FIXED_EPUB_RTL, FIXED_EPUB_SECOND,
+        };
+        let mut source = LazyFixedSource::new(4);
+        let pages = &mut Arc::get_mut(&mut source).unwrap().book.sections;
+        for (page, marker) in pages.iter_mut().zip([
+            "page-spread-left",
+            FIXED_EPUB_PAIR,
+            FIXED_EPUB_SECOND,
+            "page-spread-right",
+        ]) {
+            page.properties = vec![
+                FIXED_EPUB_PROPERTY.into(),
+                FIXED_EPUB_RTL.into(),
+                marker.into(),
+            ];
+        }
+        let mut reader = ReaderSession::open(
+            source,
+            viewport(1200, 900),
+            ReaderStyle {
+                spread: SpreadMode::Double,
+                ..ReaderStyle::default()
+            },
+        )
+        .unwrap();
+        let cover = reader.current_spread().unwrap();
+        assert!(cover.secondary.is_none() && cover.primary_offset_x == 0.);
+        reader.turn_page(PageDirection::Next).unwrap();
+        let pair = reader.current_spread_pages().unwrap();
+        assert_eq!((pair[0].0.section_index, pair[1].0.section_index), (1, 2));
+        assert!(pair[0].2 > pair[1].2);
+        reader.turn_page(PageDirection::Next).unwrap();
+        let last = reader.current_spread().unwrap();
+        assert!(last.secondary.is_none() && last.primary_offset_x > 0.);
+        assert!(matches!(
+            reader.try_turn_page(PageDirection::Previous).unwrap(),
+            NavigationAttempt::Ready(_)
+        ));
+        assert_eq!(reader.current_position().section_index, 1);
+        reader.turn_page(PageDirection::Previous).unwrap();
+        assert_eq!(reader.current_position().section_index, 0);
     }
 
     #[test]

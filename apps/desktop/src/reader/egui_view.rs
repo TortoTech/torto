@@ -3127,7 +3127,10 @@ impl DesktopReader {
             .current_spread()
             .ok()
             .and_then(|spread| {
-                page_image_left(&spread.primary).map(|left| left + spread.primary_offset_x)
+                let first = page_image_left(&spread.primary).map(|x| x + spread.primary_offset_x);
+                let second = spread.secondary.as_deref().and_then(page_image_left)
+                    .map(|x| x + spread.secondary_offset_x);
+                first.into_iter().chain(second).reduce(f32::min)
             })
             .filter(|left| (0.0..toolbar_width).contains(left))
             .unwrap_or(default)

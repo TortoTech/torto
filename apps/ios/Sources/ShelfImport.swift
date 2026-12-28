@@ -82,7 +82,8 @@ struct ShelfImport: View {
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: choosingFolder ? [.folder] :
-            LibraryModel.extensions.sorted().compactMap { UTType(filenameExtension: $0) },
+            LibraryModel.extensions.sorted().compactMap { UTType(filenameExtension: $0) } +
+                ["org.idpf.epub-folder", "com.apple.ibooks.epub"].compactMap { UTType($0) },
             allowsMultipleSelection: !choosingFolder) { result in
                 switch result {
                 case .success(let urls):

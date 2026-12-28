@@ -40,6 +40,7 @@ struct Frame {
     world: Affine,
     w: f64,
     h: f64,
+    definite_height: bool,
 }
 
 struct Painter<'a> {
@@ -51,6 +52,7 @@ struct Painter<'a> {
     dpi: f64,
     paragraphs: Vec<FixedParagraph>,
     faces: HashMap<usize, FixedFont>,
+    media_sizes: HashMap<PublicationUrl, Option<(f64, f64)>>,
 }
 
 impl LayoutEngine {
@@ -76,6 +78,12 @@ impl LayoutEngine {
         };
         let (vw, vh) = (viewport.width as f64, viewport.height as f64);
         let (w, h, rem) = match &document {
+            FixedDocument::Image(url) => {
+                let [w, h] = source
+                    .image_resource_dimensions(url)?
+                    .unwrap_or([viewport.width, viewport.height]);
+                (w.max(1) as f64, h.max(1) as f64, 16.)
+            }
             FixedDocument::Svg(url) => {
                 let [w, h] = source
                     .raster_resource_dimensions(url)?
@@ -118,11 +126,22 @@ impl LayoutEngine {
         } else {
             0.
         };
-        let slot = (vw - gap) / visible_pages as f64;
+        let slot = if source.book().sections[index]
+            .fixed_property(rebook_publication::FIXED_EPUB_CENTER)
+        {
+            vw
+        } else {
+            (vw - gap) / visible_pages as f64
+        };
         let scale = (slot / w).min(vh / h);
         let world = Affine::translate(((slot - w * scale) * 0.5, (vh - h * scale) * 0.5))
             * Affine::scale(scale);
-        let frame = Frame { world, w, h };
+        let frame = Frame {
+            world,
+            w,
+            h,
+            definite_height: true,
+        };
         let paper = Rect::new(0., 0., w, h);
         let bounds = world.transform_rect_bbox(paper);
         let mut painter = Painter {
@@ -134,6 +153,7 @@ impl LayoutEngine {
             dpi: viewport.raster_scale as f64,
             paragraphs: vec![],
             faces: HashMap::new(),
+            media_sizes: HashMap::new(),
         };
         painter.draw(
             world,
@@ -148,7 +168,9 @@ impl LayoutEngine {
             ),
         );
         match document {
-            FixedDocument::Svg(url) => painter.image(&url, world, paper, true),
+            FixedDocument::Svg(url) | FixedDocument::Image(url) => {
+                painter.image(&url, world, paper, true)
+            }
             FixedDocument::Xhtml {
                 root, paragraphs, ..
             } => {
@@ -271,14 +293,17 @@ impl Painter<'_> {
         layout
     }
 
-    fn dimensions(&self, url: &PublicationUrl) -> Option<(f64, f64)> {
-        let [w, h] = self
-            .source
-            .raster_resource_dimensions(url)
-            .ok()
-            .flatten()
-            .or_else(|| self.source.image_resource_dimensions(url).ok().flatten())?;
-        Some((w.max(1) as f64, h.max(1) as f64))
+    fn dimensions(&mut self, url: &PublicationUrl) -> Option<(f64, f64)> {
+        // The measurement and painting passes share just the dimensions for this page.
+        *self.media_sizes.entry(url.clone()).or_insert_with(|| {
+            let [w, h] = self
+                .source
+                .raster_resource_dimensions(url)
+                .ok()
+                .flatten()
+                .or_else(|| self.source.image_resource_dimensions(url).ok().flatten())?;
+            Some((w.max(1) as f64, h.max(1) as f64))
+        })
     }
 
     fn image(&mut self, href: &PublicationUrl, m: Affine, rect: Rect, interactive: bool) {
@@ -319,6 +344,50 @@ impl Painter<'_> {
         }
     }
 
+    fn intrinsic_size(&mut self, node: &FixedNode) -> Option<(f64, f64)> {
+        if node.tag == "svg" {
+            let mut values = get(node, "viewBox")
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .skip(2);
+            let w = number(values.next()?)?;
+            let h = number(values.next()?)?;
+            return (w > 0. && h > 0.).then_some((w, h));
+        }
+        self.dimensions(node.image.as_ref()?)
+    }
+
+    // Resolve normal-flow media before clipping an auto-height wrapper. Percent
+    // heights against this wrapper are auto, including inside overflow:hidden.
+    fn media_height(&mut self, node: &FixedNode, width: f64, depth: usize) -> f64 {
+        if depth == 0 {
+            return 0.;
+        }
+        node.children
+            .iter()
+            .filter_map(|child| {
+                let FixedChild::Element(n) = child else {
+                    return None;
+                };
+                if matches!(get(n, "position"), "absolute" | "fixed") {
+                    return None;
+                }
+                let em = n.font.size as f64;
+                let height = get(n, "height");
+                if !height.ends_with('%')
+                    && let Some(h) = length(height, 0., em, self.rem)
+                {
+                    return Some(h.max(0.));
+                }
+                let w = length(get(n, "width"), width, em, self.rem);
+                if let Some((iw, ih)) = self.intrinsic_size(n) {
+                    return Some(w.unwrap_or(iw) * ih / iw);
+                }
+                Some(self.media_height(n, w.unwrap_or(width), depth - 1))
+            })
+            .sum()
+    }
+
     fn node(&mut self, node: &FixedNode, parent: Frame, cb: Frame, flow_y: f64) -> f64 {
         let prop = |k: &str| get(node, k);
         let absolute = matches!(prop("position"), "absolute" | "fixed");
@@ -341,9 +410,11 @@ impl Painter<'_> {
         let (left, right, top, bottom) = (x("left"), x("right"), y("top"), y("bottom"));
         let mut width = x("width").map(|n| n - if border_box { dx } else { 0. });
         let mut height = y("height").map(|n| n - if border_box { dy } else { 0. });
-        if let Some(href) = &node.image
-            && (width.is_none() || height.is_none())
-            && let Some((iw, ih)) = self.dimensions(href)
+        if !absolute && !base.definite_height && prop("height").ends_with('%') {
+            height = None;
+        }
+        if (width.is_none() || height.is_none())
+            && let Some((iw, ih)) = self.intrinsic_size(node)
         {
             let w = *width.get_or_insert_with(|| height.map_or(iw, |h| h * iw / ih));
             height.get_or_insert(w * ih / iw);
@@ -391,7 +462,7 @@ impl Painter<'_> {
                 if matches!(node.tag.as_str(), "html" | "body") {
                     base.h
                 } else {
-                    text_h
+                    text_h + self.media_height(node, w, 16)
                 }
             })
             .min(y("max-height").unwrap_or(f64::MAX))
@@ -479,12 +550,14 @@ impl Painter<'_> {
             world: world * Affine::translate((bl + pl, bt + pt)),
             w,
             h,
+            definite_height: height.is_some() || matches!(node.tag.as_str(), "html" | "body"),
         };
         let containing = if positioned || transformed {
             Frame {
                 world: world * Affine::translate((bl, bt)),
                 w: w + pl + pr,
                 h: h + pt + pb,
+                definite_height: true,
             }
         } else {
             cb

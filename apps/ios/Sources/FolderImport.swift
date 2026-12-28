@@ -12,6 +12,11 @@ enum BookFormats {
         Set(selected.flatMap { $0.lowercased().split(separator: "/").map(String.init) })
     }
 
+    static func isEpubDirectory(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "epub" &&
+            FileManager.default.fileExists(atPath: url.appendingPathComponent("META-INF/container.xml").path)
+    }
+
     static func matches(_ url: URL, extensions: Set<String>) -> Bool {
         extensions.contains(url.pathExtension.lowercased()) ||
             (extensions.contains("fbz") && url.lastPathComponent.lowercased().hasSuffix(".fb2.zip"))
@@ -37,6 +42,10 @@ struct FolderScan {
         var pending = [root]
         while let directory = pending.popLast() {
             try Task.checkCancellation()
+            if BookFormats.isEpubDirectory(directory) {
+                if extensions.contains("epub") { result.books.append(directory) }
+                continue
+            }
             do {
                 let items = try FileManager.default.contentsOfDirectory(
                     at: directory, includingPropertiesForKeys: Array(keys))

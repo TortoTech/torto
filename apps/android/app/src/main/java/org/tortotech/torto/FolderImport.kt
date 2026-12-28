@@ -2,6 +2,7 @@ package org.tortotech.torto
 
 import android.content.ContentResolver
 import android.net.Uri
+import java.io.File
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 
@@ -23,27 +24,40 @@ internal data class FolderScan(val books: List<BookDocument>, val unreadable: In
 // Document IDs are opaque. Providers can expose the same directory through several parents.
 internal fun scanBookTree(
     root: String, groups: List<String>, stopped: () -> Boolean,
+    rootName: String = "",
     children: (String, (BookDocument) -> Unit) -> Unit,
 ): FolderScan {
     val extensions = bookSuffixes(groups)
-    val pending = ArrayDeque<String>()
-    pending.add(root)
+    val pending = ArrayDeque<BookDocument>()
+    pending.add(BookDocument(root, rootName, true))
     val seen = hashSetOf(root)
     val books = mutableListOf<BookDocument>()
     var unreadable = 0
     while (pending.isNotEmpty() && !stopped()) {
         val parent = pending.removeLast()
         try {
-            children(parent) { item ->
+            if (parent.name.endsWith(".epub", ignoreCase = true)) {
+                var meta: String? = null
+                children(parent.id) { if (it.directory && it.name == "META-INF") meta = it.id }
+                var container = false
+                meta?.let { id ->
+                    children(id) { if (!it.directory && it.name == "container.xml") container = true }
+                }
+                if (container) {
+                    if (".epub" in extensions) books.add(parent)
+                    continue
+                }
+            }
+            children(parent.id) { item ->
                 if (item.directory) {
-                    if (seen.add(item.id)) pending.add(item.id)
+                    if (seen.add(item.id)) pending.add(item)
                 } else if (extensions.any { item.name.length > it.length && item.name.endsWith(it, ignoreCase = true) }
                     && seen.add(item.id)) {
                     books.add(item)
                 }
             }
         } catch (e: Exception) {
-            if (parent == root) throw e
+            if (parent.id == root) throw e
             unreadable++
         }
     }
@@ -51,17 +65,70 @@ internal fun scanBookTree(
 }
 
 internal fun ContentResolver.scanBooks(tree: Uri, groups: List<String>, stopped: () -> Boolean): FolderScan {
+    val root = DocumentsContract.getTreeDocumentId(tree)
+    val uri = DocumentsContract.buildDocumentUriUsingTree(tree, root)
+    val name = runCatching {
+        query(uri, arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull().orEmpty()
+    return scanBookTree(root, groups, stopped, name) { parent, visit ->
+        visitChildren(tree, parent, stopped, visit)
+    }
+}
+
+private fun ContentResolver.visitChildren(
+    tree: Uri, parent: String, stopped: () -> Boolean, visit: (BookDocument) -> Unit,
+) {
     val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
-    return scanBookTree(DocumentsContract.getTreeDocumentId(tree), groups, stopped) { parent, visit ->
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
-        checkNotNull(query(children, columns, null, null, null)).use { cursor ->
-            while (!stopped() && cursor.moveToNext()) {
-                val id = cursor.getString(0) ?: continue
-                visit(BookDocument(id, cursor.getString(1).orEmpty(), cursor.getString(2) == Document.MIME_TYPE_DIR))
+    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+    checkNotNull(query(children, columns, null, null, null)).use { cursor ->
+        while (!stopped() && cursor.moveToNext()) {
+            val id = cursor.getString(0) ?: continue
+            visit(BookDocument(id, cursor.getString(1).orEmpty(), cursor.getString(2) == Document.MIME_TYPE_DIR))
+        }
+        check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING))
+    }
+}
+
+// SAF has no filesystem path. Stage one bounded package for the shared EPUB importer.
+internal fun ContentResolver.stageBook(uri: Uri, target: File, directory: Boolean, stopped: () -> Boolean) {
+    var remaining = 256L * 1024 * 1024
+    val buffer = ByteArray(64 * 1024)
+    fun copy(source: Uri, file: File) {
+        checkNotNull(openInputStream(source)) { "无法读取文件" }.use { input ->
+            file.outputStream().use { out ->
+                while (true) {
+                    check(!stopped()) { "已取消" }
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    remaining -= n
+                    require(remaining >= 0) { "书籍超过 256 MiB" }
+                    out.write(buffer, 0, n)
+                }
             }
-            check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING))
         }
     }
+    if (!directory) return copy(uri, target)
+    val root = DocumentsContract.getDocumentId(uri)
+    val pending = ArrayDeque<Pair<String, File>>()
+    pending.add(root to target)
+    val seen = hashSetOf(root)
+    while (pending.isNotEmpty()) {
+        check(!stopped()) { "已取消" }
+        val (id, folder) = pending.removeLast()
+        check(folder.mkdir())
+        visitChildren(uri, id, stopped) { child ->
+            val name = child.name
+            require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
+            require(seen.add(child.id) && seen.size <= 10001)
+            val file = File(folder, name)
+            require(!file.exists())
+            if (child.directory) pending.add(child.id to file)
+            else copy(DocumentsContract.buildDocumentUriUsingTree(uri, child.id), file)
+        }
+    }
+    check(!stopped()) { "已取消" }
 }
 
 data class FolderProgress(val done: Int = 0, val total: Int = 0, val current: String = "", val stopping: Boolean = false)

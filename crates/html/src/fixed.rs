@@ -243,7 +243,7 @@ fn build(
         }
     }
     let mut properties = (*props).clone();
-    for axis in ["width", "height"] {
+    for axis in ["width", "height", "viewBox"] {
         if let Some(value) = node.attribute(axis) {
             properties
                 .entry(axis.into())

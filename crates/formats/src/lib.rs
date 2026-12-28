@@ -10,6 +10,7 @@ mod chm;
 mod continuations;
 mod cover;
 mod epub;
+pub use epub::directory::{is_epub_directory, pack_epub_directory};
 mod fb2;
 mod font_metadata;
 mod font_data;

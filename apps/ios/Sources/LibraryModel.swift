@@ -235,6 +235,31 @@ final class LibraryModel: ObservableObject {
 
     nonisolated static let extensions = BookFormats.extensions(Set(BookFormats.groups))
 
+    // Apply the mobile import limit to the whole package before copying from a file provider.
+    nonisolated private static func stagedSize(_ url: URL) throws -> Int {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        var pending = [url]
+        var total = 0
+        var count = 0
+        while let item = pending.popLast() {
+            let info = try item.resourceValues(forKeys: keys)
+            guard info.isSymbolicLink != true else { throw ImportError.unsupported }
+            if info.isDirectory == true {
+                if item == url && !BookFormats.isEpubDirectory(url) { throw ImportError.unsupported }
+                let children = try FileManager.default.contentsOfDirectory(at: item, includingPropertiesForKeys: Array(keys))
+                count += children.count
+                guard count <= 10000 else { throw ImportError.size }
+                pending.append(contentsOf: children)
+            } else {
+                guard info.isRegularFile == true, let bytes = info.fileSize, bytes >= 0,
+                      bytes <= 256 * 1024 * 1024 - total else { throw ImportError.size }
+                total += bytes
+            }
+        }
+        guard total > 0 else { throw ImportError.size }
+        return total
+    }
+
     nonisolated private static func stage(_ url: URL) throws -> URL {
         guard BookFormats.matches(url, extensions: extensions) else {
             throw ImportError.unsupported
@@ -250,9 +275,7 @@ final class LibraryModel: ObservableObject {
             var copyResult: Result<Void, Error>?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
                 copyResult = Result {
-                    let metadata = try readable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                    guard metadata.isRegularFile == true, let bytes = metadata.fileSize,
-                          bytes > 0, bytes <= 256 * 1024 * 1024 else { throw ImportError.size }
+                    let bytes = try stagedSize(readable)
                     let capacity = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                     if let freeBytes = capacity?.volumeAvailableCapacityForImportantUsage, freeBytes < Int64(bytes) {
                         throw ImportError.insufficientSpace
