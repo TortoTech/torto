@@ -44,6 +44,7 @@ struct Tile {
 struct Quad {
     rect: [f32; 4],
     uv: [f32; 4],
+    paper: [u8; 4],
 }
 
 struct Slot {
@@ -84,6 +85,7 @@ pub(super) struct LayerRenderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    dim_pipeline: wgpu::RenderPipeline,
     tiles: HashMap<TileKey, Tile>,
     atlas: Option<RasterTexture>,
     epoch: u64,
@@ -130,7 +132,7 @@ impl LayerRenderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mut descriptor = wgpu::RenderPipelineDescriptor {
             label: Some("reader-layer-compositor"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -139,7 +141,7 @@ impl LayerRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Quad>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4],
                 })],
                 compilation_options: Default::default(),
             },
@@ -158,11 +160,19 @@ impl LayerRenderer {
             }),
             multiview_mask: None,
             cache: None,
-        });
+        };
+        let pipeline = device.create_render_pipeline(&descriptor);
+        // Same blend target and instance layout, but no texture bindings.
+        descriptor.label = Some("reader-focus-dim");
+        descriptor.layout = None;
+        descriptor.vertex.entry_point = Some("vs_dim");
+        descriptor.fragment.as_mut().unwrap().entry_point = Some("fs_dim");
+        let dim_pipeline = device.create_render_pipeline(&descriptor);
         Self {
             layout,
             sampler,
             pipeline,
+            dim_pipeline,
             tiles: HashMap::new(),
             atlas: None,
             epoch: 0,
@@ -496,7 +506,7 @@ impl LayerRenderer {
             );
             stats.tiles += 1;
         }
-        let quads: Vec<_> = pieces
+        let mut quads: Vec<_> = pieces
             .iter()
             .map(|piece| {
                 let (texture_size, atlas_y) = match &piece.pixels {
@@ -509,6 +519,20 @@ impl LayerRenderer {
                 quad(piece, size, texture_size, atlas_y)
             })
             .collect();
+        // The last instance carries two physical-pixel cutouts and a flat RGBA
+        // color. The untextured draw shares the normal composition pass.
+        if let Some(dim) = &layers.dim {
+            let [block, heading] = dim.clear.map(|cutout| {
+                let rect = scale_rect(cutout, scale64);
+                [rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32]
+            });
+            let paper = dim.paper.to_rgba8();
+            quads.push(Quad {
+                rect: block,
+                uv: heading,
+                paper: [paper.r, paper.g, paper.b, paper.a],
+            });
+        }
         let vertices = (!quads.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("reader-layer-quads"),
@@ -546,6 +570,13 @@ impl LayerRenderer {
                     };
                     pass.set_bind_group(0, binding, &[]);
                     pass.draw(0..6, index as u32..index as u32 + 1);
+                }
+                if let Some(dim) = &layers.dim {
+                    let bounds = scale_rect(dim.bounds, scale64).intersect(window);
+                    let instance = pieces.len() as u32;
+                    pass.set_pipeline(&self.dim_pipeline);
+                    pass.set_scissor_rect(0, 0, bounds.x1.ceil() as u32, bounds.y1.ceil() as u32);
+                    pass.draw(0..6, instance..instance + 1);
                 }
             }
         }
@@ -600,6 +631,7 @@ fn padded_pixels(rect: Rect) -> Rect {
 fn quad(piece: &Piece, size: [u32; 2], texture: [u32; 2], atlas_y: f64) -> Quad {
     let dest = piece.visible + kurbo::Vec2::new(piece.offset.0, piece.offset.1);
     Quad {
+        paper: [0; 4],
         rect: [
             (dest.x0 / f64::from(size[0]) * 2.0 - 1.0) as f32,
             (1.0 - dest.y0 / f64::from(size[1]) * 2.0) as f32,

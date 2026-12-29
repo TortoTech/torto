@@ -73,17 +73,28 @@ impl SyncWake {
         let mut protected = self.1.lock().unwrap_or_else(|e| e.into_inner());
         protected.retain(|(id, _)| id != book);
         protected.push_back((book.to_owned(), 0));
-        while protected.len() > 16 {
-            protected.pop_front();
+        Self::trim_protected(&mut protected);
+    }
+    // Idle guards are bounded. Never evict a movement while its writer is
+    // queued behind other books. Such a ticket is retired by finish_progress.
+    fn trim_protected(intent: &mut std::collections::VecDeque<(String, u64)>) {
+        if intent.len() > 16
+            && let Some(index) = intent.iter().position(|(_, ticket)| *ticket == 0)
+        {
+            intent.remove(index);
         }
     }
     pub fn allow_progress(&self, book: &str) {
         let mut intent = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        // A window may outlive the bounded list of recently opened books.
+        // Give its next movement a real ticket even if the entry was evicted.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
         if let Some((_, allowed)) = intent.iter_mut().find(|(id, _)| id == book) {
-            // A completed or reopened book resets its ticket to zero. Never
-            // reuse an earlier queued write's ticket on the next gesture.
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            *allowed = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+            *allowed = ticket;
+        } else {
+            intent.push_back((book.to_owned(), ticket));
+            Self::trim_protected(&mut intent);
         }
     }
     pub(super) fn progress_ticket(&self, book: &str) -> Option<u64> {
@@ -100,6 +111,7 @@ impl SyncWake {
             && *value == ticket
         {
             *value = 0;
+            Self::trim_protected(&mut intent);
         }
     }
     pub fn active(&self, book: Option<String>) {

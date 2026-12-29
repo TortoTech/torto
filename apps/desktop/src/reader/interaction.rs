@@ -470,7 +470,7 @@ impl DesktopReader {
     }
 
     pub(in crate::reader) fn request_exit(&mut self) {
-        self.persist_progress();
+        // The window host runs update_save_job before releasing this reader.
         self.ui.focus_footnote_scroll_positions.clear();
         self.ui.focus_footnotes_visible = false;
         self.ui.focus_footnote_scroll_delta = 0.0;
@@ -649,8 +649,7 @@ impl DesktopReader {
                 );
                 if focus {
                     self.focus_anchor = Some(anchor);
-                    if let Some(store)=&self.progress_store {store.wake().allow_progress(&self.book_id);}
-                    self.persist_progress();
+                    self.save_navigation_progress();
                 }
                 self.selected_highlight_id = Some(id.to_owned());
             }

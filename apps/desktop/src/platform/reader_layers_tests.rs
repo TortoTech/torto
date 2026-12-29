@@ -295,6 +295,7 @@ fn retained_layers_preserve_masks_alpha_order_and_strip_seams() {
     );
     let clip = Rect::new(0.0, 0.0, 320.0, 1100.0);
     let mut layers = LayeredReaderScene {
+        dim: None,
         layers: vec![
             ReaderLayer {
                 identity: Some((1, 0)),

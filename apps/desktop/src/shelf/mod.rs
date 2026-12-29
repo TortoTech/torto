@@ -444,6 +444,9 @@ impl ShelfFeature {
     pub(crate) fn restore_open_locator(&mut self, locator: rebook_publication::LocatorV1) {
         self.pane.opening.restore_locator(locator);
     }
+    pub(crate) fn pending_open_save(&self) -> Option<rebook_app_core::sync::ProgressSave> {
+        self.pane.opening.pending_save()
+    }
     pub(crate) fn reader_cover_cache(&mut self) -> &mut covers::CoverCache {
         &mut self.pane.covers
     }
@@ -664,11 +667,14 @@ impl ShelfFeature {
         }
     }
 
-    pub(crate) fn reopen_reader(&mut self, path: &Path) {
+    pub(crate) fn reopen_reader(&mut self, path: &Path, progress: Option<rebook_app_core::sync::ProgressSave>) {
         if let Some(book) = self.shelf.library.books().iter().find(|book| book.path == path)
             && let Some(store) = self.local_store.clone()
         {
             self.pane.opening.begin_at(book.clone(), store, std::time::Instant::now());
+            if let Some(save) = progress {
+                self.pane.opening.save_before_open(save);
+            }
         }
     }
 

@@ -29,7 +29,7 @@ pub use rate_limit::RateLimited;
 pub use resume::ResumeNoticeHistory;
 pub use schedule::{ScheduleSnapshot, SyncSchedule};
 pub use settings::{CloudProviderKind, SyncSettings};
-pub use store::{ResumeOffer, SyncStore};
+pub use store::{ProgressSave, ResumeOffer, SyncStore};
 pub use wake::{SyncChange, SyncSignal, SyncWake};
 
 pub type SyncResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -11,6 +11,7 @@ struct OpenRequest {
     started: std::time::Instant,
     initial_href: Option<rebook_publication::PublicationUrl>,
     initial_locator: Option<rebook_publication::LocatorV1>,
+    before_open: Option<rebook_app_core::sync::ProgressSave>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -114,6 +115,7 @@ impl Opening {
         self.task.begin(OpenRequest {
             initial_href: None,
             initial_locator: None,
+            before_open: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             book,
             store,
@@ -123,6 +125,17 @@ impl Opening {
             settings: self.settings.clone(),
             started,
         });
+    }
+
+    pub(super) fn save_before_open(&mut self, save: rebook_app_core::sync::ProgressSave) {
+        if let Some(mut request) = self.task.active().cloned() {
+            request.before_open = Some(save);
+            self.queue_replacement(request);
+        }
+    }
+
+    pub(super) fn pending_save(&self) -> Option<rebook_app_core::sync::ProgressSave> {
+        self.task.active().or(self.failed_request.as_ref())?.before_open.clone()
     }
 
     pub(super) fn restore_locator(&mut self, locator: rebook_publication::LocatorV1) {
@@ -330,6 +343,11 @@ impl Opening {
                 );
                 if request.cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("superseded book open".to_owned());
+                }
+                // PDF mode changes remap the stored locator while opening. Flush
+                // the previous reader here, before loading or protecting it.
+                if let Some(save) = request.before_open {
+                    save.save().map_err(|error| error.to_string())?;
                 }
                 let cache_book = request.book.clone();
                 let mut cached_toc = cache_book.cached_toc.clone();
@@ -772,6 +790,28 @@ mod tests {
             opening.take_pending().unwrap().payload.initial_href,
             Some(href)
         );
+    }
+
+    #[test]
+    fn progress_save_survives_reopen_replacement_and_retry() {
+        let store = store();
+        let mut opening = Opening::default();
+        request(&mut opening, "book", &store);
+        let locator = rebook_publication::LocatorV1::at_start(
+            rebook_publication::PublicationId::new("book").unwrap(),
+            rebook_publication::PublicationUrl::parse("chapter.xhtml#current").unwrap(),
+        );
+        store.wake().protect_progress("book");
+        store.wake().allow_progress("book");
+        opening.save_before_open(store.prepare_progress_save("book", locator.clone()).unwrap());
+        opening.restore_locator(locator.clone());
+        let failed = opening.take_pending().unwrap();
+        opening.failed_request = opening.complete(failed.id);
+        assert!(opening.pending_save().is_some());
+        opening.retry();
+        let retry = opening.take_pending().unwrap();
+        retry.payload.before_open.unwrap().save().unwrap();
+        assert_eq!(store.load_progress("book").unwrap().unwrap().locator, locator);
     }
 
     #[test]

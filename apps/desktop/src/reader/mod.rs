@@ -85,6 +85,7 @@ pub(crate) use egui_view::paint_toolbar_title;
 mod citation_tests;
 mod completion;
 mod continuous_scroll;
+mod progress;
 use continuous_scroll::ClassicWindow;
 mod egui_view;
 mod focus_lists;
@@ -926,6 +927,7 @@ pub(super) struct DesktopReader {
     highlights: Vec<StoredHighlight>,
     annotation_edits: annotation_edits::AnnotationEdits,
     progress_store: Option<SyncStore>,
+    progress_writer: progress::ProgressWriter,
     selection_anchor: Option<ReaderTextHit>,
     selection: Option<ReaderSelection>,
     selection_granularity: SelectionGranularity,
@@ -3201,8 +3203,7 @@ impl DesktopReader {
             self.animate_focus_scroll_to(target);
         }
         self.bump_scene_revision();
-        if let Some(store)=&self.progress_store {store.wake().allow_progress(&self.book_id);}
-        self.persist_progress();
+        self.save_navigation_progress();
     }
 
     fn extend_focus_selection(&mut self, direction: PageDirection) {
@@ -3521,11 +3522,10 @@ impl DesktopReader {
 
     pub(crate) fn update_save_job(&mut self) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
         self.statistics.flush_pending();
-        let pending = self.progress_store.clone()
-            .map(|store| (store, self.book_id.clone(), self.progress_locator()));
+        let pending = self.progress_save();
         Box::new(move || {
-            if let Some((store, id, locator)) = pending {
-                store.save_progress(&id, &locator).map_err(|e| e.to_string())?;
+            if let Some(save) = pending {
+                save.save().map_err(|e| e.to_string())?;
             }
             crate::statistics::flush_checked()
         })
@@ -3533,9 +3533,6 @@ impl DesktopReader {
 
     pub(crate) fn activate_sync_reader(&self) {
         if let Some(store)=&self.progress_store {store.wake().active(Some(self.book_id.clone()));}
-    }
-    pub(crate) fn cloud_resume_check(&self)->Option<(SyncStore,String,rebook_publication::LocatorV1)> {
-        Some((self.progress_store.clone()?,self.book_id.clone(),self.progress_locator()))
     }
     pub(crate) fn cloud_resume_matches(&self,offer:&rebook_app_core::sync::ResumeOffer)->bool {
         self.book_id==offer.book_id&&self.progress_locator()==offer.baseline
@@ -3547,7 +3544,6 @@ impl DesktopReader {
         }
     }
     pub(crate) fn prepare_for_shutdown(&self) {
-        self.persist_progress();
         if let Some(store)=&self.progress_store {let wake=store.wake();if wake.snapshot().active.as_deref()==Some(&self.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
     }
 
@@ -4666,6 +4662,7 @@ impl DesktopReader {
             page_scene_lru: VecDeque::new(),
             scroll_section: None,
             scroll_save_due: None,
+            progress_writer: Default::default(),
             scroll_viewport: None,
             scroll_target_position,
             scroll_target_source,

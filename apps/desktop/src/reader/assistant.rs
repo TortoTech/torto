@@ -289,6 +289,7 @@ impl DesktopReader {
         proxy: &crate::platform::WindowProxy,
     ) -> Option<std::time::Instant> {
         self.save_settled_scroll(runtime);
+        self.dispatch_progress(runtime);
         if let Some(request) = self.pdf_ocr.availability_task.take_pending() {
             let proxy = proxy.clone();
             let book_id = self.book_id.clone();

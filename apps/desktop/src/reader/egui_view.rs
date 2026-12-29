@@ -1082,6 +1082,9 @@ impl DesktopReader {
                     .map(|unit| unit.range.start.clone());
                 self.sync_focus_chat_session();
                 self.sync_focus_selected_image();
+                // Entering the preceding chapter resolves to its final block
+                // only after layout. Replace the provisional chapter anchor.
+                self.persist_progress();
             }
             // The page texture handed to this UI pass was rendered before the
             // newly selected focus unit existed. Schedule one more frame so the

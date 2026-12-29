@@ -696,10 +696,9 @@ fn toc_jump(reader: &mut DesktopReader, label: &str) {
 #[test]
 fn focus_highlight_jump_lands_on_the_highlight_and_stays_there() {
     let (mut reader, section) = chapter_book(ReadingMode::Focus);
-    let scratch = std::env::temp_dir().join(format!("torto-sidebar-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
     let store =
-        crate::sync::SyncStore::open_at(scratch.join("sync.sqlite3"), "sidebar-test").unwrap();
+        crate::sync::SyncStore::open_at(scratch.path().join("sync.sqlite3"), "sidebar-test").unwrap();
     reader.progress_store = Some(store.clone());
     let ctx = egui::Context::default();
     frames(&ctx, &mut reader, 4);
@@ -734,16 +733,88 @@ fn focus_highlight_jump_lands_on_the_highlight_and_stays_there() {
         "the reading position did not follow the highlight: {}",
         state_line(&reader)
     );
-    let saved = store.load_progress(&reader.book_id).unwrap().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    reader.dispatch_progress(&runtime);
+    let saved = wait_for_saved_progress(&store, &reader.book_id);
     assert_eq!(
         saved
-            .locator
             .source
             .as_ref()
             .map(|range| range.start.node.as_str()),
         Some("p205"),
         "the saved position still points at the paragraph left behind"
     );
+}
+
+fn wait_for_saved_progress(store: &SyncStore, book: &str) -> rebook_publication::LocatorV1 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(saved) = store.load_progress(book).unwrap() {
+            return saved.locator;
+        }
+        assert!(Instant::now() < deadline, "background progress save stalled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn progress_focus_movement_does_not_wait_for_sqlite_and_coalesces_before_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress.sqlite3");
+    let store = SyncStore::open_at(path.clone(), "focus-test").unwrap();
+    let (mut reader, _) = chapter_book_with_progress(ReadingMode::Focus, Some(store.clone()), None);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let layout = reader.current_scroll_layout().unwrap();
+    reader.rebuild_focus_units(&layout);
+    let blocker = rusqlite::Connection::open(path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = Instant::now();
+    for index in 1..=5 {
+        reader.set_focus_unit(index);
+        reader.dispatch_progress(&runtime);
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "UI waited for SQLite: {elapsed:?}");
+    assert_eq!(store.wake().snapshot().revision, 0);
+    // The worker has time to encounter the busy writer. A newer gesture must
+    // still reach the mailbox and invalidate that older transaction.
+    std::thread::sleep(Duration::from_millis(400));
+    reader.set_focus_unit(6);
+    reader.dispatch_progress(&runtime);
+    let expected = reader.progress_locator();
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let saved = wait_for_saved_progress(&store, &reader.book_id);
+    assert_eq!(saved, expected);
+    assert_eq!(store.wake().snapshot().revision, 1);
+    println!("FOCUS_PROGRESS five_moves_with_sqlite_locked={elapsed:?}");
+}
+
+#[test]
+fn progress_close_and_cloud_check_flush_only_the_latest_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SyncStore::open_at(dir.path().join("progress.sqlite3"), "page-test").unwrap();
+    let (mut reader, _) = classic_geometry_fixture(SpreadMode::Single);
+    reader.progress_store = Some(store.clone());
+    store.wake().protect_progress(&reader.book_id);
+    let next = |reader: &mut DesktopReader| {
+        let turn = reader.reader.turn_page(PageDirection::Next).unwrap();
+        reader.apply_snapshot(turn.snapshot, SnapshotEffects::navigation());
+    };
+    next(&mut reader);
+    let stale = reader.progress_save().unwrap();
+    next(&mut reader);
+    assert!(store.load_progress(&reader.book_id).unwrap().is_none());
+    let check = reader.cloud_resume_check().unwrap();
+    let (_, _, baseline) = check().unwrap();
+    assert_eq!(baseline, reader.progress_locator());
+    assert_eq!(store.load_progress(&reader.book_id).unwrap().unwrap().locator, baseline);
+    next(&mut reader);
+    let final_position = reader.progress_locator();
+    assert_ne!(final_position, baseline);
+    let close = reader.update_save_job();
+    close().unwrap();
+    stale.save().unwrap();
+    assert_eq!(store.load_progress(&reader.book_id).unwrap().unwrap().locator, final_position);
 }
 
 #[test]
