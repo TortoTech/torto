@@ -893,3 +893,29 @@ fn mixed_attachments_round_trip_in_a_feature_draft() {
         matches!(screenshots::prepare_files(&[epub.clone(), epub]), Err(code) if code == "ebook_limit")
     );
 }
+
+#[test]
+fn import_report_prefills_only_an_empty_feedback_editor() {
+    for previous in ["", "original unsent feedback"] {
+        let mut old = draft();
+        old.payload.description = previous.into();
+        let mut feature = FeedbackFeature {
+            loaded: true,
+            draft: Some(old),
+            ..Default::default()
+        };
+        let mut context = OpenContext::shelf(&egui::Context::default());
+        let report = "Error importing local books.\n1 failed\n#1 EPUB · invalid_epub";
+        context.initial_description = report.into();
+        feature.open(context);
+        let pending = feature.task.take_pending().unwrap();
+        let Work::Prepare(seed, restore) = pending.payload else { panic!() };
+        feature.complete(TaskResult {
+            id: pending.id,
+            result: prepare(seed, restore),
+        });
+        let payload = feature.draft.unwrap().payload;
+        assert_eq!(payload.description, if previous.is_empty() { report } else { previous });
+        assert!(payload.ebook.is_none() && payload.screenshots.is_empty());
+    }
+}

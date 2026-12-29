@@ -363,16 +363,17 @@ impl DesktopApp {
         }
         let feedback_requested = self.view.reader.as_mut().map_or_else(
             || self.shelf.take_feedback_request(),
-            DesktopReader::take_feedback_request,
+            |reader| reader.take_feedback_request().then(String::new),
         );
-        if feedback_requested || feedback_shortcut_requested {
-            let context = self.view.reader.as_ref().map_or_else(
+        if feedback_requested.is_some() || feedback_shortcut_requested {
+            let mut context = self.view.reader.as_ref().map_or_else(
                 || crate::feedback::OpenContext::shelf(ui.ctx()),
                 |reader| reader.feedback_context(ui.ctx()),
             );
             if let Some(reader) = &mut self.view.reader {
                 reader.prepare_feedback_request();
             }
+            context.initial_description = feedback_requested.unwrap_or_default();
             self.view.feedback.open(context);
         }
         if let Some(change) = self.view

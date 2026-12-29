@@ -173,84 +173,6 @@ fn switch_row(
     })
 }
 
-fn selector_text(ui: &Ui, name: &str, max_width: f32) -> Arc<egui::Galley> {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let mut job = egui::text::LayoutJob::simple_singleline(name.into(), font, palette().text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.));
-    ui.painter().layout_job(job)
-}
-
-fn selector_button(ui: &mut Ui, label: &str, selected: &str) -> egui::Response {
-    let p = palette();
-    let text = selector_text(ui, selected, ui.available_width() - 40.);
-    let size = Vec2::new(text.size().x + 40., (text.size().y + 8.).max(28.));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), label);
-        info.current_text_value = Some(selected.into());
-        info
-    });
-    let overlay = ui::action_fill(&response, false);
-    let fill = if overlay == egui::Color32::TRANSPARENT
-        && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response))
-    {
-        p.surface_muted
-    } else {
-        p.surface.blend(overlay)
-    };
-    ui.painter().rect(
-        rect,
-        10.,
-        fill,
-        egui::Stroke::new(1., p.border),
-        egui::StrokeKind::Inside,
-    );
-    let y = ui::visually_centered_text_y(rect.center().y, &text);
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 12., y), text, p.text);
-    ui::paint_icon(
-        ui,
-        egui::Rect::from_center_size(rect.right_center() - Vec2::new(17., 0.), Vec2::splat(16.)),
-        Icon::ChevronDown,
-        p.muted,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn selector_option(ui: &mut Ui, name: &str, selected: bool) -> egui::Response {
-    let p = palette();
-    let width = ui.available_width();
-    let title = selector_text(ui, name, width - 38.);
-    let truncated = title.elided;
-    let height = (title.size().y + 14.).max(40.);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::MenuItemRadio, ui.is_enabled(), selected, name)
-    });
-    ui.painter()
-        .rect_filled(rect, 10., ui::action_fill(&response, false));
-    let y = ui::visually_centered_text_y(rect.center().y, &title);
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 9., y), title, p.text);
-    if selected {
-        ui::paint_icon(
-            ui,
-            egui::Rect::from_center_size(
-                rect.right_center() - Vec2::new(17., 0.),
-                Vec2::splat(17.),
-            ),
-            Icon::Check,
-            p.text,
-        );
-    }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if truncated {
-        response.action_tip(name)
-    } else {
-        response
-    }
-}
-
 fn layout_selector<T: Copy + PartialEq>(
     ui: &mut Ui,
     label: &str,
@@ -260,36 +182,15 @@ fn layout_selector<T: Copy + PartialEq>(
     let (_, selected_name) = options.iter().find(|(value, _)| *value == current)?;
     let width = ui.available_width().min(160.);
     let button = control_row(ui, label, None, |ui| {
-        selector_button(ui, label, selected_name)
+        ui::selector::button(ui, label, selected_name, None)
     });
-    let frame = popup_frame(ui.style(), 1.).corner_radius(16);
-    let mut chosen = None;
-    let popup = egui::Popup::menu(&button)
-        .align(egui::emath::RectAlign::BOTTOM_END)
-        .align_alternatives(&[egui::emath::RectAlign::TOP_END])
-        .width(width)
-        .gap(5.)
-        .frame(frame);
-    let popup_id = popup.get_id();
-    popup.show(|ui| {
-        ui.set_width(width - frame.total_margin().sum().x);
-        ui.spacing_mut().item_spacing.y = 0.;
+    let mut chosen = current;
+    ui::selector::menu(&button, width, |ui| {
         for &(value, name) in options {
-            let selected = current == value;
-            if selector_option(ui, name, selected).clicked() {
-                if !selected {
-                    chosen = Some(value);
-                }
-                ui.close();
-            }
+            ui::selector::value(ui, &mut chosen, value, name);
         }
     });
-    let expanded = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    ui.ctx().accesskit_node_builder(button.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-        node.set_expanded(expanded);
-    });
-    chosen
+    (chosen != current).then_some(chosen)
 }
 
 // Move only local presentation state across an internal reload. In particular,
@@ -1284,7 +1185,7 @@ mod tests {
                     },
                     |ui| {
                         rect = if selector {
-                            selector_button(ui, "Focus style", "Highlight")
+                            ui::selector::button(ui, "Focus style", "Highlight", None)
                         } else {
                             ui::settings_action_button(ui, "Highlight", false, None)
                         }

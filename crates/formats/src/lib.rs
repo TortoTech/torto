@@ -172,6 +172,23 @@ impl OpenedPublication {
     }
 }
 
+/// Publisher and release date for a local shelf entry. Blocking, without
+/// constructing a reading session, extracting covers or loading chapters.
+pub fn publication_details(path: &Path) -> Result<rebook_publication::MetadataDetails, FormatError> {
+    let format = path.file_name().and_then(|s| s.to_str()).and_then(BookFormat::from_file_name);
+    Ok(match format {
+        Some(BookFormat::Epub) => epub::metadata_only(epub::Storage::open(path)?)?.details,
+        Some(format @ (BookFormat::Mobi | BookFormat::Azw | BookFormat::Azw3)) => {
+            kf8::metadata(&fs::read(path)?, format)?.details
+        }
+        Some(format @ (BookFormat::Markdown | BookFormat::MarkdownZip)) => {
+            markdown::metadata_only(fs::read(path)?, format)?.details
+        }
+        Some(BookFormat::Fb2 | BookFormat::Fbz) => fb2::publication_details(&fs::read(path)?)?,
+        _ => Default::default(),
+    })
+}
+
 /// Opens a supported local e-book file.
 pub fn open_file(path: impl AsRef<Path>) -> Result<OpenedPublication, FormatError> {
     let path = path.as_ref();

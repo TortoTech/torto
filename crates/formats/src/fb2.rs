@@ -31,17 +31,43 @@ struct ImageReference {
     path: String,
 }
 
-pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, FormatError> {
+fn book_xml(bytes: &[u8]) -> Result<String, FormatError> {
     let xml_bytes = extract_xml(bytes)?;
     let xml = decode_xml(&xml_bytes, BookFormat::Fb2)?;
-    let xml = crate::markup::fb2(&xml).map_err(|error| conversion_error(BookFormat::Fb2, error))?;
-    let document =
-        Document::parse(&xml).map_err(|error| conversion_error(BookFormat::Fb2, error))?;
-    let root = document.root_element();
-    if local_name(root) != "fictionbook" {
+    match crate::markup::fb2(&xml).map_err(|error| conversion_error(BookFormat::Fb2, error))? {
+        std::borrow::Cow::Borrowed(_) => Ok(xml),
+        std::borrow::Cow::Owned(normalized) => Ok(normalized),
+    }
+}
+
+fn parse_book(xml: &str) -> Result<Document<'_>, FormatError> {
+    let document = Document::parse(xml).map_err(|error| conversion_error(BookFormat::Fb2, error))?;
+    if local_name(document.root_element()) != "fictionbook" {
         return Err(conversion_error(BookFormat::Fb2, "根元素不是 FictionBook"));
     }
+    Ok(document)
+}
 
+pub(super) fn publication_details(bytes: &[u8]) -> Result<rebook_publication::MetadataDetails, FormatError> {
+    let xml = book_xml(bytes)?;
+    let document = parse_book(&xml)?;
+    Ok(publishing_info(document.root_element()))
+}
+
+fn publishing_info(root: Node<'_, '_>) -> rebook_publication::MetadataDetails {
+    let info = root.descendants().find(|n| is_element(*n, "publish-info"));
+    rebook_publication::MetadataDetails {
+        publisher: info.and_then(|n| first_descendant_text(n, "publisher")),
+        published: info.and_then(|n| first_descendant_text(n, "year")),
+        identifiers: info.and_then(|n| first_descendant_text(n, "isbn")).into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, FormatError> {
+    let xml = book_xml(bytes)?;
+    let document = parse_book(&xml)?;
+    let root = document.root_element();
     let title_info = root
         .descendants()
         .find(|node| is_element(*node, "title-info"));
@@ -51,17 +77,14 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, Fo
         .unwrap_or_else(|| title_from_file_name(file_name));
     let authors = title_info.map(extract_authors).unwrap_or_default();
     let sequence = title_info.and_then(|n| n.descendants().find(|n| is_element(*n, "sequence")));
-    let publish_info = root.descendants().find(|n| is_element(*n, "publish-info"));
     let details = rebook_publication::MetadataDetails {
         contributors: authors.iter().map(|name| rebook_publication::Contributor {
             name: name.clone(), roles: vec!["aut".into()], sort_as: None,
         }).collect(),
-        publisher: publish_info.and_then(|n| first_descendant_text(n, "publisher")),
         description: title_info.and_then(|n| first_descendant_text(n, "annotation")),
-        identifiers: publish_info.and_then(|n| first_descendant_text(n, "isbn")).into_iter().collect(),
         series: sequence.and_then(|n| attribute_local(n, "name")).map(str::to_owned),
         series_position: sequence.and_then(|n| attribute_local(n, "number")).map(str::to_owned),
-        ..Default::default()
+        ..publishing_info(root)
     };
     let languages = title_info
         .and_then(|node| first_descendant_text(node, "lang"))

@@ -47,6 +47,11 @@ pub struct FontTweak {
     /// Override the font's default variation coordinates for its axes ("wght", etc.).
     pub coords: VariationCoords,
 
+    /// Expand outline glyphs by this fraction of an em on both axes, after
+    /// shaping. Does not affect advances or color glyphs. Default: zero.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub embolden_em: f64,
+
     /// Width of a thin space (`\u{2009}`) and narrow no-break space (`\u{202F}`),
     /// as a fraction of the normal space width.
     ///
@@ -71,6 +76,7 @@ impl Default for FontTweak {
             hinting_target: HintingTarget::default(),
             subpixel_binning: None,
             coords: VariationCoords::default(),
+            embolden_em: 0.0,
             thin_space_width: 0.5,
             tab_size: 4.0,
         }

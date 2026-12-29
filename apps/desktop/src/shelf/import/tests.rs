@@ -93,7 +93,7 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
     .unwrap();
     assert_eq!(visits, 5);
     assert_eq!(
-        (report.added.len(), report.failed, report.duplicates),
+        (report.added.len(), report.failures.len(), report.duplicates),
         (2, 1, 1)
     );
     library.adopt_imports(report.added);
@@ -123,7 +123,7 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
     assert!(report.cancelled);
     assert_eq!(report.added.len(), 1);
     assert_eq!(LocalLibrary::load_from(other).unwrap().books().len(), 1);
-    assert!(scan(&source, Formats::from_saved(&[]), &stop, &mut 0).is_empty());
+    assert!(scan(&source, Formats::from_saved(&[]), &stop, &mut Report::default()).is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -418,7 +418,7 @@ fn package_is_one_book_and_never_scanned_for_embedded_files() {
     fs::write(package.join("embedded.pdf"), "").unwrap();
     let cancel = AtomicBool::new(false);
     assert_eq!(
-        scan(dir.path(), Formats::from_saved(&[]), &cancel, &mut 0),
+        scan(dir.path(), Formats::from_saved(&[]), &cancel, &mut Report::default()),
         [package]
     );
     assert!(
@@ -426,8 +426,35 @@ fn package_is_one_book_and_never_scanned_for_embedded_files() {
             dir.path(),
             Formats::from_saved(&["PDF".into()]),
             &cancel,
-            &mut 0
+            &mut Report::default()
         )
         .is_empty()
     );
+}
+
+#[test]
+fn partial_import_shows_a_result_but_duplicates_alone_do_not() {
+    let root = tempfile::tempdir().unwrap();
+    let library = LocalLibrary::load_from(root.path().join("library")).unwrap();
+    let mut feature = ShelfFeature::new(library, Arc::from([]));
+    let valid = root.path().join("valid.txt");
+    let invalid = root.path().join("broken.epub");
+    fs::write(&valid, "Book text").unwrap();
+    fs::write(&invalid, b"invalid").unwrap();
+    let import = |feature: &mut ShelfFeature, paths: Vec<PathBuf>| {
+        let source = Source::Files(paths.into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let report = run_test(
+            feature.shelf.library.begin_import_batch(),
+            source.clone(),
+            &stop,
+            |_, _, _| {},
+        ).unwrap();
+        feature.finish_local(Request::Import(source, stop), report);
+    };
+    import(&mut feature, vec![invalid, valid.clone()]);
+    assert_eq!(feature.shelf.library.books().len(), 1);
+    assert!(feature.imports.problem.take().is_some());
+    import(&mut feature, vec![valid]);
+    assert!(!feature.imports.visible());
 }

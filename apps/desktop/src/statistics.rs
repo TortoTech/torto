@@ -12,6 +12,10 @@ use crate::preferences::AppLanguage;
 use rebook_app_core::statistics::period;
 pub(crate) use rebook_app_core::statistics::*;
 
+pub(crate) fn content_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width().min(800.0), rect.height()))
+}
+
 pub(crate) fn detail_reading_time_text(ms: u64, language: AppLanguage, size: f32) -> egui::text::LayoutJob {
     statistic_text(
         &[
@@ -166,70 +170,50 @@ impl Page {
     }
     pub(crate) fn ui(
         &mut self,
-        root: &mut egui::Ui,
+        ui: &mut egui::Ui,
         language: AppLanguage,
         blocked: bool,
         cover_texture: &mut CoverTexture<'_>,
     ) {
         use crate::ui::palette;
-        let main_bg = palette().background;
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(main_bg)
-                    .inner_margin(egui::Margin {
-                        left: 24,
-                        right: 24,
-                        top: 12,
-                        bottom: 0,
-                    }),
-            )
-            .show(root, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let width = rect.width().min(800.0);
-                let centered = egui::Rect::from_min_size(
-                    egui::pos2(rect.center().x - width / 2.0, rect.top()),
-                    egui::vec2(width, rect.height()),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(centered), |ui| {
-                    ui.add_enabled_ui(!blocked, |ui| {
-                        if let Some(error) = &self.error {
-                            ui.colored_label(palette().error_text, error);
+        let centered = content_rect(ui.available_rect_before_wrap());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(centered), |ui| {
+            ui.add_enabled_ui(!blocked, |ui| {
+                if let Some(error) = &self.error {
+                    ui.colored_label(palette().error_text, error);
+                }
+                if !self.loaded {
+                    if self.error.is_none() {
+                        empty_hint(ui, language.text("正在加载阅读统计…", "Loading reading statistics…"));
+                    }
+                    return;
+                }
+                if has_write_failure() {
+                    ui.colored_label(
+                        palette().error_text,
+                        language.text(
+                            "部分统计保存失败，请检查磁盘。",
+                            "Some statistics could not be saved. Check disk space.",
+                        ),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
+                    .id_salt(("statistics-page", self.selected.clone()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        if let Some(id) = self.selected.clone() {
+                            self.detail(ui, language, &id, cover_texture);
+                        } else {
+                            self.overview(ui, language, cover_texture);
                         }
-                        if !self.loaded {
-                            if self.error.is_none() {
-                                empty_hint(ui, language.text("正在加载阅读统计…", "Loading reading statistics…"));
-                            }
-                            return;
-                        }
-                        if has_write_failure() {
-                            ui.colored_label(
-                                palette().error_text,
-                                language.text(
-                                    "部分统计保存失败，请检查磁盘。",
-                                    "Some statistics could not be saved. Check disk space.",
-                                ),
-                            );
-                        }
-                        egui::ScrollArea::vertical()
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .id_salt(("statistics-page", self.selected.clone()))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_max_width(800.0);
-                                ui.spacing_mut().item_spacing.y = 12.0;
-                                if let Some(id) = self.selected.clone() {
-                                    self.detail(ui, language, &id, cover_texture);
-                                } else {
-                                    self.overview(ui, language, cover_texture);
-                                }
-                                ui.add_space(28.0);
-                            });
+                        ui.add_space(28.0);
                     });
-                });
             });
+        });
     }
 
     fn overview(

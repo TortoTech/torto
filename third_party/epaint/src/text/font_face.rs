@@ -99,6 +99,7 @@ impl FontCell {
         glyph_id: GlyphId,
         bin: SubpixelBin,
         hinting_target: skrifa::outline::Target,
+        embolden_em: f64,
     ) -> Option<GlyphBitmap> {
         let location: skrifa::instance::LocationRef<'_> = (&metrics.location).into();
 
@@ -145,6 +146,18 @@ impl FontCell {
             Some(())
         })?;
 
+        // Match Vello's FontEmbolden defaults. Expand before measuring so the
+        // atlas includes the new edges. Kurbo accounts for our flipped Y axis.
+        let amount = embolden_em * f64::from(metrics.scale);
+        if amount > 0.0 && amount.is_finite() {
+            path = kurbo::expand_path(
+                &path,
+                kurbo::Diagonal2::new(amount, amount),
+                kurbo::Join::Miter,
+                4.0,
+                0.1,
+            );
+        }
         let bounds = path.control_box().expand();
         let width = bounds.width() as u16;
         let height = bounds.height() as u16;
@@ -672,7 +685,7 @@ impl FontFace {
     ) -> Option<GlyphBitmap> {
         let hinting_target = self.tweak.hinting_target.into();
         self.font
-            .rasterize_glyph(metrics, glyph_id, bin, hinting_target)
+            .rasterize_glyph(metrics, glyph_id, bin, hinting_target, self.tweak.embolden_em)
     }
 }
 

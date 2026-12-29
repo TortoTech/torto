@@ -40,6 +40,7 @@ pub struct SystemFontProvider {
     /// Loaded on a background thread by [`Self::new`].
     fonts: Mutex<Promise<SystemFonts>>,
     locale: Option<Language>,
+    family_weights: Vec<(FontFamily, fontique::FontWeight)>,
 }
 
 impl Default for SystemFontProvider {
@@ -59,7 +60,15 @@ impl SystemFontProvider {
                 load_system_fonts,
             )),
             locale: sys_locale::get_locale().and_then(|locale| parse_locale(&locale)),
+            family_weights: Vec::new(),
         }
+    }
+
+    /// Prefer the requested weight when matching missing characters in this family.
+    pub fn with_family_weight(mut self, family: FontFamily, weight: u16) -> Self {
+        self.family_weights
+            .push((family, fontique::FontWeight::new(f32::from(weight))));
+        self
     }
 
     /// The locale used to pick between fonts for the same script,
@@ -110,6 +119,10 @@ impl FontProvider for SystemFontProvider {
             source_cache,
         } = fonts.block_until_ready_mut();
 
+        let mut attributes = fontique::Attributes::default();
+        if let Some((_, weight)) = self.family_weights.iter().find(|(f, _)| f == *family) {
+            attributes.weight = *weight;
+        }
         let generic = match family {
             FontFamily::Monospace => GenericFamily::Monospace,
             FontFamily::Proportional | FontFamily::Name(_) => GenericFamily::SansSerif,
@@ -127,6 +140,7 @@ impl FontProvider for SystemFontProvider {
             )
             .find_map(|locale| {
                 let mut query = collection.query(source_cache);
+                query.set_attributes(attributes);
                 query.set_families([QueryFamily::Generic(generic)]);
                 query.set_fallbacks(fallback_key(script, locale));
                 find_font(&mut query, base_char)
@@ -135,6 +149,7 @@ impl FontProvider for SystemFontProvider {
             // Punctuation, symbols, emoji, etc. belong to no script, so there is no fallback for them.
             // Try the generic families instead.
             let mut query = collection.query(source_cache);
+            query.set_attributes(attributes);
             query.set_families(
                 [
                     generic,

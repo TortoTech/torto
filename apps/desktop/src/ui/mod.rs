@@ -11,9 +11,10 @@ pub(crate) mod image_preview;
 mod icons;
 mod interface_fonts;
 pub(crate) use interface_fonts::{
-    available_interface_font_families, resources_changed as font_resources_changed,
+    InterfaceWeight, available_interface_font_families, resources_changed as font_resources_changed,
 };
 mod loading_spinner;
+pub(crate) mod selector;
 mod svg_loader;
 #[cfg(test)]
 mod text_edit_tests;

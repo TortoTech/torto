@@ -126,6 +126,15 @@ fn frontmatter(text: &str) -> (FrontMatter, &str) {
     fallback()
 }
 
+pub(super) fn metadata_only(bytes: Vec<u8>, format: BookFormat) -> Result<Metadata, FormatError> {
+    let text = if format == BookFormat::MarkdownZip {
+        Archive::open(bytes.into())?.1
+    } else {
+        decode(&bytes)?
+    };
+    Ok(frontmatter(&text).0.metadata)
+}
+
 pub(crate) fn open(
     bytes: Arc<[u8]>,
     file_name: &str,

@@ -8,7 +8,6 @@ const BADGE: Color32 = Color32::from_rgb(83, 85, 87);
 
 enum TipKind {
     Action,
-    Rail,
     Disabled,
     Help,
 }
@@ -38,7 +37,6 @@ impl<'a> ActionTip<'a> {
         if response.enabled() == disabled {
             return response;
         }
-        let rail = matches!(kind, TipKind::Rail);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if node.description().is_none() {
                 node.set_description(self.label);
@@ -84,12 +82,8 @@ impl<'a> ActionTip<'a> {
         tip.popup = tip
             .popup
             .frame(frame)
-            .align(if rail {
-                RectAlign::RIGHT
-            } else {
-                RectAlign::BOTTOM
-            })
-            .gap(if rail { 4.0 } else { 2.0 });
+            .align(RectAlign::BOTTOM)
+            .gap(2.0);
         tip.show(|ui| self.paint(ui, dark, radius));
         response
     }
@@ -182,7 +176,6 @@ impl<'a> ActionTip<'a> {
 pub(crate) trait ActionTipExt {
     fn help_tip(self,label:&str)->Response;
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response;
-    fn rail_tip(self, tip: ActionTip<'_>) -> Response;
     fn disabled_action_tip(self, label: &str) -> Response;
 }
 
@@ -190,10 +183,6 @@ impl ActionTipExt for Response {
     fn help_tip(self,label:&str)->Response{ActionTip::from(label).show(self,TipKind::Help)}
     fn action_tip<'a>(self, tip: impl Into<ActionTip<'a>>) -> Response {
         tip.into().show(self, TipKind::Action)
-    }
-
-    fn rail_tip(self, tip: ActionTip<'_>) -> Response {
-        tip.show(self, TipKind::Rail)
     }
 
     fn disabled_action_tip(self, label: &str) -> Response {

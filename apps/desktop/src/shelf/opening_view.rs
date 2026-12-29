@@ -200,7 +200,7 @@ impl OpeningShell {
                         crate::reader::chrome::dim_loading_controls(ui);
                         #[cfg(not(target_os = "macos"))]
                         ui.add_space(8.0);
-                        if icon_button(ui, Icon::PanelLeft)
+                        if icon_button(ui, Icon::PanelLeft { open: self.sidebar.open })
                             .action_tip(crate::ui::ActionTip::shortcut(language.text("目录", "Contents"), &shortcuts.toggle_left_sidebar))
                         .clicked()
                         {
@@ -282,7 +282,7 @@ impl OpeningShell {
                         ),
                     ),
                     (
-                        Icon::PanelRight,
+                        Icon::PanelRight { open: false },
                         slots.sidebar,
                         language.text(
                             "正文加载后可展开右侧栏",

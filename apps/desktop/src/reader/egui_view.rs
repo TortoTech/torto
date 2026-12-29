@@ -2752,7 +2752,7 @@ impl DesktopReader {
                     if self.ui.opening_toolbar_pending {
                         chrome::dim_loading_controls(ui);
                     }
-                    if icon_button(ui, Icon::PanelLeft).action_tip(
+                    if icon_button(ui, Icon::PanelLeft { open: self.ui.sidebar_open }).action_tip(
                         crate::ui::ActionTip::shortcut(
                             if self.ui.sidebar_open {
                                 self.language.text("收起左侧栏", "Close left sidebar")
@@ -2896,9 +2896,10 @@ impl DesktopReader {
                     if self.ui.opening_toolbar_pending {
                         chrome::dim_loading_controls(ui);
                     }
-                    if icon_button(ui, Icon::PanelRight)
+                    let open = self.assistant_is_docked() && self.ui.assistant_motion.target > 0.5;
+                    if icon_button(ui, Icon::PanelRight { open })
                         .action_tip(crate::ui::ActionTip::shortcut(
-                            if self.assistant_is_docked() && self.ui.assistant_motion.target > 0.5 {
+                            if open {
                                 self.language.text("收起右侧栏", "Close right sidebar")
                             } else {
                                 self.language.text("展开右侧栏", "Open right sidebar")

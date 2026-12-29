@@ -3141,6 +3141,7 @@ pub fn font_tweak_ui(ui: &mut Ui, tweak: &mut FontTweak, axes: &[FontVariationAx
                 hinting,
                 hinting_target,
                 coords,
+                embolden_em: _,
                 thin_space_width,
                 tab_size,
                 subpixel_binning,

@@ -128,7 +128,10 @@ impl FeedbackFeature {
                 if restored {
                     self.include_section_archive = self.available_section_archive.is_some();
                 } else {
-                    if let Some((kind, description, screenshots, ebook)) = self.editor.take() {
+                    if let Some((kind, description, screenshots, ebook)) = self.editor.take()
+                        && (draft.payload.description.is_empty() || !description.trim().is_empty()
+                            || !screenshots.is_empty() || ebook.is_some())
+                    {
                         draft.payload.kind = kind;
                         draft.payload.description = description;
                         draft.payload.screenshots = screenshots;
@@ -766,6 +769,7 @@ fn prepare(mut seed: OpenContext, restore: bool) -> Result<Output, String> {
         );
     }
     let mut draft = rebook_app_core::feedback::store::new_draft(seed.context)?;
+    draft.payload.description = seed.initial_description;
     draft.payload.section_archive = section_archive;
     Ok(Output::Ready(draft, false))
 }

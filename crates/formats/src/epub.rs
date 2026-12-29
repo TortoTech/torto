@@ -190,11 +190,7 @@ impl EpubPublication {
         let archive = EpubArchive::new(source, options.limits)?;
         validate_mimetype(&archive, options.strict_container)?;
 
-        let container_url = PublicationUrl::parse("META-INF/container.xml")?;
-        let container = archive.read_xml(&container_url)?;
-        let rootfile_path = parse_container(&container)?;
-        let package_url = PublicationUrl::from_archive_path(&rootfile_path)?.resource_url();
-        let package = archive.read_xml(&package_url)?;
+        let (package_url, package) = archive.read_package()?;
         let mut package_model = parse_package(&package, &package_url)?;
         presentation::apply_legacy_options(&archive, &mut package_model);
         let font_decoders = font_encryption::read(&archive, &package);
@@ -763,6 +759,15 @@ impl EpubArchive {
             )));
         }
         Ok(bytes)
+    }
+
+    fn read_package(&self) -> Result<(PublicationUrl, String), EpubError> {
+        let container_url = PublicationUrl::parse("META-INF/container.xml")?;
+        let container = self.read_xml(&container_url)?;
+        let rootfile_path = parse_container(&container)?;
+        let package_url = PublicationUrl::from_archive_path(&rootfile_path)?.resource_url();
+        let package = self.read_xml(&package_url)?;
+        Ok((package_url, package))
     }
 
     fn read_xml(&self, href: &PublicationUrl) -> Result<String, EpubError> {
@@ -1336,16 +1341,28 @@ fn parse_package_metadata(package: Node<'_, '_>) -> (Metadata, Option<String>) {
     )
 }
 
-fn parse_package(xml: &str, package_url: &PublicationUrl) -> Result<PackageModel, EpubError> {
-    let document = Document::parse(xml)?;
-    let package = document
+pub(super) fn metadata_only(source: Storage) -> Result<Metadata, EpubError> {
+    let options = EpubOpenOptions::default();
+    let archive = EpubArchive::new(source, options.limits)?;
+    validate_mimetype(&archive, options.strict_container)?;
+    let (url, xml) = archive.read_package()?;
+    let document = Document::parse(&xml)?;
+    Ok(parse_package_metadata(package_node(&document, &url)?).0)
+}
+
+fn package_node<'a>(document: &'a Document<'_>, package_url: &PublicationUrl) -> Result<Node<'a, 'a>, EpubError> {
+    document
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "package")
         .ok_or_else(|| EpubError::InvalidXml {
             resource: package_url.to_string(),
             message: "package document has no package element".into(),
-        })?;
+        })
+}
 
+fn parse_package(xml: &str, package_url: &PublicationUrl) -> Result<PackageModel, EpubError> {
+    let document = Document::parse(xml)?;
+    let package = package_node(&document, package_url)?;
     let (metadata, epub2_cover_id) = parse_package_metadata(package);
 
     let manifest_node = package
