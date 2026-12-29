@@ -1835,7 +1835,7 @@ mod tests {
         let mut epub = open("TORTO_FIXED_BOOK");
         let pdf = open("TORTO_PDF_ZOOM_BOOK");
         let mut flow = open("TORTO_FLOW_BOOK");
-        assert!(epub.fixed_epub());
+        assert!(epub.fixed_canvas());
         assert!(flow.is_focus_mode());
         check_header(&mut epub, 28.0);
         check_header(&mut flow, 28.0);

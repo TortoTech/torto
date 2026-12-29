@@ -794,7 +794,7 @@ impl BookSource for TranslationBookSource {
                 .book()
                 .sections
                 .get(index)
-                .is_some_and(|s| s.is_fixed_epub());
+                .is_some_and(|s| s.is_fixed_canvas());
         let state = self
             .state
             .read()

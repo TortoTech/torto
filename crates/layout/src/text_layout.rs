@@ -628,6 +628,37 @@ impl<'a, B: Brush> Line<'a, B> {
         })
     }
 
+    /// Source clusters in visual order, including the separately positioned
+    /// initial. Inline objects occupy width but have no selectable text.
+    pub fn visit_clusters(&self, mut visit: impl FnMut(Range<usize>, bool, [f32; 4])) {
+        if let Some(i) = self.initial && let Some(line) = i.layout.get(0) {
+            let mut x = i.x + line.metrics().offset;
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let left = x;
+                    x += cluster.advance();
+                    visit(cluster.text_range(), run.is_rtl(), [left, i.top, x, i.bottom]);
+                }
+            }
+        }
+        let m = self.metrics;
+        let mut x = m.inline_min_coord + m.offset;
+        let mut objects = self.items().filter_map(|item| match item {
+            PositionedLayoutItem::InlineBox(b) => Some(b),
+            _ => None,
+        }).peekable();
+        for run in self.body_runs() {
+            for cluster in run.visual_clusters() {
+                while let Some(b) = objects.next_if(|b| b.x <= x + 0.01) {
+                    x = x.max(b.x + b.width);
+                }
+                let left = x;
+                x += cluster.advance();
+                visit(cluster.text_range(), run.is_rtl(), [left, m.block_min_coord, x, m.block_max_coord]);
+            }
+        }
+    }
+
     pub fn items(&self) -> impl Iterator<Item = PositionedLayoutItem<'a, B>> + 'a + use<'a, B> {
         let start = self.start;
         let y = self.y;

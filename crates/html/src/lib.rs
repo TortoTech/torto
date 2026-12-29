@@ -19,6 +19,7 @@ mod css_imports;
 mod decoration;
 mod font_size;
 mod fixed;
+pub use fixed::fixed_viewport;
 
 mod drop_caps;
 mod mathml;
@@ -543,6 +544,7 @@ pub fn parse_section_with_canvas(
         );
     }
     if let Some(output) = canvas {
+        parser.fixed_text.capture(root, &parser.blocks, &parser.styles);
         *output = Some(fixed::fixed_document(
             &document,
             &descriptor.href,
@@ -1256,6 +1258,17 @@ impl<'a> ReadingIrParser<'a> {
     }
 
     fn parse_node(&mut self, node: Node<'_, '_>) -> Result<(), HtmlError> {
+        let start = self.blocks.len();
+        self.parse_node_inner(node)?;
+        if self.styles.capture_fixed && !self.inside_hidden_content && !self.inside_breadcrumb
+            && let Some(blocks) = self.blocks.get(start..)
+        {
+            self.fixed_text.capture(node, blocks, &self.styles);
+        }
+        Ok(())
+    }
+
+    fn parse_node_inner(&mut self, node: Node<'_, '_>) -> Result<(), HtmlError> {
         let name = node.tag_name().name().to_ascii_lowercase();
         if matches!(name.as_str(), "style" | "head")
             || (name == "script" && math_tex_script_mode(node).is_none())
@@ -2205,6 +2218,7 @@ impl<'a> ReadingIrParser<'a> {
                     .sum();
                 let node_id = self.allocate_node();
                 let source = self.source_range(&node_id, text_len);
+                self.fixed_text.record(&collector, &source);
                 self.bind_pending_anchors(&source.start);
                 let authored_alignment = self.styles.table_cell_alignment(cell);
                 style.authored_alignment = authored_alignment;

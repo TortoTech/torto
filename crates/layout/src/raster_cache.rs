@@ -214,11 +214,7 @@ impl DeferredRaster {
             .filter_map(|(key, _)| Some((*key, cache.entries.get(key)?.0.pixels.len())))
             .max_by_key(|(_, bytes)| *bytes)?
             .0;
-        cache.clock = cache.clock.wrapping_add(1);
-        let clock = cache.clock;
-        let (image, touched) = cache.entries.get_mut(&key)?;
-        *touched = clock;
-        Some(image.clone())
+        cache.hit(key)
     }
 
     pub fn can_prefetch(&self) -> bool {
@@ -286,11 +282,7 @@ impl DeferredRaster {
                     .min_by_key(|(_, bytes)| *bytes)
                     .map(|(key, _)| key)
             })?;
-        cache.clock = cache.clock.wrapping_add(1);
-        let clock = cache.clock;
-        let (image, touched) = cache.entries.get_mut(&key)?;
-        *touched = clock;
-        Some(image.clone())
+        cache.hit(key)
     }
 
     fn valid(&self, cache: &Cache) -> bool {
@@ -308,7 +300,7 @@ impl DeferredRaster {
         source: &dyn BookSource,
         needed: impl Fn() -> bool,
     ) -> Result<(), LayoutError> {
-        self.resolve(source, needed, BUDGET).map(|_| ())
+        self.resolve(source, needed, BUDGET, None).map(|_| ())
     }
 
     /// Blocking, single-pass bitmap renderers need the actual pixels even
@@ -318,7 +310,23 @@ impl DeferredRaster {
         source: &dyn BookSource,
         budget: usize,
     ) -> Result<Option<RasterImage>, LayoutError> {
-        self.resolve(source, || true, budget)
+        self.resolve(source, || true, budget, None)
+    }
+
+    /// Resolve for a half-resolution scroll canvas. Generated and source-owned
+    /// rasters have their own sizing rules. Keep small originals shared as well.
+    pub fn load_preview_for_paint(
+        &self,
+        source: &dyn BookSource,
+        budget: usize,
+    ) -> Result<Option<RasterImage>, LayoutError> {
+        let target = self.target.map(|size| size.div_ceil(2).max(1));
+        if self.source_owned || self.generated.is_some()
+            || (self.dimensions[0] <= target[0] && self.dimensions[1] <= target[1])
+        {
+            return self.load_for_paint(source, budget);
+        }
+        self.resolve(source, || true, budget, Some(target))
     }
 
     fn resolve(
@@ -326,10 +334,21 @@ impl DeferredRaster {
         source: &dyn BookSource,
         needed: impl Fn() -> bool,
         budget: usize,
+        preview: Option<[u32; 2]>,
     ) -> Result<Option<RasterImage>, LayoutError> {
         if !needed() {
             return Ok(None);
         }
+        // Keep the original descriptor intact for source validation. Preview
+        // pixels must never satisfy a normal paint, even at a lower zoom.
+        let cache_key = if preview.is_some() {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            "scroll-preview-v1".hash(&mut hash);
+            self.key.hash(&mut hash);
+            hash.finish()
+        } else {
+            self.key
+        };
         // Capture the view epoch at dispatch, not at metadata preparation. A
         // rapid PDF mode round-trip can retire a view after its next layout has
         // already been prepared; that active layout must remain loadable.
@@ -343,6 +362,9 @@ impl DeferredRaster {
                     "Image cache lease expired".into(),
                 )
                 .into());
+            }
+            if preview.is_some() && let Some(image) = cache.hit(cache_key) {
+                return Ok(Some(image));
             }
             cache
                 .mode_generations
@@ -416,7 +438,12 @@ impl DeferredRaster {
             if !needed() {
                 return Ok(None);
             }
-            display_raster(decoded, &self.block.href, self.target)
+            match preview {
+                Some(target) => display_raster_filtered(
+                    decoded, &self.block.href, target, image::imageops::FilterType::Triangle,
+                ),
+                None => display_raster(decoded, &self.block.href, self.target),
+            }
         };
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if !needed() {
@@ -440,12 +467,14 @@ impl DeferredRaster {
         }
         cache.clock = cache.clock.wrapping_add(1);
         cache.stats.misses += 1;
-        cache.owners.insert(self.key, self.owner.clone());
-        cache.variants.insert(self.key, self.resource_key);
-        let result = cache.insert(self.key, image, budget.min(BUDGET));
-        if !cache.entries.contains_key(&self.key) {
-            cache.owners.remove(&self.key);
-            cache.variants.remove(&self.key);
+        cache.owners.insert(cache_key, self.owner.clone());
+        if preview.is_none() {
+            cache.variants.insert(cache_key, self.resource_key);
+        }
+        let result = cache.insert(cache_key, image, budget.min(BUDGET));
+        if !cache.entries.contains_key(&cache_key) {
+            cache.owners.remove(&cache_key);
+            cache.variants.remove(&cache_key);
         }
         Ok(Some(result))
     }
@@ -638,11 +667,20 @@ fn display_raster(
     href: &PublicationUrl,
     target: [u32; 2],
 ) -> RasterImage {
+    display_raster_filtered(image, href, target, image::imageops::FilterType::Lanczos3)
+}
+
+fn display_raster_filtered(
+    image: image::DynamicImage,
+    href: &PublicationUrl,
+    target: [u32; 2],
+    filter: image::imageops::FilterType,
+) -> RasterImage {
     let _timing = timing::stage(timing::TimingStage::ImagePixels);
     let (width, height) = (image.width(), image.height());
     let reduced = width > target[0] || height > target[1];
     let decoded = if reduced {
-        resize_display_image(image, target)
+        image_processing::resize(image, target, filter)
     } else {
         image
     }
@@ -659,11 +697,14 @@ fn display_raster(
     )
 }
 
-fn resize_display_image(image: image::DynamicImage, target: [u32; 2]) -> image::DynamicImage {
-    image_processing::resize(image, target, image::imageops::FilterType::Lanczos3)
-}
-
 impl Cache {
+    fn hit(&mut self, key: u64) -> Option<RasterImage> {
+        let (image, touched) = self.entries.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        *touched = self.clock;
+        Some(image.clone())
+    }
+
     fn is_protected(&self, key: u64) -> bool {
         self.owners
             .get(&key)
@@ -1200,7 +1241,7 @@ mod tests {
         ] {
             let source = image::DynamicImage::new(33, 17, color);
             let color_space = source.color_space();
-            let resized = resize_display_image(source, [16, 16]);
+            let resized = image_processing::resize(source, [16, 16], image::imageops::FilterType::Lanczos3);
             assert_eq!(resized.color(), color);
             assert_eq!(resized.color_space(), color_space);
             assert_eq!((resized.width(), resized.height()), (16, 8));

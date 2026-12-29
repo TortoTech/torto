@@ -26,7 +26,7 @@ use image_dimensions::ImageDimensions;
 
 // Bump when source parsing, structural heuristics, or the stored model changes.
 // Release versions additionally isolate caches from older executables.
-const REVISION: u32 = 33;
+const REVISION: u32 = 34;
 const MAGIC: &[u8; 8] = b"TRDIR\x02\0\0";
 const HEADER_BYTES: usize = 84;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
@@ -128,7 +128,7 @@ pub(super) fn open(
             revision: source.content_revision(),
             epub: None,
         };
-        if !source.is_indexed_kindle() {
+        if !source.is_indexed_kindle() && index.book.metadata.layout == RenditionLayout::Reflowable {
             enqueue(index_path, directory.to_owned(), digest, || {
                 Payload::Index(Box::new(index.clone()))
             });
@@ -253,7 +253,7 @@ impl CachedSource {
 
 impl BookSource for CachedSource {
     fn fixed_document(&self, index: usize) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
-        if self.book().sections.get(index).is_some_and(|item| item.is_fixed_epub()) {
+        if self.book().sections.get(index).is_some_and(|item| item.is_fixed_canvas()) {
             self.original()?.fixed_document(index)
         } else {
             Ok(None)

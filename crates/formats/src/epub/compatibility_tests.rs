@@ -458,7 +458,7 @@ fn fixed_xhtml_keeps_author_space_and_applies_transform_exactly_once() {
         span {position:absolute;left:100px;top:40px;font-size:130px}</style></head>
         <body><div id="frame"><div class="large"><p><span>label</span></p></div></div></body></html>"#;
     let source = EpubPublication::open_bytes(archive(&opf, body, None, &[])).unwrap();
-    assert!(source.book().is_fixed_epub());
+    assert!(source.book().is_fixed_canvas());
     let section = source.parse_section(0).unwrap();
     let mut engine = LayoutEngine::new();
     for base in [16., 20., 24.] {
@@ -565,13 +565,13 @@ fn fixed_package_respects_reflowable_item_override() {
             r#"<itemref properties="rendition:layout-reflowable" "#,
         );
     let source = EpubPublication::open_bytes(archive(&opf, BODY, None, &[])).unwrap();
-    assert!(!source.book().is_fixed_epub());
+    assert!(!source.book().is_fixed_canvas());
     assert!(source.fixed_document(0).unwrap().is_none());
 }
 
 #[test]
 #[ignore = "set TORTO_FIXED_BOOK for a real fixed-layout EPUB and optional TORTO_FIXED_OUTPUT"]
-fn local_fixed_epub_pages() {
+fn local_fixed_canvas_pages() {
     use anyrender::ImageRenderer;
     use rebook_layout::{LayoutEngine, LayoutViewport, PageItem, ReaderStyle, fixed::Paint};
     let path = std::env::var_os("TORTO_FIXED_BOOK").unwrap();
@@ -583,7 +583,7 @@ fn local_fixed_epub_pages() {
     let mut totals = (0, 0, 0);
     let mut sizes = std::collections::BTreeMap::new();
     for (index, item) in source.book().sections.iter().enumerate() {
-        assert!(item.is_fixed_epub());
+        assert!(item.is_fixed_canvas());
         let section = source.parse_section(index).unwrap();
         let layout = engine
             .layout_section(
@@ -697,7 +697,7 @@ fn fixed_rotated_words_share_one_normalized_source() {
 
 #[test]
 fn image_spine_uses_primary_images_and_respects_rtl_cover_and_pairs() {
-    use rebook_publication::{FIXED_EPUB_PAIR, FIXED_EPUB_RTL, FIXED_EPUB_SECOND, FixedDocument};
+    use rebook_publication::{FIXED_CANVAS_PAIR, FIXED_CANVAS_RTL, FIXED_CANVAS_SECOND, FixedDocument};
     let opf = OPF
         .replace(
             "</manifest>",
@@ -722,14 +722,14 @@ fn image_spine_uses_primary_images_and_respects_rtl_cover_and_pairs() {
     ))
     .unwrap();
     let pages = &source.book().sections;
-    assert!(source.book().is_fixed_epub());
+    assert!(source.book().is_fixed_canvas());
     // The NCX also points at body.xhtml, retained as a non-linear link target.
     assert_eq!(pages.iter().filter(|p| p.linear).count(), 3);
-    assert!(!pages[0].fixed_property(FIXED_EPUB_PAIR));
-    assert!(pages[1].fixed_property(FIXED_EPUB_PAIR));
-    assert!(pages[2].fixed_property(FIXED_EPUB_SECOND));
+    assert!(!pages[0].fixed_property(FIXED_CANVAS_PAIR));
+    assert!(pages[1].fixed_property(FIXED_CANVAS_PAIR));
+    assert!(pages[2].fixed_property(FIXED_CANVAS_SECOND));
     for (i, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
-        assert!(pages[i].fixed_property(FIXED_EPUB_RTL));
+        assert!(pages[i].fixed_property(FIXED_CANVAS_RTL));
         assert!(
             matches!(source.fixed_document(i).unwrap(), Some(FixedDocument::Image(url)) if url.path() == *name)
         );
@@ -751,13 +751,13 @@ fn legacy_display_options_are_only_a_fallback() {
         .unwrap()
     };
     let book = open(OPF);
-    assert!(book.book().is_fixed_epub());
-    assert!(book.book().sections[0].fixed_property(rebook_publication::FIXED_EPUB_CENTER));
+    assert!(book.book().is_fixed_canvas());
+    assert!(book.book().sections[0].fixed_property(rebook_publication::FIXED_CANVAS_CENTER));
     let explicit = OPF.replace(
         "</metadata>",
         r#"<meta property="rendition:layout">reflowable</meta></metadata>"#,
     );
-    assert!(!open(&explicit).book().is_fixed_epub());
+    assert!(!open(&explicit).book().is_fixed_canvas());
 }
 
 #[test]
@@ -804,3 +804,110 @@ fn fixed_comic_images_survive_auto_height_clipping_and_inset() {
         }
     }
 }
+
+fn fixed_image_x(markup: &str) -> f64 {
+    use rebook_layout::{LayoutEngine, LayoutViewport, PageItem, ReaderStyle, fixed::Paint};
+    let opf = OPF.replace(
+        "<itemref ",
+        "<itemref properties='rendition:layout-pre-paginated' ",
+    );
+    let body = format!(
+        r#"<html><head><meta name="viewport" content="width=200,height=300"/></head>
+           <body>{markup}</body></html>"#
+    );
+    let source =
+        EpubPublication::open_bytes(archive(&opf, &body, None, &[("a.png", &png())])).unwrap();
+    let layout = LayoutEngine::new()
+        .layout_fixed_document(
+            &source,
+            0,
+            LayoutViewport::new(200, 300).unwrap(),
+            &ReaderStyle::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let [PageItem::Fixed(canvas)] = layout.pages[0].items.as_slice() else {
+        panic!("expected a fixed canvas")
+    };
+    // Inspect the authored placement before clipping an oversized image to paper.
+    canvas
+        .draws
+        .iter()
+        .find_map(|draw| match draw.paint {
+            Paint::Image(_, rect, true) => Some(draw.transform.transform_rect_bbox(rect).x0),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn fixed_pages_use_the_same_image_candidates_as_flowing_content() {
+    for image in [
+        r#"<img srcset="a.png 1x, missing.png 2x"/>"#,
+        r#"<picture><source type="image/png" srcset="a.png 1x"/><img src="missing.png"/></picture>"#,
+    ] {
+        assert_eq!(fixed_image_x(image), 0.0);
+    }
+}
+
+#[test]
+fn fixed_inline_images_follow_the_containing_lines_alignment() {
+    // A comic page with nested auto-height wrappers and a narrower image.
+    let comic = r#"<div style="text-align:center"><div><img src="a.png"
+        style="height:100%;margin:0 auto;text-align:left"/></div></div>"#;
+    assert_eq!(fixed_image_x(comic), 99.);
+    let svg = r#"<center><svg width="60" height="90">
+        <image width="20" height="30" href="a.png"/></svg></center>"#;
+    assert_eq!(fixed_image_x(svg), 70., "only align the outer SVG");
+    for (parent, image, expected) in [
+        ("left", "text-align:center;margin:0 auto", 0.),
+        ("center", "margin-left:10px;margin-right:4px", 73.),
+        ("center", "display:inline-block;max-width:50px", 75.),
+        ("right", "margin-right:7px", 133.),
+        ("center", "position:relative;left:3px", 73.),
+        ("center", "position:absolute;left:12px", 12.),
+        ("right", "position:fixed;right:11px", 129.),
+        ("center", "width:230px", 0.),
+    ] {
+        let markup = format!(
+            r#"<div style="text-align:{parent}"><img src="a.png" width="60" height="90" style="{image}"/></div>"#
+        );
+        assert_eq!(fixed_image_x(&markup), expected, "{markup}");
+    }
+    let rtl =
+        r#"<div dir="rtl"><div style="text-align:start"><img src="a.png" width="60"/></div></div>"#;
+    assert_eq!(fixed_image_x(rtl), 140.);
+    assert_eq!(fixed_image_x(&rtl.replace("start", "end")), 0.);
+    assert_eq!(fixed_image_x(&rtl.replace("start", "left")), 0.);
+    assert_eq!(fixed_image_x(&rtl.replace("60", "230")), -30.);
+}
+
+#[test]
+fn fixed_block_images_use_auto_margins_inside_the_content_box() {
+    for (style, expected) in [
+        ("margin:0 auto", 60.),
+        ("margin-left:auto;margin-right:7px", 103.),
+        ("margin-left:7px;margin-right:auto", 17.),
+        ("margin:0", 10.),
+        ("margin:auto;padding:0 5px", 60.),
+        ("margin:auto;width:200px", 10.),
+    ] {
+        let markup = format!(
+            r#"<div style="width:160px;padding-left:10px;text-align:right">
+              <img src="a.png" width="60" height="90" style="display:block;{style}"/>
+            </div>"#
+        );
+        assert_eq!(fixed_image_x(&markup), expected, "{style}");
+    }
+}
+
+#[test]
+fn shelf_metadata_reads_the_package_without_a_usable_spine() {
+    let opf = OPF.replace("</metadata>", "<dc:publisher>North Press</dc:publisher><dc:date>2021-05</dc:date></metadata>")
+        .replace("<itemref idref=\"body\"/>", "");
+    let details = metadata_only(archive(&opf, BODY, None, &[]).into()).unwrap().details;
+    assert_eq!(details.publisher.as_deref(), Some("North Press"));
+    assert_eq!(details.published.as_deref(), Some("2021-05"));
+}
+
+mod fixed_flow;

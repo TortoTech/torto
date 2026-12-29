@@ -360,9 +360,9 @@ pub(crate) fn open_reader_staged(
     if let Some(themes)=preferences::themes::live(){
         plugin_settings.semantic_layout.enabled=themes.draft.ai;
     }
-    let fixed_epub = canonical_source.book().is_fixed_epub();
+    let fixed_canvas = canonical_source.book().is_fixed_canvas();
     let layout = ReadingLayout::resolve(
-        fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
+        fixed_canvas || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
         reader_preferences.reading_mode,
         reader_preferences.spread,
     );
@@ -461,10 +461,10 @@ pub(crate) fn open_reader_staged(
     layout.apply(&mut style, &reader_preferences.typesetting);
     if format.is_markdown() {
         style.typesetting.mode = rebook_layout::TypesettingMode::Unified;
-    } else if fixed_epub || fixed_page {
+    } else if fixed_canvas || fixed_page {
         style.typesetting.mode = rebook_layout::TypesettingMode::Book;
     }
-    if fixed_epub || fixed_page {
+    if fixed_canvas || fixed_page {
         style.column_gap = 0.0;
     }
     apply_theme_colors(&mut style, if reader_preferences.reader_theme.is_some_and(|t|t.is_dark()){egui::Theme::Dark}else{egui::Theme::Light});
@@ -534,7 +534,7 @@ pub(crate) fn open_reader_staged(
         Some(Arc::new(ScrollSectionLayout::initial(
             &mut reader,
             reading_mode != ReadingMode::Focus,
-            fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
+            fixed_canvas || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
         )?))
     } else {
         None
@@ -2433,12 +2433,12 @@ impl DesktopReader {
         Some((top + padding - anchor.screen_y).max(0.0))
     }
 
-    pub(crate) fn fixed_epub(&self) -> bool {
-        self.reader.book().is_fixed_epub()
+    pub(crate) fn fixed_canvas(&self) -> bool {
+        self.reader.book().is_fixed_canvas()
     }
 
     fn focus_mode_allowed(&self) -> bool {
-        if self.fixed_epub() { return false; }
+        if self.fixed_canvas() { return false; }
         self.format != BookFormat::Pdf
             || self
                 .pdf_ocr_controller

@@ -4,6 +4,8 @@ use peniko::kurbo::{Affine, Rect};
 use rebook_publication::{FixedChild, FixedDocument, FixedFont, FixedNode};
 use std::collections::HashMap;
 mod fitting;
+mod flow;
+pub(super) use flow::FlowBox;
 mod geometry;
 pub(super) use fitting::fit_text;
 use geometry::*;
@@ -24,6 +26,8 @@ pub struct Draw {
     pub paint: Paint,
 }
 pub enum Paint {
+    Flow(Box<PageLayout>),
+    Decoration(Box<DecorationFragment>),
     Text(parley::Layout<TextBrush>, Rgba),
     Fill(Rect, Rgba),
     Image(RasterImage, Rect, bool),
@@ -36,11 +40,51 @@ pub(super) struct Faces {
 }
 
 #[derive(Clone, Copy)]
-struct Frame {
+struct Frame<'a> {
     world: Affine,
     w: f64,
     h: f64,
     definite_height: bool,
+    align: &'a str,
+    rtl: bool,
+}
+
+impl Frame<'_> {
+    fn inline_offset(&self, gap: f64) -> f64 {
+        match self.align {
+            "left" => 0.,
+            "center" => gap / 2.,
+            "right" => gap,
+            "end" if !self.rtl => gap,
+            "end" => 0.,
+            _ if self.rtl => gap,
+            _ => 0.,
+        }
+    }
+
+    // The gap excludes the border box and both non-auto margins. Normal-flow
+    // inline images belong to the parent's line; block images use their own
+    // auto margins. SVG <image> coordinates remain local to the outer <svg>.
+    fn media_offset(&self, node: &FixedNode, gap: f64) -> f64 {
+        if !matches!(node.tag.as_str(), "img" | "svg") || !matches!(get(node, "float"), "" | "none")
+        {
+            return 0.;
+        }
+        if gap < 0. {
+            return if self.rtl { gap } else { 0. };
+        }
+        match get(node, "display") {
+            "" | "inline" | "inline-block" => self.inline_offset(gap),
+            "block" | "flow-root" => match (get(node, "margin-left"), get(node, "margin-right")) {
+                ("auto", "auto") => gap / 2.,
+                ("auto", _) => gap,
+                (_, "auto") => 0.,
+                _ if self.rtl => gap,
+                _ => 0.,
+            },
+            _ => 0.,
+        }
+    }
 }
 
 struct Painter<'a> {
@@ -52,7 +96,11 @@ struct Painter<'a> {
     dpi: f64,
     paragraphs: Vec<FixedParagraph>,
     faces: HashMap<usize, FixedFont>,
+    translations: HashMap<String, usize>,
     media_sizes: HashMap<PublicationUrl, Option<(f64, f64)>>,
+    // Entries are moved into draws during the same traversal, never retained
+    // across pages. Each key identifies a node in the immutable canvas tree.
+    measured: HashMap<*const FixedNode, (f64, Box<PageLayout>, f64)>,
 }
 
 impl LayoutEngine {
@@ -69,7 +117,7 @@ impl LayoutEngine {
             .book()
             .sections
             .get(index)
-            .is_some_and(|item| item.is_fixed_epub())
+            .is_some_and(|item| item.is_fixed_canvas())
         {
             return Ok(None);
         }
@@ -127,7 +175,7 @@ impl LayoutEngine {
             0.
         };
         let slot = if source.book().sections[index]
-            .fixed_property(rebook_publication::FIXED_EPUB_CENTER)
+            .fixed_property(rebook_publication::FIXED_CANVAS_CENTER)
         {
             vw
         } else {
@@ -141,6 +189,8 @@ impl LayoutEngine {
             w,
             h,
             definite_height: true,
+            align: "start",
+            rtl: false,
         };
         let paper = Rect::new(0., 0., w, h);
         let bounds = world.transform_rect_bbox(paper);
@@ -153,7 +203,9 @@ impl LayoutEngine {
             dpi: viewport.raster_scale as f64,
             paragraphs: vec![],
             faces: HashMap::new(),
+            translations: HashMap::new(),
             media_sizes: HashMap::new(),
+            measured: HashMap::new(),
         };
         painter.draw(
             world,
@@ -174,6 +226,11 @@ impl LayoutEngine {
             FixedDocument::Xhtml {
                 root, paragraphs, ..
             } => {
+                for (i, p) in paragraphs.iter().enumerate() {
+                    if p.translation.is_some() {
+                        painter.translations.insert(p.source.start.node.clone(), i);
+                    }
+                }
                 painter.paragraphs = paragraphs;
                 painter.node(&root, frame, frame, 0.);
                 painter.replace_translations();
@@ -307,6 +364,12 @@ impl Painter<'_> {
     }
 
     fn image(&mut self, href: &PublicationUrl, m: Affine, rect: Rect, interactive: bool) {
+        if let Some(image) = self.load_image(href, m, rect) {
+            self.draw(m, Paint::Image(image, rect, interactive))
+        }
+    }
+
+    fn load_image(&mut self, href: &PublicationUrl, m: Affine, rect: Rect) -> Option<RasterImage> {
         let bounds = m.transform_rect_bbox(rect);
         if rect.width() <= 0.
             || rect.height() <= 0.
@@ -317,7 +380,7 @@ impl Painter<'_> {
                     .is_zero_area()
             })
         {
-            return;
+            return None;
         }
         let block = ImageBlock {
             href: href.clone(),
@@ -339,9 +402,7 @@ impl Painter<'_> {
         } else {
             raster_cache::load(self.source, &block, target, generation)
         };
-        if let Ok(image) = result {
-            self.draw(m, Paint::Image(image, rect, interactive))
-        }
+        result.ok()
     }
 
     fn intrinsic_size(&mut self, node: &FixedNode) -> Option<(f64, f64)> {
@@ -357,9 +418,9 @@ impl Painter<'_> {
         self.dimensions(node.image.as_ref()?)
     }
 
-    // Resolve normal-flow media before clipping an auto-height wrapper. Percent
-    // heights against this wrapper are auto, including inside overflow:hidden.
-    fn media_height(&mut self, node: &FixedNode, width: f64, depth: usize) -> f64 {
+    // Resolve normal-flow children before clipping an auto-height wrapper.
+    // Percentage heights against this wrapper are auto.
+    fn child_height(&mut self, node: &FixedNode, width: f64, rtl: bool, depth: usize) -> f64 {
         if depth == 0 {
             return 0.;
         }
@@ -383,12 +444,39 @@ impl Painter<'_> {
                 if let Some((iw, ih)) = self.intrinsic_size(n) {
                     return Some(w.unwrap_or(iw) * ih / iw);
                 }
-                Some(self.media_height(n, w.unwrap_or(width), depth - 1))
+                let rtl = match get(n, "direction") {
+                    "rtl" => true,
+                    "ltr" | "initial" => false,
+                    _ => rtl,
+                };
+                let [mt, mr, mb, ml] = margins(n, width, self.rem, rtl);
+                let [pt, pr, pb, pl] = paddings(n, width, self.rem, rtl);
+                let [bt, br, bb, bl] = border_widths(n);
+                let dx = pl + pr + bl + br;
+                let inner = w
+                    .map_or(width - ml - mr - dx, |w| {
+                        if get(n, "box-sizing") == "border-box" {
+                            w - dx
+                        } else {
+                            w
+                        }
+                    })
+                    .max(0.);
+                let key = std::ptr::from_ref(n.as_ref());
+                let content = if let Some((_, _, h)) = self.measured.get(&key) {
+                    *h
+                } else if let Some((page, h)) = self.flow(n, inner, self.clips[0].1.height()) {
+                    self.measured.insert(key, (inner, page, h));
+                    h
+                } else {
+                    self.child_height(n, inner, rtl, depth - 1)
+                };
+                Some(mt + mb + pt + pb + bt + bb + content)
             })
             .sum()
     }
 
-    fn node(&mut self, node: &FixedNode, parent: Frame, cb: Frame, flow_y: f64) -> f64 {
+    fn node(&mut self, node: &FixedNode, parent: Frame<'_>, cb: Frame<'_>, flow_y: f64) -> f64 {
         let prop = |k: &str| get(node, k);
         let absolute = matches!(prop("position"), "absolute" | "fixed");
         let positioned = absolute || prop("position") == "relative";
@@ -399,12 +487,14 @@ impl Painter<'_> {
         let len = |key: &str, extent: f64| length(prop(key), extent, em, rem);
         let x = |key: &str| len(key, base.w);
         let y = |key: &str| len(key, base.h);
-        let edges = |prefix: &str| {
-            ["top", "right", "bottom", "left"].map(|k| x(&format!("{prefix}-{k}")).unwrap_or(0.))
+        let rtl = match prop("direction") {
+            "rtl" => true,
+            "ltr" | "initial" => false,
+            _ => parent.rtl,
         };
-        let [mt, mr, mb, ml] = edges("margin");
-        let [pt, pr, pb, pl] = edges("padding");
-        let [bt, br, bb, bl] = node.borders.map(|b| b.width as f64);
+        let [mt, mr, mb, ml] = margins(node, base.w, rem, rtl);
+        let padding @ [pt, pr, pb, pl] = paddings(node, base.w, rem, rtl);
+        let [bt, br, bb, bl] = border_widths(node);
         let (dx, dy) = (pl + pr + bl + br, pt + pb + bt + bb);
         let border_box = prop("box-sizing") == "border-box";
         let (left, right, top, bottom) = (x("left"), x("right"), y("top"), y("bottom"));
@@ -434,8 +524,14 @@ impl Painter<'_> {
             .min(x("max-width").unwrap_or(f64::MAX))
             .max(x("min-width").unwrap_or(0.))
             .max(0.);
+        let flow = self
+            .measured
+            .remove(&std::ptr::from_ref(node))
+            .filter(|(width, _, _)| *width == w)
+            .map(|(_, page, h)| (page, h))
+            .or_else(|| self.flow(node, w, base.h));
         let mut texts = Vec::new();
-        if em > 0. {
+        if em > 0. && flow.is_none() {
             for child in &node.children {
                 if let FixedChild::Text(s, offset) = child {
                     let layout = self.text(&node.font, node.color, s, w);
@@ -462,7 +558,10 @@ impl Painter<'_> {
                 if matches!(node.tag.as_str(), "html" | "body") {
                     base.h
                 } else {
-                    text_h + self.media_height(node, w, 16)
+                    flow.as_ref().map_or_else(
+                        || text_h + self.child_height(node, w, rtl, 16),
+                        |(_, height)| *height,
+                    )
                 }
             })
             .min(y("max-height").unwrap_or(f64::MAX))
@@ -478,13 +577,17 @@ impl Painter<'_> {
                     .or_else(|| bottom.map(|b| base.h - b - bh - mb))
                     .unwrap_or(flow_y + mt),
             )
-        } else if positioned {
-            (
-                ml + left.unwrap_or(-right.unwrap_or_default()),
-                flow_y + mt + top.unwrap_or(-bottom.unwrap_or_default()),
-            )
         } else {
-            (ml, flow_y + mt)
+            let tx = ml + parent.media_offset(node, available - w);
+            let ty = flow_y + mt;
+            if positioned {
+                (
+                    tx + left.unwrap_or(-right.unwrap_or_default()),
+                    ty + top.unwrap_or(-bottom.unwrap_or_default()),
+                )
+            } else {
+                (tx, ty)
+            }
         };
         let world = base.world * Affine::translate((tx, ty)) * transform(node, bw, bh, rem);
         if !world.is_finite()
@@ -495,53 +598,8 @@ impl Painter<'_> {
             return if absolute { 0. } else { bh + mt + mb };
         }
         let outer = Rect::new(0., 0., bw, bh);
-        if let Some(bg) = node.background {
-            self.draw(world, Paint::Fill(outer, bg))
-        }
+        self.decoration(node, world, outer, padding);
         let pad = Rect::new(bl, bt, bw - br, bh - bb);
-        if let Some(url) = &node.wallpaper {
-            self.clips.push((world, pad));
-            let mut rect = pad;
-            if let Some((iw, ih)) = self.dimensions(url) {
-                let (sx, sy) = (pad.width() / iw, pad.height() / ih);
-                let (iw, ih) = match prop("background-size") {
-                    "contain" => (iw * sx.min(sy), ih * sx.min(sy)),
-                    "cover" => (iw * sx.max(sy), ih * sx.max(sy)),
-                    size => {
-                        let mut parts = size.split_whitespace();
-                        let x = length(parts.next().unwrap_or(""), pad.width(), em, rem);
-                        let y = length(parts.next().unwrap_or(""), pad.height(), em, rem);
-                        let nw = x.unwrap_or_else(|| y.map_or(iw, |v| v * iw / ih));
-                        (nw, y.unwrap_or(nw * ih / iw))
-                    }
-                };
-                let pos = |v: &str, space: f64| match v {
-                    "center" => space / 2.,
-                    "right" | "bottom" => space,
-                    _ => length(v, space, em, rem).unwrap_or(0.),
-                };
-                let mut parts = prop("background-position").split_whitespace();
-                let px = parts.next().unwrap_or("0");
-                let py = parts
-                    .next()
-                    .unwrap_or(if px == "center" { "center" } else { "0" });
-                let ox = bl + pos(px, pad.width() - iw);
-                let oy = bt + pos(py, pad.height() - ih);
-                rect = Rect::new(ox, oy, ox + iw, oy + ih);
-            }
-            self.image(url, world, rect, false);
-            self.clips.pop();
-        }
-        for (edge, rect) in node.borders.iter().zip([
-            Rect::new(0., 0., bw, bt),
-            Rect::new(bw - br, 0., bw, bh),
-            Rect::new(0., bh - bb, bw, bh),
-            Rect::new(0., 0., bl, bh),
-        ]) {
-            if edge.width > 0. {
-                self.draw(world, Paint::Fill(rect, edge.color.unwrap_or(node.color)))
-            }
-        }
         let clipped = matches!(prop("overflow"), "hidden" | "clip" | "scroll" | "auto");
         if clipped {
             self.clips.push((world, pad))
@@ -551,6 +609,8 @@ impl Painter<'_> {
             w,
             h,
             definite_height: height.is_some() || matches!(node.tag.as_str(), "html" | "body"),
+            align: &node.font.align,
+            rtl,
         };
         let containing = if positioned || transformed {
             Frame {
@@ -558,6 +618,7 @@ impl Painter<'_> {
                 w: w + pl + pr,
                 h: h + pt + pb,
                 definite_height: true,
+                ..content
             }
         } else {
             cb
@@ -565,38 +626,38 @@ impl Painter<'_> {
         if let Some(url) = &node.image {
             self.image(url, content.world, Rect::new(0., 0., w, h), true)
         }
-        let mut children = node
-            .children
-            .iter()
-            .filter_map(|c| match c {
-                FixedChild::Element(n) => Some(n.as_ref()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let z = |n: &FixedNode| get(n, "z-index").parse::<i32>().unwrap_or_default();
-        children.sort_by_key(|n| z(n));
         let mut cursor = 0.;
-        let divider = children.partition_point(|n| z(n) < 0);
-        for child in &children[..divider] {
-            cursor += self.node(child, content, containing, cursor)
-        }
-        for (text, source) in texts {
-            let gap = w - text.full_width() as f64;
-            let offset = match node.font.align.as_str() {
-                "center" => gap / 2.,
-                "right" | "end" => gap,
-                _ => 0.,
-            };
-            let dy = text.height() as f64;
-            self.draw(
-                content.world * Affine::translate((offset, cursor)),
-                Paint::Text(text, node.color),
-            );
-            self.draws.last_mut().unwrap().offset = source;
-            cursor += dy;
-        }
-        for child in &children[divider..] {
-            cursor += self.node(child, content, containing, cursor)
+        if let Some((page, extent)) = flow {
+            self.draw_flow(node, content.world, page);
+            cursor = extent;
+        } else {
+            let mut children = node
+                .children
+                .iter()
+                .filter_map(|c| match c {
+                    FixedChild::Element(n) => Some(n.as_ref()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let z = |n: &FixedNode| get(n, "z-index").parse::<i32>().unwrap_or_default();
+            children.sort_by_key(|n| z(n));
+            let divider = children.partition_point(|n| z(n) < 0);
+            for child in &children[..divider] {
+                cursor += self.node(child, content, containing, cursor)
+            }
+            for (text, source) in texts {
+                let offset = content.inline_offset(w - text.full_width() as f64);
+                let dy = text.height() as f64;
+                self.draw(
+                    content.world * Affine::translate((offset, cursor)),
+                    Paint::Text(text, node.color),
+                );
+                self.draws.last_mut().unwrap().offset = source;
+                cursor += dy;
+            }
+            for child in &children[divider..] {
+                cursor += self.node(child, content, containing, cursor)
+            }
         }
         if clipped {
             self.clips.pop();

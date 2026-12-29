@@ -608,12 +608,12 @@ impl DesktopApp {
     }
 
     #[cfg(windows)]
-    pub(crate) fn cpu_reader_scene(&mut self) -> Option<anyrender::Scene> {
-        self.view.reader.as_mut().map(DesktopReader::cpu_page_scene)
+    pub(crate) fn cpu_reader_scene(&mut self, scale: f32) -> Option<anyrender::Scene> {
+        self.view.reader.as_mut().map(|reader| reader.cpu_page_scene(scale))
     }
 
-    pub(crate) fn reader_scene(&mut self) -> Option<ReaderScene> {
-        self.view.reader.as_mut().map(DesktopReader::page_scene)
+    pub(crate) fn reader_scene(&mut self, scale: f32) -> Option<ReaderScene> {
+        self.view.reader.as_mut().map(|reader| reader.page_scene_at_scale(scale))
     }
 
     pub(crate) fn reader_layers(&mut self) -> Option<crate::reader::LayeredReaderScene> {

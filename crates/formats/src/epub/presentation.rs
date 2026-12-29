@@ -1,6 +1,6 @@
 //! Resolve fixed-page presentation once, without loading any image resources.
 use super::*;
-use rebook_publication::{FIXED_EPUB_CENTER, FIXED_EPUB_PAIR, FIXED_EPUB_RTL, FIXED_EPUB_SECOND};
+use crate::fixed::{self, Placement};
 
 pub(super) fn bitmap(mime: &str) -> bool {
     matches!(
@@ -38,13 +38,8 @@ pub(super) fn apply_legacy_options(archive: &EpubArchive, model: &mut PackageMod
     }
 }
 
-// Assign only consecutive, compatible pages to a spread. A forced side can
-// leave an empty slot, e.g. the left-hand cover of a right-to-left manga.
 pub(super) fn annotate(items: &mut [SpineItem], package: &PackageModel, rtl: bool) {
-    let mut pending: Option<usize> = None;
-    let mut first = true;
-    for i in 0..items.len() {
-        let page = &mut items[i];
+    fixed::annotate(items, rtl, |page, first| {
         let fixed = page
             .properties
             .iter()
@@ -54,20 +49,8 @@ pub(super) fn annotate(items: &mut [SpineItem], package: &PackageModel, rtl: boo
                 _ => None,
             })
             .unwrap_or(package.metadata.layout == RenditionLayout::PrePaginated);
-        if fixed || bitmap(&page.media_type) {
-            page.properties
-                .push(rebook_publication::FIXED_EPUB_PROPERTY.into());
-        }
-        if !page.linear {
-            continue;
-        }
-        let cover = std::mem::take(&mut first);
-        if !page.is_fixed_epub() {
-            pending = None;
-            continue;
-        }
-        if rtl {
-            page.properties.push(FIXED_EPUB_RTL.into());
+        if !fixed && !bitmap(&page.media_type) {
+            return None;
         }
         let spread = page
             .properties
@@ -75,26 +58,19 @@ pub(super) fn annotate(items: &mut [SpineItem], package: &PackageModel, rtl: boo
             .find_map(|v| v.strip_prefix("rendition:spread-"))
             .or(package.spread.as_deref());
         if spread == Some("none") || page.fixed_property("rendition:page-spread-center") {
-            page.properties.push(FIXED_EPUB_CENTER.into());
-            pending = None;
-            continue;
+            return Some(Placement::Center);
         }
-        let right = page.properties.iter().find_map(|p| match p.as_str() {
-            "page-spread-right" | "rendition:page-spread-right" => Some(true),
-            "page-spread-left" | "rendition:page-spread-left" => Some(false),
+        let side = page.properties.iter().find_map(|p| match p.as_str() {
+            "page-spread-right" | "rendition:page-spread-right" => Some(Placement::Right),
+            "page-spread-left" | "rendition:page-spread-left" => Some(Placement::Left),
             _ => None,
         });
-        if right == Some(rtl) {
-            pending = Some(i);
-        } else if let Some(first) = pending.take() {
-            page.properties.push(FIXED_EPUB_SECOND.into());
-            items[first].properties.push(FIXED_EPUB_PAIR.into());
-        } else if right.is_none() {
-            if cover && package.open_to_spread == Some(false) {
-                page.properties.push(FIXED_EPUB_CENTER.into());
+        Some(
+            side.unwrap_or(if first && package.open_to_spread == Some(false) {
+                Placement::Center
             } else {
-                pending = Some(i);
-            }
-        }
-    }
+                Placement::Auto
+            }),
+        )
+    });
 }

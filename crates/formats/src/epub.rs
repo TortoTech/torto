@@ -265,7 +265,7 @@ use crate::html_context::collect_note_section_paths;
 
 impl BookSource for EpubPublication {
     fn fixed_document(&self, index: usize) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
-        let Some(item) = self.book.sections.get(index).filter(|item| item.is_fixed_epub()) else {
+        let Some(item) = self.book.sections.get(index).filter(|item| item.is_fixed_canvas()) else {
             return Ok(None);
         };
         if presentation::bitmap(&item.media_type) {
@@ -413,7 +413,7 @@ impl EpubPublication {
             },canvas,
         )?;
         self.html_context.mark_note_references(&mut section);
-        if !descriptor.is_fixed_epub()
+        if !descriptor.is_fixed_canvas()
             && let Some(hints) = self.toc_heading_hints.get(descriptor.href.path())
         {
             promote_toc_headings(&mut section, hints);

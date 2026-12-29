@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rebook_html::parse_section_with_resource_metadata;
 use rebook_publication::{
-    Block, Book, BookSource, ImageBlock, ImageStyle, Inline, Metadata, PublicationError,
+    Block, Book, BookSource, FixedDocument, ImageBlock, ImageStyle, Inline, Metadata, PublicationError,
     PublicationId, PublicationUrl, RenditionLayout, Resource, Section, SpineItem, SpineItemId,
     TableOfContentsOrigin, TextBlock, TextBlockKind, TocEntry, heading_ordinal_key,
     promote_single_toc_root,
@@ -56,6 +55,7 @@ pub(crate) struct DirectBookSource {
     #[serde(skip)]
     pub(super) markdown_archive: Option<Box<crate::markdown::Archive>>,
     book: Book,
+    canvas_options: Option<crate::fixed::CanvasOptions>,
     table_of_contents_origin: TableOfContentsOrigin,
     #[serde(skip)]
     sections: Vec<SectionContent>,
@@ -334,13 +334,14 @@ pub(crate) fn publication_toc(entries: Vec<TocEntry>, title: &str) -> Vec<TocEnt
 
 impl DirectBookSource {
     pub(crate) fn open(book: SourceBook, format: BookFormat) -> Result<Self, FormatError> {
-        Self::open_with_targets(book, format, None)
+        Self::open_with_targets(book, format, None, None)
     }
 
     pub(crate) fn open_with_targets(
-        book: SourceBook,
+        mut book: SourceBook,
         format: BookFormat,
         targets: Option<&std::collections::HashSet<String>>,
+        canvas_options: Option<crate::fixed::CanvasOptions>,
     ) -> Result<Self, FormatError> {
         let mut descriptors = Vec::with_capacity(book.sections.len());
         let mut sections = Vec::with_capacity(book.sections.len());
@@ -367,6 +368,13 @@ impl DirectBookSource {
         }
         if descriptors.is_empty() {
             return Err(conversion_error(format, "没有可阅读的正文"));
+        }
+
+        if let Some(options) = canvas_options {
+            book.metadata.layout = RenditionLayout::PrePaginated;
+            crate::fixed::annotate(&mut descriptors, options.rtl, |_, _| {
+                Some(crate::fixed::Placement::Auto)
+            });
         }
 
         let table_of_contents_origin = if book.table_of_contents.is_empty() {
@@ -468,6 +476,7 @@ impl DirectBookSource {
             .collect::<Result<HashMap<_, _>, PublicationError>>()?;
         Ok(Self {
             kindle: None,
+            canvas_options,
             is_markdown: format.is_markdown(),
             markdown_archive: None,
             book: Book {
@@ -507,11 +516,17 @@ impl DirectBookSource {
         self.kindle = Some(Box::new(backend));
         if let Some(navigation) = navigation {
             self.html_context = crate::HtmlContext::new(&self.book.table_of_contents, navigation);
-            self.toc_heading_hints = collect_toc_heading_hints(&self.book.table_of_contents);
+            if self.book.metadata.layout == RenditionLayout::Reflowable {
+                self.toc_heading_hints = collect_toc_heading_hints(&self.book.table_of_contents);
+            }
         }
     }
 
-    fn parse_section_ir(&self, index: usize, ignore_body_margins: bool,
+    fn parse_section_ir(
+        &self,
+        index: usize,
+        ignore_body_margins: bool,
+        canvas: Option<&mut Option<FixedDocument>>,
     ) -> Result<Section, PublicationError> {
         let descriptor = self
             .book
@@ -531,7 +546,7 @@ impl DirectBookSource {
                 let document = html_document(body).map_err(PublicationError::InvalidPublication)?;
                 let document = resolve_fragment_links(document, index, &self.fragment_sections)
                     .map_err(PublicationError::InvalidPublication)?;
-                let mut section = parse_section_with_resource_metadata(
+                let mut section = rebook_html::parse_section_with_canvas(
                     &document,
                     descriptor,
                     |href| {
@@ -547,6 +562,7 @@ impl DirectBookSource {
                         self.html_context.font_traits(href, || self.resources.get(href.path()).map(|r| &r.bytes))
                     },
                     rebook_html::SectionParseHints { ignore_body_margins, ..self.html_context.hints(descriptor) },
+                    canvas,
                 )
                 .map_err(|error| PublicationError::InvalidPublication(error.to_string()))?;
                 if self.is_markdown {
@@ -559,7 +575,9 @@ impl DirectBookSource {
                         }
                     }
                 }
-                if let Some(hints) = self.toc_heading_hints.get(descriptor.href.path()) {
+                if !descriptor.is_fixed_canvas()
+                    && let Some(hints) = self.toc_heading_hints.get(descriptor.href.path())
+                {
                     promote_toc_headings(&mut section, hints);
                 }
                 Ok(section)
@@ -622,13 +640,34 @@ impl BookSource for DirectBookSource {
         self.parse_section(index).map(Some)
     }
 
+    fn fixed_document(&self, index: usize) -> Result<Option<FixedDocument>, PublicationError> {
+        if !self.book.sections.get(index).is_some_and(SpineItem::is_fixed_canvas) {
+            return Ok(None);
+        }
+        if let Some(SectionContent::Image { resource_path, .. }) = self.sections.get(index) {
+            return Ok(Some(FixedDocument::Image(PublicationUrl::parse(resource_path)?)));
+        }
+        let mut canvas = None;
+        let options = self.canvas_options.unwrap_or_default();
+        self.parse_section_ir(index, options.ignore_body_margins, Some(&mut canvas))?;
+        if let (Some(size), Some(FixedDocument::Xhtml { viewport, .. })) =
+            (options.size, &mut canvas)
+        {
+            // An authored page viewport overrides the publication-wide default.
+            for (dimension, fallback) in viewport.iter_mut().zip(size) {
+                dimension.get_or_insert_with(|| fallback.to_string());
+            }
+        }
+        Ok(canvas)
+    }
+
     fn parse_section(&self, index: usize) -> Result<Section, PublicationError> {
-        self.parse_section_ir(index, false)
+        self.parse_section_ir(index, false, None)
     }
 
     fn parse_section_without_body_margins(&self, index: usize,
     ) -> Result<Section, PublicationError> {
-        self.parse_section_ir(index, true)
+        self.parse_section_ir(index, true, None)
     }
 
     fn resource(&self, href: &PublicationUrl) -> Result<Resource, PublicationError> {

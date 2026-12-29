@@ -295,7 +295,7 @@ impl DesktopReader {
     }
 
     pub(in crate::reader) fn focus_mode_hint(&self) -> &'static str {
-        if self.fixed_epub() {
+        if self.fixed_canvas() {
             self.language.text(
                 "固定版式书籍使用原书排版",
                 "Fixed-layout books use the original layout",
@@ -389,7 +389,7 @@ impl DesktopReader {
     )]
     fn apply_reader_settings(&mut self, settings: &AppliedSettings, layout: ReadingLayout) -> bool {
         let mut plugin_settings = settings.plugin_settings.clone();
-        if self.fixed_epub()
+        if self.fixed_canvas()
             || (self.format == BookFormat::Pdf
                 && self.source.book().metadata.layout == RenditionLayout::PrePaginated)
         {

@@ -1,4 +1,4 @@
-//! Shared PDF and fixed EPUB viewport: source-preserving transforms and one coalesced worker.
+//! Shared PDF and fixed canvas viewport: source-preserving transforms and one coalesced worker.
 use crate::ui::ActionTipExt as _;
 use super::*;
 use egui::{Pos2, Rect, Vec2};

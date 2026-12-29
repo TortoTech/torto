@@ -732,7 +732,7 @@ impl GpuState {
                 if !rendered {
                     rendered = self.render_reader_layers(app, plan, pixels_per_point)?;
                 }
-                if !rendered && let Some(scene) = app.reader_scene() {
+                if !rendered && let Some(scene) = app.reader_scene(pixels_per_point) {
                     let encoding_ms = encoding_started.elapsed().as_secs_f32() * 1000.0;
                     if cfg!(debug_assertions) && capture_timings {
                         crate::diagnostics::log(

@@ -7,15 +7,17 @@ use peniko::Fill;
 use crate::reader::DesktopReader;
 
 impl DesktopReader {
-    pub(crate) fn cpu_page_scene(&mut self) -> Scene {
+    pub(crate) fn cpu_page_scene(&mut self, scale: f32) -> Scene {
         let mut scene = Scene::new();
+        let view = self.pdf_view_affine();
+        let to_device = Affine::scale(f64::from(scale)) * view;
         let transform = if self.is_scroll_mode() {
-            self.cpu_scroll(&mut scene)
+            self.cpu_scroll(&mut scene, to_device)
         } else {
-            self.cpu_spread(&mut scene);
+            self.cpu_spread(&mut scene, to_device);
             Affine::IDENTITY
         };
-        let transform = self.pdf_view_affine() * transform;
+        let transform = view * transform;
         if transform == Affine::IDENTITY {
             return scene;
         }
@@ -24,7 +26,7 @@ impl DesktopReader {
         positioned
     }
 
-    fn cpu_spread(&mut self, scene: &mut Scene) {
+    fn cpu_spread(&mut self, scene: &mut Scene, to_device: Affine) {
         let positions = self.reader.current_spread_positions().unwrap_or_default();
         let spread = match self.reader.current_spread() {
             Ok(spread) => spread,
@@ -45,7 +47,7 @@ impl DesktopReader {
                 .get(index)
                 .and_then(|p| self.pdf_zoom.patch(p.section_index))
                 .filter(|_| self.pdf_zoom_enabled());
-            page.paint_image_layer_with_patch(scene, x, None, patch);
+            page.paint_image_layer_for_device(scene, x, None, patch, None, to_device);
             self.paint_page_overlays(page, scene, x);
         }
         for (page, x) in pages {
@@ -54,7 +56,7 @@ impl DesktopReader {
         }
     }
 
-    fn cpu_scroll(&mut self, scene: &mut Scene) -> Affine {
+    fn cpu_scroll(&mut self, scene: &mut Scene, to_device: Affine) -> Affine {
         let Some(viewport) = self.scroll_viewport else {
             return Affine::IDENTITY;
         };
@@ -67,6 +69,8 @@ impl DesktopReader {
         };
         let padding = self.scroll_content_padding(viewport.size.y);
         let bottom = viewport.offset_y + viewport.size.y;
+        let preview = Affine::translate((f64::from(self.preview_offset_x(viewport.size.x)), 0.));
+        let to_device = to_device * preview;
         self.paint_scroll_backdrop(scene, viewport, padding);
         let mut text = Scene::new();
         let mut foreground = Scene::new();
@@ -103,7 +107,9 @@ impl DesktopReader {
                 .pdf_zoom
                 .patch(entry.position.section_index)
                 .filter(|_| self.pdf_zoom_enabled());
-            page.paint_image_layer_with_focus(&mut layer, 0., Some(visible), patch, focus);
+            page.paint_image_layer_for_device(
+                &mut layer, 0., Some(visible), patch, focus, to_device * offset,
+            );
             layer.pop_layer();
             scene.append_scene(layer, offset);
 
@@ -125,7 +131,7 @@ impl DesktopReader {
         scene.append_scene(foreground, Affine::IDENTITY);
         self.paint_scroll_bridges(scene, &layout, viewport, padding);
         self.paint_focus_surroundings(scene, viewport, padding);
-        Affine::translate((f64::from(self.preview_offset_x(viewport.size.x)), 0.))
+        preview
     }
 }
 
@@ -153,7 +159,7 @@ mod tests {
                     offset_y: reader.scroll_content_padding(600.),
                 });
             }
-            let scene = reader.cpu_page_scene();
+            let scene = reader.cpu_page_scene(1.25);
             let mut renderer = VelloCpuImageRenderer::new(1000, 750);
             let mut pixels = Vec::new();
             renderer.render_to_vec(

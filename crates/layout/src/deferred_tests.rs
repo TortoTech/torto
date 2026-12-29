@@ -396,6 +396,64 @@ fn cached_encoded_dimensions_reserve_geometry_without_reading_pixels_and_keep_re
 }
 
 #[test]
+fn scroll_preview_reuses_pixels_without_satisfying_normal_or_zoom_paints() {
+    use std::sync::atomic::Ordering;
+    let source = MetadataSource {
+        inner: Source::new("scroll-preview-quality"),
+        dimensions: [240, 160],
+        reads: Default::default(),
+    };
+    let block = image("picture.png");
+    let request = |target| {
+        raster_cache::prepare(&source, &block, target, raster_cache::generation())
+            .unwrap()
+            .deferred
+            .unwrap()
+    };
+    let full = request([119, 79]);
+    let small = request([60, 40]);
+    let preview = || full.load_preview_for_paint(&source, 1 << 20).unwrap().unwrap();
+    let first = preview();
+    assert_eq!([first.width, first.height], [60, 40]);
+    let origin = first.origin.as_ref().unwrap();
+    assert_eq!([origin.width, origin.height], [240, 160]);
+    assert!(Arc::ptr_eq(&first.pixels, &preview().pixels));
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert!(full.ready_for_test().is_none());
+    assert!(small.ready_for_test().is_none());
+    assert!(full.best_ready().is_none());
+
+    retire_publication_rasters(source.book().id.as_str(), false);
+    assert!(!Arc::ptr_eq(&first.pixels, &preview().pixels));
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    let sharp = full.load_for_paint(&source, 1 << 20).unwrap().unwrap();
+    assert_eq!([sharp.width, sharp.height], [119, 79]);
+    assert!(Arc::ptr_eq(&sharp.pixels, &preview().pixels));
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn scroll_preview_respects_budget_and_shares_small_originals() {
+    let source = Source::new("scroll-preview-budget");
+    let block = image("preview.png");
+    let request = |target| {
+        raster_cache::prepare(&source, &block, target, raster_cache::generation())
+            .unwrap()
+            .deferred
+            .unwrap()
+    };
+    let medium = request([180, 120]);
+    let uncached = || medium.load_preview_for_paint(&source, 1).unwrap().unwrap();
+    let first = uncached();
+    assert_eq!([first.width, first.height], [90, 60]);
+    assert!(!Arc::ptr_eq(&first.pixels, &uncached().pixels));
+    let small = request([480, 320]);
+    let native = small.load_preview_for_paint(&source, 1 << 20).unwrap().unwrap();
+    assert!(native.origin.is_none());
+    assert!(Arc::ptr_eq(&native.pixels, &small.ready_for_test().unwrap().pixels));
+}
+
+#[test]
 fn worker_can_paint_an_image_larger_than_its_cache_budget() {
     let source = MetadataSource {
         inner: Source::new("one-shot-image-no-cache"),

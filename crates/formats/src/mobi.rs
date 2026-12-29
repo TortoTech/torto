@@ -5,7 +5,7 @@ use std::path::Path;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
-use rebook_publication::{Metadata, RenditionLayout};
+use rebook_publication::Metadata;
 use sha2::{Digest, Sha256};
 
 use crate::source::{DirectBookSource, SectionContent, SourceBook, SourceSection, html_document};
@@ -49,6 +49,7 @@ fn convert(
 ) -> Result<DirectBookSource, FormatError> {
     let kf8::MobiMetadata {
         title: metadata_title,
+        presentation,
         authors,
         languages,
         cover_path: metadata_cover_path,
@@ -148,6 +149,7 @@ fn convert(
     let targets = (is_kf8 && plan.is_some())
         .then(|| fragment_targets(&sections))
         .flatten();
+    let canvas_options = presentation.canvas_options(&sections);
     DirectBookSource::open_with_targets(
         SourceBook {
             id: id
@@ -157,8 +159,8 @@ fn convert(
                 title,
                 authors,
                 languages,
-                layout: RenditionLayout::Reflowable,
                 details,
+                ..Metadata::default()
             },
             sections,
             table_of_contents,
@@ -167,6 +169,7 @@ fn convert(
         },
         format,
         targets.as_ref(),
+        canvas_options,
     )
 }
 
@@ -404,6 +407,7 @@ mod tests {
     use rebook_publication::BookSource as _;
 
     mod toc_tests;
+    mod fixed_tests;
 
     #[test]
     fn cover_only_mobi_fragment_recovers_undeclared_svg_prefixes() {
@@ -495,12 +499,23 @@ mod tests {
     }
 
     fn mobi6_fixture_with_index(text: &[u8], index_records: &[Vec<u8>]) -> Vec<u8> {
+        mobi6_with_metadata(text, index_records, &[])
+    }
+
+    fn mobi6_with_metadata(
+        text: &[u8],
+        index_records: &[Vec<u8>],
+        extra: &[(u32, &[u8])],
+    ) -> Vec<u8> {
         let title = b"Native MOBI";
-        let exth = exth(&[
+        let cover_index = 0_u32.to_be_bytes();
+        let mut fields = vec![
             (100, b"Test Author".as_slice()),
             (524, b"en".as_slice()),
-            (201, 0_u32.to_be_bytes().as_slice()),
-        ]);
+            (201, cover_index.as_slice()),
+        ];
+        fields.extend_from_slice(extra);
+        let exth = exth(&fields);
         let mobi_header_length = 232usize;
         let exth_offset = 16 + mobi_header_length;
         let title_offset = exth_offset + exth.len();

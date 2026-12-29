@@ -13,6 +13,7 @@ mod cover;
 mod epub;
 pub use epub::directory::{is_epub_directory, pack_epub_directory};
 mod fb2;
+mod fixed;
 mod font_metadata;
 mod font_data;
 mod svg;
@@ -191,7 +192,7 @@ pub fn open_file_for_reading(
     open_file_with_options(path, false, known_publication_id)
 }
 
-/// Opens a local reflowable publication using a disposable, content-addressed
+/// Opens a local publication using a disposable, content-addressed
 /// descriptor and section cache. Cache errors always fall back to the parser.
 /// This function performs blocking work and belongs on the opening worker.
 pub fn open_file_for_reading_cached(

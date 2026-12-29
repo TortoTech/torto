@@ -10,6 +10,7 @@ const MAX_UNCOMPRESSED_TEXT: usize = 512 * 1024 * 1024;
 const INVALID_INDEX: u32 = u32::MAX;
 
 mod mobi6_toc;
+mod presentation;
 pub(crate) mod indexed;
 
 pub(crate) struct Kf8Book {
@@ -25,6 +26,7 @@ pub(crate) struct Kf8Section {
 }
 
 pub(crate) struct MobiMetadata {
+    pub presentation: presentation::Presentation,
     pub title: Option<String>,
     pub authors: Vec<String>,
     pub languages: Vec<String>,
@@ -123,12 +125,16 @@ fn metadata_inner(data: &[u8]) -> Result<MobiMetadata, String> {
     let mut cover_offset = None;
     let mut thumbnail_offset = None;
     let mut details = rebook_publication::MetadataDetails::default();
+    let mut presentation = presentation::Presentation::default();
+    let mut boundary = None;
     if optional_u32(record, 128).unwrap_or_default() & 0x40 != 0 {
         let exth_start = 16usize
             .checked_add(header_length)
             .ok_or_else(|| "EXTH offset overflow".to_owned())?;
         for entry in parse_exth(record, exth_start)? {
+            presentation.read(&entry);
             match entry.kind {
+                121 => boundary = uint_from_bytes(entry.data).ok(),
                 100 => push_metadata_text(&mut authors, entry.data, context.header.encoding),
                 101 => details.publisher = Some(decode_html_entities(decode_text(entry.data, context.header.encoding).trim())),
                 103 => details.description = Some(decode_text(entry.data, context.header.encoding)),
@@ -152,6 +158,12 @@ fn metadata_inner(data: &[u8]) -> Result<MobiMetadata, String> {
             }
         }
     }
+    if context.header.version < 8
+        && let Some(index) = boundary
+        && let Ok(header) = context.pdb.record(index)
+    {
+        presentation.overlay_kf8(header);
+    }
     if languages.is_empty()
         && let Some(language) = mobi_locale(record)
     {
@@ -167,6 +179,7 @@ fn metadata_inner(data: &[u8]) -> Result<MobiMetadata, String> {
         name: decode_html_entities(name.trim()), roles: vec!["aut".into()], sort_as: None,
     }));
     Ok(MobiMetadata {
+        presentation,
         title: title.map(|value| decode_html_entities(value.trim())),
         authors: authors
             .into_iter()

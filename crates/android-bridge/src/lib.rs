@@ -549,7 +549,7 @@ impl MobileCore {
             apply_mobile_page_style(&mut style);
             style.writing_system = canonical.book().metadata.writing_system();
             if publication.format().is_markdown() { style.typesetting.mode = TypesettingMode::Unified; }
-            if canonical.book().is_fixed_epub() { style.typesetting.mode = TypesettingMode::Book; }
+            if canonical.book().is_fixed_canvas() { style.typesetting.mode = TypesettingMode::Book; }
             let reader_fonts = settings::load_selected_reader_fonts(&self.root, &style);
             settings::log_font_memory(reader_fonts.len());
             let settings =

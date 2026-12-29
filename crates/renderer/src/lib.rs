@@ -24,9 +24,15 @@ use rebook_layout::{
 };
 use rebook_publication::{Rgba, SourceAnchor, SourceRange, TextBaseline};
 
-// Vello expands already-positioned outlines in display units, so this does not
-// alter Parley's advances or chosen line breaks.
-const SYNTHETIC_EMBOLDEN_EM: f64 = 0.025;
+/// Outline expansion per em for missing weight, shared by the reader and UI.
+/// Regular to Bold adds 2.5% on each axis. Never thin a heavier face or
+/// exceed the reader's full synthetic bold for a light fallback.
+pub fn synthetic_embolden_em(actual: f32, requested: f32) -> f64 {
+    if !actual.is_finite() || !requested.is_finite() {
+        return 0.0;
+    }
+    0.025 * (f64::from(requested - actual) / 300.0).clamp(0.0, 1.0)
+}
 
 /// Inactive focus content is blended toward its paper on every platform.
 pub const FOCUS_INACTIVE_OPACITY: f64 = 0.45;
@@ -447,9 +453,25 @@ impl PageDisplayList {
         patch: Option<(&ImageData, Rect, Color)>,
         focused_ranges: Option<&[SourceRange]>,
     ) -> Vec<ImageData> {
+        self.paint_image_layer_for_device(
+            scene, offset_x, clip, patch, focused_ranges, Affine::IDENTITY,
+        )
+    }
+
+    /// `to_device` includes only transforms applied *after* recording this scene.
+    /// Fixed images need the final pixel grid even when replay happens later.
+    pub fn paint_image_layer_for_device(
+        &self,
+        scene: &mut impl PaintScene,
+        offset_x: f32,
+        clip: Option<Rect>,
+        patch: Option<(&ImageData, Rect, Color)>,
+        focused_ranges: Option<&[SourceRange]>,
+        to_device: Affine,
+    ) -> Vec<ImageData> {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
         if !self.fixed.is_empty() {
-            return self.paint_fixed(scene, transform, clip, |r| r.best_ready());
+            return self.paint_fixed(scene, transform, to_device, clip, |r| r.best_ready());
         }
         let focused_owners: Vec<u64> = focused_ranges
             .map(|ranges| {
@@ -629,8 +651,10 @@ impl PageDisplayList {
                     if command.interactive
                         && command.bounds.contains(point)
                         && self.fixed.get(index).is_none_or(|state| {
+                            let local = state.transform.inverse() * point;
                             Rect::new(0., 0., command.width as f64, command.height as f64)
-                                .contains(command.transform.inverse() * point)
+                                .contains(command.transform.inverse() * local)
+                                && command.clip.is_none_or(|clip| clip.contains(local))
                                 && state
                                     .clips
                                     .iter()
@@ -1306,7 +1330,7 @@ impl PageDisplayList {
             self.paint_background_with_transform(scene, transform);
         }
         if !self.fixed.is_empty() {
-            self.paint_fixed(scene, transform, Some(clip), resolve);
+            self.paint_fixed(scene, transform, Affine::IDENTITY, Some(clip), resolve);
             return;
         }
         for command in &self.commands {
@@ -1904,7 +1928,7 @@ impl PageDisplayList {
 
     fn paint_content_with_transform(&self, scene: &mut impl PaintScene, transform: Affine) {
         if !self.fixed.is_empty() {
-            self.paint_fixed(scene, transform, None, |r| r.ready());
+            self.paint_fixed(scene, transform, Affine::IDENTITY, None, |r| r.ready());
             return;
         }
         for command in &self.commands {
@@ -3088,16 +3112,21 @@ pub struct DisplayListCompiler;
 
 impl DisplayListCompiler {
     pub fn compile(&self, page: &PageLayout) -> PageDisplayList {
+        self.compile_with_budget(page, &mut 4096)
+    }
+
+    // A single tile budget covers the entire page, including CSS subtrees.
+    fn compile_with_budget(&self, page: &PageLayout, budget: &mut usize) -> PageDisplayList {
         let content_top = page.items.iter().filter_map(page_item_top).reduce(f32::min);
         let content_bottom = page
             .items
             .iter()
-            .filter_map(page_item_bottom)
+            .filter_map(PageItem::content_bottom)
             .reduce(f32::max);
         let mut commands = Vec::new();
         let mut fixed = Vec::new();
         let mut paper = None;
-        let cells = decoration::page(&mut commands, page);
+        let cells = decoration::fragments(&mut commands, &page.decorations, budget);
         let mut text_regions = Vec::new();
         let mut inline_content_regions = Vec::new();
         let mut table_regions = Vec::new();
@@ -3113,8 +3142,7 @@ impl DisplayListCompiler {
             match item {
                 PageItem::Fixed(canvas) => {
                     paper = Some((canvas.bounds, canvas.original_width));
-                    fixed = fixed::compile(canvas, &mut commands);
-                    fixed::regions(canvas, &mut text_regions);
+                    fixed = fixed::compile(canvas, &mut commands, &mut text_regions, budget);
                 }
                 PageItem::FigureBody(body) => {
                     figure_regions.push(FigureRegion {
@@ -3424,23 +3452,6 @@ fn page_item_top(item: &PageItem) -> Option<f32> {
         PageItem::Table(table) => Some(table.y),
         PageItem::Fixed(c) => Some(c.bounds.y0 as f32),
         PageItem::Separator(separator) => Some(separator.y),
-    }
-}
-
-fn page_item_bottom(item: &PageItem) -> Option<f32> {
-    match item {
-        PageItem::FigureBody(body) => Some(body.y + body.height),
-        PageItem::Text(text) => text
-            .lines
-            .end
-            .checked_sub(1)
-            .and_then(|line| text.layout.get(line))
-            .map(|line| text.origin_y + line.metrics().block_max_coord),
-        PageItem::Quote(quote) => (!quote.continued_after).then_some(quote.y + quote.height),
-        PageItem::Image(image) => Some(image.visible_rect().y + image.visible_rect().height),
-        PageItem::Table(table) => Some(table.y + table.height),
-        PageItem::Fixed(c) => Some(c.bounds.y1 as f32),
-        PageItem::Separator(separator) => Some(separator.y + separator.height),
     }
 }
 
@@ -4042,7 +4053,7 @@ fn synthetic_embolden(enabled: bool, font_size: f32) -> Vec2 {
     if !enabled || !font_size.is_finite() || font_size <= 0.0 {
         return Vec2::ZERO;
     }
-    let amount = f64::from(font_size) * SYNTHETIC_EMBOLDEN_EM;
+    let amount = f64::from(font_size) * synthetic_embolden_em(400., 700.);
     Vec2::new(amount, amount)
 }
 
@@ -4062,6 +4073,10 @@ mod tests {
 
     #[test]
     fn synthetic_bold_uses_two_and_a_half_percent_em_outline_expansion() {
+        assert_eq!(synthetic_embolden_em(500., 500.), 0.);
+        assert_eq!(synthetic_embolden_em(700., 500.), 0.);
+        assert_eq!(synthetic_embolden_em(400., 500.), 0.025 / 3.);
+        assert_eq!(synthetic_embolden_em(300., 700.), 0.025);
         let regular = synthetic_embolden(false, 20.0);
         let bold = synthetic_embolden(true, 20.0);
 

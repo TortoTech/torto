@@ -218,7 +218,7 @@ pub(super) fn page_image(
         return Err("Page exceeds software renderer limits".into());
     }
     let scene = app
-        .cpu_reader_scene()
+        .cpu_reader_scene(scale)
         .ok_or("Reader disappeared during frame")?;
     let mut image = previous
         .filter(|image| image.size == size)

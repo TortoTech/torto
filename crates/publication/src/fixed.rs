@@ -1,33 +1,32 @@
-//! Authored EPUB canvas. Resources remain URLs until layout or painting.
+//! Format-independent fixed canvas. Resources remain URLs until layout or painting.
 use super::*;
 use std::collections::HashMap;
 
-pub const FIXED_EPUB_PROPERTY: &str = "torto:epub-fixed";
+pub const FIXED_CANVAS_PROPERTY: &str = "torto:fixed-canvas";
 
 /// Pairing is computed in spine order. Visual offsets never reorder locators.
-pub const FIXED_EPUB_PAIR: &str = "torto:epub-pair";
-pub const FIXED_EPUB_SECOND: &str = "torto:epub-second";
-pub const FIXED_EPUB_RTL: &str = "torto:epub-rtl";
-pub const FIXED_EPUB_CENTER: &str = "torto:epub-center";
+pub const FIXED_CANVAS_PAIR: &str = "torto:canvas-pair";
+pub const FIXED_CANVAS_SECOND: &str = "torto:canvas-second";
+pub const FIXED_CANVAS_RTL: &str = "torto:canvas-rtl";
+pub const FIXED_CANVAS_LEFT: &str = "torto:canvas-left";
+pub const FIXED_CANVAS_RIGHT: &str = "torto:canvas-right";
+pub const FIXED_CANVAS_CENTER: &str = "torto:canvas-center";
 
 impl SpineItem {
     pub fn fixed_property(&self, name: &str) -> bool {
         self.properties.iter().any(|p| p == name)
     }
 
-    pub fn is_fixed_epub(&self) -> bool {
-        self.properties.iter().any(|p| p == FIXED_EPUB_PROPERTY)
+    pub fn is_fixed_canvas(&self) -> bool {
+        self.fixed_property(FIXED_CANVAS_PROPERTY)
     }
 }
 
 impl Book {
-    pub fn is_fixed_epub(&self) -> bool {
-        self.sections.iter().any(SpineItem::is_fixed_epub)
-            && self
-                .sections
-                .iter()
-                .filter(|s| s.linear)
-                .all(SpineItem::is_fixed_epub)
+    pub fn is_fixed_canvas(&self) -> bool {
+        let mut linear = self.sections.iter().filter(|s| s.linear);
+        linear.next().is_some_and(SpineItem::is_fixed_canvas)
+            && linear.all(SpineItem::is_fixed_canvas)
     }
 }
 
@@ -48,9 +47,10 @@ pub struct FixedNode {
     pub properties: HashMap<String, String>,
     pub font: FixedFont,
     pub color: Rgba,
-    pub borders: [Border; 4],
-    pub background: Option<Rgba>,
-    pub wallpaper: Option<PublicationUrl>,
+    pub decoration: Option<Arc<AuthoredBox>>,
+    /// Normal-flow content inside this CSS box. The canvas retains placement,
+    /// transforms, clipping and stacking. Never contains another fixed canvas.
+    pub flow: Vec<Block>,
     pub image: Option<PublicationUrl>,
     pub children: Vec<FixedChild>,
 }

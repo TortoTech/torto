@@ -2637,7 +2637,7 @@ impl DesktopReader {
             return;
         }
         self.translation_source.set_fixed_page_replacement_only(
-            self.fixed_epub()
+            self.fixed_canvas()
                 || (self.format == rebook_formats::BookFormat::Pdf
                     && self.pdf_ocr.mode == PdfOcrViewMode::Original),
         );

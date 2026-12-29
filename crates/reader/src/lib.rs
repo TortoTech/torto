@@ -554,7 +554,7 @@ impl SectionRepository {
                 self.source.parse_section(index).and_then(|mut section| {
                     let navigation = toc_navigation::prepare(self.source.as_ref(), index, &self.navigation[index], &mut section)?;
                     let mut prepared = prepare_section(section, &navigation.layout, &navigation.reading);
-                    if self.source.book().sections[index].is_fixed_epub() {
+                    if self.source.book().sections[index].is_fixed_canvas() {
                         // Named anchors are destinations on the same physical page.
                         prepared.reading_units.truncate(1);
                         if let Some(unit) = prepared.reading_units.first_mut() {
@@ -1082,7 +1082,7 @@ impl ReaderSession {
         if source.book().sections.is_empty() {
             return Err(ReaderError::EmptyBook);
         }
-        if source.book().is_fixed_epub() {
+        if source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = source.book().metadata.writing_system();
@@ -1450,7 +1450,7 @@ impl ReaderSession {
             None
         };
         let item = &self.book().sections[position.section_index];
-        let rtl = item.fixed_property(rebook_publication::FIXED_EPUB_RTL);
+        let rtl = item.fixed_property(rebook_publication::FIXED_CANVAS_RTL);
         let compact = self.style.column_gap == 0.0;
         let (primary_offset_x, secondary_offset_x) = match secondary.as_deref() {
             Some(left) if rtl => {
@@ -1458,12 +1458,10 @@ impl ReaderSession {
                     resolve_spread_offsets(left, Some(&primary), secondary_offset_x, compact);
                 (r, l)
             }
-            None if visible_pages > 1 && item.is_fixed_epub() => {
-                let right = item.fixed_property("page-spread-right")
-                    || item.fixed_property("rendition:page-spread-right");
-                let left = item.fixed_property("page-spread-left")
-                    || item.fixed_property("rendition:page-spread-left");
-                let x = if item.fixed_property(rebook_publication::FIXED_EPUB_CENTER) || left {
+            None if visible_pages > 1 && item.is_fixed_canvas() => {
+                let right = item.fixed_property(rebook_publication::FIXED_CANVAS_RIGHT);
+                let left = item.fixed_property(rebook_publication::FIXED_CANVAS_LEFT);
+                let x = if item.fixed_property(rebook_publication::FIXED_CANVAS_CENTER) || left {
                     0.0
                 } else if right {
                     secondary_offset_x
@@ -3012,7 +3010,7 @@ impl ReaderSession {
     }
 
     pub fn set_style(&mut self, mut style: ReaderStyle) -> Result<ReaderSnapshot, ReaderError> {
-        if self.source.book().is_fixed_epub() {
+        if self.source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = self.source.book().metadata.writing_system();
@@ -3082,7 +3080,7 @@ impl ReaderSession {
         target: Option<&PublicationUrl>,
         mut prepared: Option<Box<PreparedReaderFonts>>,
     ) -> Result<ReaderSnapshot, ReaderError> {
-        if self.source.book().is_fixed_epub() {
+        if self.source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = self.source.book().metadata.writing_system();
@@ -3864,13 +3862,13 @@ impl ReaderSession {
     fn spread_count(&self, pos: ReaderPosition, raw: usize) -> usize {
         let page = &self.book().sections[pos.section_index];
         if raw > 1
-            && page.is_fixed_epub()
-            && (!page.fixed_property(rebook_publication::FIXED_EPUB_PAIR)
+            && page.is_fixed_canvas()
+            && (!page.fixed_property(rebook_publication::FIXED_CANVAS_PAIR)
                 || !self
                     .next_visible_section(pos.section_index)
                     .is_some_and(|next| {
                         self.book().sections[next]
-                            .fixed_property(rebook_publication::FIXED_EPUB_SECOND)
+                            .fixed_property(rebook_publication::FIXED_CANVAS_SECOND)
                     }))
         {
             return 1;
@@ -3888,12 +3886,12 @@ impl ReaderSession {
             && self.current_page == 0
             && self.current_segment == 0
             && let Some(prev) = self.previous_visible_section(self.current_section)
-            && self.book().sections[prev].is_fixed_epub()
+            && self.book().sections[prev].is_fixed_canvas()
         {
             return if self.book().sections[prev]
-                .fixed_property(rebook_publication::FIXED_EPUB_SECOND)
+                .fixed_property(rebook_publication::FIXED_CANVAS_SECOND)
                 && self.previous_visible_section(prev).is_some_and(|i| {
-                    self.book().sections[i].fixed_property(rebook_publication::FIXED_EPUB_PAIR)
+                    self.book().sections[i].fixed_property(rebook_publication::FIXED_CANVAS_PAIR)
                 }) {
                 2
             } else {
@@ -6144,7 +6142,7 @@ mod tests {
             index: usize,
         ) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
             Ok(self.book.sections[index]
-                .is_fixed_epub()
+                .is_fixed_canvas()
                 .then(|| rebook_publication::FixedDocument::Image(Self::href(index))))
         }
 
@@ -9297,19 +9295,19 @@ mod tests {
     #[test]
     fn rtl_cover_and_pairs_keep_spine_order_when_turning_both_ways() {
         use rebook_publication::{
-            FIXED_EPUB_PAIR, FIXED_EPUB_PROPERTY, FIXED_EPUB_RTL, FIXED_EPUB_SECOND,
+            FIXED_CANVAS_PAIR, FIXED_CANVAS_PROPERTY, FIXED_CANVAS_RTL, FIXED_CANVAS_SECOND,
         };
         let mut source = LazyFixedSource::new(4);
         let pages = &mut Arc::get_mut(&mut source).unwrap().book.sections;
         for (page, marker) in pages.iter_mut().zip([
-            "page-spread-left",
-            FIXED_EPUB_PAIR,
-            FIXED_EPUB_SECOND,
-            "page-spread-right",
+            rebook_publication::FIXED_CANVAS_LEFT,
+            FIXED_CANVAS_PAIR,
+            FIXED_CANVAS_SECOND,
+            rebook_publication::FIXED_CANVAS_RIGHT,
         ]) {
             page.properties = vec![
-                FIXED_EPUB_PROPERTY.into(),
-                FIXED_EPUB_RTL.into(),
+                FIXED_CANVAS_PROPERTY.into(),
+                FIXED_CANVAS_RTL.into(),
                 marker.into(),
             ];
         }
