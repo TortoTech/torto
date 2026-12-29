@@ -34,7 +34,11 @@ private struct HomeView: View {
     @State private var importing = false
     @State private var profile = false
     @State private var settings = false
-    @State private var feedback = false
+    private struct FeedbackRequest: Identifiable {
+        let id = UUID()
+        var draft = ""
+    }
+    @State private var feedback: FeedbackRequest?
     @State private var statistics = false
     @State private var details: BookSummary?
     @State private var openAfterDetails: BookSummary?
@@ -43,8 +47,8 @@ private struct HomeView: View {
 
     #if !APP_STORE
     private var shelfUpdate: String? {
-        guard !profile, selected == nil, !settings, !feedback, !statistics, details == nil,
-              !importing, !shelfImmersive, !library.working, library.error == nil, phase == .active else { return nil }
+        guard !profile, selected == nil, !settings, feedback == nil, !statistics, details == nil,
+              !importing, library.importProblem == nil, !shelfImmersive, !library.working, library.error == nil, phase == .active else { return nil }
         return updates.availableVersion
     }
     #endif
@@ -53,7 +57,7 @@ private struct HomeView: View {
         VStack(spacing: 0) {
             if profile {
                 HStack {
-                    MobileIconButton(icon: "feedback", label: mobileText("反馈问题", "Report an issue")) { feedback = true }
+                    MobileIconButton(icon: "feedback", label: mobileText("反馈问题", "Report an issue")) { feedback = FeedbackRequest() }
                         .disabled(library.core == nil)
                     Spacer()
                     MobileIconButton(icon: "settings", label: mobileText("设置", "Settings")) { settings = true }
@@ -136,7 +140,9 @@ private struct HomeView: View {
         #endif
         .accessibilityHidden(importing || library.folderProgress != nil)
         .overlayPreferenceValue(ImportAnchor.self) { anchor in
-            ShelfImport(library: library, presented: $importing, anchor: anchor)
+            ShelfImport(library: library, presented: $importing, anchor: anchor) { draft in
+                feedback = FeedbackRequest(draft: draft)
+            }
                 .foregroundStyle(palette.ink)
         }
         .fullScreenCover(item: $selected, onDismiss: { Task { await library.refresh() } }) { book in
@@ -150,8 +156,8 @@ private struct HomeView: View {
                 ReadingStatisticsSheet(core: core, library: library) { openAfterDetails = $0 }
             }
         }
-        .fullScreenCover(isPresented: $feedback) {
-            if let core = library.core { FeedbackScreen(core: core) }
+        .fullScreenCover(item: $feedback) { request in
+            if let core = library.core { FeedbackScreen(core: core, initialDescription: request.draft) }
         }
         .fullScreenCover(item: $details, onDismiss: openDeferredBook) { book in
             if let core = library.core {

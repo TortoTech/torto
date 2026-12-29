@@ -5143,14 +5143,15 @@ impl SimpleSelector {
             rest = tail;
         }
         while !rest.is_empty() {
-            let (kind, tail) = rest.split_at(1);
-            let (value, next) = take_css_identifier(tail)?;
-            match kind {
-                "." => selector.classes.push(value.to_owned()),
-                "#" => selector.id = Some(value.to_owned()),
-                _ => return None,
+            if let Some(tail) = rest.strip_prefix('.') {
+                let (value, next) = take_css_identifier(tail)?;
+                selector.classes.push(value.to_owned());
+                rest = next;
+            } else {
+                let (value, next) = take_css_identifier(rest.strip_prefix('#')?)?;
+                selector.id = Some(value.to_owned());
+                rest = next;
             }
-            rest = next;
         }
         Some(selector)
     }
@@ -5415,7 +5416,7 @@ fn take_css_identifier(input: &str) -> Option<(&str, &str)> {
     let end = input
         .char_indices()
         .find_map(|(index, character)| {
-            (!character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')).then_some(index)
+            (character.is_ascii() && !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')).then_some(index)
         })
         .unwrap_or(input.len());
     (end > 0).then(|| input.split_at(end))

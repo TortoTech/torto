@@ -42,6 +42,17 @@ class FolderImportTest {
         }
         assertEquals(listOf("one", "three"), result.books.map { it.id })
         assertEquals(1, result.unreadable)
+        assertEquals("Offline", result.failures.single().name)
+        assertEquals("More/book.FB2.Zip", result.books.last().relativeName)
+    }
+
+    @Test fun importDraftExcludesPrivateDetailsAndLimitsExamples() {
+        val items = (1..20).map { ImportFailure("private/book.EPUB", "error in /path", "import", it) }
+        val draft = ImportProblem("20 failed", items, true).draft("Folder")
+        assertTrue(draft.contains("#8 EPUB · import"))
+        assertFalse(draft.contains("#9"))
+        assertFalse(draft.contains("private"))
+        assertFalse(draft.contains("/path"))
     }
 
     @Test fun packageIsOneBookEvenWithEmbeddedBooks() {

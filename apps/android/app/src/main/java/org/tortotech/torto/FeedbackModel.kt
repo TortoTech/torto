@@ -34,7 +34,7 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
     private var generation=0L
     private var previewGeneration=0L
     private var editJob:Job?=null
-    fun open(reader:ReaderModel,environment:FeedbackEnvironment){
+    fun open(reader:ReaderModel,environment:FeedbackEnvironment, initialDescription:String? = null){
         if(state.value.visible)return
         if(session!=null&&(state.value.locked||state.value.sending)&&state.value.status!="submitted"){
             mutable.update {it.copy(visible=true)};return
@@ -43,12 +43,16 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
         mutable.value=FeedbackUiState(visible=true,loading=true)
         viewModelScope.launch {operations.withLock {
             try {
-                val created=reader.feedbackSession(environment)
+                val created=reader.feedbackSession(environment, shelfOnly = initialDescription != null)
                 if(token!=generation||!state.value.visible){created.close();return@withLock}
                 val snapshot=created.snapshot()
                 if(token!=generation||!state.value.visible){created.close();return@withLock}
                 session?.close();session=created
                 apply(snapshot,restore=true)
+                if (!initialDescription.isNullOrBlank() && !snapshot.locked && snapshot.status == "editing" &&
+                    snapshot.description.isEmpty() && snapshot.images.isEmpty() && snapshot.ebookLabel == null) {
+                    edit("bug", initialDescription)
+                }
             }catch(e:CancellationException){throw e}catch(_:Exception){if(token==generation&&state.value.visible)mutable.update {it.copy(loading=false,error="storage")}}
         }}
     }

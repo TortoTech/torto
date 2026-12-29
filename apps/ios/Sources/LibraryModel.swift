@@ -13,6 +13,7 @@ final class LibraryModel: ObservableObject {
     @Published var error: String?
     @Published private(set) var folderProgress: FolderProgress?
     @Published var importNotice: String?
+    @Published var importProblem: ImportProblem?
     private var folderScan: Task<FolderScan, Error>?
     @Published private(set) var syncRevision = 0
     @Published private(set) var coverRevision = 0
@@ -100,10 +101,13 @@ final class LibraryModel: ObservableObject {
             folderScan = task
             let scan = try await task.value
             folderScan = nil
-            try await importDocuments(scan.books, unreadable: scan.unreadable)
+            await importDocuments(scan.books, root: folder, scanFailures: scan.failures)
         } catch is CancellationError {
             importNotice = mobileText("已取消", "Cancelled")
-        } catch { self.error = message(error) }
+        } catch {
+            importProblem = ImportProblem(summary: mobileText("1 项无法访问", "1 inaccessible entry"),
+                failures: [ImportFailure(folder, root: nil, reason: message(error), stage: .scan)], folder: true)
+        }
     }
 
     func cancelImport() {
@@ -115,46 +119,55 @@ final class LibraryModel: ObservableObject {
         guard !working else { return }
         working = true
         defer { finishLibraryWork() }
-        do { try await importDocuments(urls) }
-        catch { self.error = message(error) }
+        importNotice = nil
+        await importDocuments(urls)
     }
 
-    private func importDocuments(_ urls: [URL], unreadable: Int? = nil) async throws {
-        let core = try makeCore()
-        var failures: [String] = []
+    private func importDocuments(_ urls: [URL], root: URL? = nil, scanFailures: [ImportFailure] = []) async {
+        let core: MobileCore
+        do { core = try makeCore() }
+        catch { self.error = message(error); return }
+        var failures = scanFailures
         var added = 0, skipped = 0, failed = 0
         var latest: [BookSummary]?
         for (index, url) in urls.enumerated() {
             if Task.isCancelled || folderProgress?.stopping == true { break }
-            if unreadable != nil {
+            if root != nil {
                 folderProgress = FolderProgress(done: index, total: urls.count, current: url.lastPathComponent)
             }
+            var stage = ImportFailure.Stage.read
             do {
-                let staged = try await Task.detached(priority: .userInitiated) { try Self.stage(url, includeImages: unreadable != nil) }.value
+                let staged = try await Task.detached(priority: .userInitiated) { try Self.stage(url, includeImages: root != nil) }.value
                 defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
+                if Task.isCancelled || folderProgress?.stopping == true { break }
+                stage = .import
                 let result = try await core.importBookOutcome(path: staged.path)
                 latest = result.books
                 if result.added { added += 1 } else { skipped += 1 }
-            } catch {
+            } catch is CancellationError { break }
+            catch {
                 failed += 1
-                if unreadable == nil { failures.append("\(url.lastPathComponent): \(message(error))") }
+                failures.append(ImportFailure(url, root: root, reason: message(error), stage: stage, index: index + 1))
             }
         }
         if let latest { books = latest }
-        shelf = try await core.bookGroups()
-        if let unreadable {
-            var parts: [String] = []
-            if folderProgress?.stopping == true { parts.append(mobileText("已取消", "Cancelled")) }
-            else if urls.isEmpty { parts.append(mobileText("未找到匹配的书籍", "No matching books found")) }
-            if added > 0 { parts.append(mobileText("已导入 \(added) 本", "Added \(added)")) }
-            if skipped > 0 { parts.append(mobileText("跳过 \(skipped) 本重复书籍", "Skipped \(skipped) duplicates")) }
-            if failed > 0 { parts.append(mobileText("\(failed) 本导入失败", "Failed \(failed)")) }
-            if unreadable > 0 { parts.append(mobileText("\(unreadable) 项无法读取", "Unreadable items: \(unreadable)")) }
-            importNotice = parts.joined(separator: mobileText("，", ", "))
-        } else if !failures.isEmpty {
-            let summary = mobileText("新增 \(added) 本，已存在 \(skipped) 本，失败 \(failed) 本",
-                                     "Added \(added), already on shelf \(skipped), failed \(failed)")
-            error = ([summary] + failures).joined(separator: "\n")
+        var parts: [String] = []
+        do { shelf = try await core.bookGroups() }
+        catch {
+            failures.append(ImportFailure(nil, root: nil, reason: message(error), stage: .batch))
+            parts.append(mobileText("书架刷新失败", "Shelf refresh failed"))
+        }
+        if folderProgress?.stopping == true { parts.append(mobileText("已取消导入", "Import cancelled")) }
+        else if urls.isEmpty && failures.isEmpty { parts.append(mobileText("未找到符合所选格式的书籍", "No books match the selected formats")) }
+        if added > 0 { parts.append(mobileText("已导入 \(added) 本", "Imported \(added) books")) }
+        if skipped > 0 { parts.append(mobileText("重复 \(skipped) 本", "Skipped \(skipped) duplicates")) }
+        if failed > 0 { parts.append(mobileText("失败 \(failed) 本", "\(failed) failed")) }
+        if !scanFailures.isEmpty { parts.append(mobileText("\(scanFailures.count) 项无法访问", "\(scanFailures.count) inaccessible entries")) }
+        let summary = parts.joined(separator: mobileText("，", ", "))
+        if !failures.isEmpty {
+            importProblem = ImportProblem(summary: summary, failures: failures, folder: root != nil)
+        } else if root != nil {
+            importNotice = summary
         }
     }
 

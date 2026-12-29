@@ -20,8 +20,36 @@ internal fun bookSuffixes(groups: List<String>): Set<String> = buildSet {
     }
 }
 
-internal data class BookDocument(val id: String, val name: String, val directory: Boolean, val parentId: String? = null)
-internal data class FolderScan(val books: List<BookDocument>, val unreadable: Int)
+internal data class BookDocument(val id: String, val name: String, val directory: Boolean, val parentId: String? = null, val relativeName: String = name)
+internal data class FolderScan(val books: List<BookDocument>, val failures: List<ImportFailure>) {
+    val unreadable get() = failures.size
+}
+
+private val knownSuffixes = bookSuffixes(bookFormats).sortedByDescending { it.length }
+
+data class ImportFailure(val name: String, val reason: String, val stage: String, val index: Int = 0) {
+    // Only a known extension, stage and ordinal can leave the local results dialog.
+    val category get() = when {
+        reason.startsWith("EPUB parsing failed: invalid EPUB archive") -> "invalid_epub"
+        reason == "Book parser encountered an unexpected error" -> "parser_panic"
+        else -> stage
+    }
+
+    fun diagnostic(): String {
+        if (index == 0) return "scan"
+        val format = knownSuffixes.firstOrNull { name.endsWith(it, ignoreCase = true) }
+            ?.drop(1)?.uppercase() ?: "unknown"
+        return "#$index $format · $category"
+    }
+}
+
+data class ImportProblem(val summary: String, val failures: List<ImportFailure>, val folder: Boolean) {
+    fun draft(prefix: String) = buildString {
+        appendLine(prefix)
+        append(summary)
+        for (item in failures.take(8)) append("\n" + item.diagnostic())
+    }
+}
 
 // Document IDs are opaque. Providers can expose the same directory through several parents.
 internal fun scanBookTree(
@@ -34,7 +62,7 @@ internal fun scanBookTree(
     pending.add(BookDocument(root, rootName, true))
     val seen = hashSetOf(root)
     val books = mutableListOf<BookDocument>()
-    var unreadable = 0
+    val failures = mutableListOf<ImportFailure>()
     while (pending.isNotEmpty() && !stopped()) {
         val parent = pending.removeLast()
         try {
@@ -50,7 +78,8 @@ internal fun scanBookTree(
                     continue
                 }
             }
-            children(parent.id) { item ->
+            children(parent.id) { child ->
+                val item = if (parent.id == root) child else child.copy(relativeName = "${parent.relativeName}/${child.name}")
                 if (item.directory) {
                     if (seen.add(item.id)) pending.add(item)
                 } else if (extensions.any { item.name.length > it.length && item.name.endsWith(it, ignoreCase = true) }
@@ -60,10 +89,10 @@ internal fun scanBookTree(
             }
         } catch (e: Exception) {
             if (parent.id == root) throw e
-            unreadable++
+            if (!stopped()) failures.add(ImportFailure(parent.relativeName, e.message.orEmpty().take(512), "scan"))
         }
     }
-    return FolderScan(books, unreadable)
+    return FolderScan(books, failures)
 }
 
 internal fun ContentResolver.scanBooks(tree: Uri, groups: List<String>, stopped: () -> Boolean): FolderScan {

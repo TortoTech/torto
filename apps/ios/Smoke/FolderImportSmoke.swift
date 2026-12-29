@@ -22,6 +22,14 @@ struct FolderImportSmoke {
         let basic = try FolderScan.read(root, groups: BookFormats.selection(nil))
         precondition(basic.unreadable == 0)
         precondition(basic.books.map(\.lastPathComponent).sorted() == ["book.PDF", "book.ePub", "comic.epub"])
+        let failures = (1...12).map {
+            ImportFailure(sub.appendingPathComponent("private.EPUB"), root: root,
+                          reason: "error in /path", stage: .import, index: $0)
+        }
+        precondition(failures.first?.name == "one/two/private.EPUB")
+        let draft = ImportProblem(summary: "12 failed", failures: failures, folder: true).draft("Folder")
+        precondition(draft.contains("#8 EPUB · import") && !draft.contains("#9"))
+        precondition(!draft.contains("private") && !draft.contains("/path"))
         let custom = try FolderScan.read(root, groups: BookFormats.selection(["FB2/FBZ", "TXT", "removed"]))
         precondition(custom.books.map(\.lastPathComponent).sorted() == ["book.txt", "story.FB2.ZIP"])
     }

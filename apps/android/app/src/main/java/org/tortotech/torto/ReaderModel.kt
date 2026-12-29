@@ -52,6 +52,7 @@ data class ScreenState(
     val completionPage:Boolean=false,val completion:ReadingCompletion?=null,val completionLoading:Boolean=false,val completionError:String?=null,
     val hits: List<SearchHit> = emptyList(), val selected: SelectedText? = null,
     val folderProgress: FolderProgress? = null,
+    val importProblem: ImportProblem? = null,
     val busy: Boolean = false, val error: String? = null, val notice: String? = null,
     val services: ServiceSettings? = null,
     val cloud:CloudOptions?=null,val cloudPresets:List<CloudPreset> = emptyList(),val cloudStatus:CloudStatus=CloudStatus(),
@@ -147,8 +148,8 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var selectionHandle=false
     private val missingCovers = LruCache<String, Boolean>(256)
     private val covers = object : LruCache<String, Bitmap>(8 * 1024 * 1024) { override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount }
-    suspend fun feedbackSession(environment:FeedbackEnvironment):MobileFeedback = operations.withLock {
-        withContext(NonCancellable){core.openFeedback(reader,environment)}
+    suspend fun feedbackSession(environment:FeedbackEnvironment, shelfOnly:Boolean = false):MobileFeedback = operations.withLock {
+        withContext(NonCancellable){core.openFeedback(if (shelfOnly) null else reader,environment)}
     }
     fun cachedCover(id: String): Bitmap? = covers.get(id)
     suspend fun cover(id: String): Bitmap? {
@@ -710,6 +711,8 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(folderProgress = it.folderProgress?.copy(stopping = true)) }
     }
 
+    fun dismissImportProblem() = mutable.update { it.copy(importProblem = null) }
+
     fun importFolder(tree: Uri, groups: List<String>) = runOperation {
         if (groups.isEmpty()) return@runOperation
         val app = getApplication<Application>()
@@ -718,9 +721,15 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         try {
             val scan = withContext(Dispatchers.IO) {
                 app.getSharedPreferences("shelf", 0).edit().putStringSet("importFormats", groups.toSet()).apply()
-                app.contentResolver.scanBooks(tree, groups, stopImport::get)
+                try {
+                    app.contentResolver.scanBooks(tree, groups, stopImport::get)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    val failure = ImportFailure("", e.message.orEmpty().take(512), "scan")
+                    FolderScan(emptyList(), if (stopImport.get()) emptyList() else listOf(failure))
+                }
             }
-            importDocuments(scan.books.size, scan.unreadable, scan.books) { index ->
+            importDocuments(scan.books.size, scan.failures, scan.books) { index ->
                 val book = scan.books[index]
                 Triple(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id), book.name, book.directory)
             }
@@ -733,24 +742,24 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
     }
 
-    private suspend fun importDocuments(count: Int, unreadable: Int?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
+    private suspend fun importDocuments(count: Int, scanFailures: List<ImportFailure>?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
         val app = getApplication<Application>()
-        val folder = unreadable != null
+        val folder = scanFailures != null
         val language = state.value.language
         val zh = language == "zh-CN" || (language == "system" && app.resources.configuration.locales[0].language == "zh")
         var addedCount = 0
         var skippedCount = 0
-        var lastError: String? = null
+        val failures = scanFailures.orEmpty().toMutableList()
         var latestBooks: List<BookSummary>? = null
-        var attempted = 0
         for (index in 0 until count) {
             if (folder && stopImport.get()) break
-            val (uri, displayName, directory) = document(index)
-            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, displayName.orEmpty())) }
-            attempted++
+            var label = documents?.get(index)?.relativeName ?: "#${index + 1}"
+            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, label)) }
             val imported = try {
                 withContext(Dispatchers.IO) {
+                    val (uri, displayName, directory) = document(index)
                     val name = displayName ?: documentName(uri, "book.epub")
+                    if (!folder) label = name
                     val safe = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" }
                     require(safe != "." && safe != "..")
                     val dir = File(app.cacheDir, "imports/" + java.util.UUID.randomUUID())
@@ -761,16 +770,20 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                         file
                     } catch (e: Exception) { dir.deleteRecursively(); throw e }
                 }
-            } catch (e: Exception) {
-                lastError = e.message ?: "导入失败"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (folder && stopImport.get()) break
+                failures.add(ImportFailure(label, e.message.orEmpty().take(512), "read", index + 1))
                 continue
             }
             try {
                 val outcome = core.importBookOutcome(imported.absolutePath)
                 latestBooks = outcome.books
                 if (outcome.added) addedCount++ else skippedCount++
-            } catch (e: Exception) {
-                lastError = e.message ?: "导入失败"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val detail = (e as? CoreException.Operation)?.detail ?: e.message.orEmpty()
+                failures.add(ImportFailure(label, detail.take(512), "import", index + 1))
             } finally {
                 withContext(Dispatchers.IO) { imported.parentFile?.deleteRecursively() }
             }
@@ -781,31 +794,21 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 CloudRuntime.libraryChanged()
             }
         }
-        if (folder) {
-            val failed = attempted - addedCount - skippedCount
-            val summary = buildList {
-                if (stopImport.get()) add(if (zh) "已取消" else "Cancelled")
-                else if (count == 0) add(if (zh) "未找到匹配的书籍" else "No matching books found")
-                if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Added $addedCount")
-                if (skippedCount > 0) add(if (zh) "跳过 $skippedCount 本重复书籍" else "Skipped $skippedCount duplicates")
-                if (failed > 0) add(if (zh) "$failed 本导入失败" else "Failed $failed")
-                if (unreadable > 0) add(if (zh) "$unreadable 个文件夹无法读取" else "$unreadable unreadable folders")
-            }.joinToString(if (zh) "，" else ", ")
-            mutable.update { it.copy(notice = summary) }
-            return
-        }
-        if (lastError != null) {
-            val failed = count - addedCount - skippedCount
-            if (count == 1) throw IllegalStateException(lastError)
-            val parts = buildList {
-                if (addedCount > 0) add("已导入 $addedCount 本")
-                if (skippedCount > 0) add("$skippedCount 本已在书架")
-                add("$failed 本失败：$lastError")
-            }
-            val message = if (addedCount > 0 || skippedCount > 0) parts.joinToString("，") else lastError
-            mutable.update { it.copy(error = message) }
-        }
+        if (!folder && failures.isEmpty()) return
+        val unreadable = scanFailures?.size ?: 0
+        val failed = failures.size - unreadable
+        val summary = buildList {
+            if (folder && stopImport.get()) add(if (zh) "已取消导入" else "Import cancelled")
+            else if (count == 0 && failures.isEmpty()) add(if (zh) "未找到符合所选格式的书籍" else "No books match the selected formats")
+            if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Imported $addedCount books")
+            if (skippedCount > 0) add(if (zh) "重复 $skippedCount 本" else "Skipped $skippedCount duplicates")
+            if (failed > 0) add(if (zh) "失败 $failed 本" else "$failed failed")
+            if (unreadable > 0) add(if (zh) "$unreadable 项无法访问" else "$unreadable inaccessible entries")
+        }.joinToString(if (zh) "，" else ", ")
+        if (failures.isEmpty()) mutable.update { it.copy(notice = summary) }
+        else mutable.update { it.copy(importProblem = ImportProblem(summary, failures, folder)) }
     }
+
     private suspend fun checkCloudResume(){
         val session=reader ?: return;val token=generation
         operations.withLock {

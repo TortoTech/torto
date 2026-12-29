@@ -35,6 +35,7 @@ struct ShelfImport: View {
     @ObservedObject var library: LibraryModel
     @Binding var presented: Bool
     let anchor: Anchor<CGRect>?
+    let report: (String) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var choosingFolder = false
     @State private var picking = false
@@ -44,13 +45,15 @@ struct ShelfImport: View {
 
     var body: some View {
         GeometryReader { proxy in
-            if presented || library.folderProgress != nil {
+            if presented || library.folderProgress != nil || library.importProblem != nil {
                 ZStack {
                     Color.black.opacity(0.5).ignoresSafeArea().onTapGesture {
-                        if library.folderProgress == nil { presented = false }
+                        if library.folderProgress == nil { presented = false; library.importProblem = nil }
                     }
                     if let progress = library.folderProgress {
                         progressCard(progress)
+                    } else if let problem = library.importProblem {
+                        resultCard(problem)
                     } else if choosingFolder {
                         folderCard()
                     } else {
@@ -204,6 +207,57 @@ struct ShelfImport: View {
 
     private func actionLabel(_ title: String) -> some View {
         Text(title).frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+    }
+
+    private func failureReason(_ item: ImportFailure) -> String {
+        switch item.category {
+        case .invalidEpub: mobileText("无法解压 EPUB 文件，请检查文件是否完整。", "Could not unpack the EPUB. Check that the file is complete.")
+        case .parserPanic: mobileText("解析书籍时发生异常，已跳过这本书。", "Unexpected parser error. This book was skipped.")
+        default: item.reason.isEmpty ? mobileText("无法读取", "Unable to read") : item.reason
+        }
+    }
+
+    private func failureRows(_ problem: ImportProblem) -> some View {
+        ForEach(problem.failures.indices, id: \.self) { index in
+            let item = problem.failures[index]
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.name.isEmpty ? mobileText("导入任务", "Import task") : item.name)
+                    .font(.subheadline.weight(.medium))
+                Text(failureReason(item)).font(.footnote).foregroundStyle(palette.secondary)
+            }
+        }
+    }
+
+    private func resultCard(_ problem: ImportProblem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(mobileText("导入结果", "Import results")).font(.headline)
+            Text(problem.summary).font(.subheadline)
+            ViewThatFits(in: .vertical) {
+                if problem.failures.count <= 3 {
+                    VStack(alignment: .leading, spacing: 12) { failureRows(problem) }
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) { failureRows(problem) }
+                }.frame(maxHeight: 280)
+            }
+            actionRow {
+                Button(role: .cancel) { library.importProblem = nil } label: {
+                    actionLabel(mobileText("关闭", "Close"))
+                }
+                Rectangle().fill(palette.outline).frame(width: 0.5, height: 48)
+                Button {
+                    let prefix = problem.folder ? mobileText("从文件夹导入书籍时出错。", "Error importing books from a folder.")
+                        : mobileText("导入本地书籍时出错。", "Error importing local books.")
+                    library.importProblem = nil
+                    report(problem.draft(prefix))
+                } label: {
+                    actionLabel(mobileText("上报错误日志", "Report error log")).fontWeight(.semibold)
+                }
+            }
+        }
+        .padding(.horizontal, 20).padding(.top, 20).frame(maxWidth: 420)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 16)).padding(18)
     }
 
     private func progressCard(_ progress: FolderProgress) -> some View {

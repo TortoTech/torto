@@ -146,9 +146,9 @@ class MainActivity : ComponentActivity() {
     fun open(route:String){ if(route=="ai")editingProvider=null;routes.add(route);if(route in listOf("ai","translation","assistant","sync","layout"))model.loadServices() }
     fun editProvider(provider:Provider){editingProvider=provider;open("provider")}
     fun closeProvider(){if(routes.lastOrNull()=="provider"){routes.removeAt(routes.lastIndex);editingProvider=null}}
-    fun reportIssue(){
+    fun reportIssue(description: String? = null){
         val metrics=context.resources.displayMetrics
-        feedback.open(model,org.tortotech.torto.core.FeedbackEnvironment("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})","${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}",android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",metrics.widthPixels.toUInt(),metrics.heightPixels.toUInt(),metrics.density))
+        feedback.open(model,org.tortotech.torto.core.FeedbackEnvironment("Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})","${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}",android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",metrics.widthPixels.toUInt(),metrics.heightPixels.toUInt(),metrics.density), description)
     }
     fun closePanel(){if(panel=="chat")model.cancelChat();panel=null;editing=null}
     fun readerPanel(name:String){
@@ -421,7 +421,7 @@ class MainActivity : ComponentActivity() {
                                 onPrevious={model.stepAnnotation(false)},onNext={model.stepAnnotation(true)})
                             else if(!state.completionPage)ReadingChrome(state,showBusy||state.chatWorking,panel,::back,::readerPanel,
                                 onTranslate={model.translate(!state.translated)},onTheme={readerPanel("theme")},
-                                onFeedback=::reportIssue)
+                                onFeedback={ reportIssue() })
                             if(!state.completionPage&&state.interaction?.kind !in listOf("note","reference"))ReaderAiNotice(state,Modifier.align(Alignment.TopCenter).padding(top=safe.calculateTopPadding()+12.dp))
                             if(state.completionPage)ReadingCompletionPage(state,model::closeCompletionPage,::exitReading,model::loadCompletion,model::markCompletionFinished)
                             if(state.gestureOnboardingPending&&state.frame!=null&&!state.openingBook&&state.focus&&!state.completionPage)GestureOnboardingDialog(model::dismissGestureOnboarding)
@@ -469,7 +469,7 @@ class MainActivity : ComponentActivity() {
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = if (target == "about") MaterialTheme.colorScheme.surfaceContainerLowest else MaterialTheme.colorScheme.surfaceContainerLow)
                             ) else if (pageTab == 1) TopAppBar(
                                 title = {},
-                                navigationIcon = { ActionIcon("feedback", tr("反馈问题", "Report an issue"), onClick = ::reportIssue) },
+                                navigationIcon = { ActionIcon("feedback", tr("反馈问题", "Report an issue"), onClick = { reportIssue() }) },
                                 actions = { ActionIcon("settings", tr("设置", "Settings")) { open("settings") } },
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
                             )
@@ -614,6 +614,12 @@ class MainActivity : ComponentActivity() {
             )
         }
         state.folderProgress?.let { FolderProgressDialog(it, model::cancelFolderImport) }
+        if (state.folderProgress == null) state.importProblem?.let { problem ->
+            ImportProblemDialog(problem, model::dismissImportProblem) { draft ->
+                model.dismissImportProblem()
+                reportIssue(draft)
+            }
+        }
         state.error?.let {message->AlertDialog(onDismissRequest=model::clearError,title={Text(tr("暂时无法完成","Unable to complete"))},text={Text(message)},confirmButton={TextButton(onClick=model::clearError){Text(tr("知道了","OK"))}})}
         }
     }

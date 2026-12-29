@@ -55,6 +55,17 @@ pub struct LocalLibrary {
     books: Vec<LibraryBook>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Book parser encountered an unexpected error")]
+pub struct ImportPanic;
+
+// Only isolate the staging of a single book. The library and its manifest
+// are still unchanged here. Never resume after a panic in the commit phase.
+fn isolate_book<T>(stage: impl FnOnce() -> LibraryResult<T>) -> LibraryResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(stage))
+        .unwrap_or_else(|_| Err(Box::new(ImportPanic)))
+}
+
 /// Preparation may overlap other library writers. Only finish() needs exclusive
 /// access, and it always merges into the latest committed manifest.
 pub struct LibraryImportBatch {
@@ -85,7 +96,7 @@ impl LibraryImportBatch {
         cancelled: impl Fn() -> bool,
     ) -> LibraryResult<bool> {
         let root = self.staging_root()?.to_owned();
-        let (book, added) = self.library.stage_local(source, &root, cancelled)?;
+        let (book, added) = isolate_book(|| self.library.stage_local(source, &root, cancelled))?;
         if added {
             self.library.books.push(book);
         }
@@ -388,7 +399,7 @@ impl LocalLibrary {
     }
 
     pub fn import_for_open(&mut self, source_path: &Path) -> LibraryResult<(LibraryBook, bool)> {
-        let (book, added) = self.stage_local(source_path, &self.root, || false)?;
+        let (book, added) = isolate_book(|| self.stage_local(source_path, &self.root, || false))?;
         if added {
             self.commit_staged(&book)?;
         }
@@ -751,6 +762,22 @@ mod tests {
 
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
+
+    #[test]
+    fn one_parser_panic_does_not_discard_other_staged_books() {
+        let root = tempfile::tempdir().unwrap();
+        let library = LocalLibrary::load_from(root.path().join("library")).unwrap();
+        let mut batch = library.begin_import_batch();
+        let source = root.path().join("sample.txt");
+        std::fs::write(&source, "First chapter").unwrap();
+        assert!(batch.add(&source).unwrap());
+        std::fs::write(&source, "Second chapter").unwrap();
+        let error = batch.add_cancellable(&source, || panic!("simulated parser panic")).unwrap_err();
+        assert!(error.is::<ImportPanic>());
+        assert!(batch.add(&source).unwrap());
+        assert_eq!(batch.finish().unwrap().len(), 2);
+        assert_eq!(LocalLibrary::load_from(root.path().join("library")).unwrap().books().len(), 2);
+    }
 
     #[test]
     fn visible_cover_backfill_rechecks_latest_metadata_and_removal() {

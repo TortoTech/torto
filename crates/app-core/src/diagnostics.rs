@@ -32,6 +32,7 @@ mod imp {
                 | "startup.ui_fonts"
                 | "app.exit"
                 | "panic"
+                | "import.failure"
                 | "render.fatal"
                 | "pdf.agent.finished"
                 | "pdf.native.converted"

@@ -7,6 +7,7 @@ import UIKit
 struct FeedbackScreen: View {
     let core: MobileCore
     var reader: MobileReader? = nil
+    var initialDescription = ""
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var scale
@@ -99,6 +100,10 @@ struct FeedbackScreen: View {
                         width: UInt32(max(1, geometry.size.width * scale)),
                         height: UInt32(max(1, geometry.size.height * scale)), scale: Float(scale)))
                     var state = try await session.snapshot()
+                    if !initialDescription.isEmpty, !state.locked, state.status == "editing",
+                       state.description.isEmpty, state.images.isEmpty, state.ebookLabel == nil {
+                        state = try await session.edit(kind: "bug", description: initialDescription)
+                    }
                     if state.includeSectionArchive && !state.locked {
                         state = try await session.setIncludeSectionArchive(include: false)
                     }
