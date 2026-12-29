@@ -143,6 +143,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var viewportPending: ViewportScroll? = null
     private var scrollPending=0f
     private var scrollJob:Job?=null
+    private var refineJob: Job? = null
     private var selectionPending:FloatArray?=null
     private var selectionJob:Job?=null
     private var selectionHandle=false
@@ -1231,10 +1232,12 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val info = state.value.frame?.info ?: return
         if (!info.isScroll) return
         if (!state.value.readerMoving) cancelAi()
+        refineJob?.cancel()
         scrollPending += delta
         if(scrollJob?.isActive==true)return
         val token=generation
         scrollJob=viewModelScope.launch {
+            var published: ReaderFrame? = null
             while ((scrollPending != 0f || viewportPending != null) && token == generation) {
                 // A fling supersedes intermediate positions. Selection edge drags are relative.
                 val request = viewportPending
@@ -1248,6 +1251,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                             session.scrollTo(request.context, request.target, request.velocity) ?: return@let
                         } else session.scrollBy(amount)
                         val frame = nativeFrame(page)
+                        published = frame
                         val selected=if(state.value.selected != null) session.selection() else null
                         if(token==generation){
                             val movedAway=state.value.focusChatKey!=null&&frame.info.focusChatKey!=state.value.focusChatKey
@@ -1263,6 +1267,17 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                         if(token==generation)mutable.update {it.copy(error=e.message)}
                     }
                 }}}
+            }
+            // A fling can end at the last submitted target without a zero-speed event.
+            // Request exactly one sharp frame, even when the finger stays still.
+            val last = published ?: return@launch
+            if (token == generation && last === state.value.frame && last.info.scrollPreview) {
+                refineJob = viewModelScope.launch {
+                    delay(100)
+                    if (token == generation && state.value.frame === last) {
+                        scrollTo(last.info.scrollContext, last.info.scrollDistance, 0f)
+                    }
+                }
             }
         }
     }

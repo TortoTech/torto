@@ -25,6 +25,9 @@ impl MobilePage {
     pub(crate) fn new(width: u32, height: u32, pixels: Vec<u8>, info: PageInfo) -> Arc<Self> {
         Self::assemble(width, height, Arc::new(pixels), None, info, Vec::new())
     }
+    pub(crate) fn scroll_preview(&self) -> bool {
+        self.info.scroll_preview
+    }
     pub(crate) fn tiled(tiles: Vec<Arc<Self>>) -> Arc<Self> {
         let first = &tiles[0];
         Self::assemble(

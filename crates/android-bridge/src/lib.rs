@@ -269,6 +269,8 @@ pub struct PageInfo {
     pub vertical: bool,
     #[uniffi(default = false)]
     pub at_scroll_end: bool,
+    #[uniffi(default = false)]
+    pub scroll_preview: bool,
     #[uniffi(default = None)]
     pub scroll_min: Option<f64>,
     #[uniffi(default = None)]
@@ -608,7 +610,7 @@ impl MobileCore {
             let chat_path = self.root.join("cache/chat").join(uuid::Uuid::new_v4().to_string());
             let messages = Vec::new();
             let session_typesetting = session.style().typesetting;
-            Ok(Arc::new(MobileReader {
+            Ok(Arc::new_cyclic(|owner| MobileReader {
                 cache,
                 resume_notices: Arc::clone(&self.resume_notices),
                 scheduler: Default::default(),
@@ -617,6 +619,7 @@ impl MobileCore {
                 ai_snapshots: Default::default(),
                 ai_delivery: Default::default(),
                 state: Mutex::new(Some(ReaderState {
+                    owner: owner.clone(),
                     auto_paused: false,
                     session,
                     failed_images: Default::default(),
@@ -669,6 +672,7 @@ impl MobileCore {
 const MOBILE_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 
 struct ReaderState {
+    owner: std::sync::Weak<MobileReader>,
     auto_paused: bool,
     failed_images: std::cell::RefCell<std::collections::HashSet<u64>>,
     session: ReaderSession,
@@ -737,7 +741,7 @@ fn turn_result(s: &mut ReaderState, forward: bool, whole_unit: bool) -> Result<R
         clear_selection_state(s);
         let before = s.scroll_distance;
         let step = s.session.viewport().height as f32 * if forward { 0.9 } else { -0.9 };
-        let page = vertical::advance(s, step, true, 0.)?;
+        let page = vertical::advance(s, step, true, None)?;
         return Ok(ReaderTurn { reached_end: forward && (s.scroll_distance-before).abs()<0.01 && page.info().at_scroll_end, page });
     }
     if whole_unit {
@@ -1202,6 +1206,7 @@ fn finish_page_info(
         is_scroll,
         vertical: s.vertical(),
         at_scroll_end: false,
+        scroll_preview: false,
         scroll_min: None,
         scroll_max: None,
         scroll_distance: s.scroll_distance,
@@ -1231,11 +1236,25 @@ fn finish_page_info(
 // Native page rendering already runs on a blocking worker. Only resolve
 // images intersecting the requested bitmap, including the retained scroll pad.
 fn resolve_image(s: &ReaderState, request: &rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage> {
+    resolve_image_with_budget(s, request, MOBILE_RASTER_BUDGET)
+}
+fn resolve_image_with_budget(
+    s: &ReaderState,
+    request: &rebook_layout::DeferredRaster,
+    budget: usize,
+) -> Option<rebook_layout::RasterImage> {
+    resolve_image_with(s, request, || request.load_for_paint(s.source.as_ref(), budget))
+}
+fn resolve_image_with(
+    s: &ReaderState,
+    request: &rebook_layout::DeferredRaster,
+    load: impl FnOnce() -> std::result::Result<Option<rebook_layout::RasterImage>, rebook_layout::LayoutError>,
+) -> Option<rebook_layout::RasterImage> {
     let key = request.key();
     if s.failed_images.borrow().contains(&key) {
         return None;
     }
-    match request.load_for_paint(s.source.as_ref(), MOBILE_RASTER_BUDGET) {
+    match load() {
         Ok(image) => image,
         Err(_) => {
             // A corrupt image must not fail the entire page or retry every scroll.

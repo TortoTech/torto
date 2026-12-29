@@ -895,6 +895,7 @@ final class ReaderModel: ObservableObject {
     }
 
     private var scrollTask: Task<Void, Never>?
+    private var refineTask: Task<Void, Never>?
     private var pendingScroll: (target: Double, velocity: Float)?
 
     // Keep only the newest position while a tile is being rasterized.
@@ -902,9 +903,10 @@ final class ReaderModel: ObservableObject {
         guard let reader, let current = frame, current.info.vertical, !closing,
               operation == nil, selectionTask == nil, !finished, context == current.info.scrollContext else { return }
         showingChrome = false
+        refineTask?.cancel()
         pendingScroll = (target, velocity)
         guard scrollTask == nil else { return }
-        scrollTask = Task {
+        scrollTask = Task { [self] in
             defer {
                 pendingScroll = nil
                 scrollTask = nil
@@ -917,6 +919,17 @@ final class ReaderModel: ObservableObject {
                           !closing, context == frame?.info.scrollContext else { return }
                     frame = try ReadingFrame(page, viewport: current.viewport, retaining: frame)
                     if selection != nil { selection = try await reader.selection() }
+                }
+                // The last target can already have been submitted before the fling ends.
+                if let last = frame, last.info.scrollPreview, !closing {
+                    let id = last.raster.id
+                    let distance = last.info.scrollDistance
+                    refineTask = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                        guard let self, self.frame?.raster.id == id,
+                              self.frame?.info.scrollDistance == distance else { return }
+                        self.scroll(context, distance, 0)
+                    }
                 }
             } catch {
                 if !closing { self.error = message(error) }
