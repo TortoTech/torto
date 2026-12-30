@@ -14,6 +14,31 @@ mod macos {
     const TRAFFIC_LIGHT_LEFT_MARGIN: f64 = 14.0;
     const TRAFFIC_LIGHT_CONTROLS_GAP: f64 = 16.0;
 
+    /// Select one file in Finder's main viewer. Unlike activateFileViewerSelectingURLs,
+    /// this NSWorkspace method reports whether Finder accepted the request.
+    pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSString;
+        let _main = MainThreadMarker::new()
+            .ok_or_else(|| std::io::Error::other("Finder selection requires the main thread"))?;
+        let path = path.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+        objc2::rc::autoreleasepool(|_| {
+            let file = NSString::from_str(path);
+            let root = NSString::from_str("");
+            // SAFETY: Both strings live for the entire synchronous call. An empty
+            // root tells Finder to select the full path in its main viewer.
+            let selected = unsafe {
+                NSWorkspace::sharedWorkspace()
+                    .selectFile_inFileViewerRootedAtPath(Some(&file), &root)
+            };
+            if selected {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("Finder could not reveal the file"))
+            }
+        })
+    }
+
     /// Align the existing traffic lights with the custom header and return the
     /// horizontal inset in logical content coordinates. AppKit owns fullscreen
     /// layout; only windowed full-size content windows are adjusted.
@@ -305,7 +330,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{AppRequest, OpenFileHandler, install};
+pub use macos::{AppRequest, OpenFileHandler, install, reveal_in_finder};
 
 #[cfg(target_os = "macos")]
 pub use macos::{layout_titlebar_buttons, set_titlebar_buttons_visibility};

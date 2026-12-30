@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{FallbackRequest, FontFamily, FontInsert, FontProvider};
 
+use super::InterfaceWeight;
+
 const LOOKUP_LIMIT: usize = 1024;
 const BATCH_LIMIT: usize = 128;
 
@@ -39,10 +41,9 @@ impl SystemFonts {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             backend: OnceLock::new(),
-            locale: if language.resolved() == crate::preferences::AppLanguage::SimplifiedChinese {
-                "zh-CN"
-            } else {
-                "en-US"
+            locale: match language.resolved() {
+                crate::preferences::AppLanguage::English => "en-US",
+                language => language.code(),
             },
             #[cfg(test)]
             completed: std::sync::Condvar::new(),
@@ -75,10 +76,12 @@ impl SystemFonts {
             let wake = ctx.clone();
             std::thread::spawn(move || {
                 let backend = provider.backend.get_or_init(|| {
-                    Arc::new(
-                        egui_system_font_provider::SystemFontProvider::new()
-                            .with_locale(Some(provider.locale)),
-                    )
+                    let mut backend = egui_system_font_provider::SystemFontProvider::new()
+                        .with_locale(Some(provider.locale));
+                    for style in InterfaceWeight::ALL {
+                        backend = backend.with_family_weight(style.family(), style.weight().0);
+                    }
+                    Arc::new(backend)
                 });
                 let results = requests
                     .into_iter()
@@ -87,7 +90,18 @@ impl SystemFonts {
                             cluster: &request.cluster,
                             family: &request.key.0,
                         };
-                        let font = backend.font_for(&query);
+                        let mut font = backend.font_for(&query);
+                        if let Some(insert) = &mut font
+                            && let FontFamily::Name(name) = &request.key.0
+                            && let Some(style) = InterfaceWeight::ALL
+                                .into_iter()
+                                .find(|style| style.name() == name.as_ref())
+                        {
+                            style.apply(&mut insert.data);
+                            // FaceStore keys the atlas by name. A single regular file
+                            // may supply three different sets of glyphs.
+                            insert.name.push_str(&format!(":w{}", style.weight().0));
+                        }
                         (request.key, font)
                     })
                     .collect::<Vec<_>>();
@@ -240,6 +254,39 @@ mod tests {
         );
         assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
         assert!(!provider.advance(&ctx));
+    }
+
+    #[test]
+    fn fallback_faces_keep_distinct_weights_for_the_same_file() {
+        let ctx = egui::Context::default();
+        let provider = SystemFonts::new(crate::preferences::AppLanguage::English);
+        let data = egui::FontDefinitions::default().font_data["Hack"].clone();
+        let backend = move |_: &FallbackRequest<'_>| Some(FontInsert {
+            name: "shared".into(),
+            data: (*data).clone(),
+            families: vec![],
+        });
+        assert!(provider.backend.set(Arc::new(backend)).is_ok());
+        let lookup = |family: &FontFamily| provider.font_for(&FallbackRequest {
+            family,
+            cluster: "X",
+        });
+        let families = [
+            FontFamily::Proportional,
+            InterfaceWeight::Medium.family(),
+            InterfaceWeight::Bold.family(),
+        ];
+        for family in &families {
+            assert!(lookup(family).is_none());
+        }
+        provider.advance(&ctx);
+        provider.wait();
+        let [regular, medium, bold] = families.map(|family| lookup(&family).unwrap());
+        assert_ne!(regular.name, medium.name);
+        assert_ne!(medium.name, bold.name);
+        assert_eq!(regular.data.tweak.embolden_em, 0.);
+        assert_eq!(medium.data.tweak.embolden_em, 0.025 / 3.);
+        assert_eq!(bold.data.tweak.embolden_em, 0.025);
     }
 
     #[test]

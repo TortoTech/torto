@@ -12,7 +12,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Fullscreen;
 use winit::window::{Icon, Theme, Window, WindowId};
 
-use super::gpu::GpuState;
+use super::gpu::WindowRenderer as GpuState;
 use super::{SHELF, UserEvent, WindowKey, WindowProxy};
 use crate::app::DesktopApp;
 use crate::preferences::AppTheme;
@@ -621,7 +621,7 @@ impl Application {
         &mut self,
         event_loop: &ActiveEventLoop,
         title: &str,
-        shared: Option<super::gpu::SharedGpu>,
+        shared: Option<super::gpu::SharedRenderer>,
     ) -> Result<(), String> {
         let (initial_width, initial_height) = crate::preferences::load_window_size()
             .unwrap_or((f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)));
@@ -1437,7 +1437,7 @@ mod tests {
         assert!(wix.contains("Title='E-book file associations'"));
         assert!(wix.contains("Value='&quot;[APPLICATIONFOLDER]torto.exe&quot; &quot;%1&quot;'"));
         for extension in [
-            "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit", "txt", "pdf",
+            "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit", "txt", "md", "markdown", "mdz", "pdf",
         ] {
             assert!(
                 wix.contains(&format!(

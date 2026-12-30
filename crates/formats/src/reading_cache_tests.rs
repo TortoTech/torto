@@ -105,6 +105,29 @@ fn drain() {
 }
 
 #[test]
+fn markdown_reading_cache_restores_notes_styles_and_images() {
+    let _guard = SERIAL.lock().unwrap();
+    let temp = Temp::new();
+    let path = temp.0.join("book.mdz");
+    let root = temp.0.join("cache");
+    let bytes = crate::zip_tests::zip_entries(&[
+        ("notes.md", b"# Notes\n\n~~Old~~ and new[^1].\n\n![map](map.png)\n\n[^1]: Note."),
+        ("map.png", b"image"),
+    ]);
+    fs::write(&path, &bytes).unwrap();
+    let first = open(&path, None, &root).unwrap();
+    let chapter = first.source().parse_section(0).unwrap();
+    drain();
+    assert!(entry(&root, &bytes, "mdz").join("section-0.bin").exists());
+    let warm = open(&path, None, &root).unwrap();
+    assert_eq!(first.book(), warm.book());
+    assert_eq!(chapter, warm.source().parse_section(0).unwrap());
+    let image = rebook_publication::PublicationUrl::parse("Text/image-1.png").unwrap();
+    assert_eq!(warm.source().resource(&image).unwrap().bytes.as_ref(), b"image");
+    drain();
+}
+
+#[test]
 fn restores_index_and_chapters_without_initializing_original_and_keeps_resources_lazy() {
     let _guard = SERIAL.lock().unwrap();
     let temp = Temp::new();
@@ -366,6 +389,9 @@ fn intrinsic_dimensions_survive_reopen_without_reopening_the_resource_source() {
     let bytes = image_epub(240, 160);
     fs::write(&path, &bytes).unwrap();
     let publication = open(&path, None, &root).unwrap();
+    // Opening a cold book can fill the bounded writer with the index and
+    // typography samples. Isolate the dimensions write from queue saturation.
+    drain();
     let href = publication.book().cover.as_ref().unwrap();
     assert_eq!(
         publication
@@ -416,6 +442,9 @@ fn damaged_dimensions_fall_back_and_replacing_the_book_invalidates_old_sizes() {
     let bytes = image_epub(240, 160);
     fs::write(&path, &bytes).unwrap();
     let publication = open(&path, None, &root).unwrap();
+    // Opening a cold book can fill the bounded writer with the index and
+    // typography samples. Isolate the dimensions write from queue saturation.
+    drain();
     let href = publication.book().cover.as_ref().unwrap();
     assert_eq!(
         publication
@@ -626,4 +655,59 @@ fn file_epub_recovery_keeps_only_offsets_and_checks_entry_crc() {
         .resource(&PublicationUrl::parse("OPS/data.bin").unwrap())
         .unwrap_err();
     assert!(err.to_string().contains("CRC32"), "{err}");
+}
+
+#[test]
+#[ignore = "requires TORTO_CACHE_AUDIT_BOOK pointing to a local KF8 book"]
+fn local_kindle_import_and_reopen_fidelity() {
+    let temp = Temp::new();
+    let input = PathBuf::from(std::env::var_os("TORTO_CACHE_AUDIT_BOOK").unwrap());
+    let name = input.file_name().unwrap().to_str().unwrap();
+    let format = BookFormat::from_file_name(name).unwrap();
+    let data = Arc::new(fs::read(&input).unwrap());
+    // Compare the two source models before reader typography is applied.
+    let original = crate::mobi::open(&data, name, format).unwrap();
+    let id = original.book().id.to_string();
+    let digest = *blake3::hash(&data).as_bytes();
+    let imported = open_kindle_for_import(name, format, Arc::clone(&data), &id, &temp.0).unwrap();
+    assert_eq!(original.book(), imported.book());
+    let (_, index) = kindle_location(&temp.0, &id, format);
+    let saved = fs::read(&index).unwrap();
+    drop(imported);
+    let books = temp.0.join("books");
+    fs::create_dir(&books).unwrap();
+    let path = books.join(format!("{id}.{}", format.storage_extension()));
+    fs::write(&path, data.as_slice()).unwrap();
+    drop(data);
+
+    let storage = Storage::open_file(&path).unwrap();
+    assert!(restore_kindle(&index, &[0; 32], Some(&id), format, &storage).is_none());
+    let restored = restore_kindle(&index, &digest, Some(&id), format, &storage).unwrap();
+    assert_eq!(original.book(), restored.book());
+    for i in 0..original.book().sections.len() {
+        assert_eq!(
+            original.parse_section(i).unwrap(),
+            restored.parse_section(i).unwrap(),
+            "indexed chapter {i}"
+        );
+    }
+    if let Some(href) = &original.book().cover {
+        assert_eq!(
+            original.resource(href).unwrap().bytes,
+            restored.resource(href).unwrap().bytes
+        );
+        assert_eq!(
+            original.image_resource_dimensions(href).unwrap(),
+            restored.image_resource_dimensions(href).unwrap()
+        );
+    }
+    let cache = temp.0.join("cache");
+    let opened = open(&path, Some(&id), &cache).unwrap();
+    assert_eq!(opened.book(), original.book());
+    assert_eq!(fs::read(&index).unwrap(), saved);
+    fs::write(&index, b"truncated").unwrap();
+    assert!(restore_kindle(&index, &digest, Some(&id), format, &storage).is_none());
+    let rebuilt = open(&path, Some(&id), &cache).unwrap();
+    assert_eq!(rebuilt.book().sections, original.book().sections);
+    assert!(restore_kindle(&index, &digest, Some(&id), format, &storage).is_some());
 }

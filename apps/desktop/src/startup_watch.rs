@@ -155,8 +155,8 @@ mod windows {
     pub(crate) fn record(stage: Stage, detail: &str, dx12: bool) {
         PIPE.with_borrow_mut(|slot| {
             let Some(pipe) = slot else { return };
-            // Bound the entire stream (two backends, two adapters each) to
-            // fit in the pipe even before the observer starts reading.
+            // Keep the entire retry chain inside the pipe buffer, including
+            // WARP and CPU. Detailed driver diagnostics stay in the local log.
             let text = if stage == Stage::Selected {
                 detail
                     .chars()

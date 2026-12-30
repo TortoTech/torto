@@ -77,33 +77,54 @@ impl Painter<'_> {
             if rect.is_zero_area() {
                 continue;
             }
-            let mut face = self.faces.remove(&id).unwrap();
-            let text = self.paragraphs[id].translation.clone().unwrap();
-            face.nowrap = false;
-            face.tracking = 0.;
-            face.line_height = face.line_height.clamp(1., 1.25);
-            let size = face.size;
-            let (layout, truncated) = fit_text(&text, size, size * 0.8, |s, font_size| {
-                face.size = font_size;
-                let layout = self.text(&face, color, s, rect.width());
-                let ratio = (rect.width() as f32 / layout.full_width().max(0.01))
-                    .min(rect.height() as f32 / layout.height().max(0.01));
-                (layout, ratio)
-            });
-            let d = &mut self.draws[idx];
-            d.clips.push((world, rect));
-            d.transform = world * Affine::translate((rect.x0, rect.y0));
-            d.paint = Paint::Text(layout, color);
-            d.truncated = truncated;
-            d.offset = Some(FixedOffset {
+            let face = self.faces.remove(&id).unwrap();
+            let mut draw = self.translation_draw(id, face, color, world, rect, "");
+            draw.clips = std::mem::take(&mut self.draws[idx].clips);
+            draw.clips.push((world, rect));
+            self.draws[idx] = draw;
+        }
+        let mut flags = skip.into_iter();
+        self.draws.retain(|_| !flags.next().unwrap());
+    }
+
+    pub(super) fn translation_draw(
+        &mut self,
+        id: usize,
+        mut face: FixedFont,
+        color: Rgba,
+        world: Affine,
+        rect: Rect,
+        prefix: &str,
+    ) -> Draw {
+        let text = self.paragraphs[id].translation.clone().unwrap();
+        face.nowrap = false;
+        face.tracking = 0.;
+        face.line_height = face.line_height.clamp(1., 1.25);
+        let size = face.size;
+        let (layout, truncated) = fit_text(&text, size, size * 0.8, |s, font_size| {
+            face.size = font_size;
+            let display = if prefix.is_empty() {
+                Cow::Borrowed(s)
+            } else {
+                Cow::Owned(format!("{prefix}{s}"))
+            };
+            let layout = self.text(&face, color, &display, rect.width());
+            let ratio = (rect.width() as f32 / layout.full_width().max(0.01))
+                .min(rect.height() as f32 / layout.height().max(0.01));
+            (layout, ratio)
+        });
+        Draw {
+            clips: vec![],
+            transform: world * Affine::translate((rect.x0, rect.y0)),
+            paint: Paint::Text(layout, color),
+            truncated,
+            offset: Some(FixedOffset {
                 uppercase: false,
                 paragraph: id,
                 byte: 0,
                 len: text.len(),
-            });
+            }),
         }
-        let mut flags = skip.into_iter();
-        self.draws.retain(|_| !flags.next().unwrap());
     }
 }
 #[cfg(test)]

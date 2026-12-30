@@ -276,10 +276,14 @@ internal fun ShelfScreen(
                     }
                 }
                 else -> {
-                    Text(
-                        tr("书架", "Library"), Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = defaultIconColor(), fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    androidx.compose.foundation.text.BasicText(
+                        tr("书架", "Library"), Modifier.weight(1f).padding(end = 6.dp),
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            color = defaultIconColor(), fontWeight = FontWeight.Bold,
+                        ),
+                        autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(
+                            minFontSize = 15.sp, maxFontSize = 20.sp, stepSize = 1.sp,
+                        ),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

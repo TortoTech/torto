@@ -1,6 +1,5 @@
 use kurbo::{Affine, BezPath, Rect, RoundedRect, Shape};
 use peniko::{Color, Fill};
-use vello::Scene;
 
 use crate::preferences::FocusStyle;
 use crate::reader::{
@@ -9,6 +8,21 @@ use crate::reader::{
 };
 
 use rebook_renderer::FOCUS_INACTIVE_OPACITY;
+
+pub(super) struct Surroundings {
+    bounds: Rect,
+    clear: Vec<Rect>,
+    paper: Color,
+    card: Option<(RoundedRect, Color)>,
+}
+
+/// A block and its optional heading, in viewport coordinates. The compositor
+/// applies these directly over retained text, pictures and markers.
+pub(crate) struct FocusDim {
+    pub(crate) bounds: Rect,
+    pub(crate) clear: [Rect; 2],
+    pub(crate) paper: Color,
+}
 
 fn clear_content_rect(unit: &FocusUnit) -> egui::Rect {
     let mut rect = unit.rect;
@@ -29,7 +43,7 @@ fn clear_unit_rects(unit: &FocusUnit) -> impl Iterator<Item = egui::Rect> {
 
 // Disjoint rectangles describe the complement of the clear regions. Unlike
 // even-odd holes, overlapping active/selected blocks never dim their overlap.
-fn surrounding_regions(bounds: Rect, clear: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
+pub(super) fn surrounding_regions(bounds: Rect, clear: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
     let mut regions = vec![bounds];
     for clear in clear {
         let mut next = Vec::new();
@@ -82,15 +96,25 @@ impl DesktopReader {
 
     pub(super) fn paint_focus_surroundings(
         &self,
-        scene: &mut Scene,
+        scene: &mut impl anyrender::PaintScene,
         viewport: ScrollViewportState,
         padding: f32,
     ) {
+        if let Some(mask) = self.focus_surroundings(viewport, padding) {
+            mask.paint(scene);
+        }
+    }
+
+    pub(super) fn focus_surroundings(
+        &self,
+        viewport: ScrollViewportState,
+        padding: f32,
+    ) -> Option<Surroundings> {
         if !self.is_focus_mode()
             || self.focus_style != FocusStyle::SurroundingDim
             || self.focus_units.get(self.focus_unit_index).is_none()
         {
-            return;
+            return None;
         }
         let preview_x = f64::from(self.preview_offset_x(viewport.size.x));
         let bounds = Rect::new(
@@ -110,37 +134,60 @@ impl DesktopReader {
         let clear = self.clear_focus_units()
             .flat_map(clear_unit_rects)
             .map(translate)
-            .filter(|rect| rect.intersect(bounds).area() > 0.0);
-        let mut path = BezPath::new();
-        for region in surrounding_regions(bounds, clear) {
-            path.extend(region.path_elements(0.1));
-        }
+            .filter(|rect| rect.intersect(bounds).area() > 0.0)
+            .collect();
         let paper = self.reader.style().background;
         // Mixing the already-composited page with its own paper is equivalent
         // to 45% content opacity, including images, formulas and annotations.
         // Keep this single interaction layer independent of retained page tiles.
         let opacity = ((1.0 - FOCUS_INACTIVE_OPACITY) * 255.0).round() as u8;
-        let paper_color = Color::from_rgba8(paper.red, paper.green, paper.blue, opacity);
-        if let Some((rect, color)) = self.focus_list_backdrop() {
+        let card = self.focus_list_backdrop().map(|(rect, color)| {
+            let color = color.to_rgba8();
+            (RoundedRect::from_rect(translate(rect), 7.0), Color::from_rgba8(color.r, color.g, color.b, opacity))
+        });
+        Some(Surroundings {
+            bounds,
+            clear,
+            paper: Color::from_rgba8(paper.red, paper.green, paper.blue, opacity),
+            card,
+        })
+    }
+}
+
+impl Surroundings {
+    pub(super) fn composite_mask(&self) -> Option<FocusDim> {
+        if self.card.is_some() || self.clear.len() > 2 {
+            return None;
+        }
+        let shift = kurbo::Vec2::new(-self.bounds.x0, 0.0);
+        let mut clear = [Rect::ZERO; 2];
+        for (target, rect) in clear.iter_mut().zip(&self.clear) {
+            *target = *rect + shift;
+        }
+        Some(FocusDim {
+            bounds: self.bounds + shift,
+            clear,
+            paper: self.paper,
+        })
+    }
+
+    pub(super) fn paint(self, scene: &mut impl anyrender::PaintScene) {
+        let mut path = BezPath::new();
+        for region in surrounding_regions(self.bounds, self.clear) {
+            path.extend(region.path_elements(0.1));
+        }
+        if let Some((card, color)) = self.card {
             // Fade inactive ink toward its actual backdrop. Mixing it with
             // plain paper would lighten only the inactive part of the card,
             // leaving an apparent extra background on the focused list item.
-            let card = RoundedRect::from_rect(translate(rect), 7.0);
-            let mut outside = bounds.to_path(0.1);
+            let mut outside = self.bounds.to_path(0.1);
             outside.extend(card.path_elements(0.1));
             scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &path);
-            scene.fill(Fill::EvenOdd, Affine::IDENTITY, paper_color, None, &outside);
-            let color = color.to_rgba8();
-            scene.fill(
-                Fill::NonZero,
-                Affine::IDENTITY,
-                Color::from_rgba8(color.r, color.g, color.b, opacity),
-                None,
-                &card,
-            );
+            scene.fill(Fill::EvenOdd, Affine::IDENTITY, self.paper, None, &outside);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &card);
             scene.pop_layer();
         } else {
-            scene.fill(Fill::NonZero, Affine::IDENTITY, paper_color, None, &path);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, self.paper, None, &path);
         }
     }
 }
@@ -566,6 +613,27 @@ mod tests {
     }
 
     #[test]
+    fn focus_dim_composes_the_heading_and_body_without_a_dynamic_viewport_layer() {
+        let (mut reader, _) = html_fixture(
+            "<html><body><h2>Title</h2><p>First paragraph.</p><p>Next paragraph.</p></body></html>",
+        );
+        reader.focus_style = FocusStyle::SurroundingDim;
+        let layout = reader.current_scroll_layout().unwrap();
+        reader.rebuild_focus_units(&layout);
+        let size = egui::vec2(800.0, 600.0);
+        reader.scroll_viewport = Some(ScrollViewportState {
+            size,
+            offset_y: reader.scroll_content_padding(size.y) - 40.25,
+        });
+        let layers = reader.layered_scene().unwrap();
+        let dim = layers.dim.expect("the common heading and body use the compositor");
+        assert!(dim.clear.iter().all(|rect| rect.area() > 0.0));
+        assert!(layers.layers.iter().all(|layer| layer.identity.is_some() || layer.clip != dim.bounds));
+        reader.focus_style = FocusStyle::BackgroundHighlight;
+        assert!(reader.layered_scene().unwrap().dim.is_none());
+    }
+
+    #[test]
     fn overlapping_active_and_selected_regions_are_never_dimmed_twice() {
         let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
         let regions = surrounding_regions(
@@ -702,6 +770,9 @@ mod tests {
             }
             assert!(ready);
             audit.parity(&dimmed, "surrounding-dim");
+            assert!(layers.dim.is_some());
+            let (stats, _) = audit.layered(&layers, plan, 1.0);
+            assert!(stats.rasterized_pixels < 800 * 600, "must not rasterize a viewport mask");
             reader.select_focus_unit(0);
             plan.scene_revision = reader.scene_revision;
             let moved = reader.layered_scene().unwrap();

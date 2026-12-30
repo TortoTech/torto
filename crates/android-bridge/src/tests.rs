@@ -470,7 +470,8 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         cached_translation_roundtrip(&core,&books[0].id).await;
         reflow::tests::verify(&core, &root).await;
         touch_and_focus(&core, &root).await;
-        fixed_epub_modes(&core, &root).await;
+        fixed_canvas_modes(&core, &root).await;
+        fixed_scroll_reversal(&core, &root).await;
         media_and_presentation(&core,&root).await;
         ai_parity::verify(&core, &root).await;
         ai_parity::driver_delivery(&core).await;
@@ -482,6 +483,7 @@ fn imported_book_search_navigation_render_and_close_use_shared_core() {
         statistics_cloud_and_diagnostics(&core, &root, &books[0].id).await;
         focus_membership_and_heading_masks_follow_desktop_across_pages_and_resizes(&core,&root).await;
         documents::tests::image_reference_preview(&core,&root).await;
+        markdown_reader(&core, &root).await;
         drop(core);
         // The process-wide statistics worker can still own its SQLite handle
         // after MobileCore is dropped. Windows cannot unlink that open file;
@@ -644,9 +646,14 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
     let focus = reader.clone().focus_mode(true).await.unwrap();
     assert!(focus.info().focus_count >= 2);
     assert!(!focus.info().focus_bounds.is_empty());
+    let has_color = |page: &MobilePage| page.pixels.chunks_exact(4).any(|p| p == [30, 120, 70, 255]);
+    let has_gray = |page: &MobilePage| page.pixels.chunks_exact(4).any(|p| p == [97, 97, 97, 255]);
+    assert!(has_gray(&focus) && !has_color(&focus), "inactive image uses desktop luminance before the native fade");
     let next = reader.clone().turn(true).await.unwrap();
     assert_eq!(next.info().focus_index, 1);
+    assert!(has_gray(&next) && !has_color(&next));
     let image_focus = reader.clone().turn(true).await.unwrap();
+    assert!(has_color(&image_focus), "focusing the image restores the original pixels");
     assert_eq!(
         image_focus.info().focus_index,
         2,
@@ -655,7 +662,8 @@ async fn touch_and_focus(core: &Arc<MobileCore>, root: &std::path::Path) {
     reader.clone().turn(false).await.unwrap();
     let previous = reader.clone().turn(false).await.unwrap();
     assert_eq!(previous.info().focus_index, 0);
-    reader.clone().focus_mode(false).await.unwrap();
+    assert!(has_gray(&previous) && !has_color(&previous));
+    assert!(has_color(&reader.clone().focus_mode(false).await.unwrap()));
     let (x,y)=reader.with(|s|{
         let section=s.source.parse_section(0).map_err(error)?;
         let text=section.blocks.iter().flat_map(rebook_publication::Block::text_blocks).find(|b|b.content.iter().any(|i|matches!(i,rebook_publication::Inline::Text(t) if t.text.contains("Jump internally")))).unwrap();
@@ -1749,7 +1757,7 @@ fn local_mobile_reflow_images() {
                 .to_lowercase();
             if !matches!(
                 ext.as_str(),
-                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit"
+                "epub" | "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "chm" | "lit" | "md" | "markdown" | "mdz"
             ) {
                 continue;
             }
@@ -1815,7 +1823,7 @@ fn local_mobile_reflow_images() {
     });
 }
 
-async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
+async fn fixed_canvas_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
     use std::io::Write;
     let path = root.join("fixed.epub");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -1866,6 +1874,16 @@ async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
     assert!(!reader.clone().focus_mode_available().await.unwrap());
     let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
     assert!(first.info().vertical && first.info().focus_bounds.is_empty());
+    let first_pixel = |x: usize, y: usize| {
+        let row = (-first.info().raster_top).round() as usize + y;
+        let tile = &first.tiles[row / first.height() as usize];
+        let offset = ((row % first.height() as usize) * first.width() as usize + x) * 4;
+        tile.pixels[offset..offset + 4].to_vec()
+    };
+    // The red CSS box is smaller than its original layout box. Cropping a
+    // composited page into scroll tiles must preserve its transform and color.
+    assert_eq!(first_pixel(40, 40), [239, 32, 48, 255]);
+    assert_eq!(first_pixel(100, 100), [255, 255, 255, 255]);
     let second = reader.clone().scroll_by(900.).await.unwrap().info();
     assert!(second.at_scroll_end);
     assert_eq!(second.section, 1);
@@ -1914,6 +1932,69 @@ async fn fixed_epub_modes(core: &Arc<MobileCore>, root: &std::path::Path) {
             .chunks_exact(4)
             .any(|p| p[0] < 200 && p[3] > 0)
     );
+    reader.shutdown().await.unwrap();
+}
+
+// Distinct solid pages make stale or misplaced tiles visible after a reversal.
+async fn fixed_scroll_reversal(core: &Arc<MobileCore>, root: &std::path::Path) {
+    use std::io::Write;
+    let path = root.join("fixed-scroll.epub");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let mut file = |name: &str, body: &str| {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    };
+    file("mimetype", "application/epub+zip");
+    file("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#);
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    for i in 0..10 {
+        manifest.push_str(&format!(r#"<item id="p{i}" href="{i}.xhtml" media-type="application/xhtml+xml"/>"#));
+        spine.push_str(&format!(r#"<itemref idref="p{i}"/>"#));
+        file(&format!("{i}.xhtml"), &format!(r#"<html><head><meta name="viewport" content="width=360,height=640"/></head><body><div style="position:absolute;top:0;left:0;width:360px;height:640px;background-color:#4{i}2030"></div></body></html>"#));
+    }
+    file("book.opf", &format!(r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fixed scroll</dc:title><meta property="rendition:layout">pre-paginated</meta></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#));
+    zip.finish().unwrap();
+    let book = core.clone().import_book(path.to_string_lossy().into_owned()).await.unwrap()
+        .into_iter().find(|b| b.title == "Fixed scroll").unwrap();
+    let reader = core.clone().open_book(book.id, Viewport { width: 360, height: 640, scale: 1. }).await.unwrap();
+    let first = reader.clone().page_turn_mode(PageTurnMode::Vertical).await.unwrap();
+    let context = first.info().scroll_context;
+    let mut previous = 0;
+    let mut refined = false;
+    for i in [1, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1, 0] {
+        let speed = if i > previous { 4500. } else { -4500. };
+        let frame = reader.clone().scroll_to(context, f64::from(i * 648), speed)
+            .await.unwrap().unwrap();
+        assert_eq!(frame.info().section, i as u32);
+        let row = (-frame.info().raster_top).round() as usize;
+        for y in [5, 120, 370, 630] {
+            let tile = &frame.tiles[(row + y) / frame.height() as usize];
+            let offset = (((row + y) % frame.height() as usize) * 360 + 100) * 4;
+            assert_eq!(&tile.pixels[offset..offset+4], &[0x40 + i as u8, 32, 48, 255]);
+        }
+        if frame.info().scroll_preview && !refined {
+            let pos = frame.info().scroll_distance;
+            let sharp = reader.clone().scroll_to(context, pos, 0.).await.unwrap().unwrap();
+            assert!(!sharp.info().scroll_preview);
+            assert_eq!(sharp.info().scroll_distance, pos);
+            assert_eq!(sharp.info().raster_top, frame.info().raster_top);
+            assert_ne!(sharp.raster_id(), frame.raster_id());
+            for (j, (before, after)) in frame.tiles.iter().zip(&sharp.tiles).enumerate() {
+                let top = frame.info().raster_top + j as f32 * frame.height() as f32;
+                let visible = top < 640. && top + frame.height() as f32 > 0.;
+                assert_eq!(before.raster_id() != after.raster_id(), visible && before.scroll_preview());
+                if visible { assert!(!after.scroll_preview()); }
+            }
+            let idle = reader.clone().scroll_to(context, pos, 0.).await.unwrap().unwrap();
+            assert_eq!(idle.raster_id(), sharp.raster_id());
+            refined = true;
+        }
+        previous = i;
+    }
+    assert!(refined, "fast reversal must exercise the preview and settle path");
+    reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap();
+    assert!(reader.clone().scroll_to(context, 648., 4500.).await.unwrap().is_none());
     reader.shutdown().await.unwrap();
 }
 
@@ -1981,4 +2062,40 @@ async fn continuous_reading(reader: &Arc<MobileReader>) {
     assert_eq!(start.scroll_distance,reader.clone().scroll_by(-20.).await.unwrap().info().scroll_distance);
     let single=reader.clone().page_turn_mode(PageTurnMode::Horizontal).await.unwrap().info();
     assert!(!single.vertical && !single.is_scroll);
+}
+
+async fn markdown_reader(core: &Arc<MobileCore>, root: &std::path::Path) {
+    let path = root.join("mobile.md");
+    std::fs::write(&path, "# Mobile markdown\n\n## One\n\nFirst chapter.\n\n## Two\n\nFind this sentence.").unwrap();
+    let books = core.clone().import_book(path.to_string_lossy().into_owned()).await.unwrap();
+    let book = books.iter().find(|b| b.title == "Mobile markdown").unwrap();
+    let viewport = Viewport { width: 360, height: 640, scale: 1.0 };
+    let reader = core.clone().open_book(book.id.clone(), viewport).await.unwrap();
+    assert!(reader.clone().is_markdown().await.unwrap());
+    assert!(reader.clone().focus_mode_available().await.unwrap());
+    assert_eq!(reader.clone().toc().await.unwrap().len(), 2);
+    for mode in [PageTurnMode::Horizontal, PageTurnMode::Vertical, PageTurnMode::Focus] {
+        reader.clone().page_turn_mode(mode).await.unwrap();
+        let page = reader.clone().configure(20.0, false, false).await.unwrap();
+        assert_eq!(page.info().vertical, mode == PageTurnMode::Vertical);
+        if mode == PageTurnMode::Vertical {
+            let tiles = page.raster_tiles();
+            assert!(!tiles.is_empty());
+            assert_eq!(tiles.iter().map(|t| t.height()).sum::<u32>(), page.info().raster_height as u32);
+            for tile in tiles {
+                assert_eq!(tile.pixels.len(), 360 * tile.height() as usize * 4);
+            }
+        } else {
+            assert_eq!(page.width(), 360);
+            assert!(page.height() >= 640);
+            assert_eq!(page.pixels.len(), 360 * page.height() as usize * 4);
+        }
+        reader.with(|s| {
+            assert_eq!(s.session.style().typesetting.mode, TypesettingMode::Unified);
+            Ok(())
+        }).unwrap();
+    }
+    let hit = reader.clone().search("Find this sentence".into()).await.unwrap().remove(0);
+    reader.clone().go_to_source(hit.source).await.unwrap();
+    reader.shutdown().await.unwrap();
 }

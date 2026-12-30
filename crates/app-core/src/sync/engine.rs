@@ -1736,6 +1736,39 @@ pub mod tests {
     }
 
     #[test]
+    fn markdown_with_images_round_trips_through_webdav_as_one_object() {
+        let server = FakeWebDav::start();
+        let settings = test_settings(server.base_url(), "Markdown");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("notes.md");
+        fs::write(&path, "# Notes\n\n![diagram](diagram.png)").unwrap();
+        fs::write(root.join("diagram.png"), b"image").unwrap();
+        let mut library = crate::library::LocalLibrary::load_from(root.join("first")).unwrap();
+        let (book, _) = library.import_for_open(&path).unwrap();
+        let local = LocalSyncBook {
+            id: book.id, title: book.title, authors: book.authors, path: book.path,
+            file_name: book.file_name, cover_path: None, added_at: book.added_at,
+        };
+        let store = SyncStore::open_at(root.join("state.sqlite3"), settings.device_id.clone()).unwrap();
+        let client = WebDavClient::new(&settings, "secret".into()).unwrap()
+            .with_store(store, super::super::account_key(&settings));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            assert!(!remote_book_exists(&client, &local, 0).await.unwrap());
+            let size = fs::metadata(&local.path).unwrap().len();
+            upload_new_book(&client, &local, size, |_| {}).await.unwrap();
+            let manifest = download_manifest(&client, &local.id).await.unwrap();
+            assert_eq!(manifest.file_name, "notes.md");
+            assert!(manifest.content_path.ends_with("/content.mdz"));
+            let remote = download_book(&client, &local.id, manifest, &root.join("original.part"), |_| {}).await.unwrap();
+            assert_eq!(remote.content, fs::read(&local.path).unwrap());
+            let mut receiver = crate::library::LocalLibrary::load_from(root.join("second")).unwrap();
+            assert!(receiver.import_remote(remote).unwrap());
+            assert_eq!(receiver.books()[0].id, local.id);
+        });
+    }
+
+    #[test]
     fn missing_cover_is_deferred_and_its_rate_limit_does_not_discard_the_original() {
         let server = FakeWebDav::start();
         let settings = test_settings(server.base_url(), "Deferred cover");

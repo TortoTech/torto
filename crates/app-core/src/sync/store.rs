@@ -85,6 +85,26 @@ pub struct StoredProgress {
     pub updated_at: HybridTimestamp,
 }
 
+/// A movement and its locator travel together, even when a worker is delayed
+/// by another SQLite transaction or the book is closed and opened again.
+#[derive(Clone)]
+pub struct ProgressSave {
+    store: SyncStore,
+    book_id: String,
+    locator: LocatorV1,
+    ticket: u64,
+}
+
+impl ProgressSave {
+    pub fn save(&self) -> SyncResult<()> {
+        // Avoid opening SQLite for a superseded or already flushed movement.
+        if self.store.wake.progress_ticket(&self.book_id) != Some(self.ticket) {
+            return Ok(());
+        }
+        self.store.write_progress(&self.book_id, &self.locator, Some(self.ticket))
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ResumeOffer {
     pub book_id: String,
@@ -291,19 +311,27 @@ impl SyncStore {
 
     /// Capture the movement that produced this locator before handing the
     /// database work to a worker. Only protected, actively read books qualify.
+    pub fn prepare_progress_save(
+        &self,
+        book_id: &str,
+        locator: LocatorV1,
+    ) -> Option<ProgressSave> {
+        let ticket = self.wake.progress_ticket(book_id).filter(|ticket| *ticket != 0)?;
+        Some(ProgressSave {
+            store: self.clone(),
+            book_id: book_id.to_owned(),
+            locator,
+            ticket,
+        })
+    }
+
     pub fn prepare_scroll_save(
         &self,
         book_id: &str,
         locator: LocatorV1,
     ) -> Option<impl FnOnce() -> SyncResult<()> + Send + 'static> {
-        let ticket = self.wake.progress_ticket(book_id).filter(|ticket| *ticket != 0)?;
-        let store = self.clone();
-        let book_id = book_id.to_owned();
-        Some(move || {
-            store.write_progress(&book_id, &locator, Some(ticket))?;
-            store.wake.finish_progress(&book_id, ticket);
-            Ok(())
-        })
+        let save = self.prepare_progress_save(book_id, locator)?;
+        Some(move || save.save())
     }
 
     fn write_progress(
@@ -333,6 +361,9 @@ impl SyncStore {
                 .and_then(|json| serde_json::from_str::<LocatorV1>(json).ok())
                 .is_some_and(|current| same_progress_location(&current, locator))
             {
+                if let Some(ticket) = expected_ticket {
+                    self.wake.finish_progress(book_id, ticket);
+                }
                 return Ok(());
             }
         }
@@ -347,6 +378,11 @@ impl SyncStore {
         )?;
         mark_reading_changed(&transaction, &self.device_id, book_id)?;
         transaction.commit()?;
+        // Retire the ticket before releasing the connection guard. A pending
+        // close and the idle timer may both have captured the same movement.
+        if let Some(ticket) = expected_ticket {
+            self.wake.finish_progress(book_id, ticket);
+        }
         self.wake.changed(super::SyncChange::Reading);
         Ok(())
     }
@@ -1967,6 +2003,26 @@ mod tests {
         assert_eq!(store.load_progress("book").unwrap().unwrap().locator, moved);
         current().unwrap();
         assert_eq!(store.load_progress("book").unwrap().unwrap().locator, locator("book", 0.3));
+    }
+
+    #[test]
+    fn progress_waiting_for_the_writer_survives_other_windows_opening() {
+        let store = test_store("pending-window-progress");
+        let wake = store.wake();
+        wake.protect_progress("book");
+        wake.allow_progress("book");
+        let save = store.prepare_progress_save("book", locator("book", 0.7)).unwrap();
+        for n in 0..24 {
+            wake.protect_progress(&format!("book-{n}"));
+        }
+        save.save().unwrap();
+        assert_eq!(store.load_progress("book").unwrap().unwrap().locator, locator("book", 0.7));
+        // Even an older window whose idle guard expired gets a fresh ticket.
+        wake.allow_progress("book-0");
+        let next = store.prepare_progress_save("book-0", locator("book-0", 0.1)).unwrap();
+        next.save().unwrap();
+        assert!(store.load_progress("book-0").unwrap().is_some());
+        cleanup(&store);
     }
 
     #[test]

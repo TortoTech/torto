@@ -32,6 +32,37 @@ pub(super) fn get<'a>(node: &'a FixedNode, key: &str) -> &'a str {
     node.properties.get(key).map_or("", String::as_str)
 }
 
+// Logical values are inherited through the containing frame's direction.
+// Keep these keys static: positioning is on the hot path for word-level FXL.
+macro_rules! box_edges {
+    ($name:ident, $prefix:literal) => {
+        pub(super) fn $name(node: &FixedNode, width: f64, rem: f64, rtl: bool) -> [f64; 4] {
+            let value = |k| length(get(node, k), width, node.font.size as f64, rem);
+            let start = value(concat!($prefix, "-inline-start"));
+            let end = value(concat!($prefix, "-inline-end"));
+            let (left, right) = if rtl { (end, start) } else { (start, end) };
+            [
+                value(concat!($prefix, "-block-start")).or_else(|| value(concat!($prefix, "-top"))),
+                right.or_else(|| value(concat!($prefix, "-right"))),
+                value(concat!($prefix, "-block-end"))
+                    .or_else(|| value(concat!($prefix, "-bottom"))),
+                left.or_else(|| value(concat!($prefix, "-left"))),
+            ]
+            .map(Option::unwrap_or_default)
+        }
+    };
+}
+box_edges!(margins, "margin");
+box_edges!(paddings, "padding");
+
+pub(super) fn border_widths(node: &FixedNode) -> [f64; 4] {
+    node.decoration
+        .as_ref()
+        .and_then(|d| d.borders)
+        .unwrap_or_default()
+        .map(|b| b.width as f64)
+}
+
 fn radians(v: &str) -> Option<f64> {
     use std::f64::consts::{PI, TAU};
     for (suffix, factor) in [

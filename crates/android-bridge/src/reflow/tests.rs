@@ -5,7 +5,8 @@ pub(crate) async fn stable_mobile_image_presentation(reader: &Arc<MobileReader>)
     reader.clone().configure(20.0,false,false).await.unwrap();
     for focus in [true,false] {
         let rendered = reader.clone().focus_mode(focus).await.unwrap();
-        assert!(rendered.pixels.chunks_exact(4).any(|p| p == [30, 120, 70, 255]),
+        let expected = if focus { [97, 97, 97, 255] } else { [30, 120, 70, 255] };
+        assert!(rendered.pixels.chunks_exact(4).any(|p| p == expected),
             "image missing in the completed bitmap, focus={focus}");
         reader.with(|s| {
             assert!(s.session.current_page().deferred_rasters().next().is_some(),

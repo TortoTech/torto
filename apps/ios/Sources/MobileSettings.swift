@@ -59,9 +59,9 @@ struct MobileSettings: View {
                                  description: mobileText("开启后，将跟随系统打开或关闭深色模式", "When enabled, dark mode follows your system settings"),
                                  choices: [MobileChoice("light", mobileText("浅色模式", "Light mode")), MobileChoice("dark", mobileText("深色模式", "Dark mode"))])
             case .language:
-                InterfaceOptions(value: $language, fallback: (Locale.preferredLanguages.first ?? "en").hasPrefix("zh") ? "zh-CN" : "en",
+                InterfaceOptions(value: $language, fallback: interfaceStrings.system,
                                  description: mobileText("开启后，将跟随系统设置界面语言", "When enabled, the interface language follows your system settings"),
-                                 choices: [MobileChoice("zh-CN", "中文"), MobileChoice("en", "English")])
+                                 choices: interfaceLanguages)
             case .gestures:
                 GestureGuide()
             case .providers:
@@ -119,11 +119,9 @@ struct MobileSettings: View {
     }
 
     private func languageLabel(_ value: String) -> String {
-        switch value {
-        case "zh-CN": "中文"
-        case "en": "English"
-        default: mobileText("跟随系统", "Follow system")
-        }
+        let catalog = interfaceStrings
+        guard let index = catalog.codes.firstIndex(of: value) else { return mobileText("跟随系统", "Follow system") }
+        return catalog.labels[index]
     }
 
     private func title(_ route: Route?) -> String {

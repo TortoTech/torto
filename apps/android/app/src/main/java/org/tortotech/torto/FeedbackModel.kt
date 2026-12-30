@@ -20,6 +20,7 @@ internal data class FeedbackUiState(
     val visible:Boolean=false,val loading:Boolean=false,val working:Boolean=false,val sending:Boolean=false,
     val kind:String="bug",val description:String="",val count:UInt=0u,val valid:Boolean=false,val locked:Boolean=false,
     val hasSectionArchive:Boolean=false,val includesPdfPage:Boolean=false,val includeSectionArchive:Boolean=false,
+    val ebookLabel:String?=null,
     val images:List<FeedbackImage> = emptyList(),val context:String="",val status:String="editing",val error:String?=null,
     val retryUntil:ULong=0u,val issueUrl:String?=null,val issueNumber:ULong?=null,val preview:Bitmap?=null,
 )
@@ -33,7 +34,7 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
     private var generation=0L
     private var previewGeneration=0L
     private var editJob:Job?=null
-    fun open(reader:ReaderModel,environment:FeedbackEnvironment){
+    fun open(reader:ReaderModel,environment:FeedbackEnvironment, initialDescription:String? = null){
         if(state.value.visible)return
         if(session!=null&&(state.value.locked||state.value.sending)&&state.value.status!="submitted"){
             mutable.update {it.copy(visible=true)};return
@@ -42,12 +43,16 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
         mutable.value=FeedbackUiState(visible=true,loading=true)
         viewModelScope.launch {operations.withLock {
             try {
-                val created=reader.feedbackSession(environment)
+                val created=reader.feedbackSession(environment, shelfOnly = initialDescription != null)
                 if(token!=generation||!state.value.visible){created.close();return@withLock}
                 val snapshot=created.snapshot()
                 if(token!=generation||!state.value.visible){created.close();return@withLock}
                 session?.close();session=created
                 apply(snapshot,restore=true)
+                if (!initialDescription.isNullOrBlank() && !snapshot.locked && snapshot.status == "editing" &&
+                    snapshot.description.isEmpty() && snapshot.images.isEmpty() && snapshot.ebookLabel == null) {
+                    edit("bug", initialDescription)
+                }
             }catch(e:CancellationException){throw e}catch(_:Exception){if(token==generation&&state.value.visible)mutable.update {it.copy(loading=false,error="storage")}}
         }}
     }
@@ -59,6 +64,7 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
             valid=if(restore||result.locked)result.valid else old.valid,locked=result.locked,
             hasSectionArchive=result.hasSectionArchive,includesPdfPage=result.includesPdfPage,
             includeSectionArchive=if(restore||result.locked)result.includeSectionArchive else old.includeSectionArchive,
+            ebookLabel=result.ebookLabel,
             images=if(!restore&&old.images.size==result.images.size)old.images else result.images,
             context=result.context,status=result.status,error=result.error,retryUntil=result.retryUntil,
             issueUrl=result.issueUrl,issueNumber=result.issueNumber)
@@ -106,6 +112,56 @@ internal class FeedbackModel(application:Application):AndroidViewModel(applicati
             try {val result=current.submit();if(session===current)apply(result)}
             catch(e:CancellationException){throw e}catch(_:Exception){mutable.update {it.copy(error="network")}}
             finally {if(session===current)mutable.update {it.copy(sending=false)}}
+        }
+    }
+    fun setEbook(context: Context, uri: Uri?) {
+        if (state.value.working || state.value.sending || state.value.locked) return
+        editJob?.cancel()
+        mutable.update { it.copy(working = true, error = null) }
+        viewModelScope.launch {
+            operations.withLock {
+                try {
+                    if (!flush()) return@withLock
+                    val current = session ?: return@withLock
+                    if (uri == null) {
+                        apply(current.setEbook(null, ""))
+                    } else {
+                        val file = withContext(Dispatchers.IO + NonCancellable) { File.createTempFile("feedback-", ".book", context.cacheDir) }
+                        try {
+                            val name = withContext(Dispatchers.IO) {
+                                val resolver = context.contentResolver
+                                val column = android.provider.OpenableColumns.DISPLAY_NAME
+                                val title = resolver.query(uri, arrayOf(column), null, null, null)?.use {
+                                    if (it.moveToFirst()) it.getString(0) else null
+                                } ?: uri.lastPathSegment.orEmpty()
+                                requireNotNull(resolver.openInputStream(uri)).use { input ->
+                                    file.outputStream().use { output ->
+                                        val buffer = ByteArray(65536)
+                                        var size = 0
+                                        while (true) {
+                                            val n = input.read(buffer)
+                                            if (n < 0) break
+                                            size += n
+                                            require(size <= 32 * 1024 * 1024)
+                                            output.write(buffer, 0, n)
+                                        }
+                                    }
+                                }
+                                title
+                            }
+                            withContext(NonCancellable) { apply(current.setEbook(file.absolutePath, name)) }
+                        } finally {
+                            withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    mutable.update { it.copy(error = "ebook") }
+                } finally {
+                    mutable.update { it.copy(working = false) }
+                }
+            }
         }
     }
     fun addImages(context:Context,uris:List<Uri>){

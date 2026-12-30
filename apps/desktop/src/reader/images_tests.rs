@@ -433,7 +433,7 @@ fn local_book_deferred_images_enter_the_paint_scene() {
         .unwrap();
     desktop.reader.go_to_href(&target).unwrap();
     let pages = desktop.reader.current_reading_unit_pages().unwrap();
-    if desktop.fixed_epub() {
+    if desktop.fixed_canvas() {
         // A TOC chapter can span several fixed spine items. Each item
         // must still start and end on its own single physical page.
         let mut sections = std::collections::HashSet::new();

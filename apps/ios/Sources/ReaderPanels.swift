@@ -33,9 +33,9 @@ struct ReaderLayoutPanel: View {
         let focus = model.frame?.info.pageMode == .focus
         MobileGroup {
             LayoutToggle(title: mobileText("使用书籍排版", "Use book layout"),
-                         help: fixed ? mobileText("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.") : mobileText("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting."),
-                         checked: fixed || (!focus && !unified),
-                         enabled: !model.working && !fixed && !focus,
+                         help: model.markdown ? mobileText("Markdown 仅使用内置排版", "Markdown uses built-in formatting only.") : fixed ? mobileText("固定版式仅能使用书籍排版", "Fixed-layout books always use book formatting.") : mobileText("当翻页模式选择「专注」时，仅能使用内置排版", "Focus mode only supports built-in formatting."),
+                         checked: !model.markdown && (fixed || (!focus && !unified)),
+                         enabled: !model.markdown && !model.working && !fixed && !focus,
                          change: setBookLayout)
             LayoutToggle(title: mobileText("使用 AI 排版", "Use AI layout"),
                          help: mobileText("生效前提：\n1. 书籍为流式版式，如流式版式的epub和重排后的PDF\n2. 关闭「使用书籍排版」\n3. 在「设置 - AI排版」中，已配置排版模型\n\n功能说明：\n1. 补充未被识别的块（如脚注、引用、代码块等）\n2. 公式图片转latex、公式符号说明、可视化", "Requirements\n1. Reflowable text such as EPUB or reflowed PDF\n2. “Use book layout” is off\n3. A model in Settings → AI layout\n\nFeatures\n1. Identify missed footnotes, quotes and code blocks.\n2. Convert formula images to LaTeX, explain symbols and generate charts."),

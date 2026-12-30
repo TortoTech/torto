@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rebook_html::parse_section_with_resource_metadata;
 use rebook_publication::{
-    Block, Book, BookSource, ImageBlock, ImageStyle, Inline, Metadata, PublicationError,
+    Block, Book, BookSource, FixedDocument, ImageBlock, ImageStyle, Inline, Metadata, PublicationError,
     PublicationId, PublicationUrl, RenditionLayout, Resource, Section, SpineItem, SpineItemId,
     TableOfContentsOrigin, TextBlock, TextBlockKind, TocEntry, heading_ordinal_key,
     promote_single_toc_root,
@@ -45,12 +44,25 @@ pub(crate) struct SourceTocEntry {
     pub children: Vec<SourceTocEntry>,
 }
 
+// Only KF8 persists this descriptor. Chapter bodies and runtime caches are
+// recreated from the pinned source and are never serialized.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct DirectBookSource {
+    #[serde(skip)]
+    kindle: Option<Box<crate::kf8::indexed::Backend>>,
+    #[serde(skip)]
+    is_markdown: bool,
+    #[serde(skip)]
+    pub(super) markdown_archive: Option<Box<crate::markdown::Archive>>,
     book: Book,
+    canvas_options: Option<crate::fixed::CanvasOptions>,
     table_of_contents_origin: TableOfContentsOrigin,
+    #[serde(skip)]
     sections: Vec<SectionContent>,
     resources: HashMap<String, StoredResource>,
+    #[serde(skip)]
     toc_heading_hints: HashMap<String, Vec<TocHeadingHint>>,
+    #[serde(skip)]
     html_context: crate::HtmlContext,
     cover_page: Option<PublicationUrl>,
     fragment_sections: HashMap<String, Option<usize>>,
@@ -294,6 +306,7 @@ fn normalize_heading_text(text: &str) -> String {
         .to_lowercase()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StoredResource {
     href: PublicationUrl,
     media_type: String,
@@ -321,6 +334,15 @@ pub(crate) fn publication_toc(entries: Vec<TocEntry>, title: &str) -> Vec<TocEnt
 
 impl DirectBookSource {
     pub(crate) fn open(book: SourceBook, format: BookFormat) -> Result<Self, FormatError> {
+        Self::open_with_targets(book, format, None, None)
+    }
+
+    pub(crate) fn open_with_targets(
+        mut book: SourceBook,
+        format: BookFormat,
+        targets: Option<&std::collections::HashSet<String>>,
+        canvas_options: Option<crate::fixed::CanvasOptions>,
+    ) -> Result<Self, FormatError> {
         let mut descriptors = Vec::with_capacity(book.sections.len());
         let mut sections = Vec::with_capacity(book.sections.len());
         let mut fallback_toc = Vec::new();
@@ -346,6 +368,13 @@ impl DirectBookSource {
         }
         if descriptors.is_empty() {
             return Err(conversion_error(format, "没有可阅读的正文"));
+        }
+
+        if let Some(options) = canvas_options {
+            book.metadata.layout = RenditionLayout::PrePaginated;
+            crate::fixed::annotate(&mut descriptors, options.rtl, |_, _| {
+                Some(crate::fixed::Placement::Auto)
+            });
         }
 
         let table_of_contents_origin = if book.table_of_contents.is_empty() {
@@ -388,7 +417,9 @@ impl DirectBookSource {
             let SectionContent::Html(content) = content else {
                 continue;
             };
-            collect_fragment_sections(content, index, &mut fragment_sections);
+            if targets.is_none_or(|targets| !targets.is_empty()) {
+                collect_fragment_sections(content, index, &mut fragment_sections, targets);
+            }
             // Parse only metadata candidates; normal chapters remain lazy.
             if content.contains("<nav")
                 || content.contains("<guide")
@@ -444,6 +475,10 @@ impl DirectBookSource {
             })
             .collect::<Result<HashMap<_, _>, PublicationError>>()?;
         Ok(Self {
+            kindle: None,
+            canvas_options,
+            is_markdown: format.is_markdown(),
+            markdown_archive: None,
             book: Book {
                 id: PublicationId::new(book.id)?,
                 metadata: book.metadata,
@@ -463,23 +498,55 @@ impl DirectBookSource {
 }
 
 impl DirectBookSource {
-    fn parse_section_ir(&self, index: usize, ignore_body_margins: bool,
+    fn is_svg(&self, href: &PublicationUrl) -> bool {
+        self.resources.get(href.path()).is_some_and(|r| r.media_type == "image/svg+xml")
+            || self.markdown_archive.as_ref().is_some_and(|zip| zip.is_svg(href))
+    }
+
+    pub(crate) fn is_indexed_kindle(&self) -> bool {
+        self.kindle.is_some()
+    }
+
+    pub(crate) fn navigation(&self) -> &[PublicationUrl] {
+        &self.html_context.navigation_documents
+    }
+
+    pub(crate) fn bind_kindle(&mut self, backend: crate::kf8::indexed::Backend, navigation: Option<Vec<PublicationUrl>>) {
+        self.sections = Vec::new();
+        self.kindle = Some(Box::new(backend));
+        if let Some(navigation) = navigation {
+            self.html_context = crate::HtmlContext::new(&self.book.table_of_contents, navigation);
+            if self.book.metadata.layout == RenditionLayout::Reflowable {
+                self.toc_heading_hints = collect_toc_heading_hints(&self.book.table_of_contents);
+            }
+        }
+    }
+
+    fn parse_section_ir(
+        &self,
+        index: usize,
+        ignore_body_margins: bool,
+        canvas: Option<&mut Option<FixedDocument>>,
     ) -> Result<Section, PublicationError> {
         let descriptor = self
             .book
             .sections
             .get(index)
             .ok_or_else(|| PublicationError::ResourceNotFound(format!("section {index}")))?;
-        let content = self
-            .sections
-            .get(index)
-            .ok_or_else(|| PublicationError::ResourceNotFound(format!("section {index}")))?;
+        let chapter;
+        let content = if let Some(kindle) = &self.kindle {
+            chapter = SectionContent::Html(kindle.section(index)?);
+            &chapter
+        } else {
+            self.sections.get(index)
+                .ok_or_else(|| PublicationError::ResourceNotFound(format!("section {index}")))?
+        };
         match content {
             SectionContent::Html(body) => {
                 let document = html_document(body).map_err(PublicationError::InvalidPublication)?;
                 let document = resolve_fragment_links(document, index, &self.fragment_sections)
                     .map_err(PublicationError::InvalidPublication)?;
-                let mut section = parse_section_with_resource_metadata(
+                let mut section = rebook_html::parse_section_with_canvas(
                     &document,
                     descriptor,
                     |href| {
@@ -487,25 +554,30 @@ impl DirectBookSource {
                             .get(href.path())
                             .map(|resource| String::from_utf8_lossy(&resource.bytes).into_owned())
                     },
-                    |href| {
-                        self.html_context.is_separator_image(href, || {
-                            self.resources
-                                .get(href.path())
-                                .map(|resource| Arc::clone(&resource.bytes))
-                        })
-                    },
-                    |href| {
-                        crate::html_context::image_dimensions(
-                            &self.resources.get(href.path())?.bytes,
-                        )
-                    },
+                    |href| self.html_context.is_separator_size(href, || {
+                        self.image_resource_dimensions(href).ok().flatten()
+                    }),
+                    |href| self.image_resource_dimensions(href).ok().flatten(),
                     |href| {
                         self.html_context.font_traits(href, || self.resources.get(href.path()).map(|r| &r.bytes))
                     },
                     rebook_html::SectionParseHints { ignore_body_margins, ..self.html_context.hints(descriptor) },
+                    canvas,
                 )
                 .map_err(|error| PublicationError::InvalidPublication(error.to_string()))?;
-                if let Some(hints) = self.toc_heading_hints.get(descriptor.href.path()) {
+                if self.is_markdown {
+                    // Fenced and indented Markdown already declare literal code.
+                    // Preserve whitespace and keep AI from reclassifying it.
+                    for text in section.blocks.iter_mut().flat_map(Block::text_blocks_mut) {
+                        if text.kind == TextBlockKind::Preformatted {
+                            text.style.code_role = Some(rebook_publication::CodeRole::Confirmed);
+                            text.style.literal_links = true;
+                        }
+                    }
+                }
+                if !descriptor.is_fixed_canvas()
+                    && let Some(hints) = self.toc_heading_hints.get(descriptor.href.path())
+                {
                     promote_toc_headings(&mut section, hints);
                 }
                 Ok(section)
@@ -539,14 +611,16 @@ impl BookSource for DirectBookSource {
         href: &PublicationUrl,
     ) -> Result<Option<[u32; 2]>, PublicationError> {
         Ok(self.resources.get(href.path()).map(|r| r.bytes.as_ref())
-            .and_then(crate::html_context::image_dimensions))
+            .and_then(crate::html_context::image_dimensions)
+            .or_else(|| self.markdown_archive.as_ref()?.dimensions(href))
+            .or_else(|| self.kindle.as_ref()?.dimensions(href)))
     }
 
     fn raster_resource(&self, href: &PublicationUrl) -> Result<Option<rebook_publication::RasterResource>, PublicationError> {
-        if self.resources.get(href.path()).is_some_and(|r| r.media_type == "image/svg+xml") { crate::svg::raster(self, href) } else { Ok(None) }
+        if self.is_svg(href) { crate::svg::raster(self, href) } else { Ok(None) }
     }
     fn raster_resource_dimensions(&self, href: &PublicationUrl) -> Result<Option<[u32; 2]>, PublicationError> {
-        if self.resources.get(href.path()).is_some_and(|r| r.media_type == "image/svg+xml") { self.html_context.svg_dimensions.get(self, href) } else { Ok(None) }
+        if self.is_svg(href) { self.html_context.svg_dimensions.get(self, href) } else { Ok(None) }
     }
     fn book(&self) -> &Book {
         &self.book
@@ -560,22 +634,49 @@ impl BookSource for DirectBookSource {
         let Some(href) = &self.cover_page else {
             return Ok(None);
         };
-        let Some(index) = descriptors_index(href, self.sections.len()) else {
+        let Some(index) = descriptors_index(href, self.book.sections.len()) else {
             return Ok(None);
         };
         self.parse_section(index).map(Some)
     }
 
+    fn fixed_document(&self, index: usize) -> Result<Option<FixedDocument>, PublicationError> {
+        if !self.book.sections.get(index).is_some_and(SpineItem::is_fixed_canvas) {
+            return Ok(None);
+        }
+        if let Some(SectionContent::Image { resource_path, .. }) = self.sections.get(index) {
+            return Ok(Some(FixedDocument::Image(PublicationUrl::parse(resource_path)?)));
+        }
+        let mut canvas = None;
+        let options = self.canvas_options.unwrap_or_default();
+        self.parse_section_ir(index, options.ignore_body_margins, Some(&mut canvas))?;
+        if let (Some(size), Some(FixedDocument::Xhtml { viewport, .. })) =
+            (options.size, &mut canvas)
+        {
+            // An authored page viewport overrides the publication-wide default.
+            for (dimension, fallback) in viewport.iter_mut().zip(size) {
+                dimension.get_or_insert_with(|| fallback.to_string());
+            }
+        }
+        Ok(canvas)
+    }
+
     fn parse_section(&self, index: usize) -> Result<Section, PublicationError> {
-        self.parse_section_ir(index, false)
+        self.parse_section_ir(index, false, None)
     }
 
     fn parse_section_without_body_margins(&self, index: usize,
     ) -> Result<Section, PublicationError> {
-        self.parse_section_ir(index, true)
+        self.parse_section_ir(index, true, None)
     }
 
     fn resource(&self, href: &PublicationUrl) -> Result<Resource, PublicationError> {
+        if let Some(resource) = self.markdown_archive.as_ref().and_then(|book| book.image(href)) {
+            return resource;
+        }
+        if let Some(resource) = self.kindle.as_ref().and_then(|book| book.image(href)) {
+            return resource;
+        }
         let resource = self
             .resources
             .get(href.resource_url().path())
@@ -616,6 +717,7 @@ fn collect_fragment_sections(
     content: &str,
     index: usize,
     fragments: &mut HashMap<String, Option<usize>>,
+    targets: Option<&std::collections::HashSet<String>>,
 ) {
     let mut reader = quick_xml::Reader::from_str(content);
     loop {
@@ -626,12 +728,19 @@ fn collect_fragment_sections(
                 for attribute in element
                     .attributes()
                     .flatten()
-                    .filter(|attribute| matches!(attribute.key.as_ref(), b"id" | b"name" | b"aid"))
+                    .filter(|attribute| {
+                        let key = attribute.key.as_ref();
+                        key.eq_ignore_ascii_case(b"id") || key.eq_ignore_ascii_case(b"name")
+                            || key.eq_ignore_ascii_case(b"aid")
+                    })
                 {
                     if let Ok(id) = attribute.decoded_and_normalized_value(
                         quick_xml::XmlVersion::Implicit1_0,
                         reader.decoder(),
                     ) {
+                        if targets.is_some_and(|targets| !targets.contains(id.as_ref())) {
+                            continue;
+                        }
                         fragments
                             .entry(id.into_owned())
                             .and_modify(|section| {

@@ -80,7 +80,7 @@ import org.tortotech.torto.core.*
     var baseline by remember(section){mutableStateOf(current)}
     var draft by remember(section){mutableStateOf(current.copy())}
     fun changeOptions(change:(AiOptions)->AiOptions){draft=change(draft)}
-    val standardTargets=listOf("system","zh-CN","en")
+    val standardTargets=listOf("system")+InterfaceStrings.current.codes
     var customTarget by remember(section){mutableStateOf(current.targetLanguage !in standardTargets)}
     var customLanguage by remember(section){mutableStateOf(current.targetLanguage.takeIf {it !in standardTargets}.orEmpty())}
     var targetEdited by remember(section){mutableStateOf(false)}
@@ -195,7 +195,7 @@ import org.tortotech.torto.core.*
         if(translation){
             SettingsGroup {
             val target=if(customTarget)"custom"else draft.targetLanguage
-            SettingChoice(tr("目标语言","Target language"),target,listOf("system" to tr("跟随系统","System language"),"zh-CN" to "简体中文","en" to "English","custom" to tr("自定义","Custom")),!state.busy){language->
+            SettingChoice(tr("目标语言","Target language"),target,listOf("system" to tr("跟随系统","System language"))+interfaceLanguages()+listOf("custom" to tr("自定义","Custom")),!state.busy){language->
                 customTarget=language=="custom"
                 targetEdited=true
                 if(!customTarget)changeOptions {it.copy(targetLanguage=language)}

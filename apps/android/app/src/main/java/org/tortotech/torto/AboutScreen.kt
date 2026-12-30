@@ -56,7 +56,7 @@ import org.tortotech.torto.core.updateReleaseNotes
 @Composable private fun ColumnScope.DirectUpdates(state: ScreenState, model: ReaderModel) {
     val context = LocalContext.current
     val cache=remember{AssistantAssetCache()}
-    val language=tr("zh-CN","en")
+    val language=InterfaceStrings.current.active
     val notes=remember(state.appUpdate?.notes,language){updateReleaseNotes(state.appUpdate?.notes.orEmpty(),language)}
     LaunchedEffect(state.loaded){if(state.loaded)model.checkUpdatesIfNeeded()}
     SettingsGroup {
@@ -102,7 +102,7 @@ import org.tortotech.torto.core.updateReleaseNotes
     val update = state.appUpdate ?: return
     val context = LocalContext.current
     val cache = remember { AssistantAssetCache() }
-    val language = tr("zh-CN", "en")
+    val language = InterfaceStrings.current.active
     val notes = remember(update.notes, language) { updateReleaseNotes(update.notes, language) }
     AlertDialog(
         onDismissRequest = if (state.downloadingUpdate) onHide else onDismiss,

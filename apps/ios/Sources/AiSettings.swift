@@ -16,7 +16,7 @@ struct ProviderList: View {
                         Button { edit(provider) } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(provider.name).font(.system(size: 16, weight: .medium)).foregroundStyle(palette.ink)
-                                Text(mobileText("\(provider.models.count) 个模型", "\(provider.models.count) models"))
+                                Text(mobileText("{n} 个模型", "{n} models", "\(provider.models.count)"))
                                     .font(.system(size: 12)).foregroundStyle(palette.secondary)
                             }.frame(maxWidth: .infinity, minHeight: 48, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(MobileInkButtonStyle())
@@ -42,8 +42,7 @@ struct ProviderList: View {
             }
             Button(mobileText("取消", "Cancel"), role: .cancel) {}
         } message: { provider in
-            Text(mobileText("将删除「\(provider.name)」及其保存的 API Key。",
-                            "This will delete “\(provider.name)” and its saved API key."))
+            Text(mobileText("将删除「{n}」及其保存的 API Key。", "This will delete “{n}” and its saved API key.", "\(provider.name)"))
         }
     }
 
@@ -297,8 +296,7 @@ struct AiRoleSettings: View {
                 if role == .translation {
                     MobileGroup {
                         choiceRow(mobileText("目标语言", "Target language"), custom ? "custom" : draft.targetLanguage, [
-                            MobileChoice("system", mobileText("跟随系统", "System language")), MobileChoice("zh-CN", "简体中文"),
-                            MobileChoice("en", "English"), MobileChoice("custom", mobileText("自定义", "Custom")),
+                            MobileChoice("system", mobileText("跟随系统", "System language"))] + interfaceLanguages + [MobileChoice("custom", mobileText("自定义", "Custom")),
                         ]) { value in
                             custom = value == "custom"
                             if !custom { change { $0.targetLanguage = value } }
@@ -326,7 +324,7 @@ struct AiRoleSettings: View {
                 let (loaded, value) = try await (entries, options)
                 guard !Task.isCancelled else { return }
                 providers = loaded; draft = value; baseline = value
-                custom = !["system", "zh-CN", "en"].contains(value.targetLanguage)
+                custom = !(["system"] + interfaceStrings.codes).contains(value.targetLanguage)
                 if custom { customLanguage = value.targetLanguage }
             } catch { if !Task.isCancelled { self.error = message(error) } }
         }

@@ -9,9 +9,104 @@ pub(super) struct Mapping {
     paragraphs: Vec<FixedParagraph>,
     nodes: HashMap<roxmltree::NodeId, usize>,
     cursors: Vec<usize>,
+    flows: HashMap<roxmltree::NodeId, Vec<Block>>,
 }
 
 impl Mapping {
+    // Reuse the semantic parser's actual runs (including source locations).
+    // Only a single formatting context belongs here. A positioned descendant,
+    // even a single letter, must keep its own containing block and z-order.
+    pub(super) fn capture(&mut self, node: Node<'_, '_>, blocks: &[Block], sheet: &StyleSheet) {
+        let tag = node.tag_name().name();
+        let structured = matches!(tag, "table" | "ol" | "ul" | "dl" | "pre" | "math");
+        if blocks.is_empty() {
+            return;
+        }
+        // Keep successive paragraphs with their float so the shared breaker
+        // can wrap across the paragraph boundary and obey clear:left/right.
+        let floats = blocks
+            .iter()
+            .any(|b| matches!(b, Block::Image(i) if i.style.float_right.is_some()));
+        if !structured
+            && node.children().filter(Node::is_element).any(|c| {
+                let name = c.tag_name().name();
+                is_block_boundary(name) && name != "img" && !(floats && name == "p")
+            })
+        {
+            return;
+        }
+        let mut rich = structured || floats;
+        let mut has_text = false;
+        for block in blocks {
+            match block {
+                Block::Table(_) if tag == "table" => has_text = true,
+                Block::Text(t) => {
+                    rich |= t.style.indent != 0. || t.style.align == TextAlignment::Justify;
+                    for inline in &t.content {
+                        match inline {
+                            Inline::Text(run) => {
+                                has_text |= !run.text.trim().is_empty();
+                                rich |= run.style.drop_cap.is_some()
+                                    || run.style.underline
+                                    || run.style.strikethrough
+                                    || run.text.contains(['\n', '\u{ad}']);
+                            }
+                            Inline::Ruby(_) | Inline::Math(_) => {
+                                has_text = true;
+                                rich = true;
+                            }
+                            Inline::Break | Inline::Image(_) => rich = true,
+                        }
+                    }
+                }
+                Block::LineBreak | Block::Image(_) => {}
+                _ => return,
+            }
+        }
+        if !has_text {
+            return;
+        }
+        let own = sheet.cascaded_properties(node);
+        rich |= own.contains_key("hyphens")
+            || own
+                .get("white-space")
+                .is_some_and(|s| matches!(s.as_str(), "pre" | "pre-wrap" | "pre-line"));
+        if !rich && !node.children().any(|c| c.is_element()) {
+            return;
+        }
+        for child in node.descendants().skip(1).filter(Node::is_element) {
+            let p = sheet.cascaded_properties(child);
+            if matches!(
+                child.tag_name().name(),
+                "svg" | "video" | "object" | "canvas"
+            ) || p.get("position").is_some_and(|v| v != "static")
+                || p.get("transform").is_some_and(|v| v != "none")
+                || p.get("visibility").is_some_and(|v| v == "hidden")
+                || p.get("opacity").is_some_and(|v| v == "0")
+                || p.contains_key("z-index")
+                || p.contains_key("text-transform")
+                || (floats
+                    && child.has_tag_name("p")
+                    && (p.contains_key("width") || p.contains_key("height")))
+            {
+                return;
+            }
+        }
+        let mut content = blocks.to_vec();
+        for block in &mut content {
+            if let Block::Text(t) = block {
+                // The outer fixed box already pays for its own and its
+                // ancestors' margins, padding and decoration.
+                t.style.margin_start = 0.;
+                t.style.margin_start_fraction = 0.;
+                t.style.margin_before = 0.;
+                t.style.margin_after = 0.;
+                t.style.decoration = None;
+            }
+        }
+        self.flows.insert(node.id(), content);
+    }
+
     pub(super) fn record(&mut self, collector: &InlineCollector, source: &SourceRange) {
         if collector.fixed_nodes.is_empty() {
             return;
@@ -60,12 +155,8 @@ impl Mapping {
     }
 }
 
-pub(super) fn fixed_document(
-    doc: &Document<'_>,
-    href: &PublicationUrl,
-    sheet: &StyleSheet,
-    mut mapping: Mapping,
-) -> Result<FixedDocument, HtmlError> {
+/// Read the numeric or device-relative viewport without constructing a canvas.
+pub fn fixed_viewport(doc: &Document<'_>) -> [Option<String>; 2] {
     let mut viewport = [None, None];
     if let Some(content) = doc
         .descendants()
@@ -88,6 +179,16 @@ pub(super) fn fixed_document(
             viewport[i].get_or_insert_with(|| value.to_string());
         }
     }
+    viewport
+}
+
+pub(super) fn fixed_document(
+    doc: &Document<'_>,
+    href: &PublicationUrl,
+    sheet: &StyleSheet,
+    mut mapping: Mapping,
+) -> Result<FixedDocument, HtmlError> {
+    let viewport = fixed_viewport(doc);
     let font = FixedFont {
         family: "serif".into(),
         resources: vec![],
@@ -98,7 +199,7 @@ pub(super) fn fixed_document(
         line_height: 1.2,
         nowrap: false,
         uppercase: false,
-        align: "left".into(),
+        align: "start".into(),
     };
     let root = build(
         &mut mapping,
@@ -204,21 +305,18 @@ fn build(
     if !get("text-transform").is_empty() {
         font.uppercase = get("text-transform") == "uppercase"
     }
-    if !get("text-align").is_empty() {
-        font.align = get("text-align").into()
+    match get("text-align") {
+        "" if tag == "center" => font.align = "center".into(),
+        "" | "inherit" | "unset" => {}
+        value => font.align = value.into(),
     }
     let color = css_color(get("color")).unwrap_or(ink);
-    let background = css_color(get("background-color"));
     let image = match tag.as_str() {
-        "img" => node.attribute("src"),
+        "img" => image_sources::source(node),
         "image" => attribute_local(node, "href"),
         _ => None,
     }
     .and_then(|s| sheet.image_url(base, s));
-    let wallpaper = decoration::url(get("background-image")).and_then(|s| {
-        let stylesheet = PublicationUrl::parse(get("background-image-base")).ok();
-        sheet.image_url(stylesheet.as_ref().unwrap_or(base), &s)
-    });
     let mut children = Vec::new();
     for child in node.children() {
         if child.is_element() {
@@ -243,21 +341,30 @@ fn build(
         }
     }
     let mut properties = (*props).clone();
-    for axis in ["width", "height"] {
+    if let Some(dir) = node.attribute("dir") {
+        properties
+            .entry("direction".into())
+            .or_insert_with(|| dir.trim().to_ascii_lowercase());
+    }
+    for axis in ["width", "height", "viewBox"] {
         if let Some(value) = node.attribute(axis) {
             properties
                 .entry(axis.into())
                 .or_insert_with(|| value.into());
         }
     }
+    let flow = if font.uppercase {
+        Vec::new()
+    } else {
+        mapping.flows.remove(&node.id()).unwrap_or_default()
+    };
     Some(FixedNode {
         tag,
         properties,
         font,
         color,
-        borders: decoration::borders(&props).unwrap_or_default(),
-        background,
-        wallpaper,
+        decoration: sheet.visual_box(node, &props),
+        flow,
         image,
         children,
     })

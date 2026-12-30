@@ -31,8 +31,10 @@ pub(crate) struct ReaderLayer {
     pub(crate) offset: (f64, f64),
 }
 
+#[derive(Default)]
 pub(crate) struct LayeredReaderScene {
     pub(crate) layers: Vec<ReaderLayer>,
+    pub(crate) dim: Option<super::surroundings::FocusDim>,
 }
 
 impl ReaderLayer {
@@ -565,7 +567,7 @@ impl DesktopReader {
         if self.completion.is_some() || self.pdf_zoom_enabled() {
             return None;
         }
-        let mut result = LayeredReaderScene { layers: Vec::new() };
+        let mut result = LayeredReaderScene::default();
         if self.is_scroll_mode() {
             let viewport = self.scroll_viewport?;
             let layout = self.current_scroll_layout().ok()?;
@@ -581,14 +583,14 @@ impl DesktopReader {
                 f64::from(viewport.size.y),
             );
             let mut backdrop = Scene::new();
-            let bounds = self.paint_scroll_backdrop(&mut backdrop, viewport, padding);
+            let bounds = self.paint_scroll_backdrop(&mut VelloScene::new(&mut backdrop), viewport, padding);
             result.dynamic(
                 backdrop,
                 measured_clip(window, Some(bounds)),
                 (preview_x, 0.0),
             );
-            let mut text_layers = LayeredReaderScene { layers: Vec::new() };
-            let mut foreground_layers = LayeredReaderScene { layers: Vec::new() };
+            let mut text_layers = LayeredReaderScene::default();
+            let mut foreground_layers = LayeredReaderScene::default();
             let focus_ranges: Option<Arc<[SourceRange]>> = self
                 .is_focus_mode()
                 .then(|| self.focus_units.get(self.focus_unit_index))
@@ -639,7 +641,7 @@ impl DesktopReader {
                 foreground_layers.dynamic(foreground, foreground_clip, offset);
             }
             let mut overlays = Scene::new();
-            let bounds = self.paint_scroll_overlays(&mut overlays, &layout, viewport, padding);
+            let bounds = self.paint_scroll_overlays(&mut VelloScene::new(&mut overlays), &layout, viewport, padding);
             result.dynamic(
                 overlays,
                 measured_clip(window, Some(bounds)),
@@ -648,15 +650,22 @@ impl DesktopReader {
             result.layers.extend(text_layers.layers);
             result.layers.extend(foreground_layers.layers);
             let mut bridges = Scene::new();
-            let bounds = self.paint_scroll_bridges(&mut bridges, &layout, viewport, padding);
+            let bounds = self.paint_scroll_bridges(&mut VelloScene::new(&mut bridges), &layout, viewport, padding);
             result.dynamic(
                 bridges,
                 measured_clip(window, Some(bounds)),
                 (preview_x, 0.0),
             );
-            let mut surroundings = Scene::new();
-            self.paint_focus_surroundings(&mut surroundings, viewport, padding);
-            result.dynamic(surroundings, window, (preview_x, 0.0));
+            if let Some(mask) = self.focus_surroundings(viewport, padding) {
+                result.dim = mask.composite_mask();
+                if result.dim.is_none() {
+                    // Preserve the exact union of overlapping selections and
+                    // the different paper color inside a split list card.
+                    let mut surroundings = Scene::new();
+                    mask.paint(&mut VelloScene::new(&mut surroundings));
+                    result.dynamic(surroundings, window, (preview_x, 0.0));
+                }
+            }
         } else {
             let cached = self.page_scene_layers();
             let spread = self.reader.current_spread().ok()?;
@@ -731,6 +740,14 @@ impl LayeredReaderScene {
             clipped.append(&scene, None);
             clipped.pop_layer();
             result.append(&clipped, Some(Affine::translate(layer.offset)));
+        }
+        if let Some(dim) = &self.dim {
+            use kurbo::Shape;
+            let mut path = kurbo::BezPath::new();
+            for rect in super::surroundings::surrounding_regions(dim.bounds, dim.clear) {
+                path.extend(rect.path_elements(0.1));
+            }
+            result.fill(peniko::Fill::NonZero, Affine::IDENTITY, dim.paper, None, &path);
         }
         result
     }

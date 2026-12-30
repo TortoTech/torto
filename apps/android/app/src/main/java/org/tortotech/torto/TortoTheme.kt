@@ -22,10 +22,36 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 
 internal val ReaderMonospace=staticCompositionLocalOf {android.graphics.Typeface.MONOSPACE}
-private val Chinese = staticCompositionLocalOf { true }
+internal val InterfaceStrings = staticCompositionLocalOf<org.tortotech.torto.core.InterfaceCatalog> {
+    error("Missing Torto theme")
+}
 internal val BrandGreen=Color(0xFF07C160)
 @Composable internal fun brandControlColor()=if(MaterialTheme.colorScheme.background.luminance()>.5f)BrandGreen else MaterialTheme.colorScheme.primary
-@Composable fun tr(chinese: String, english: String) = if (Chinese.current) chinese else english
+@Composable fun tr(chinese: String, english: String, vararg arguments: String): String {
+    val catalog = InterfaceStrings.current
+    return catalog.localized(chinese, english, *arguments)
+}
+
+internal fun org.tortotech.torto.core.InterfaceCatalog.localized(
+    chinese: String, english: String, vararg arguments: String
+): String {
+    val text = if (active == "zh-CN") chinese else messages[english] ?: english
+    if (arguments.isEmpty()) return text
+    return text.split("{n}").mapIndexed { index, part ->
+        part + arguments.getOrNull(index).orEmpty()
+    }.joinToString("")
+}
+@Composable internal fun readingUnit(days: Boolean, count: ULong): String {
+    val language = InterfaceStrings.current.active
+    return androidx.compose.runtime.remember(language, days, count) {
+        org.tortotech.torto.core.localizedReadingUnit(language, days, count)
+    }
+}
+
+@Composable internal fun interfaceLanguages():List<Pair<String,String>> {
+    val catalog=InterfaceStrings.current
+    return catalog.codes.zip(catalog.labels)
+}
 
 // Vivid brand controls and accessible green text; surrounding surfaces stay neutral.
 private val LightColors=lightColorScheme(
@@ -74,9 +100,12 @@ private val DarkColors=darkColorScheme(
             }
         }
     }
-    val chinese = when(state.language) { "zh-CN" -> true; "en" -> false; else -> LocalConfiguration.current.locales[0].language == "zh" }
+    val locales = LocalConfiguration.current.locales.toLanguageTags()
+    val catalog = androidx.compose.runtime.remember(state.language, locales) {
+        org.tortotech.torto.core.interfaceCatalog(state.language, locales.split(','))
+    }
     val scheme=if(dark)DarkColors else LightColors
-    CompositionLocalProvider(Chinese provides chinese,ReaderMonospace provides state.monoTypeface) { MaterialTheme(colorScheme=scheme,content=content) }
+    CompositionLocalProvider(InterfaceStrings provides catalog,ReaderMonospace provides state.monoTypeface) { MaterialTheme(colorScheme=scheme,content=content) }
 }
 
 /** Neutral icon ink is independent of secondary text and action colours. */

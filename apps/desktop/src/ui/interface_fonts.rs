@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{FontData, FontDefinitions, FontFamily};
+use skrifa::MetadataProvider as _;
 
 use crate::preferences::{AppLanguage, InterfaceTypography, SYSTEM_INTERFACE_FONT};
 
@@ -21,6 +22,10 @@ impl Face {
             weight,
             ..Default::default()
         })?;
+        // fontdb may substitute Regular for Medium. Only advertise an actual 500 face.
+        if weight == fontdb::Weight::MEDIUM && database.face(id)?.weight != weight {
+            return None;
+        }
         let (source, index) = database.face_source(id)?;
         // Keep fallback file locations, not all of the discovery database's
         // font mappings. Font bytes are read only when a face is needed.
@@ -68,6 +73,60 @@ struct FontState {
     provider: Arc<SystemFonts>,
     #[cfg(test)]
     completed: std::sync::Condvar,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InterfaceWeight {
+    Medium,
+    Bold,
+}
+
+impl InterfaceWeight {
+    const ALL: [Self; 2] = [Self::Medium, Self::Bold];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Medium => "system-ui-medium",
+            Self::Bold => egui_commonmark_backend::STRONG_FONT_FAMILY,
+        }
+    }
+
+    fn family(self) -> FontFamily {
+        FontFamily::Name(self.name().into())
+    }
+
+    fn weight(self) -> fontdb::Weight {
+        match self {
+            Self::Medium => fontdb::Weight::MEDIUM,
+            Self::Bold => fontdb::Weight::BOLD,
+        }
+    }
+
+    pub(crate) fn font(self, ctx: &egui::Context, size: f32) -> egui::FontId {
+        let family = self.family();
+        if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+            egui::FontId::new(size, family)
+        } else {
+            egui::FontId::proportional(size)
+        }
+    }
+
+    // Called on the discovery worker for both the primary and each fallback face.
+    // A Latin Medium face says nothing about the weight of its CJK fallback.
+    fn apply(self, data: &mut FontData) {
+        let Ok(font) = skrifa::FontRef::from_index(data.bytes(), data.index) else {
+            return;
+        };
+        let target = f32::from(self.weight().0);
+        if let Some(axis) = font.axes().get_by_tag(skrifa::Tag::new(b"wght"))
+            && (axis.min_value()..=axis.max_value()).contains(&target)
+        {
+            data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", target)]);
+        } else {
+            data.tweak.embolden_em =
+                rebook_renderer::synthetic_embolden_em(font.attributes().weight.value(), target);
+        }
+    }
 }
 
 impl InterfaceFonts {
@@ -121,20 +180,24 @@ impl InterfaceFonts {
             Some((family, data))
         });
         let mut regular = Vec::new();
-        let mut bold = Vec::new();
+        for style in InterfaceWeight::ALL {
+            let mut names = Vec::new();
+            if let Some((family, regular_data)) = &selected {
+                let mut face = Face::query(&database, family, style.weight())
+                    .and_then(|face| face.data(&mut files))
+                    .unwrap_or_else(|| regular_data.clone());
+                style.apply(&mut face);
+                let name = format!("system-ui-{}-{family}", style.weight().0);
+                definitions.font_data.insert(name.clone(), Arc::new(face));
+                names.push(name);
+            }
+            definitions.families.insert(style.family(), names);
+        }
         if let Some((family, data)) = selected {
             let name = format!("system-ui-regular-{family}");
             definitions.font_data.insert(name.clone(), Arc::new(data));
             regular.push(name);
-            if let Some(data) = Face::query(&database, &family, fontdb::Weight::BOLD)
-                .and_then(|face| face.data(&mut files))
-            {
-                let name = format!("system-ui-bold-{family}");
-                definitions.font_data.insert(name.clone(), Arc::new(data));
-                bold.push(name);
-            }
         }
-        bold.extend(regular.clone());
         let mut monospace = mono.into_iter().collect::<Vec<_>>();
         monospace.extend(regular.clone());
         definitions
@@ -143,10 +206,6 @@ impl InterfaceFonts {
         definitions
             .families
             .insert(FontFamily::Monospace, monospace);
-        definitions.families.insert(
-            FontFamily::Name(egui_commonmark_backend::STRONG_FONT_FAMILY.into()),
-            bold,
-        );
         // The settings picker can use this same background discovery pass.
         // Keep only names once the font database is dropped.
         let families = database
@@ -204,10 +263,9 @@ pub(super) fn configure(
         // Until system faces arrive, egui 0.37 draws its missing-glyph marker.
         // Binding the Markdown family also makes first-frame headings safe.
         let mut bootstrap = FontDefinitions::empty();
-        bootstrap.families.insert(
-            FontFamily::Name(egui_commonmark_backend::STRONG_FONT_FAMILY.into()),
-            vec![],
-        );
+        for style in InterfaceWeight::ALL {
+            bootstrap.families.insert(style.family(), vec![]);
+        }
         ctx.set_fonts(bootstrap);
     }
     // Fallback lookups depend on the locale, not the reader's code font.
@@ -408,6 +466,46 @@ mod monospace_tests {
 #[cfg(test)]
 mod system_tests {
     use super::*;
+
+    #[test]
+    fn missing_weights_expand_cached_glyphs_without_changing_layout() {
+        let ctx = egui::Context::default();
+        let mut defs = FontDefinitions::default();
+        let regular = defs.font_data["Hack"].clone();
+        for style in InterfaceWeight::ALL {
+            let mut face = (*regular).clone();
+            style.apply(&mut face);
+            assert!(Arc::ptr_eq(&regular.font, &face.font));
+            let name = format!("test-{}", style.weight().0);
+            defs.font_data.insert(name.clone(), Arc::new(face));
+            defs.families.insert(style.family(), vec![name]);
+        }
+        ctx.set_fonts(defs);
+        ctx.run_ui(Default::default(), |ui| {
+            let [normal, medium, bold] = [
+                egui::FontId::monospace(24.),
+                InterfaceWeight::Medium.font(ui.ctx(), 24.),
+                InterfaceWeight::Bold.font(ui.ctx(), 24.),
+            ]
+            .map(|font| ui.painter().layout_no_wrap("H".into(), font, egui::Color32::BLACK));
+            assert_eq!(normal.size(), medium.size());
+            assert_eq!(normal.size(), bold.size());
+            let atlas = ui.ctx().fonts(|fonts| fonts.image());
+            let coverage = |text: &egui::Galley| {
+                let uv = text.rows[0].glyphs[0].uv_rect;
+                let mut sum = 0u32;
+                for y in uv.min[1]..uv.max[1] {
+                    for x in uv.min[0]..uv.max[0] {
+                        sum += u32::from(atlas[(usize::from(x), usize::from(y))].a());
+                    }
+                }
+                sum
+            };
+            assert!(coverage(&normal) < coverage(&medium));
+            assert!(coverage(&medium) < coverage(&bold));
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn system_fallback_renders_cjk_and_color_emoji_without_embedded_fonts() {

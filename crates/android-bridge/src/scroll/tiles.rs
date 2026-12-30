@@ -44,12 +44,30 @@ impl Strip {
         plan
     }
 
+    // Move whole rows only: the surrounding strip keeps its pixel grid and
+    // a reversal always has at least a tile of runway on the trailing side.
+    pub fn bias(&mut self, viewport: u32, scale: f32, velocity: f32, seconds: f32) {
+        let margin = self.height.saturating_sub(viewport) as f32 * 0.5;
+        let travel = super::fixed::lead(velocity * scale, seconds, margin);
+        let available = if travel > 0. {
+            -self.top * scale
+        } else {
+            self.top * scale + 2. * margin
+        };
+        if travel.abs() >= self.rows as f32 * 0.5 && available >= 2. * self.rows as f32 {
+            let step = if travel > 0. { 1 } else { -1 };
+            self.shift += step;
+            self.top += step as f32 * self.rows as f32 / scale;
+        }
+    }
+
     pub fn rasterize(
         &self,
         previous: Option<&Cache>,
         slices: &[Slice],
         distance: f64,
         scale: f32,
+        priority: Option<(f32, bool)>,
         mut paint: impl FnMut(f32, u32) -> Arc<MobilePage>,
     ) -> Arc<MobilePage> {
         let count = self.height / self.rows;
@@ -57,7 +75,8 @@ impl Strip {
             return paint(self.top, self.height);
         }
         let span = self.rows as f32 / scale;
-        let mut tiles = Vec::with_capacity(count as usize);
+        let mut tiles = vec![None; count as usize];
+        let mut missing = Vec::new();
         for row in 0..count {
             let top = self.top + row as f32 * span;
             let cached = previous.and_then(|old| {
@@ -81,10 +100,36 @@ impl Strip {
                 }
                 prior.next().is_none().then(|| Arc::clone(tile))
             });
-            tiles.push(cached.unwrap_or_else(|| paint(top, self.rows)));
+            if let Some(tile) = cached {
+                tiles[row as usize] = Some(tile);
+            } else {
+                missing.push((row, top));
+            }
         }
-        MobilePage::tiled(tiles)
+        if let Some((viewport, backward)) = priority {
+            missing.sort_by_key(|&(row, top)| priority_key(row, top, span, viewport, backward));
+        }
+        for (row, top) in missing {
+            tiles[row as usize] = Some(paint(top, self.rows));
+        }
+        MobilePage::tiled(tiles.into_iter().map(Option::unwrap).collect())
     }
+}
+
+// Paint visible tiles, then the leading edge, then any remaining trailing
+// tiles. Keep display order independent from work order, including reversals.
+fn priority_key(row: u32, top: f32, span: f32, viewport: f32, backward: bool) -> (u8, u32) {
+    let above = top + span <= 0.;
+    let below = top >= viewport;
+    let rank = if !above && !below {
+        0
+    } else if above == backward {
+        1
+    } else {
+        2
+    };
+    let reverse = if rank == 2 { !backward } else { backward };
+    (rank, if reverse { u32::MAX - row } else { row })
 }
 
 fn overlaps(page: &Slice, top: f32, span: f32) -> bool {
@@ -94,6 +139,36 @@ fn overlaps(page: &Slice, top: f32, span: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_rows_precede_leading_then_trailing_rows_on_reversal() {
+        for (backward, expected) in [(false, [2, 3, 4, 5, 1, 0]), (true, [3, 2, 1, 0, 4, 5])] {
+            let mut rows = [0, 1, 2, 3, 4, 5];
+            rows.sort_by_key(|&i| priority_key(i, i as f32 * 100. - 200., 100., 200., backward));
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn direction_bias_reuses_whole_rows_and_never_exposes_the_paper_edge() {
+        for (available, viewport) in [(5824, 2209), (900, 760), (2400, 2400)] {
+            for speed in [-5000., 0., 5000.] {
+                let scale = 2.625;
+                let mut strip = Strip::plan(available, viewport, scale, 0., None);
+                let before = strip.top;
+                strip.bias(viewport, scale, speed, 0.16);
+                assert!(strip.top <= 0.);
+                assert!(strip.top * scale + strip.height as f32 >= viewport as f32);
+                let delta = ((strip.top - before) * scale).round() as i32;
+                assert_eq!(delta, strip.shift * strip.rows as i32);
+                if available == 5824 && speed != 0. {
+                    assert_eq!(strip.shift, if speed > 0. { 1 } else { -1 });
+                } else if speed == 0. || available == viewport {
+                    assert_eq!(strip.shift, 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn physical_rows_cover_the_viewport_without_growing_the_budget() {

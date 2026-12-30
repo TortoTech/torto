@@ -108,7 +108,7 @@ private fun LazyListScope.noteEntries(notes:List<Annotation>,jump:(Annotation)->
             val note=chapter.first()
             Text(note.chapterTitle.ifBlank {
                 if(note.sectionIndex==UInt.MAX_VALUE)tr("未归类笔记","Other notes")
-                else tr("第 ${note.sectionIndex.toLong()+1} 节","Section ${note.sectionIndex.toLong()+1}")
+                else tr("第 {n} 节", "Section {n}", "${note.sectionIndex.toLong()+1}")
             },Modifier.padding(start=4.dp,top=12.dp,bottom=2.dp),fontSize=16.sp,fontWeight=FontWeight.Medium,color=MaterialTheme.colorScheme.onSurface,maxLines=1,overflow=TextOverflow.Ellipsis)
         }
         items(chapter,key={"note:${it.id}"}){note->NoteCard(note){jump(note)}}

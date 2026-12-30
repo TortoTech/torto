@@ -133,6 +133,28 @@
                             KeyPath='yes'/>
                     </Component>
 
+                    <Component Id='Hyphenation_de_1996' Guid='*'>
+                        <File Id='Hyphenation_de_1996_Notice' Source='assets\hyphenation\README_hyph_de-1996.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_en_GB' Guid='*'>
+                        <File Id='Hyphenation_en_GB_Notice' Source='assets\hyphenation\README_hyph_en_GB.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_en_US' Guid='*'>
+                        <File Id='Hyphenation_en_US_Notice' Source='assets\hyphenation\README_hyph_en_US.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_es' Guid='*'>
+                        <File Id='Hyphenation_es_Notice' Source='assets\hyphenation\README_hyph_es.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_fr' Guid='*'>
+                        <File Id='Hyphenation_fr_Notice' Source='assets\hyphenation\README_hyph_fr.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_pt' Guid='*'>
+                        <File Id='Hyphenation_pt_Notice' Source='assets\hyphenation\README_hyph_pt.txt' KeyPath='yes'/>
+                    </Component>
+                    <Component Id='Hyphenation_ru' Guid='*'>
+                        <File Id='Hyphenation_ru_Notice' Source='assets\hyphenation\README_hyph_ru.txt' KeyPath='yes'/>
+                    </Component>
+
                     <Component Id='binary0' Guid='*'>
                         <File
                             Id='exe0'
@@ -183,6 +205,9 @@
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.chm' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.lit' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.txt' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.md' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.markdown' Type='string' Value='Torto.Book'/>
+                        <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.mdz' Type='string' Value='Torto.Book'/>
                         <RegistryValue Root='HKLM' Key='Software\TortoTech\Torto\Capabilities\FileAssociations' Name='.pdf' Type='string' Value='Torto.Book'/>
 
                         <RegistryValue Root='HKCR' Key='Torto.Book' Type='string' Value='Torto e-book'/>
@@ -199,6 +224,9 @@
                         <RegistryValue Root='HKCR' Key='.chm\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.lit\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.txt\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.md\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.markdown\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
+                        <RegistryValue Root='HKCR' Key='.mdz\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                         <RegistryValue Root='HKCR' Key='.pdf\OpenWithProgids' Name='Torto.Book' Type='string' Value=''/>
                     </Component>
                 </Directory>
@@ -244,6 +272,13 @@
             -->
             <ComponentRef Id='License'/>
             <ComponentRef Id='NewCMFontNotices'/>
+            <ComponentRef Id='Hyphenation_de_1996'/>
+            <ComponentRef Id='Hyphenation_en_GB'/>
+            <ComponentRef Id='Hyphenation_en_US'/>
+            <ComponentRef Id='Hyphenation_es'/>
+            <ComponentRef Id='Hyphenation_fr'/>
+            <ComponentRef Id='Hyphenation_pt'/>
+            <ComponentRef Id='Hyphenation_ru'/>
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='InstallLocationRegistry'/>

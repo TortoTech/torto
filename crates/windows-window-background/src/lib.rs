@@ -178,12 +178,20 @@ pub use windows::{WindowBackground, monitor_work_area, set_outer_rect};
 mod frame;
 #[cfg(any(target_os = "windows", test))]
 mod maximize;
+#[cfg(any(target_os = "windows", test))]
+mod shadow;
 #[cfg(target_os = "windows")]
 pub use frame::{FrameLayout, WindowFrame, WindowPlacement};
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub mod instance;
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod reveal;
+#[cfg(target_os = "windows")]
+pub use reveal::reveal_in_explorer;
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -202,3 +210,7 @@ pub use allocation::{CountingAllocator, rust_allocation_bytes};
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub mod startup;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod graphics;

@@ -11,4 +11,4 @@ Terminal=false
 Categories=Office;Viewer;
 StartupWMClass=org.tortotech.torto
 StartupNotify=true
-MimeType=application/epub+zip;application/pdf;application/x-mobipocket-ebook;application/vnd.amazon.ebook;application/x-fictionbook+xml;application/vnd.comicbook+zip;application/x-cbz;application/vnd.ms-htmlhelp;application/x-chm;
+MimeType=text/markdown;text/x-markdown;application/epub+zip;application/pdf;application/x-mobipocket-ebook;application/vnd.amazon.ebook;application/x-fictionbook+xml;application/vnd.comicbook+zip;application/x-cbz;application/vnd.ms-htmlhelp;application/x-chm;

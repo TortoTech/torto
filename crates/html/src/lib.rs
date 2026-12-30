@@ -19,6 +19,7 @@ mod css_imports;
 mod decoration;
 mod font_size;
 mod fixed;
+pub use fixed::fixed_viewport;
 
 mod drop_caps;
 mod mathml;
@@ -543,6 +544,7 @@ pub fn parse_section_with_canvas(
         );
     }
     if let Some(output) = canvas {
+        parser.fixed_text.capture(root, &parser.blocks, &parser.styles);
         *output = Some(fixed::fixed_document(
             &document,
             &descriptor.href,
@@ -1256,6 +1258,17 @@ impl<'a> ReadingIrParser<'a> {
     }
 
     fn parse_node(&mut self, node: Node<'_, '_>) -> Result<(), HtmlError> {
+        let start = self.blocks.len();
+        self.parse_node_inner(node)?;
+        if self.styles.capture_fixed && !self.inside_hidden_content && !self.inside_breadcrumb
+            && let Some(blocks) = self.blocks.get(start..)
+        {
+            self.fixed_text.capture(node, blocks, &self.styles);
+        }
+        Ok(())
+    }
+
+    fn parse_node_inner(&mut self, node: Node<'_, '_>) -> Result<(), HtmlError> {
         let name = node.tag_name().name().to_ascii_lowercase();
         if matches!(name.as_str(), "style" | "head")
             || (name == "script" && math_tex_script_mode(node).is_none())
@@ -2205,6 +2218,7 @@ impl<'a> ReadingIrParser<'a> {
                     .sum();
                 let node_id = self.allocate_node();
                 let source = self.source_range(&node_id, text_len);
+                self.fixed_text.record(&collector, &source);
                 self.bind_pending_anchors(&source.start);
                 let authored_alignment = self.styles.table_cell_alignment(cell);
                 style.authored_alignment = authored_alignment;
@@ -3601,6 +3615,7 @@ fn collect_inline_node_with_block_boundaries(
             style.citation = true;
         }
         "u" => style.underline = true,
+        "s" | "del" | "strike" => style.strikethrough = true,
         "small" => {
             style.size_scale *= 0.85;
             style.inline_size_scale = Some(style.inline_size_scale.unwrap_or(1.0) * 0.85);
@@ -5142,14 +5157,15 @@ impl SimpleSelector {
             rest = tail;
         }
         while !rest.is_empty() {
-            let (kind, tail) = rest.split_at(1);
-            let (value, next) = take_css_identifier(tail)?;
-            match kind {
-                "." => selector.classes.push(value.to_owned()),
-                "#" => selector.id = Some(value.to_owned()),
-                _ => return None,
+            if let Some(tail) = rest.strip_prefix('.') {
+                let (value, next) = take_css_identifier(tail)?;
+                selector.classes.push(value.to_owned());
+                rest = next;
+            } else {
+                let (value, next) = take_css_identifier(rest.strip_prefix('#')?)?;
+                selector.id = Some(value.to_owned());
+                rest = next;
             }
-            rest = next;
         }
         Some(selector)
     }
@@ -5325,6 +5341,7 @@ fn apply_text_properties(
         .or_else(|| properties.get("text-decoration"))
     {
         style.underline = value.contains("underline");
+        style.strikethrough = value.contains("line-through");
     }
     if let Some(color) = properties.get("color").and_then(|value| css_color(value)) {
         style.color = color;
@@ -5365,7 +5382,14 @@ fn insert_declarations(
         if name == "font-size" && FontSize::parse(&value).is_none() {
             continue;
         }
-        if name == "margin" {
+        if name == "inset" {
+            if let Some((top, right, bottom, left)) = box_sides(&value) {
+                properties.insert("top".into(), top.to_owned());
+                properties.insert("right".into(), right.to_owned());
+                properties.insert("bottom".into(), bottom.to_owned());
+                properties.insert("left".into(), left.to_owned());
+            }
+        } else if name == "margin" {
             if let Some((top, right, bottom, left)) = box_sides(&value) {
                 properties.insert("margin-top".into(), top.to_owned());
                 properties.insert("margin-right".into(), right.to_owned());
@@ -5406,7 +5430,7 @@ fn take_css_identifier(input: &str) -> Option<(&str, &str)> {
     let end = input
         .char_indices()
         .find_map(|(index, character)| {
-            (!character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')).then_some(index)
+            (character.is_ascii() && !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')).then_some(index)
         })
         .unwrap_or(input.len());
     (end > 0).then(|| input.split_at(end))
@@ -7049,7 +7073,7 @@ mod tests {
         assert_eq!(run("American").style.language, TextLanguage::EnglishUs);
         assert_eq!(run("British").style.language, TextLanguage::EnglishGb);
         assert_eq!(run("manual").style.hyphenation, HyphenationMode::Manual);
-        assert_eq!(run("français").style.language, TextLanguage::Other);
+        assert_eq!(run("français").style.language, TextLanguage::French);
     }
 
     #[test]

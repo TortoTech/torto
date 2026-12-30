@@ -1126,6 +1126,7 @@ pub struct TextBrush {
     pub media_reference: Option<rebook_publication::media_references::MediaKind>,
     pub color: Rgba,
     pub underline: bool,
+    pub strikethrough: bool,
     pub baseline: TextBaseline,
     pub footnote_reference: bool,
     /// Stable identifier for all glyph runs produced by one semantic footnote marker.
@@ -1148,6 +1149,7 @@ impl TextBrush {
             ruby_inset: 0.0,
             color,
             underline,
+            strikethrough: false,
             baseline,
             footnote_reference: footnote_reference_group != 0,
             footnote_reference_group,
@@ -1192,6 +1194,25 @@ pub enum PageItem {
     Table(TablePlacement),
     Image(ImagePlacement),
     Separator(SeparatorPlacement),
+}
+
+impl PageItem {
+    pub fn content_bottom(&self) -> Option<f32> {
+        match self {
+            PageItem::FigureBody(body) => Some(body.y + body.height),
+            PageItem::Text(text) => text
+                .lines
+                .end
+                .checked_sub(1)
+                .and_then(|line| text.layout.get(line))
+                .map(|line| text.origin_y + line.metrics().block_max_coord),
+            PageItem::Quote(quote) => (!quote.continued_after).then_some(quote.y + quote.height),
+            PageItem::Image(image) => Some(image.visible_rect().y + image.visible_rect().height),
+            PageItem::Table(table) => Some(table.y + table.height),
+            PageItem::Fixed(c) => Some(c.bounds.y1 as f32),
+            PageItem::Separator(separator) => Some(separator.y + separator.height),
+        }
+    }
 }
 
 pub struct FigureBodyPlacement {
@@ -1455,6 +1476,7 @@ pub struct SeparatorPlacement {
 /// Stateful layout engine. Font discovery and shaping caches live for the reader session.
 pub struct LayoutEngine {
     fixed_faces: fixed::Faces,
+    fixed_box: Option<fixed::FlowBox>,
     formula_fonts: Vec<rebook_math::math::TextFont>,
     page_text_start: Option<PageTextStart>,
     font_context: FontContext,
@@ -1745,6 +1767,7 @@ impl LayoutEngine {
             raster_target: [2048, 2048],
             raster_generation: raster_cache::generation(),
             fixed_faces: Default::default(),
+            fixed_box: None,
             deferred_images: false,
             table_widths: table_widths::Cache::default(),
         }
@@ -2029,7 +2052,7 @@ impl LayoutEngine {
             .book()
             .sections
             .iter()
-            .position(|s| s.id == section.id && s.is_fixed_epub())
+            .position(|s| s.id == section.id && s.is_fixed_canvas())
             && let Some(layout) =
                 self.layout_fixed_document(source, index, viewport, reader_style)?
         {
@@ -2125,26 +2148,36 @@ impl LayoutEngine {
         viewport: LayoutViewport,
         reader_style: &ReaderStyle,
     ) -> Result<SectionLayout, LayoutError> {
+        let box_width = self.fixed_box.map(|b| b.width);
         let _timing = timing::stage(timing::TimingStage::Layout);
         // Quantize variants so minor window resizing does not fill the cache.
         let physical = |size: u32| {
             (((size as f32 * viewport.raster_scale).ceil() as u32).clamp(256, 4096)).div_ceil(256)
                 * 256
         };
-        self.raster_target = [physical(viewport.width), physical(viewport.height)];
+        self.raster_target = [
+            physical(viewport.width),
+            physical(self.fixed_box.map_or(viewport.height, |b| b.raster_height)),
+        ];
         self.publication_languages
             .clone_from(&source.book().metadata.languages);
         self.publication_writing_system = source.book().metadata.writing_system();
         let page_width = viewport.width as f32;
         let page_height = viewport.height as f32;
-        let geometry = resolve_page_geometry(page_width, page_height, reader_style);
+        let geometry = match box_width {
+            Some(width) => PageGeometry {
+                left: 0., top: 0., width, bottom: page_height,
+                visible_pages: 1, continuation_offset_x: 0.,
+            },
+            None => resolve_page_geometry(page_width, page_height, reader_style),
+        };
         let content_width = geometry.width;
         let visible_pages = geometry.visible_pages;
         let continuation_offset_x = geometry.continuation_offset_x;
 
-        let center_standalone_image = source.book().metadata.layout
-            == RenditionLayout::PrePaginated
-            || fragments_are_standalone_cover(fragments, source.book().cover.as_ref());
+        let center_standalone_image = box_width.is_none()
+            && (source.book().metadata.layout == RenditionLayout::PrePaginated
+                || fragments_are_standalone_cover(fragments, source.book().cover.as_ref()));
         let unified_reflow = reader_style.typesetting.mode == TypesettingMode::Unified
             && source.book().metadata.layout != RenditionLayout::PrePaginated;
         let media_start_offset = if unified_reflow {
@@ -2161,7 +2194,7 @@ impl LayoutEngine {
         );
         paginator.authored = reader_style.typesetting.mode == TypesettingMode::Book;
         paginator.media_start_offset = media_start_offset;
-        if reader_style.spread != SpreadMode::Scroll
+        if box_width.is_none() && reader_style.spread != SpreadMode::Scroll
             && source.book().metadata.layout == RenditionLayout::Reflowable
         {
             paginator.page_text_start = self.page_text_start.clone();
@@ -4569,6 +4602,9 @@ impl LayoutEngine {
         builder.push_default(StyleProperty::FontFamily(FontFamily::from(font_stack)));
         builder.push_default(StyleProperty::FontSize(typography.font_size));
         builder.push_default(StyleProperty::OverflowWrap(overflow_wrap));
+        if self.fixed_box.is_some_and(|b| b.nowrap) {
+            builder.push_default(StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap));
+        }
         let default_variations = optical_size_variations(typography.font_size);
         builder.push_default(StyleProperty::FontVariations(FontVariations::from(
             &default_variations,
@@ -4648,6 +4684,9 @@ impl LayoutEngine {
                 // Numbered reference icons follow the compact 8–12px footnote
                 // icon scale rather than the minimum body-text size.
                 (typography.font_size * span.style.size_scale).clamp(8.0, 12.0)
+            } else if self.fixed_box.is_some() {
+                // A scaled author frame can intentionally use very large type.
+                (typography.font_size * span.style.size_scale).clamp(0.01, 16384.)
             } else {
                 let max_scale = if span.style.drop_cap.is_some() { 6.0 } else { 3.0 };
                 (typography.font_size * span.style.size_scale.clamp(0.5, max_scale))
@@ -4672,6 +4711,7 @@ impl LayoutEngine {
             builder.push(
                 StyleProperty::Brush(TextBrush {
                     paint: span.style.paint,
+                    strikethrough: span.style.strikethrough,
                     ruby_inset: span.ruby.as_ref().map_or(0.0, |ruby| ruby.inset),
                     ..TextBrush::new(
                         span.style.color,

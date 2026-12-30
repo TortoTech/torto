@@ -16,6 +16,8 @@ use egui::{RichText, Vec2};
 use rebook_layout::{SpreadMode, TypesettingMode};
 use std::sync::Arc;
 
+mod preview;
+
 fn theme_icon(theme: &Theme) -> Icon {
     if theme.id == 0 {
         Icon::StandardTheme
@@ -37,12 +39,21 @@ enum Dialog {
     Changes(After),
     Name(Option<u64>, After),
 }
+impl Dialog {
+    fn preview_action(self) -> Option<After> {
+        match self {
+            Self::Changes(after) | Self::Name(None, after) => Some(after),
+            _ => None,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) profiles: Arc<Themes>,
     tab: Tab,
     managing_themes: bool,
     dialog: Option<Dialog>,
+    preview: Option<preview::Preview>,
     name: String,
     invalid: bool,
     focus: bool,
@@ -51,15 +62,23 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn dismiss(&mut self) -> bool {
         self.return_focus = matches!(self.dialog, Some(Dialog::Cache(_)));
+        self.preview = None;
         // Escape dismisses a confirmation before leaving the inline list.
         self.dialog.take().is_some() || std::mem::take(&mut self.managing_themes)
     }
     pub(super) fn close(&mut self) {
         self.dialog = None;
+        self.preview = None;
         self.managing_themes = false;
         self.return_focus = false;
     }
     fn open(&mut self, dialog: Dialog) {
+        // "Save as" keeps the same comparison, including its filter.
+        if !matches!((self.dialog, dialog),
+            (Some(Dialog::Changes(a)), Dialog::Name(None, b)) if a == b)
+        {
+            self.preview = dialog.preview_action().map(|_| preview::Preview::new(self.profiles.clone()));
+        }
         self.name.clear();
         self.invalid = false;
         self.focus = true;
@@ -173,84 +192,6 @@ fn switch_row(
     })
 }
 
-fn selector_text(ui: &Ui, name: &str, max_width: f32) -> Arc<egui::Galley> {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let mut job = egui::text::LayoutJob::simple_singleline(name.into(), font, palette().text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.));
-    ui.painter().layout_job(job)
-}
-
-fn selector_button(ui: &mut Ui, label: &str, selected: &str) -> egui::Response {
-    let p = palette();
-    let text = selector_text(ui, selected, ui.available_width() - 40.);
-    let size = Vec2::new(text.size().x + 40., (text.size().y + 8.).max(28.));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), label);
-        info.current_text_value = Some(selected.into());
-        info
-    });
-    let overlay = ui::action_fill(&response, false);
-    let fill = if overlay == egui::Color32::TRANSPARENT
-        && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response))
-    {
-        p.surface_muted
-    } else {
-        p.surface.blend(overlay)
-    };
-    ui.painter().rect(
-        rect,
-        10.,
-        fill,
-        egui::Stroke::new(1., p.border),
-        egui::StrokeKind::Inside,
-    );
-    let y = ui::visually_centered_text_y(rect.center().y, &text);
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 12., y), text, p.text);
-    ui::paint_icon(
-        ui,
-        egui::Rect::from_center_size(rect.right_center() - Vec2::new(17., 0.), Vec2::splat(16.)),
-        Icon::ChevronDown,
-        p.muted,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn selector_option(ui: &mut Ui, name: &str, selected: bool) -> egui::Response {
-    let p = palette();
-    let width = ui.available_width();
-    let title = selector_text(ui, name, width - 38.);
-    let truncated = title.elided;
-    let height = (title.size().y + 14.).max(40.);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::MenuItemRadio, ui.is_enabled(), selected, name)
-    });
-    ui.painter()
-        .rect_filled(rect, 10., ui::action_fill(&response, false));
-    let y = ui::visually_centered_text_y(rect.center().y, &title);
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 9., y), title, p.text);
-    if selected {
-        ui::paint_icon(
-            ui,
-            egui::Rect::from_center_size(
-                rect.right_center() - Vec2::new(17., 0.),
-                Vec2::splat(17.),
-            ),
-            Icon::Check,
-            p.text,
-        );
-    }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if truncated {
-        response.action_tip(name)
-    } else {
-        response
-    }
-}
-
 fn layout_selector<T: Copy + PartialEq>(
     ui: &mut Ui,
     label: &str,
@@ -260,36 +201,15 @@ fn layout_selector<T: Copy + PartialEq>(
     let (_, selected_name) = options.iter().find(|(value, _)| *value == current)?;
     let width = ui.available_width().min(160.);
     let button = control_row(ui, label, None, |ui| {
-        selector_button(ui, label, selected_name)
+        ui::selector::button(ui, label, selected_name, None)
     });
-    let frame = popup_frame(ui.style(), 1.).corner_radius(16);
-    let mut chosen = None;
-    let popup = egui::Popup::menu(&button)
-        .align(egui::emath::RectAlign::BOTTOM_END)
-        .align_alternatives(&[egui::emath::RectAlign::TOP_END])
-        .width(width)
-        .gap(5.)
-        .frame(frame);
-    let popup_id = popup.get_id();
-    popup.show(|ui| {
-        ui.set_width(width - frame.total_margin().sum().x);
-        ui.spacing_mut().item_spacing.y = 0.;
+    let mut chosen = current;
+    ui::selector::menu(&button, width, |ui| {
         for &(value, name) in options {
-            let selected = current == value;
-            if selector_option(ui, name, selected).clicked() {
-                if !selected {
-                    chosen = Some(value);
-                }
-                ui.close();
-            }
+            ui::selector::value(ui, &mut chosen, value, name);
         }
     });
-    let expanded = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    ui.ctx().accesskit_node_builder(button.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-        node.set_expanded(expanded);
-    });
-    chosen
+    (chosen != current).then_some(chosen)
 }
 
 // Move only local presentation state across an internal reload. In particular,
@@ -333,7 +253,7 @@ impl DesktopReader {
             self.close_overlay();
         }
     }
-    pub(super) fn text_settings_popup(&mut self, ctx: &egui::Context, _inset: f32) {
+    pub(super) fn text_settings_popup(&mut self, ctx: &egui::Context, right_inset: f32) {
         let open = self.ui.overlay == ReaderOverlay::TextSettings;
         let visible = ctx.animate_bool_with_time(
             egui::Id::unique("reader-text-settings-overlay-motion"),
@@ -349,7 +269,7 @@ impl DesktopReader {
         let top = super::egui_view::TOOLBAR_HEIGHT + 8.;
         let area = ui::modal_area(ctx, id).default_width(width).anchor(
             egui::Align2::RIGHT_TOP,
-            Vec2::new(-16., top - (1. - visible) * 8.),
+            super::chrome::toolbar_popup_offset(right_inset, visible),
         );
         let frame =
             popup_frame(&ctx.global_style(), visible).inner_margin(egui::Margin::symmetric(20, 16));
@@ -387,7 +307,7 @@ impl DesktopReader {
                 (Tab::Colors, lang.text("配色", "Colors")),
             ] {
                 let b = ui::sized_choice(ui, None, label, self.panel.tab == tab, Some(w), false);
-                if tab == Tab::Theme && self.panel.profiles.dirty() {
+                if tab == Tab::Theme && preview::has_changes(&self.panel.profiles) {
                     ui.painter().circle_filled(
                         b.rect.right_top() + Vec2::new(-10., 9.),
                         2.5,
@@ -544,20 +464,23 @@ impl DesktopReader {
             }
         }
         ui.add_space(LAYOUT_ROW_EXTRA_GAP);
-        let explanation = l.text(
+        let markdown = self.format.is_markdown();
+        let explanation = if markdown {
+            l.text("Markdown 仅使用内置排版", "Markdown uses built-in formatting only.")
+        } else { l.text(
             "当翻页模式选择「专注」时，仅能使用内置排版",
             "Focus mode only supports built-in formatting.",
-        );
+        ) };
         // Display the effective layout without overwriting the saved classic preference.
         let mut book =
-            fixed || (!focus && self.configured_typesetting.mode == TypesettingMode::Book);
+            fixed || (!markdown && !focus && self.configured_typesetting.mode == TypesettingMode::Book);
         let disabled_reason = if fixed {
             Some(l.text(
                 "固定版式仅能使用书籍排版",
                 "Fixed pages use the book’s formatting.",
             ))
         } else {
-            focus.then_some(explanation)
+            (focus || markdown).then_some(explanation)
         };
         if switch_row(
             ui,
@@ -662,7 +585,7 @@ impl DesktopReader {
     fn themes_tab(&mut self, ui: &mut Ui, scroll: egui::ScrollArea, body_height: f32) {
         let l = self.language;
         let themes = self.panel.profiles.clone();
-        let dirty = themes.dirty();
+        let dirty = preview::has_changes(&themes);
 
         // Keep the actions reachable even when the theme list fills the window.
         let height = control_height(ui);
@@ -670,7 +593,6 @@ impl DesktopReader {
         let scroll =
             scroll.max_height((body_height - height - gap - ui.spacing().item_spacing.y).max(1.));
         let managing = self.panel.managing_themes;
-        let temp = dirty && themes.selected == 0;
         if managing {
             scroll.id_salt("reading-theme-management").show_rows(
                 ui,
@@ -685,7 +607,7 @@ impl DesktopReader {
                 },
             );
         } else {
-            scroll.show(ui, |ui| self.theme_choices(ui, &themes, temp));
+            scroll.show(ui, |ui| self.theme_choices(ui, &themes, dirty));
         }
         ui.add_space(gap);
         ui.horizontal(|ui| {
@@ -807,7 +729,8 @@ impl DesktopReader {
         );
     }
 
-    fn theme_choices(&mut self, ui: &mut Ui, themes: &Themes, temp: bool) {
+    fn theme_choices(&mut self, ui: &mut Ui, themes: &Themes, dirty: bool) {
+        let temp = dirty && themes.selected == 0;
         let l = self.language;
         let custom = l.text("自定义", "Custom");
         let standard = l.text("标准", "Standard");
@@ -841,7 +764,7 @@ impl DesktopReader {
                         && !selected
                         && let Some(id) = id
                     {
-                        if themes.dirty() {
+                        if dirty {
                             self.panel.open(Dialog::Changes(After::Switch(id)))
                         } else {
                             self.edit_profiles(|t| t.select(id))
@@ -862,12 +785,41 @@ impl DesktopReader {
         self.request_settings_change(ReaderSettingsChange::Profiles(Arc::new(themes)));
     }
     fn reading_dialog(&mut self, ctx: &egui::Context, dialog: Dialog) {
+        let mut refreshed = false;
+        if let Some(after) = dialog.preview_action() {
+            let preview = self.panel.preview.as_mut().expect("save dialog has a preview");
+            match preview.sync(&self.panel.profiles, after) {
+                preview::Sync::Current => {}
+                preview::Sync::Updated => refreshed = true,
+                preview::Sync::Obsolete => {
+                    self.panel.dismiss();
+                    self.show_notice(self.language.text(
+                        "主题已变更，请重新选择。",
+                        "Themes have changed. Please select a theme again.",
+                    ).into());
+                    return;
+                }
+            }
+        }
         let id = egui::Id::unique("reader-theme-action");
         let focus = std::mem::take(&mut self.panel.focus);
+        let frame = popup_frame(&ctx.global_style(), 1.).inner_margin(20);
         let response = ui::modal(ctx, id, 0.24)
-            .frame(popup_frame(&ctx.global_style(), 1.).inner_margin(20))
+            .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width((ui::overlay_rect(ctx).width() - 68.).clamp(160., 344.));
+                let screen = ui::overlay_rect(ctx);
+                let width = if self.panel.preview.is_some() {
+                    ui::interface_size(540.).max(540.) - frame.total_margin().sum().x
+                } else {
+                    344.
+                };
+                ui.set_width((screen.width() - 68.).clamp(160., width));
+                ui.set_max_height((screen.height() - 68.).max(160.));
+                // Ignore a click or Enter meant for the previous snapshot.
+                if refreshed {
+                    ctx.request_repaint();
+                    ui.disable();
+                }
                 ui.spacing_mut().item_spacing = Vec2::new(8., 14.);
                 self.render_dialog(ui, ctx, dialog, focus);
             });
@@ -901,11 +853,11 @@ impl DesktopReader {
                 });
             }
             Dialog::Name(rename, after) => {
-                ui.heading(if rename.is_some() {
-                    l.text("重命名主题", "Rename theme")
+                if let Some(preview) = &self.panel.preview {
+                    preview.heading(ui, l, dialog);
                 } else {
-                    l.text("保存新主题", "Save new theme")
-                });
+                    ui.heading(l.text("重命名主题", "Rename theme"));
+                }
                 let entry = ui::singleline_field(
                     ui,
                     ui.available_width(),
@@ -922,12 +874,15 @@ impl DesktopReader {
                         l.text("请输入不同的主题名称。", "Choose a different name."),
                     );
                 }
+                if let Some(preview) = &mut self.panel.preview {
+                    preview.show(ui, l, control_height(ui));
+                }
                 ui::dialog_actions(ui, |ui| {
                     let confirm = ui::dialog_action_button(ui, l.text("确定", "OK"), true);
                     if ui::dialog_action_button(ui, cancel, false).clicked() {
                         self.panel.dismiss();
                     } else if confirm.clicked()
-                        || (entry.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || (entry.enabled() && entry.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         let name = self.panel.name.trim().to_string();
                         if !p.name_ok(&name, rename) {
@@ -950,35 +905,25 @@ impl DesktopReader {
                 });
             }
             Dialog::Changes(after) => {
-                let stay = after == After::Stay;
-                // Standard is read-only, and a theme pending deletion can only be copied.
-                let can_update = p.selected != 0 && !matches!(after, After::Delete(_));
-                ui.label(if stay {
-                    l.text("更新当前主题，或另存为新主题。", "Update this theme or save a copy.")
-                } else {
-                    l.text("保存当前修改？", "Save the current changes?")
-                });
-                ui::dialog_actions(ui, |ui| {
-                    let save = if stay { l.text("更新", "Update") } else { l.text("保存", "Save") };
-                    if can_update && ui::dialog_action_button(ui, save, true).clicked() {
+                use preview::Action;
+                let preview = self.panel.preview.as_mut().expect("save dialog has a preview");
+                match preview.changes(ui, l, after) {
+                    Some(Action::Update) => {
                         let mut themes = (*p).clone();
                         themes.update();
                         self.finish_theme(themes, after);
                     }
-                    if ui::dialog_action_button(ui, l.text("另存为", "Save as"), !can_update).clicked() {
-                        self.panel.open(Dialog::Name(None, after));
-                    }
-                    if !stay && ui::dialog_action_button(ui, l.text("不保存", "Discard"), false).clicked() {
+                    Some(Action::Copy) => self.panel.open(Dialog::Name(None, after)),
+                    Some(Action::Discard) => {
                         if let After::Delete(id) = after {
                             self.panel.open(Dialog::Delete(id))
                         } else {
                             self.finish_theme((*p).clone(), after)
                         }
                     }
-                    if ui::dialog_action_button(ui, cancel, false).clicked() {
-                        self.panel.dismiss();
-                    }
-                });
+                    Some(Action::Cancel) => { self.panel.dismiss(); }
+                    None => {}
+                }
             }
             Dialog::Delete(target) => {
                 if let Some(theme) = p.list.iter().find(|t| t.id == target) {
@@ -1281,7 +1226,7 @@ mod tests {
                     },
                     |ui| {
                         rect = if selector {
-                            selector_button(ui, "Focus style", "Highlight")
+                            ui::selector::button(ui, "Focus style", "Highlight", None)
                         } else {
                             ui::settings_action_button(ui, "Highlight", false, None)
                         }
@@ -1373,6 +1318,7 @@ mod tests {
                         "Save current settings"
                             | "Manage themes"
                             | "Exit management"
+                            | "Filter"
                             | "name field"
                             | "Cancel"
                             | "OK"
@@ -1590,6 +1536,30 @@ mod tests {
             assert_eq!(cancel.center().y, confirm.center().y);
         };
         check_name_dialog(&mut reader);
+        let preview = frame(&mut reader, vec![]);
+        let bounds = ctx.memory(|m| m.area_rect(egui::Id::unique("reader-theme-action"))).unwrap();
+        assert!((bounds.width() - 540.).abs() < 1., "theme preview bounds: {bounds:?}");
+        for label in ["Based on “Standard”", "Before", "After", "Filter", "Brightness"] {
+            assert!(preview.contains_key(label), "missing {label}");
+        }
+        assert!(!preview.contains_key("Page turning"));
+        assert!(preview["100%"].right() < preview["70%"].left());
+        assert!(!preview.contains_key("Changes") && !preview.contains_key("All settings"));
+        assert!(preview["Before"].right() < preview["After"].left());
+        assert!(preview["After"].right() < preview["Filter"].left());
+        assert!((preview["Filter"].center().y - preview["After"].center().y).abs() < 3.);
+        let show_all = |reader: &mut DesktopReader| {
+            let menu = click(reader, "Filter");
+            assert!(menu["All"].bottom() < menu["Modified"].top());
+            let result = click(reader, "All");
+            assert!(!result.contains_key("All") && !result.contains_key("Modified"));
+            assert!(result.contains_key("Page turning") && result.contains_key("Focus"));
+            result
+        };
+        let all = show_all(&mut reader);
+        let all_bounds = ctx.memory(|m| m.area_rect(egui::Id::unique("reader-theme-action"))).unwrap();
+        assert_eq!(all_bounds.width(), bounds.width());
+        assert!(all["OK"].bottom() < 650.);
         reader.panel.name = "Evening".into();
         click(&mut reader, "OK");
         let saved = apply_profiles(&mut reader);
@@ -1600,6 +1570,12 @@ mod tests {
         // destination in a single settings change, without another prompt.
         Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 75;
         click(&mut reader, "Standard");
+        let switching = frame(&mut reader, vec![]);
+        assert!(!switching.contains_key("Page turning"), "new previews must start on Modified");
+        assert!(switching.contains_key("Unsaved changes to “Evening”"));
+        assert!(switching.contains_key("Switch to “Standard”"));
+        assert!(switching.contains_key("70%") && switching.contains_key("75%"));
+        assert!(!switching.contains_key("100%"));
         click(&mut reader, "Save");
         assert!(reader.panel.dialog.is_none(), "Save prompted again");
         apply_profiles(&mut reader);
@@ -1620,8 +1596,13 @@ mod tests {
 
         Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 80;
         click(&mut reader, "Standard");
+        show_all(&mut reader);
         click(&mut reader, "Save as");
         check_name_dialog(&mut reader);
+        assert!(frame(&mut reader, vec![]).contains_key("Page turning"));
+        click(&mut reader, "Filter");
+        let filtered = click(&mut reader, "Modified");
+        assert!(!filtered.contains_key("Page turning") && filtered.contains_key("Brightness"));
         click(&mut reader, "Cancel");
         assert!(reader.panel.dialog.is_none());
         assert!(reader.take_settings_change_request().is_none());
@@ -1634,8 +1615,23 @@ mod tests {
         assert_eq!(managing["Exit management"].x_range(), manage.x_range());
         click(&mut reader, "Exit management");
         click(&mut reader, "Save current settings");
+        let changes = frame(&mut reader, vec![]);
+        assert!(!changes.contains_key("Page turning") && changes.contains_key("Brightness"));
+        assert!(changes.contains_key("Update “Evening”") && changes.contains_key("After"));
+        // A second window changes the shared draft while the button is down.
+        let pos = changes["Update"].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut reader, vec![egui::Event::PointerMoved(pos), press(true)]);
+        Arc::make_mut(&mut reader.panel.profiles).draft.brightness = 85;
+        frame(&mut reader, vec![press(false)]);
+        assert!(reader.take_settings_change_request().is_none());
+        let refreshed = frame(&mut reader, vec![]);
+        assert!(refreshed.contains_key("85%") && !refreshed.contains_key("80%"));
         click(&mut reader, "Update");
         assert!(!apply_profiles(&mut reader).contains_key("Save current settings"));
+        assert_eq!(reader.panel.profiles.selected_theme().unwrap().values.brightness, 85);
         click(&mut reader, "Manage themes");
         let actions = frame(&mut reader, vec![]);
         assert!(reader.panel.managing_themes && reader.panel.dialog.is_none());
@@ -1656,6 +1652,7 @@ mod tests {
         click(&mut reader, Icon::Pencil.name());
         assert!(reader.panel.dialog == Some(Dialog::Name(Some(id), After::Stay)));
         check_name_dialog(&mut reader);
+        assert!(!frame(&mut reader, vec![]).contains_key("Filter"));
         assert_eq!(reader.panel.name, "Evening");
         click(&mut reader, "Cancel");
         click(&mut reader, Icon::Trash2.name());
@@ -1832,7 +1829,7 @@ mod tests {
         let mut epub = open("TORTO_FIXED_BOOK");
         let pdf = open("TORTO_PDF_ZOOM_BOOK");
         let mut flow = open("TORTO_FLOW_BOOK");
-        assert!(epub.fixed_epub());
+        assert!(epub.fixed_canvas());
         assert!(flow.is_focus_mode());
         check_header(&mut epub, 28.0);
         check_header(&mut flow, 28.0);

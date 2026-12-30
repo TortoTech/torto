@@ -76,13 +76,13 @@ pub fn references(text: &str) -> Vec<MediaReference> {
         // Rust regex intentionally has no lookaround; suffix boundaries are checked below.
         let num = NUMBER;
         Regex::new(&format!(
-            r"(?i)(figures?|figs?\.?|tables?|tab\.?|图片|图表|插图|图版|表格|图|表)\s*({num})"
+            r"(?i)(figures?|figuras?|figs?\.?|abbildung(?:en)?|abb\.?|рисунок|рис\.?|tables?|tableaux?|tablas?|tabelas?|tabelle[n]?|таблица|табл\.?|quadros?|tab\.?|图片|圖片|图表|圖表|插圖|插图|图版|圖版|表格|图|圖|図|表)\s*({num})"
         ))
         .unwrap()
     });
     static NEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"(?i)^\s*(?:、|,|，|and\b|及|和|与)\s*({})",
+            r"(?i)^\s*(?:、|,|，|(?:and|et|und|y|e|и)\b|及|和|与|與)\s*({})",
             NUMBER
         ))
         .unwrap()
@@ -105,8 +105,12 @@ pub fn references(text: &str) -> Vec<MediaReference> {
         {
             end -= 1;
         }
-        let label = capture.get(1).unwrap().as_str().to_ascii_lowercase();
-        let kind = if label.starts_with("tab") || label.starts_with('表') {
+        let label = capture.get(1).unwrap().as_str().to_lowercase();
+        let kind = if label.starts_with("tab")
+            || label.starts_with("табл")
+            || label.starts_with("quadro")
+            || label.starts_with('表')
+        {
             MediaKind::Table
         } else {
             MediaKind::Figure
@@ -160,7 +164,7 @@ fn equation_references(text: &str) -> Vec<MediaReference> {
     });
     static NEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"(?i)^\s*(?:、|,|，|and\b|及|和|与)\s*[（(]\s*({NUMBER})\s*[）)]"
+            r"(?i)^\s*(?:、|,|，|(?:and|et|und|y|e|и)\b|及|和|与|與)\s*[（(]\s*({NUMBER})\s*[）)]"
         ))
         .unwrap()
     });

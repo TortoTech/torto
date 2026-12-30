@@ -141,9 +141,8 @@ pub fn localized_release_notes(markdown: &str, language: AppLanguage) -> &str {
     };
 
     let localized = match language.resolved() {
-        AppLanguage::SimplifiedChinese => chinese.trim(),
-        AppLanguage::English => english.trim(),
-        AppLanguage::System => unreachable!(),
+        AppLanguage::SimplifiedChinese | AppLanguage::TraditionalChinese => chinese.trim(),
+        _ => english.trim(),
     };
     if localized.is_empty() {
         markdown

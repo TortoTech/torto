@@ -51,7 +51,7 @@ pub(crate) struct FeedbackFeature {
     locked: bool,
     focus_input: bool,
     draft: Option<Draft>,
-    editor: Option<(Kind, String, Vec<model::Screenshot>)>,
+    editor: Option<(Kind, String, Vec<model::Screenshot>, Option<rebook_app_core::feedback::ebook::Ebook>)>,
     available_section_archive: Option<model::SectionArchive>,
     include_section_archive: bool,
     seed: Option<OpenContext>,
@@ -97,6 +97,7 @@ impl FeedbackFeature {
                 draft.payload.kind,
                 draft.payload.description,
                 draft.payload.screenshots,
+                draft.payload.ebook,
             ));
         }
         self.image_task.cancel();
@@ -127,10 +128,14 @@ impl FeedbackFeature {
                 if restored {
                     self.include_section_archive = self.available_section_archive.is_some();
                 } else {
-                    if let Some((kind, description, screenshots)) = self.editor.take() {
+                    if let Some((kind, description, screenshots, ebook)) = self.editor.take()
+                        && (draft.payload.description.is_empty() || !description.trim().is_empty()
+                            || !screenshots.is_empty() || ebook.is_some())
+                    {
                         draft.payload.kind = kind;
                         draft.payload.description = description;
                         draft.payload.screenshots = screenshots;
+                        draft.payload.ebook = ebook;
                     }
                     draft.payload.section_archive =
                         if draft.payload.kind == Kind::Bug && self.include_section_archive {
@@ -298,10 +303,10 @@ impl FeedbackFeature {
         if matches!(source, screenshots::Source::Clipboard(_)) {
             // The same clipboard can expose both image pixels and a filename/URL.
             // Delay egui's text paste until the worker decides which representation wins.
-            self.pasted_image = Some(message.result.as_ref().map_or(true, |images| !images.is_empty()));
+            self.pasted_image = Some(message.result.as_ref().map_or(true, |result| !result.images.is_empty()));
         }
         match message.result {
-            Ok(images) => {
+            Ok(screenshots::Attachments { images, ebook }) => {
                 let Some(draft) = &mut self.draft else { return };
                 if !restoring
                     && (self.locked
@@ -309,6 +314,13 @@ impl FeedbackFeature {
                 {
                     self.image_error = Some("limit".into());
                     return;
+                }
+                if let Some(book) = ebook {
+                    if draft.payload.ebook.is_some() {
+                        self.image_error = Some("ebook_limit".into());
+                        return;
+                    }
+                    draft.payload.ebook = Some(book);
                 }
                 for image in images {
                     if !restoring {
@@ -446,7 +458,7 @@ impl FeedbackFeature {
                                 });
                                 ui.add_space(10.0);
                                 let hint = if draft.payload.kind == Kind::Bug {
-                                    language.text("发生了什么？如何重现？你期望出现什么结果？", "What happened? How can we reproduce it? What did you expect?")
+                                    language.text("发生了什么？如何重现？你期望出现什么结果？\n若涉及电子书打开问题、加载问题，请在附件添加电子书，这样问题会被更快解决。", "What happened? How can we reproduce it? What did you expect?\nIf a book won’t open or load, attach it to help us resolve the issue faster.")
                                 } else { language.text("希望增加什么功能？它能解决什么问题？", "What feature would help, and what problem would it solve?") };
                                 let hint = format!("{hint}\n{}", language.text("至少 10 个非空白字符", "At least 10 non-whitespace characters"));
                                 let editor = description_editor(ui, &mut draft.payload.description, &hint);
@@ -465,9 +477,9 @@ impl FeedbackFeature {
                                     if view.clicked() && !delete.clicked() { preview_index = Some(index); }
                                     if delete.clicked() { remove = Some(index); }
                                 }
-                                if draft.payload.screenshots.len() < screenshots::MAX_IMAGES {
+                                if draft.payload.screenshots.len() < screenshots::MAX_IMAGES || draft.payload.ebook.is_none() {
                                     let pending = self.image_task.is_pending();
-                                    if ui.add_enabled_ui(!self.locked && !pending, |ui| screenshot_add_button(ui, pending, language.text("添加截图", "Add screenshots"))).inner.clicked() {
+                                    if ui.add_enabled_ui(!self.locked && !pending, |ui| screenshot_add_button(ui, pending, language.text("添加附件（图片或电子书）", "Add attachments (images or ebooks)"))).inner.clicked() {
                                         self.image_error = None;
                                         self.image_task.begin(screenshots::Source::Pick);
                                     }
@@ -477,9 +489,26 @@ impl FeedbackFeature {
                                 let _ = self.thumbnails.remove(index);
                                 draft.payload.screenshots.remove(index);
                             }
+                            if let Some(book) = &draft.payload.ebook {
+                                let label = book.label();
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(label);
+                                    if ui.add_enabled_ui(!self.locked && !self.image_task.is_pending(), |ui|
+                                        dialog_action_button(ui, language.text("移除电子书", "Remove ebook"), false)
+                                    ).inner.clicked() {
+                                        draft.payload.ebook = None;
+                                        self.image_error = None;
+                                    }
+                                });
+                            }
                             if let Some(error) = &self.image_error {
                                 ui.colored_label(palette().error, if error == "limit" {
                                     language.text("最多添加三张截图，请先移除已有截图。", "Attach up to three screenshots. Remove an image first.")
+                                } else if error == "ebook_limit" {
+                                    language.text("最多添加一本电子书。", "Attach at most one ebook.")
+                                } else if error == "ebook" {
+                                    language.text("请选择支持的电子书文件，大小不超过 32 MiB。", "Choose a supported ebook up to 32 MiB.")
                                 } else { language.text("无法读取截图，请选择有效的图片文件。", "Could not read this screenshot. Choose a valid image file.") });
                             }
                             if draft.payload.kind == Kind::Bug && self.available_section_archive.is_some() {
@@ -740,6 +769,7 @@ fn prepare(mut seed: OpenContext, restore: bool) -> Result<Output, String> {
         );
     }
     let mut draft = rebook_app_core::feedback::store::new_draft(seed.context)?;
+    draft.payload.description = seed.initial_description;
     draft.payload.section_archive = section_archive;
     Ok(Output::Ready(draft, false))
 }
@@ -803,28 +833,24 @@ fn save_draft(path:&std::path::Path,draft:&Draft)->std::io::Result<()> {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let (width, height, scale) = rebook_windows_window_background::graphics::display();
+    #[cfg(not(windows))]
+    let (width, height, scale) = (1, 1, 1.0);
     let context = model::Context {
         source: "shelf".into(),
         app: model::App {
             version: env!("CARGO_PKG_VERSION").into(),
         },
-        os: model::Os {
-            name: std::env::consts::OS.into(),
-            version: "unknown".into(),
-            arch: std::env::consts::ARCH.into(),
-        },
-        display: model::Display {
-            width: 1,
-            height: 1,
-            scale: 1.0,
-        },
+        os: collect_os(),
+        display: model::Display { width, height, scale },
         book: None,
         location: None,
         reader: None,
     };
     let mut draft = rebook_app_core::feedback::store::new_draft(context)?;
     draft.payload.kind = model::Kind::Bug;
-    draft.payload.description = format!("Startup failure: {error}");
+    draft.payload.description = clipped(&format!("Startup failure: {error}"), 5000);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

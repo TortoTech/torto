@@ -24,9 +24,15 @@ use rebook_layout::{
 };
 use rebook_publication::{Rgba, SourceAnchor, SourceRange, TextBaseline};
 
-// Vello expands already-positioned outlines in display units, so this does not
-// alter Parley's advances or chosen line breaks.
-const SYNTHETIC_EMBOLDEN_EM: f64 = 0.025;
+/// Outline expansion per em for missing weight, shared by the reader and UI.
+/// Regular to Bold adds 2.5% on each axis. Never thin a heavier face or
+/// exceed the reader's full synthetic bold for a light fallback.
+pub fn synthetic_embolden_em(actual: f32, requested: f32) -> f64 {
+    if !actual.is_finite() || !requested.is_finite() {
+        return 0.0;
+    }
+    0.025 * (f64::from(requested - actual) / 300.0).clamp(0.0, 1.0)
+}
 
 /// Inactive focus content is blended toward its paper on every platform.
 pub const FOCUS_INACTIVE_OPACITY: f64 = 0.45;
@@ -447,9 +453,25 @@ impl PageDisplayList {
         patch: Option<(&ImageData, Rect, Color)>,
         focused_ranges: Option<&[SourceRange]>,
     ) -> Vec<ImageData> {
+        self.paint_image_layer_for_device(
+            scene, offset_x, clip, patch, focused_ranges, Affine::IDENTITY,
+        )
+    }
+
+    /// `to_device` includes only transforms applied *after* recording this scene.
+    /// Fixed images need the final pixel grid even when replay happens later.
+    pub fn paint_image_layer_for_device(
+        &self,
+        scene: &mut impl PaintScene,
+        offset_x: f32,
+        clip: Option<Rect>,
+        patch: Option<(&ImageData, Rect, Color)>,
+        focused_ranges: Option<&[SourceRange]>,
+        to_device: Affine,
+    ) -> Vec<ImageData> {
         let transform = Affine::translate((f64::from(offset_x), 0.0));
         if !self.fixed.is_empty() {
-            return self.paint_fixed(scene, transform, clip, |r| r.best_ready());
+            return self.paint_fixed(scene, transform, to_device, clip, |r| r.best_ready());
         }
         let focused_owners: Vec<u64> = focused_ranges
             .map(|ranges| {
@@ -629,8 +651,10 @@ impl PageDisplayList {
                     if command.interactive
                         && command.bounds.contains(point)
                         && self.fixed.get(index).is_none_or(|state| {
+                            let local = state.transform.inverse() * point;
                             Rect::new(0., 0., command.width as f64, command.height as f64)
-                                .contains(command.transform.inverse() * point)
+                                .contains(command.transform.inverse() * local)
+                                && command.clip.is_none_or(|clip| clip.contains(local))
                                 && state
                                     .clips
                                     .iter()
@@ -1258,6 +1282,25 @@ impl PageDisplayList {
         fills
     }
 
+    /// IDs that actually change color when a mobile focus strip is reused.
+    pub fn focus_color_owners(&self) -> impl Iterator<Item = u64> + '_ {
+        self.commands
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::Image(image) => image
+                    .source
+                    .as_ref()
+                    .map(rebook_publication::source_block_identity),
+                DisplayCommand::Glyphs(glyphs) if glyphs.is_accent_link => glyphs.source_owner,
+                _ => None,
+            })
+            .chain(
+                self.footnote_regions
+                    .iter()
+                    .filter_map(|r| r.reference_owner),
+            )
+    }
+
     /// Replay a clipped bitmap on a worker. Resolve images at the point of
     /// use so later cache evictions cannot leave holes in a completed bitmap.
     /// The clip is specified in page coordinates, before scaling/translation.
@@ -1267,13 +1310,27 @@ impl PageDisplayList {
         transform: Affine,
         clip: Rect,
         foreground_only: bool,
+        resolve: impl FnMut(&rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage>,
+    ) {
+        self.paint_worker_content(scene, transform, clip, foreground_only, None, resolve);
+    }
+
+    /// Color is applied before the native paper mask. Only the host applies
+    /// opacity, so inactive markers remain as readable as the surrounding text.
+    pub fn paint_worker_content(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        clip: Rect,
+        foreground_only: bool,
+        focus: Option<(&[u64], Color)>,
         mut resolve: impl FnMut(&rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage>,
     ) {
         if !foreground_only {
             self.paint_background_with_transform(scene, transform);
         }
         if !self.fixed.is_empty() {
-            self.paint_fixed(scene, transform, Some(clip), resolve);
+            self.paint_fixed(scene, transform, Affine::IDENTITY, Some(clip), resolve);
             return;
         }
         for command in &self.commands {
@@ -1284,13 +1341,33 @@ impl PageDisplayList {
                     if image.bounds.intersect(clip).is_zero_area() {
                         continue;
                     }
-                    if let Some(request) = &image.deferred {
-                        if let Some(data) = resolve(request).and_then(ImageCommand::raster_data) {
-                            image.paint_data(scene, transform, data);
-                        }
-                    } else {
-                        image.paint_ready(scene, transform);
+                    let inactive = focus.is_some_and(|(owners, _)| {
+                        !image.source.as_ref().is_some_and(|range| {
+                            owners.contains(&rebook_publication::source_block_identity(range))
+                        })
+                    });
+                    if inactive && let Some(data) = image.grayscale.get() {
+                        image.paint_data(scene, transform, data.clone());
+                        continue;
                     }
+                    let data = match &image.deferred {
+                        Some(request) => resolve(request).and_then(ImageCommand::raster_data),
+                        None => image.ready_data(),
+                    };
+                    if let Some(data) = data {
+                        let data = if inactive {
+                            image.grayscale_from(data)
+                        } else {
+                            data
+                        };
+                        image.paint_data(scene, transform, data);
+                    }
+                }
+                DisplayCommand::Glyphs(glyphs) if glyphs.is_accent_link => {
+                    let color = focus.map_or(glyphs.color, |(owners, ink)| {
+                        glyphs.focus_color(owners, ink)
+                    });
+                    glyphs.paint_in_color(scene, transform, color);
                 }
                 _ => command.paint(scene, transform),
             }
@@ -1397,19 +1474,7 @@ impl PageDisplayList {
                     .as_ref()
                     .is_some_and(|owner| focused_owners.contains(owner))
             {
-                scene.draw_glyphs(
-                    &glyphs.font,
-                    glyphs.font_size,
-                    true,
-                    &glyphs.normalized_coords,
-                    glyphs.embolden,
-                    Fill::NonZero,
-                    body_color,
-                    1.0,
-                    transform * glyphs.transform,
-                    glyphs.glyph_transform,
-                    glyphs.glyphs.iter().copied(),
-                );
+                glyphs.paint_in_color(scene, transform, body_color);
             }
         }
     }
@@ -1429,29 +1494,7 @@ impl PageDisplayList {
         for command in &self.commands {
             match command {
                 DisplayCommand::Glyphs(glyphs) => {
-                    let override_color = if glyphs.is_accent_link
-                        && !glyphs
-                            .source_owner
-                            .as_ref()
-                            .is_some_and(|owner| focused_owners.contains(owner))
-                    {
-                        body_color
-                    } else {
-                        glyphs.color
-                    };
-                    scene.draw_glyphs(
-                        &glyphs.font,
-                        glyphs.font_size,
-                        true,
-                        &glyphs.normalized_coords,
-                        glyphs.embolden,
-                        Fill::NonZero,
-                        override_color,
-                        1.0,
-                        transform * glyphs.transform,
-                        glyphs.glyph_transform,
-                        glyphs.glyphs.iter().copied(),
-                    );
+                    glyphs.paint_in_color(scene, transform, glyphs.focus_color(&focused_owners, body_color));
                 }
                 DisplayCommand::Rule(_) => command.paint(scene, transform),
                 _ => {}
@@ -1669,7 +1712,26 @@ impl PageDisplayList {
         self.paint_footnote_icons_transformed(scene,color,transform);
     }
     pub fn paint_footnote_icons_transformed(&self,scene:&mut impl PaintScene,color:Color,transform:Affine) {
-        for footnote in &self.footnote_regions { paint_footnote_region(scene, footnote, color, transform); }
+        self.paint_worker_markers(scene, color, transform, None);
+    }
+
+    pub fn paint_worker_markers(
+        &self,
+        scene: &mut impl PaintScene,
+        color: Color,
+        transform: Affine,
+        focus: Option<(&[u64], Color)>,
+    ) {
+        for footnote in &self.footnote_regions {
+            let ink = focus
+                .filter(|(owners, _)| {
+                    !footnote
+                        .reference_owner
+                        .is_some_and(|owner| owners.contains(&owner))
+                })
+                .map_or(color, |(_, body)| body);
+            paint_footnote_region(scene, footnote, ink, transform);
+        }
     }
 
     /// Returns the source-backed paragraph owning a semantic footnote icon.
@@ -1866,7 +1928,7 @@ impl PageDisplayList {
 
     fn paint_content_with_transform(&self, scene: &mut impl PaintScene, transform: Affine) {
         if !self.fixed.is_empty() {
-            self.paint_fixed(scene, transform, None, |r| r.ready());
+            self.paint_fixed(scene, transform, Affine::IDENTITY, None, |r| r.ready());
             return;
         }
         for command in &self.commands {
@@ -2824,6 +2886,32 @@ enum DisplayCommand {
     Rule(RuleCommand),
 }
 
+impl GlyphCommand {
+    fn focus_color(&self, owners: &[u64], body: Color) -> Color {
+        if self.is_accent_link && !self.source_owner.is_some_and(|id| owners.contains(&id)) {
+            body
+        } else {
+            self.color
+        }
+    }
+
+    fn paint_in_color(&self, scene: &mut impl PaintScene, page_transform: Affine, color: Color) {
+        scene.draw_glyphs(
+            &self.font,
+            self.font_size,
+            true,
+            &self.normalized_coords,
+            self.embolden,
+            Fill::NonZero,
+            color,
+            1.0,
+            page_transform * self.transform,
+            self.glyph_transform,
+            self.glyphs.iter().copied(),
+        );
+    }
+}
+
 impl DisplayCommand {
     fn paints_below_source_overlays(&self) -> bool {
         matches!(
@@ -2834,19 +2922,7 @@ impl DisplayCommand {
 
     fn paint(&self, scene: &mut impl PaintScene, page_transform: Affine) {
         match self {
-            Self::Glyphs(command) => scene.draw_glyphs(
-                &command.font,
-                command.font_size,
-                true,
-                &command.normalized_coords,
-                command.embolden,
-                Fill::NonZero,
-                command.color,
-                1.0,
-                page_transform * command.transform,
-                command.glyph_transform,
-                command.glyphs.iter().copied(),
-            ),
+            Self::Glyphs(command) => command.paint_in_color(scene, page_transform, command.color),
             Self::Image(command) => {
                 command.paint_ready(scene, page_transform);
             }
@@ -2958,30 +3034,31 @@ impl ImageCommand {
         if let Some(cached) = self.grayscale.get() {
             return Some(cached.clone());
         }
-        let data = self.ready_data()?;
-        Some(
-            self.grayscale
-                .get_or_init(|| {
-                    let src = data.data.as_ref();
-                    let mut dst = Vec::with_capacity(src.len());
-                    for px in src.chunks_exact(4) {
-                        let y = (0.2126 * f32::from(px[0])
-                            + 0.7152 * f32::from(px[1])
-                            + 0.0722 * f32::from(px[2]))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                        dst.extend_from_slice(&[y, y, y, px[3]]);
-                    }
-                    ImageData {
-                        data: Blob::from(dst),
-                        format: ImageFormat::Rgba8,
-                        alpha_type: ImageAlphaType::Alpha,
-                        width: data.width,
-                        height: data.height,
-                    }
-                })
-                .clone(),
-        )
+        Some(self.grayscale_from(self.ready_data()?))
+    }
+
+    fn grayscale_from(&self, data: ImageData) -> ImageData {
+        self.grayscale
+            .get_or_init(|| {
+                let src = data.data.as_ref();
+                let mut dst = Vec::with_capacity(src.len());
+                for px in src.chunks_exact(4) {
+                    let y = (0.2126 * f32::from(px[0])
+                        + 0.7152 * f32::from(px[1])
+                        + 0.0722 * f32::from(px[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                    dst.extend_from_slice(&[y, y, y, px[3]]);
+                }
+                ImageData {
+                    data: Blob::from(dst),
+                    format: ImageFormat::Rgba8,
+                    alpha_type: ImageAlphaType::Alpha,
+                    width: data.width,
+                    height: data.height,
+                }
+            })
+            .clone()
     }
 
     fn paint_ready_grayscale(
@@ -3035,16 +3112,21 @@ pub struct DisplayListCompiler;
 
 impl DisplayListCompiler {
     pub fn compile(&self, page: &PageLayout) -> PageDisplayList {
+        self.compile_with_budget(page, &mut 4096)
+    }
+
+    // A single tile budget covers the entire page, including CSS subtrees.
+    fn compile_with_budget(&self, page: &PageLayout, budget: &mut usize) -> PageDisplayList {
         let content_top = page.items.iter().filter_map(page_item_top).reduce(f32::min);
         let content_bottom = page
             .items
             .iter()
-            .filter_map(page_item_bottom)
+            .filter_map(PageItem::content_bottom)
             .reduce(f32::max);
         let mut commands = Vec::new();
         let mut fixed = Vec::new();
         let mut paper = None;
-        let cells = decoration::page(&mut commands, page);
+        let cells = decoration::fragments(&mut commands, &page.decorations, budget);
         let mut text_regions = Vec::new();
         let mut inline_content_regions = Vec::new();
         let mut table_regions = Vec::new();
@@ -3060,8 +3142,7 @@ impl DisplayListCompiler {
             match item {
                 PageItem::Fixed(canvas) => {
                     paper = Some((canvas.bounds, canvas.original_width));
-                    fixed = fixed::compile(canvas, &mut commands);
-                    fixed::regions(canvas, &mut text_regions);
+                    fixed = fixed::compile(canvas, &mut commands, &mut text_regions, budget);
                 }
                 PageItem::FigureBody(body) => {
                     figure_regions.push(FigureRegion {
@@ -3371,23 +3452,6 @@ fn page_item_top(item: &PageItem) -> Option<f32> {
         PageItem::Table(table) => Some(table.y),
         PageItem::Fixed(c) => Some(c.bounds.y0 as f32),
         PageItem::Separator(separator) => Some(separator.y),
-    }
-}
-
-fn page_item_bottom(item: &PageItem) -> Option<f32> {
-    match item {
-        PageItem::FigureBody(body) => Some(body.y + body.height),
-        PageItem::Text(text) => text
-            .lines
-            .end
-            .checked_sub(1)
-            .and_then(|line| text.layout.get(line))
-            .map(|line| text.origin_y + line.metrics().block_max_coord),
-        PageItem::Quote(quote) => (!quote.continued_after).then_some(quote.y + quote.height),
-        PageItem::Image(image) => Some(image.visible_rect().y + image.visible_rect().height),
-        PageItem::Table(table) => Some(table.y + table.height),
-        PageItem::Fixed(c) => Some(c.bounds.y1 as f32),
-        PageItem::Separator(separator) => Some(separator.y + separator.height),
     }
 }
 
@@ -3962,19 +4026,24 @@ fn compile_text_commands(
                     && brush.color.blue > brush.color.green.saturating_add(10),
             }));
 
-            if brush.underline {
-                let metrics = run.font_metrics();
-                let y = f64::from(
-                    glyph_run.baseline() + baseline_offset - metrics.underline_offset
-                        + metrics.underline_size / 2.0,
-                ) + f64::from(text.origin_y);
+            let decoration = |offset: f32, size: f32| {
+                let y = f64::from(glyph_run.baseline() + baseline_offset - offset + size / 2.0)
+                    + f64::from(text.origin_y);
                 let x = f64::from(glyph_run.offset() + text.origin_x);
-                commands.push(DisplayCommand::Rule(RuleCommand {
+                DisplayCommand::Rule(RuleCommand {
                     start: (x, y),
                     end: (x + f64::from(glyph_run.advance()), y),
-                    width: f64::from(metrics.underline_size.max(1.0)),
+                    width: f64::from(size.max(1.0)),
                     color: color(brush.color),
-                }));
+                })
+            };
+            if brush.underline {
+                let metrics = run.font_metrics();
+                commands.push(decoration(metrics.underline_offset, metrics.underline_size));
+            }
+            if brush.strikethrough {
+                let metrics = run.font_metrics();
+                commands.push(decoration(metrics.strikethrough_offset, metrics.strikethrough_size));
             }
         }
     }
@@ -3984,7 +4053,7 @@ fn synthetic_embolden(enabled: bool, font_size: f32) -> Vec2 {
     if !enabled || !font_size.is_finite() || font_size <= 0.0 {
         return Vec2::ZERO;
     }
-    let amount = f64::from(font_size) * SYNTHETIC_EMBOLDEN_EM;
+    let amount = f64::from(font_size) * synthetic_embolden_em(400., 700.);
     Vec2::new(amount, amount)
 }
 
@@ -4004,6 +4073,10 @@ mod tests {
 
     #[test]
     fn synthetic_bold_uses_two_and_a_half_percent_em_outline_expansion() {
+        assert_eq!(synthetic_embolden_em(500., 500.), 0.);
+        assert_eq!(synthetic_embolden_em(700., 500.), 0.);
+        assert_eq!(synthetic_embolden_em(400., 500.), 0.025 / 3.);
+        assert_eq!(synthetic_embolden_em(300., 700.), 0.025);
         let regular = synthetic_embolden(false, 20.0);
         let bold = synthetic_embolden(true, 20.0);
 
@@ -4292,6 +4365,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4303,6 +4377,7 @@ mod tests {
                 media_reference: None,
                 color: Rgba::BLACK,
                 underline: false,
+                strikethrough: false,
                 baseline: TextBaseline::Superscript,
                 footnote_reference: true,
                 footnote_reference_group: 1,
@@ -4434,6 +4509,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4534,6 +4610,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4597,6 +4674,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4696,6 +4774,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4783,6 +4862,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -4875,6 +4955,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -5175,6 +5256,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,
@@ -5371,6 +5453,7 @@ mod tests {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,

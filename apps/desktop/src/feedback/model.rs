@@ -19,6 +19,7 @@ impl SectionPayload {
 #[derive(Clone)]
 pub(crate) struct OpenContext {
     pub context: Context,
+    pub initial_description: String,
     // Used only by the preparation worker to determine PDF text source. Never uploaded.
     pub pdf_id: Option<String>,
     pub section_payload: Option<SectionPayload>,
@@ -48,6 +49,7 @@ impl OpenContext {
                 location: None,
                 reader: None,
             },
+            initial_description: String::new(),
             pdf_id: None,
             section_payload: None,
         }

@@ -1,4 +1,4 @@
-use crate::ui::ActionTipExt as _;
+use crate::ui::{ActionTipExt as _, selector};
 use egui::{Align2, Color32, Response, RichText, Vec2};
 
 
@@ -7,7 +7,7 @@ use super::{
 };
 use crate::plugins::{
     AiModelConfig, AiProviderKind, PdfOcrProviderKind, PluginSettings, ReasoningEffort,
-    TARGET_LANGUAGE_ENGLISH, TARGET_LANGUAGE_SIMPLIFIED_CHINESE, TARGET_LANGUAGE_SYSTEM,
+    TARGET_LANGUAGE_SYSTEM,
     TranslationMode,
 };
 use crate::preferences::{
@@ -859,6 +859,30 @@ fn about_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
     });
 }
 
+// Keep the settings grid aligned while sharing the reader's selector visuals.
+fn settings_selector(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt,
+    width: f32,
+    selected: impl AsRef<str>,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    let selected = selected.as_ref();
+    let button = ui
+        .push_id(id_salt, |ui| {
+            selector::button(ui, selected, selected, Some(width))
+        })
+        .inner;
+    selector::menu(&button, width, |ui| {
+        let screen = ui.ctx().content_rect();
+        let space = (button.rect.top() - screen.top()).max(screen.bottom() - button.rect.bottom());
+        egui::ScrollArea::vertical()
+            .max_height((space - 32.).clamp(80., 320.))
+            .auto_shrink([false, true])
+            .show(ui, content);
+    });
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "reader preferences are rendered as one cohesive settings grid"
@@ -873,7 +897,8 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 settings_choice_row(ui, |ui| {
                     for theme in [AppTheme::System, AppTheme::Light, AppTheme::Dark] {
                         let (glyph, label) = theme_option(state.draft_language, theme);
-                        if choice_icon_button(ui, glyph, label, state.draft_theme == theme).clicked()
+                        if choice_icon_button(ui, glyph, label, state.draft_theme == theme)
+                            .clicked()
                         {
                             state.draft_theme = theme;
                             crate::ui::set_theme(ui.ctx(), theme);
@@ -888,30 +913,26 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 settings_row_control_sized(ui, SETTINGS_FONT_SELECT_WIDTH, |ui| {
                     let follow_system_label =
                         state.draft_language.text("跟随系统", "Follow system");
-                    egui::ComboBox::from_id_salt("settings-language")
-                        .width(SETTINGS_FONT_SELECT_WIDTH)
-                        .selected_text(match state.draft_language {
+                    settings_selector(
+                        ui,
+                        "settings-language",
+                        SETTINGS_FONT_SELECT_WIDTH,
+                        match state.draft_language {
                             AppLanguage::System => follow_system_label,
-                            AppLanguage::SimplifiedChinese => "简体中文",
-                            AppLanguage::English => "English",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
+                            lang => lang.name(),
+                        },
+                        |ui| {
+                            selector::value(
+                                ui,
                                 &mut state.draft_language,
                                 AppLanguage::System,
                                 follow_system_label,
                             );
-                            ui.selectable_value(
-                                &mut state.draft_language,
-                                AppLanguage::SimplifiedChinese,
-                                "简体中文",
-                            );
-                            ui.selectable_value(
-                                &mut state.draft_language,
-                                AppLanguage::English,
-                                "English",
-                            );
-                        });
+                            for lang in rebook_app_core::preferences::LANGUAGES {
+                                selector::value(ui, &mut state.draft_language, lang, lang.name());
+                            }
+                        },
+                    );
                 });
                 ui.end_row();
 
@@ -936,11 +957,15 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
 
                 for (label, value) in [
                     (
-                        state.draft_language.text("在新窗口打开书籍", "Open books in a new window"),
+                        state
+                            .draft_language
+                            .text("在新窗口打开书籍", "Open books in a new window"),
                         &mut state.draft_open_books_in_new_window,
                     ),
                     (
-                        state.draft_language.text("自动隐藏鼠标", "Auto-hide cursor"),
+                        state
+                            .draft_language
+                            .text("自动隐藏鼠标", "Auto-hide cursor"),
                         &mut state.draft_auto_hide_cursor,
                     ),
                 ] {
@@ -948,7 +973,12 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     settings_row_control_sized(ui, SETTINGS_SELECT_WIDTH, |ui| {
                         let toggle = toggle_switch(ui, value);
                         toggle.widget_info(|| {
-                            egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *value, label)
+                            egui::WidgetInfo::selected(
+                                egui::Role::Switch,
+                                ui.is_enabled(),
+                                *value,
+                                label,
+                            )
                         });
                     });
                     ui.end_row();
@@ -1107,31 +1137,22 @@ fn ai_provider_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                     settings_row_label(ui, language.text("提供商", "Provider"));
                     settings_row_control_sized(ui, 360.0, |ui| {
                         let mut selected_kind = provider.kind;
-                        egui::ComboBox::from_id_salt(("ai-provider-kind", &provider.id))
-                            .width(SETTINGS_SELECT_WIDTH)
-                            .selected_text(ai_provider_kind_label(language, selected_kind))
-                            .show_ui(ui, |ui| {
-                                let search_id = ui.scope_id().with("provider-search");
-                                let mut search = ui
-                                    .data_mut(|data| data.get_temp::<String>(search_id))
-                                    .unwrap_or_default();
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut search)
-                                        .hint_text(language.text("搜索供应商", "Search providers")),
-                                );
-                                ui.data_mut(|data| data.insert_temp(search_id, search.clone()));
-                                let search = search.trim().to_lowercase();
+                        settings_selector(
+                            ui,
+                            ("ai-provider-kind", &provider.id),
+                            SETTINGS_SELECT_WIDTH,
+                            ai_provider_kind_label(language, selected_kind),
+                            |ui| {
                                 for kind in AiProviderKind::ALL {
-                                    if !kind.matches_search(&search) {
-                                        continue;
-                                    }
-                                    ui.selectable_value(
+                                    selector::value(
+                                        ui,
                                         &mut selected_kind,
                                         kind,
                                         ai_provider_kind_label(language, kind),
                                     );
                                 }
-                            });
+                            },
+                        );
                         if can_remove_provider
                             && icon_button(ui, Icon::Trash2)
                                 .action_tip(language.text("删除服务", "Remove provider"))
@@ -1255,29 +1276,29 @@ fn provider_models_selector(
             language.text("个模型", "models")
         ),
     };
-    let mut options = std::collections::BTreeSet::new();
-    if let Some(models) = fetched_models {
-        options.extend(models.iter().cloned());
-    }
-    options.extend(
-        selected_models
-            .iter()
-            .map(|model| model.id.trim().to_owned())
-            .filter(|model| !model.is_empty()),
-    );
-    let mut options: Vec<String> = options.into_iter().collect();
-    options.sort_by(|a, b| {
-        let sa = selected_models.iter().any(|c| c.id == *a);
-        let sb = selected_models.iter().any(|c| c.id == *b);
-        sb.cmp(&sa).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-    });
-    egui::ComboBox::from_id_salt(("ai-provider-models", provider_id))
-        .width(SETTINGS_MODEL_SELECT_WIDTH)
-        .truncate()
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
-            ui.set_min_width(SETTINGS_MODEL_SELECT_WIDTH);
+    settings_selector(
+        ui,
+        ("ai-provider-models", provider_id),
+        SETTINGS_MODEL_SELECT_WIDTH,
+        selected_text,
+        |ui| {
+            let mut options = std::collections::BTreeSet::new();
+            if let Some(models) = fetched_models {
+                options.extend(models.iter().cloned());
+            }
+            options.extend(
+                selected_models
+                    .iter()
+                    .map(|model| model.id.trim().to_owned())
+                    .filter(|model| !model.is_empty()),
+            );
+            let mut options: Vec<String> = options.into_iter().collect();
+            options.sort_by(|a, b| {
+                let sa = selected_models.iter().any(|c| c.id == *a);
+                let sb = selected_models.iter().any(|c| c.id == *b);
+                sb.cmp(&sa)
+                    .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            });
             if loading {
                 ui.horizontal(|ui| {
                     ui.add(crate::ui::LoadingSpinner::new());
@@ -1297,9 +1318,7 @@ fn provider_models_selector(
                 let selected = selected_models
                     .iter()
                     .any(|candidate| candidate.id == model);
-                let response = ui
-                    .selectable_label(selected, &model)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let response = selector::multi_option(ui, &model, selected);
                 if response.clicked() {
                     if selected {
                         if selected_models.len() > 1 {
@@ -1310,7 +1329,8 @@ fn provider_models_selector(
                     }
                 }
             }
-        });
+        },
+    );
     let refresh_requested = crate::ui::spinning_icon_button(ui, Icon::RefreshCw, loading)
         .action_tip(if loading {
             language.text("正在刷新模型列表…", "Refreshing model list…")
@@ -1319,9 +1339,7 @@ fn provider_models_selector(
         })
         .clicked()
         && !loading;
-    if !loading
-        && let Some(error) = error
-    {
+    if !loading && let Some(error) = error {
         hint_icon(ui, Icon::AlertCircle, palette().error, error);
     }
     refresh_requested
@@ -1404,24 +1422,28 @@ fn web_search_settings(
     };
     let previous = selected;
     settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
-        egui::ComboBox::from_id_salt("web-search-provider")
-            .width(SETTINGS_MODEL_SELECT_WIDTH)
-            .selected_text(selected.map_or(
+        settings_selector(
+            ui,
+            "web-search-provider",
+            SETTINGS_MODEL_SELECT_WIDTH,
+            selected.map_or(
                 language.text("\u{5b98}\u{65b9}\u{670d}\u{52a1}", "Official service"),
                 SearchKind::label,
-            ))
-            .show_ui(ui, |ui| {
+            ),
+            |ui| {
                 if official {
-                    ui.selectable_value(
+                    selector::value(
+                        ui,
                         &mut selected,
                         None,
                         language.text("\u{5b98}\u{65b9}\u{670d}\u{52a1}", "Official service"),
                     );
                 }
                 for kind in SearchKind::ALL {
-                    ui.selectable_value(&mut selected, Some(kind), kind.label());
+                    selector::value(ui, &mut selected, Some(kind), kind.label());
                 }
-            });
+            },
+        );
     });
     ui.end_row();
     if selected != previous {
@@ -1526,18 +1548,22 @@ fn ocr_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
 
                 settings_row_label(ui, language.text("提供商", "Provider"));
                 settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
-                    egui::ComboBox::from_id_salt("pdf-ocr-provider")
-                        .width(SETTINGS_MODEL_SELECT_WIDTH)
-                        .selected_text(settings.pdf_ocr_provider.label())
-                        .show_ui(ui, |ui| {
+                    settings_selector(
+                        ui,
+                        "pdf-ocr-provider",
+                        SETTINGS_MODEL_SELECT_WIDTH,
+                        settings.pdf_ocr_provider.label(),
+                        |ui| {
                             for provider in PdfOcrProviderKind::ALL {
-                                ui.selectable_value(
+                                selector::value(
+                                    ui,
                                     &mut settings.pdf_ocr_provider,
                                     provider,
                                     provider.label(),
                                 );
                             }
-                        });
+                        },
+                    );
                 });
                 ui.end_row();
 
@@ -1545,40 +1571,49 @@ fn ocr_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
                     match settings.pdf_ocr_provider {
                         PdfOcrProviderKind::PaddleOcr => {
-                            egui::ComboBox::from_id_salt("paddle-ocr-model")
-                                .width(SETTINGS_MODEL_SELECT_WIDTH)
-                                .selected_text(&settings.paddle_ocr_model)
-                                .show_ui(ui, |ui| {
+                            settings_selector(
+                                ui,
+                                "paddle-ocr-model",
+                                SETTINGS_MODEL_SELECT_WIDTH,
+                                settings.paddle_ocr_model.clone(),
+                                |ui| {
                                     for model in [
                                         "PaddleOCR-VL-1.6",
                                         "PaddleOCR-VL-1.5",
                                         "PaddleOCR-VL",
                                         "PP-StructureV3",
                                     ] {
-                                        ui.selectable_value(
+                                        selector::value(
+                                            ui,
                                             &mut settings.paddle_ocr_model,
                                             model.to_owned(),
                                             model,
                                         );
                                     }
-                                });
+                                },
+                            );
                         }
                         PdfOcrProviderKind::MinerU => {
-                            egui::ComboBox::from_id_salt("mineru-ocr-model")
-                                .width(SETTINGS_MODEL_SELECT_WIDTH)
-                                .selected_text(&settings.mineru_model)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
+                            settings_selector(
+                                ui,
+                                "mineru-ocr-model",
+                                SETTINGS_MODEL_SELECT_WIDTH,
+                                settings.mineru_model.clone(),
+                                |ui| {
+                                    selector::value(
+                                        ui,
                                         &mut settings.mineru_model,
                                         "vlm".into(),
                                         "VLM",
                                     );
-                                    ui.selectable_value(
+                                    selector::value(
+                                        ui,
                                         &mut settings.mineru_model,
                                         "pipeline".into(),
                                         "Pipeline",
                                     );
-                                });
+                                },
+                            );
                         }
                     }
                 });
@@ -1658,32 +1693,34 @@ fn translation_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
 
+                let target=&mut settings.target_language;
+                let languages = rebook_app_core::preferences::LANGUAGES.map(AppLanguage::code);
+                let custom=state.custom_target || (target!=TARGET_LANGUAGE_SYSTEM && !languages.contains(&target.as_str()));
+                let custom_label=language.text("自定义语言","Custom language");
                 settings_row_label(ui, language.text("翻译为", "Translate to"));
                 settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
-                    let selected_language =
-                        target_language_label(&settings.target_language, language);
-                    egui::ComboBox::from_id_salt("translation-target")
-                        .width(SETTINGS_MODEL_SELECT_WIDTH)
-                        .selected_text(selected_language)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut settings.target_language,
-                                TARGET_LANGUAGE_SYSTEM.into(),
-                                language.text("跟随系统", "Follow system"),
-                            );
-                            ui.selectable_value(
-                                &mut settings.target_language,
-                                TARGET_LANGUAGE_SIMPLIFIED_CHINESE.into(),
-                                "简体中文",
-                            );
-                            ui.selectable_value(
-                                &mut settings.target_language,
-                                TARGET_LANGUAGE_ENGLISH.into(),
-                                "English",
-                            );
-                        });
+                    let label=if custom {custom_label.to_owned()} else {target_language_label(target,language)};
+                    settings_selector(ui,"translation-target",SETTINGS_MODEL_SELECT_WIDTH,label,|ui|{
+                        for value in std::iter::once(TARGET_LANGUAGE_SYSTEM).chain(languages){
+                            if selector::option(ui,&target_language_label(value,language),!custom && target==value).clicked(){
+                                *target=value.into();
+                                state.custom_target=false;
+                            }
+                        }
+                        if selector::option(ui,custom_label,custom).clicked() && !custom{
+                            state.custom_target=true;
+                            target.clear();
+                        }
+                    });
                 });
                 ui.end_row();
+                if custom {
+                    settings_row_label(ui,custom_label);
+                    settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
+                        text_field_sized_with_hint(ui,target,false,SETTINGS_MODEL_SELECT_WIDTH,language.text("输入语言","Enter a language"));
+                    });
+                    ui.end_row();
+                }
 
                 settings_row_label(ui, language.text("提取术语", "Extract terms"));
                 settings_row_control_sized(ui, 44.0, |ui| {
@@ -1736,14 +1773,22 @@ fn reasoning_effort_selector(
     if !levels.contains(selected) {
         *selected = ReasoningEffort::Default;
     }
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(SETTINGS_MODEL_SELECT_WIDTH)
-        .selected_text(reasoning_effort_label(language, *selected))
-        .show_ui(ui, |ui| {
+    settings_selector(
+        ui,
+        id_salt,
+        SETTINGS_MODEL_SELECT_WIDTH,
+        reasoning_effort_label(language, *selected),
+        |ui| {
             for &effort in levels {
-                ui.selectable_value(selected, effort, reasoning_effort_label(language, effort));
+                selector::value(
+                    ui,
+                    selected,
+                    effort,
+                    reasoning_effort_label(language, effort),
+                );
             }
-        });
+        },
+    );
 }
 
 fn configured_model_options(settings: &PluginSettings) -> Vec<ConfiguredModel> {
@@ -1801,11 +1846,12 @@ fn configured_model_selector(
             || language.text("请选择模型", "Select a model").into(),
             |option| format!("{} / {}", option.provider_name, option.model),
         );
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(SETTINGS_MODEL_SELECT_WIDTH)
-        .truncate()
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
+    settings_selector(
+        ui,
+        id_salt,
+        SETTINGS_MODEL_SELECT_WIDTH,
+        selected_text,
+        |ui| {
             if options.is_empty() {
                 ui.weak(language.text(
                     "请先在 AI 提供商中添加模型",
@@ -1816,16 +1862,13 @@ fn configured_model_selector(
                 let selected =
                     option.provider_id == *selected_provider && option.model == *selected_model;
                 let label = format!("{} / {}", option.provider_name, option.model);
-                if ui
-                    .selectable_label(selected, label)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                if selector::option(ui, &label, selected).clicked() {
                     selected_provider.clone_from(&option.provider_id);
                     selected_model.clone_from(&option.model);
                 }
             }
-        });
+        },
+    );
 }
 
 fn font_family_selector(
@@ -1835,40 +1878,38 @@ fn font_family_selector(
     font_families: &[String],
     language: Option<AppLanguage>,
 ) {
-    let popup_state_id = ui.make_persistent_id((id_salt, "popup-was-open"));
-    let was_open = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(popup_state_id).unwrap_or(false));
     let selected_text =
         crate::fonts::family_label(ui.ctx(), &font_family_label(selected, language));
-    let response = egui::ComboBox::from_id_salt(id_salt)
-        .width(SETTINGS_FONT_SELECT_WIDTH)
-        .truncate()
-        .selected_text(selected_text)
-        .show_ui(ui, |ui| {
-            for family in font_families {
-                let is_selected = *selected == *family;
-                let response = ui
-                    .selectable_value(
-                        selected,
-                        family.clone(),
-                        crate::fonts::family_label(ui.ctx(), &font_family_label(family, language)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.clicked() {
+    let button = ui
+        .push_id(id_salt, |ui| {
+            selector::button(
+                ui,
+                &selected_text,
+                &selected_text,
+                Some(SETTINGS_FONT_SELECT_WIDTH),
+            )
+        })
+        .inner;
+    let opening = button.clicked();
+    selector::menu(&button, SETTINGS_FONT_SELECT_WIDTH, |ui| {
+        let height = selector::option_height(ui);
+        let mut scroll = egui::ScrollArea::vertical()
+            .max_height(280.)
+            .auto_shrink([false, true]);
+        if opening && let Some(index) = font_families.iter().position(|name| name == selected) {
+            scroll = scroll.vertical_scroll_offset(((index as f32 + 0.5) * height - 140.).max(0.));
+        }
+        scroll.show_rows(ui, height, font_families.len(), |ui, range| {
+            for family in &font_families[range] {
+                let name =
+                    crate::fonts::family_label(ui.ctx(), &font_family_label(family, language));
+                if selector::option(ui, &name, *selected == *family).clicked() {
+                    selected.clone_from(family);
                     crate::fonts::request_family(ui.ctx(), family);
-                }
-                if !was_open && is_selected {
-                    response.scroll_to_me(Some(egui::Align::Center));
                 }
             }
         });
-    let combo_response = response
-        .response
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let is_open = egui::ComboBox::is_open(ui.ctx(), combo_response.id);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(popup_state_id, is_open));
+    });
 }
 
 fn font_family_label(family: &str, language: Option<AppLanguage>) -> String {
@@ -1938,18 +1979,22 @@ fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &
                 settings_row_label(ui, language.text("提供商", "Provider"));
                 settings_row_control_sized(ui, 324.0, |ui| {
                     let mut selected_provider = settings.provider;
-                    egui::ComboBox::from_id_salt("cloud-provider")
-                        .width(SETTINGS_MODEL_SELECT_WIDTH)
-                        .selected_text(cloud_provider_kind_label(language, selected_provider))
-                        .show_ui(ui, |ui| {
+                    settings_selector(
+                        ui,
+                        "cloud-provider",
+                        SETTINGS_MODEL_SELECT_WIDTH,
+                        cloud_provider_kind_label(language, selected_provider),
+                        |ui| {
                             for provider in CloudProviderKind::ALL {
-                                ui.selectable_value(
+                                selector::value(
+                                    ui,
                                     &mut selected_provider,
                                     provider,
                                     cloud_provider_kind_label(language, provider),
                                 );
                             }
-                        });
+                        },
+                    );
                     provider_credential_button(
                         ui,
                         selected_provider.credential_url(),
@@ -2015,20 +2060,29 @@ fn cloud_settings(ui: &mut egui::Ui, state: &mut SettingsFeature, sync_status: &
         (language.text("未开启", "Disabled").into(), colors.muted)
     } else if applied_sync.base_url.trim().is_empty() {
         (
-            language.text("待配置服务器", "Server not configured").into(),
+            language
+                .text("待配置服务器", "Server not configured")
+                .into(),
             colors.muted,
         )
     } else {
         sync_status.request_status_repaint(ui.ctx());
         match sync_status {
-            SyncButtonState::Idle => (language.text("等待同步", "Waiting to sync").into(), colors.muted),
+            SyncButtonState::Idle => (
+                language.text("等待同步", "Waiting to sync").into(),
+                colors.muted,
+            ),
             SyncButtonState::Failed { .. } => (sync_status.hover_text(language), colors.error_text),
             _ => (sync_status.hover_text(language), colors.accent_text),
         }
     };
     settings_card(ui, |ui| {
         settings_module_label(ui, language.text("同步状态", "Sync status"));
-        ui.label(RichText::new(text).size(crate::ui::scaled_font_size(13.0)).color(color));
+        ui.label(
+            RichText::new(text)
+                .size(crate::ui::scaled_font_size(13.0))
+                .color(color),
+        );
     });
 }
 
@@ -2042,31 +2096,34 @@ fn provider_credential_button(ui: &mut egui::Ui, url: &str, tooltip: &str) {
 }
 
 fn target_language_label(value: &str, language: AppLanguage) -> String {
-    match value {
-        TARGET_LANGUAGE_SYSTEM => language.text("跟随系统", "Follow system").into(),
-        TARGET_LANGUAGE_SIMPLIFIED_CHINESE => "简体中文".into(),
-        TARGET_LANGUAGE_ENGLISH => "English".into(),
-        _ => value.into(),
+    if value == TARGET_LANGUAGE_SYSTEM {
+        return language.text("跟随系统", "Follow system").into();
     }
+    rebook_app_core::preferences::LANGUAGES
+        .into_iter()
+        .find(|l| l.code() == value)
+        .map(|l| l.name())
+        .unwrap_or(value)
+        .to_owned()
 }
 
 fn ai_provider_kind_label(language: AppLanguage, kind: AiProviderKind) -> &'static str {
-    if language.resolved() == AppLanguage::SimplifiedChinese && kind == AiProviderKind::Custom {
-        "自定义"
+    if kind == AiProviderKind::Custom {
+        language.text("自定义", "Custom")
     } else {
         kind.label()
     }
 }
 
 fn cloud_provider_kind_label(language: AppLanguage, kind: CloudProviderKind) -> &'static str {
-    if language.resolved() == AppLanguage::SimplifiedChinese {
-        match kind {
-            CloudProviderKind::CstCloud => "中国科技云",
-            CloudProviderKind::Custom => "自定义",
+    match kind {
+        CloudProviderKind::CstCloud => match language.resolved() {
+            AppLanguage::SimplifiedChinese => "中国科技云",
+            AppLanguage::TraditionalChinese => "中國科技雲",
             _ => kind.label(),
-        }
-    } else {
-        kind.label()
+        },
+        CloudProviderKind::Custom => language.text("自定义", "Custom"),
+        _ => kind.label(),
     }
 }
 
@@ -2079,27 +2136,17 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 }
 
 fn settings_module_label(ui: &mut egui::Ui, text: &str) {
-    const SYNTHETIC_BOLD_OFFSET: f32 = 0.45;
     let color = palette().text;
-    let font = egui::FontId::proportional(crate::ui::scaled_font_size(14.0));
+    let font = crate::ui::InterfaceWeight::Bold.font(ui.ctx(), crate::ui::scaled_font_size(14.0));
     let galley = ui.painter().layout_no_wrap(text.into(), font, color);
-    let desired_size = Vec2::new(
-        galley.mesh_bounds.width() + SYNTHETIC_BOLD_OFFSET,
-        galley.size().y,
-    );
+    let desired_size = Vec2::new(galley.mesh_bounds.width(), galley.size().y);
     let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let origin = egui::pos2(
             rect.left() - galley.mesh_bounds.min.x,
             rect.center().y - galley.mesh_bounds.center().y,
         );
-        ui.painter()
-            .galley_with_override_text_color(origin, galley.clone(), color);
-        ui.painter().galley_with_override_text_color(
-            origin + egui::vec2(SYNTHETIC_BOLD_OFFSET, 0.0),
-            galley,
-            color,
-        );
+        ui.painter().galley(origin, galley, color);
     }
 }
 
@@ -2671,25 +2718,145 @@ mod tests {
         });
     }
 
-    #[test]
-    fn default_font_menu_button_matches_native_select_height() {
-        egui::__run_test_ui(|ui| {
-            let native = egui::ComboBox::from_id_salt("native-select-height")
-                .width(SETTINGS_FONT_SELECT_WIDTH)
-                .selected_text("Serif · Bitter")
-                .show_ui(ui, |_| {})
-                .response;
-            let arrow_id = egui::IdSalt::new("test-default-font-arrow");
-            let button = egui::Button::new((
-                "Serif · Bitter",
-                egui::Atom::grow(),
-                egui::Atom::custom(arrow_id, Vec2::splat(14.0)),
-            ))
-            .min_size(Vec2::new(SETTINGS_FONT_SELECT_WIDTH, 0.0));
-            let (menu, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |_| {});
+    fn selector_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(800., 600.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| draw(ui),
+        );
+        output.textures_delta.clear();
+        output
+    }
 
-            assert!((menu.rect.height() - native.rect.height()).abs() < 0.01);
-        });
+    fn click_label(
+        ctx: &egui::Context,
+        label: &str,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        selector_frame(ctx, vec![], &mut draw);
+        let frame = selector_frame(ctx, vec![], &mut draw);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        selector_frame(ctx, vec![egui::Event::PointerMoved(pos)], &mut draw);
+        for pressed in [true, false] {
+            selector_frame(
+                ctx,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut draw,
+            );
+        }
+        selector_frame(ctx, vec![], draw)
+    }
+
+    #[test]
+    fn language_menu_uses_reader_geometry_and_closes_after_selection() {
+        let mut state = settings_fixture();
+        state.open();
+        let ctx = egui::Context::default();
+        let mut draw = |ui: &mut egui::Ui| system_settings(ui, &mut state);
+        let out = click_label(&ctx, "English", &mut draw);
+        assert!(egui::Popup::is_any_open(&ctx));
+        fn matches_rect(shape: &egui::Shape, radius: u8) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    r.corner_radius.nw == radius
+                        && (r.rect.width() - SETTINGS_FONT_SELECT_WIDTH).abs() < 0.1
+                }
+                // Frames with shadows group the shadow and surface together.
+                egui::Shape::Vec(parts) => parts.iter().any(|part| matches_rect(part, radius)),
+                _ => false,
+            }
+        }
+        for radius in [10, 16] {
+            assert!(
+                out.shapes.iter().any(|s| matches_rect(&s.shape, radius)),
+                "radius {radius}"
+            );
+        }
+        click_label(&ctx, "Follow system", &mut draw);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(state.draft_language, AppLanguage::System);
+    }
+
+    #[test]
+    fn provider_menu_lists_choices_directly_and_closes_on_selection() {
+        let mut state = settings_fixture();
+        state.open();
+        let ctx = egui::Context::default();
+        let mut draw = |ui: &mut egui::Ui| ai_provider_settings(ui, &mut state);
+        let out = click_label(&ctx, AiProviderKind::Custom.label(), &mut draw);
+        assert!(!out.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Search providers")
+        }));
+        assert!(egui::Popup::is_any_open(&ctx));
+        click_label(&ctx, AiProviderKind::OpenAi.label(), &mut draw);
+        assert_eq!(
+            state.draft_plugin_settings.providers[0].kind,
+            AiProviderKind::OpenAi
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn provider_models_allow_multiple_picks_and_keep_the_last_selection() {
+        let ctx = egui::Context::default();
+        let mut selected = vec![AiModelConfig::language("Alpha")];
+        let models = vec!["Alpha".to_owned(), "Beta".to_owned()];
+        let mut draw = |ui: &mut egui::Ui| {
+            provider_models_selector(
+                ui,
+                "id",
+                &mut selected,
+                Some(&models),
+                false,
+                None,
+                AppLanguage::English,
+            );
+        };
+        click_label(&ctx, "Alpha", &mut draw);
+        click_label(&ctx, "Beta", &mut draw);
+        assert!(egui::Popup::is_any_open(&ctx));
+        click_label(&ctx, "Alpha", &mut draw);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "Beta");
+    }
+
+    #[test]
+    fn font_menu_scrolls_to_current_family_before_selection() {
+        let ctx = egui::Context::default();
+        let families: Vec<_> = (0..160).map(|index| format!("Font {index}")).collect();
+        let mut selected = families[120].clone();
+        let mut draw = |ui: &mut egui::Ui| {
+            font_family_selector(ui, "test-font", &mut selected, &families, None)
+        };
+        click_label(&ctx, "Font 120", &mut draw);
+        click_label(&ctx, "Font 121", &mut draw);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(selected, "Font 121");
     }
 
     #[test]

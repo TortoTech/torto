@@ -120,8 +120,8 @@ import org.tortotech.torto.core.ChatMessage
         Column(Modifier.fillMaxWidth().padding(horizontal=16.dp).padding(bottom=12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                 val prompts=listOf(
-                    tr("书籍亮点","Highlights") to tr("请结合全书内容总结本书的主要亮点，并提供原文引源。","Summarize the main highlights of this book using the full book and cite the sources."),
-                    tr("背景解读","Background") to tr("请解读本书相关的历史、文化与写作背景，结合书中内容并提供引源。","Explain this book's historical, cultural and writing background, grounded in its content with citations."),
+                    tr("书籍亮点","Book highlights") to tr("请结合全书内容总结本书的主要亮点，并提供原文引源。","Summarize the main highlights of this book using the full book and cite the sources."),
+                    tr("背景解读","Book background") to tr("请解读本书相关的历史、文化与写作背景，结合书中内容并提供引源。","Explain this book's historical, cultural and writing background, grounded in its content with citations."),
                     tr("关键概念","Key concepts") to tr("请梳理本书的关键概念及它们的联系，并提供原文引源。","Explain this book's key concepts and their relationships, with source citations.")
                 )
                 for((title,prompt)in prompts)Surface(Modifier.weight(1f),shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surfaceContainerLowest,border=BorderStroke(.5.dp,MaterialTheme.colorScheme.outlineVariant.copy(alpha=.5f))){
@@ -168,7 +168,7 @@ private fun Modifier.assistantRule(color:Color)=drawBehind {drawLine(color,Offse
             val progress=message.progress.filter {it.isNotBlank()}
             if(progress.isNotEmpty()||streaming&&message.content.isEmpty()){
                 Row(Modifier.fillMaxWidth().heightIn(min=32.dp).clickable(enabled=progress.isNotEmpty()){ui.follow=false;ui.reasoning[message.id]=!expanded},verticalAlignment=Alignment.CenterVertically){
-                    Text(if(streaming)if(message.content.isEmpty())tr("思考中…","Thinking…")else tr("思考过程","Reasoning")else message.thinkingSeconds?.let {tr("思考过程（用时 ${it} 秒）","Reasoning (${it}s)")}?:tr("思考过程","Reasoning"),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if(streaming)if(message.content.isEmpty())tr("思考中…","Thinking…")else tr("思考过程","Reasoning")else message.thinkingSeconds?.let {tr("思考过程（用时 {n} 秒）", "Reasoning ({n}s)", "${it}")}?:tr("思考过程","Reasoning"),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     if(progress.isNotEmpty())AppIcon("expand",modifier=Modifier.rotate(if(expanded)180f else 0f),size=18.dp)
                 }
                 if(expanded&&progress.isNotEmpty())Column(Modifier.assistantRule(MaterialTheme.colorScheme.outlineVariant).padding(start=12.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -179,7 +179,7 @@ private fun Modifier.assistantRule(color:Color)=drawBehind {drawLine(color,Offse
             if(message.stopped)Text(tr("已停止","Stopped"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
             if(message.citations.isNotEmpty()){
                 Row(Modifier.fillMaxWidth().heightIn(min=32.dp).clickable {ui.follow=false;ui.sources[message.id]=!sources},verticalAlignment=Alignment.CenterVertically){
-                    Text(tr("书籍引源 · ${message.citations.size}","Book sources · ${message.citations.size}"),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(tr("书籍引源 · {n}", "Book sources · {n}", "${message.citations.size}"),fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     AppIcon("expand",modifier=Modifier.rotate(if(sources)180f else 0f),size=18.dp)
                 }
                 if(sources){

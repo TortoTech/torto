@@ -57,6 +57,38 @@ mod statistics_detail;
 
 uniffi::setup_scaffolding!();
 
+/// One snapshot per locale change. UI labels never cross the FFI per frame.
+#[derive(uniffi::Record)]
+pub struct InterfaceCatalog {
+    pub codes: Vec<String>,
+    pub labels: Vec<String>,
+    pub system: String,
+    pub active: String,
+    pub messages: std::collections::HashMap<String, String>,
+}
+
+#[uniffi::export]
+pub fn localized_reading_unit(language: String, days: bool, count: u64) -> String {
+    rebook_app_core::preferences::language_from_system_locale(&language)
+        .reading_unit(days, count)
+        .to_owned()
+}
+
+#[uniffi::export]
+pub fn interface_catalog(choice: String, locales: Vec<String>) -> InterfaceCatalog {
+    use rebook_app_core::preferences::*;
+    refresh_system_languages(&locales);
+    set_mobile_language(&choice);
+    let lang = mobile_language();
+    InterfaceCatalog {
+        codes: LANGUAGES.iter().map(|l| l.code().to_owned()).collect(),
+        labels: LANGUAGES.iter().map(|l| l.name().to_owned()).collect(),
+        system: AppLanguage::System.resolved().code().into(),
+        active: lang.code().into(),
+        messages: lang.catalog().clone(),
+    }
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct BookImportOutcome {
     pub books: Vec<BookSummary>,
@@ -187,6 +219,15 @@ pub fn reading_font_size_index(size: f32) -> i32 {
     rebook_app_core::reading::font_size_index(size) as i32
 }
 #[uniffi::export]
+pub fn markdown_image_paths(path: String) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new(); };
+    use std::io::Read;
+    let mut data = Vec::new();
+    if file.take(32 * 1024 * 1024 + 1).read_to_end(&mut data).is_err() { return Vec::new(); }
+    rebook_formats::markdown_image_paths(&data).unwrap_or_default()
+}
+
+#[uniffi::export]
 pub fn focus_motion_duration(distance: f32) -> u32 {
     rebook_app_core::focus_navigation::duration(distance).as_millis() as u32
 }
@@ -260,6 +301,8 @@ pub struct PageInfo {
     pub vertical: bool,
     #[uniffi(default = false)]
     pub at_scroll_end: bool,
+    #[uniffi(default = false)]
+    pub scroll_preview: bool,
     #[uniffi(default = None)]
     pub scroll_min: Option<f64>,
     #[uniffi(default = None)]
@@ -539,7 +582,8 @@ impl MobileCore {
             settings::apply_typography(&mut style, &options);
             apply_mobile_page_style(&mut style);
             style.writing_system = canonical.book().metadata.writing_system();
-            if canonical.book().is_fixed_epub() { style.typesetting.mode = TypesettingMode::Book; }
+            if publication.format().is_markdown() { style.typesetting.mode = TypesettingMode::Unified; }
+            if canonical.book().is_fixed_canvas() { style.typesetting.mode = TypesettingMode::Book; }
             let reader_fonts = settings::load_selected_reader_fonts(&self.root, &style);
             settings::log_font_memory(reader_fonts.len());
             let settings =
@@ -579,6 +623,22 @@ impl MobileCore {
             });
             let store = services::store()?;
             store.register_book_if_missing(&id).map_err(error)?;
+            if source
+                .book()
+                .sections
+                .first()
+                .is_some_and(|s| s.media_type == "text/plain")
+                && let Ok(mut rows) =
+                    rebook_app_core::highlights::HighlightRepository::highlights_for_book(
+                        &store, &id,
+                    )
+            {
+                rebook_app_core::highlights::rebind_txt_highlights(
+                    source.as_ref(),
+                    &mut rows,
+                    &store,
+                );
+            }
             let mut restored_fraction = None;
             let restored_anchor = if let Some(progress) = store.load_progress(&id).map_err(error)? {
                 session.restore_locator(&progress.locator).map_err(error)?;
@@ -598,7 +658,7 @@ impl MobileCore {
             let chat_path = self.root.join("cache/chat").join(uuid::Uuid::new_v4().to_string());
             let messages = Vec::new();
             let session_typesetting = session.style().typesetting;
-            Ok(Arc::new(MobileReader {
+            Ok(Arc::new_cyclic(|owner| MobileReader {
                 cache,
                 resume_notices: Arc::clone(&self.resume_notices),
                 scheduler: Default::default(),
@@ -607,6 +667,7 @@ impl MobileCore {
                 ai_snapshots: Default::default(),
                 ai_delivery: Default::default(),
                 state: Mutex::new(Some(ReaderState {
+                    owner: owner.clone(),
                     auto_paused: false,
                     session,
                     failed_images: Default::default(),
@@ -659,6 +720,7 @@ impl MobileCore {
 const MOBILE_RASTER_BUDGET: usize = 48 * 1024 * 1024;
 
 struct ReaderState {
+    owner: std::sync::Weak<MobileReader>,
     auto_paused: bool,
     failed_images: std::cell::RefCell<std::collections::HashSet<u64>>,
     session: ReaderSession,
@@ -727,7 +789,7 @@ fn turn_result(s: &mut ReaderState, forward: bool, whole_unit: bool) -> Result<R
         clear_selection_state(s);
         let before = s.scroll_distance;
         let step = s.session.viewport().height as f32 * if forward { 0.9 } else { -0.9 };
-        let page = vertical::advance(s, step, true, 0.)?;
+        let page = vertical::advance(s, step, true, None)?;
         return Ok(ReaderTurn { reached_end: forward && (s.scroll_distance-before).abs()<0.01 && page.info().at_scroll_end, page });
     }
     if whole_unit {
@@ -1010,6 +1072,7 @@ fn clear_selection_state(s: &mut ReaderState) {
 }
 fn apply_presentation_mode(s: &mut ReaderState, style: &mut ReaderStyle) -> Result<()> {
     style.typesetting = rebook_app_core::reading::effective_typesetting(s.focus(), &s.classic_typesetting);
+    if s.format.is_markdown() { style.typesetting.mode = TypesettingMode::Unified; }
     apply_mobile_page_style(style);
     let settings = rebook_app_core::plugins::PluginSettings::load_default().map_err(error)?;
     s.pipeline.semantic.configure_desktop(
@@ -1191,6 +1254,7 @@ fn finish_page_info(
         is_scroll,
         vertical: s.vertical(),
         at_scroll_end: false,
+        scroll_preview: false,
         scroll_min: None,
         scroll_max: None,
         scroll_distance: s.scroll_distance,
@@ -1220,11 +1284,25 @@ fn finish_page_info(
 // Native page rendering already runs on a blocking worker. Only resolve
 // images intersecting the requested bitmap, including the retained scroll pad.
 fn resolve_image(s: &ReaderState, request: &rebook_layout::DeferredRaster) -> Option<rebook_layout::RasterImage> {
+    resolve_image_with_budget(s, request, MOBILE_RASTER_BUDGET)
+}
+fn resolve_image_with_budget(
+    s: &ReaderState,
+    request: &rebook_layout::DeferredRaster,
+    budget: usize,
+) -> Option<rebook_layout::RasterImage> {
+    resolve_image_with(s, request, || request.load_for_paint(s.source.as_ref(), budget))
+}
+fn resolve_image_with(
+    s: &ReaderState,
+    request: &rebook_layout::DeferredRaster,
+    load: impl FnOnce() -> std::result::Result<Option<rebook_layout::RasterImage>, rebook_layout::LayoutError>,
+) -> Option<rebook_layout::RasterImage> {
     let key = request.key();
     if s.failed_images.borrow().contains(&key) {
         return None;
     }
-    match request.load_for_paint(s.source.as_ref(), MOBILE_RASTER_BUDGET) {
+    match load() {
         Ok(image) => image,
         Err(_) => {
             // A corrupt image must not fail the entire page or retry every scroll.

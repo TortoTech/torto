@@ -197,7 +197,9 @@ impl MobileReader {
                     None
                 };
                 let settings = plugins::PluginSettings::load_default().map_err(error)?;
-                let language = settings.resolved_target_language("简体中文");
+                let language = rebook_app_core::preferences::mobile_language()
+                    .translation_target()
+                    .to_owned();
                 let history = s
                     .messages
                     .iter()
@@ -420,7 +422,9 @@ impl MobileReader {
                     page_count: location.page_count,
                 };
                 let settings = plugins::PluginSettings::load_default().map_err(error)?;
-                let language = settings.resolved_target_language("简体中文");
+                let language = rebook_app_core::preferences::mobile_language()
+                    .translation_target()
+                    .to_owned();
                 let english = language.eq_ignore_ascii_case("english") || language == "英文";
                 let (selection, attachments, llm_question) =
                     focus_selection_for_key(s, &focus_key, &question, &title, english)?;

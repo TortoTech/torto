@@ -253,12 +253,13 @@ impl Ticket {
         ACTIVE.sync_scope(self.clone(), f)
     }
     pub(crate) fn path(&self, group: &str, name: impl AsRef<Path>) -> PathBuf {
-        self.book
-            .0
-            .root
-            .join(self.generation.to_string())
-            .join(group)
-            .join(name)
+        let directory = self.book.0.root.join(self.generation.to_string()).join(group);
+        // An empty name requests the directory itself, without a trailing separator.
+        if name.as_ref().as_os_str().is_empty() {
+            directory
+        } else {
+            directory.join(name)
+        }
     }
     pub(crate) fn paths(&self) -> &AppPaths {
         &self.book.0.paths
@@ -488,6 +489,15 @@ mod tests {
             let settings = PluginSettings::default();
             let toc = || TranslationCache::open_text_inputs("old-toc", &settings, &input).unwrap();
             let terms = || glossary::Context::new("old", "Français", None);
+            if !v1 {
+                // With existing generation directories, retained_path writes
+                // the preview format directly. Deletion must migrate it.
+                for group in ["toc", "terms"] {
+                    let dir = book.0.root.join("0").join(group);
+                    assert_eq!(id.path(group, "").as_os_str(), dir.as_os_str());
+                    fs::create_dir_all(dir).unwrap();
+                }
+            }
             id.sync(|| {
                 toc()
                     .store(&[BlockTranslation {
@@ -502,13 +512,21 @@ mod tests {
                     &["Réchauffement climatique".into()],
                 );
             });
-            for (group, old) in [
-                ("toc", root.0.cache.join("translations/v1/old-toc")),
-                ("terms", root.0.data_dir().join("translation-glossary-v1")),
-            ] {
-                let dest = if v1 { old } else { id.path(group, "") };
-                fs::create_dir_all(dest.parent().unwrap()).unwrap();
-                fs::rename(book.0.root.join(group), dest).unwrap();
+            if v1 {
+                // Recreate the legacy file layout without renaming directories
+                // across cache roots (not supported on all Windows filesystems).
+                for (group, dest) in [
+                    ("toc", root.0.cache.join("translations").join("v1").join("old-toc")),
+                    ("terms", root.0.data_dir().join("translation-glossary-v1")),
+                ] {
+                    let source = book.0.root.join(group);
+                    fs::create_dir_all(&dest).unwrap();
+                    for file in fs::read_dir(&source).unwrap() {
+                        let file = file.unwrap();
+                        fs::copy(file.path(), dest.join(file.file_name())).unwrap();
+                    }
+                    fs::remove_dir_all(source).unwrap();
+                }
             }
             let verify = || {
                 assert_eq!(toc().load()[0].text, "Réchauffement climatique");

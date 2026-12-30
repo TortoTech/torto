@@ -58,6 +58,12 @@ struct BridgeSmoke {
             let included = try await feedback.setIncludeSectionArchive(include: true)
             precondition(included.includeSectionArchive)
             _ = try await feedback.setIncludeSectionArchive(include: false)
+            let attached = try await feedback.setEbook(path: fixture, name: URL(fileURLWithPath: fixture).lastPathComponent)
+            precondition(attached.ebookLabel != nil)
+            let suggestion = try await feedback.edit(kind: "feature", description: "Test feature with an attached book")
+            precondition(suggestion.ebookLabel == attached.ebookLabel && !suggestion.includeSectionArchive)
+            let withoutEbook = try await feedback.setEbook(path: nil, name: "")
+            precondition(withoutEbook.ebookLabel == nil)
             let options = try await core.aiOptions()
             var enabled = options
             enabled.webSearchEnabled = true

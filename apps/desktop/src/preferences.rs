@@ -29,6 +29,8 @@ struct StoredWindowSize {
 pub(crate) struct ShelfUiState {
     #[serde(default = "default_true")]
     pub(crate) sidebar_expanded: bool,
+    #[serde(default)]
+    pub(crate) list_view: bool,
     #[serde(default = "default_shelf_page")]
     pub(crate) last_page: String,
     #[serde(default = "default_shelf_filter")]
@@ -53,6 +55,7 @@ impl Default for ShelfUiState {
     fn default() -> Self {
         Self {
             sidebar_expanded: true,
+            list_view: false,
             last_page: default_shelf_page(),
             active_filter: default_shelf_filter(),
             to_read_book_ids: Vec::new(),
@@ -1565,7 +1568,7 @@ mod tests {
         );
         assert_eq!(
             language_from_system_locale("zh-TW"),
-            AppLanguage::SimplifiedChinese
+            AppLanguage::TraditionalChinese
         );
         assert_eq!(language_from_system_locale("en-US"), AppLanguage::English);
         assert_eq!(AppLanguage::default(), AppLanguage::System);

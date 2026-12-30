@@ -56,7 +56,13 @@ impl DesktopReader {
                 } else {
                     self.reader.source_anchor_for_href(&pending.target)
                 };
-                self.apply_snapshot(result.snapshot, SnapshotEffects::navigation());
+                // The TOC anchor below can be more precise than the first
+                // paragraph on the page supplied by the snapshot.
+                let mut effects = SnapshotEffects::navigation();
+                if self.is_focus_mode() {
+                    effects.progress = ProgressChange::Keep;
+                }
+                self.apply_snapshot(result.snapshot, effects);
                 crate::diagnostics::log(
                     "reader.toc_ready",
                     &[
@@ -97,6 +103,7 @@ impl DesktopReader {
                 self.focus_unit_index = 0;
                 self.focus_target_offset = None;
                 self.ui.focus_scroll_motion = None;
+                self.save_navigation_progress();
             }
             Err(error) => {
                 self.pending_toc_navigation = None;
@@ -147,7 +154,9 @@ impl DesktopReader {
             {
                 self.pending_reading_unit_turn = None;
                 let focus_anchor = self.reader.current_reading_unit_anchor();
-                self.apply_snapshot(result.snapshot, SnapshotEffects::navigation());
+                let mut effects = SnapshotEffects::navigation();
+                effects.progress = ProgressChange::Keep;
+                self.apply_snapshot(result.snapshot, effects);
                 if self.is_focus_mode() {
                     self.focus_anchor = focus_anchor.or_else(|| {
                         self.reader
@@ -171,6 +180,7 @@ impl DesktopReader {
                 } else {
                     self.pending_reading_unit_entry = Some(direction);
                 }
+                self.save_navigation_progress();
             }
             Ok(NavigationAttempt::Ready(_)) => {
                 self.pending_reading_unit_turn = None;
@@ -331,24 +341,13 @@ impl DesktopReader {
         }
         self.error = None;
         if matches!(effects.progress, ProgressChange::Persist) {
-            if let Some(store)=&self.progress_store {store.wake().allow_progress(&self.book_id);}
-            self.persist_progress();
+            self.save_navigation_progress();
         }
         if matches!(effects.prefetch, FollowUp::Run) {
             self.prefetch();
         }
         if matches!(effects.translation, FollowUp::Run) {
             self.queue_visible_section_translation();
-        }
-    }
-
-    pub(in crate::reader) fn persist_progress(&self) {
-        let Some(store) = &self.progress_store else {
-            return;
-        };
-        let locator = self.progress_locator();
-        if let Err(error) = store.save_progress(&self.book_id, &locator) {
-            tracing::warn!(%error, book_id = %self.book_id, "failed to persist reading progress");
         }
     }
 

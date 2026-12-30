@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod cpu;
 mod layers;
 mod scene;
 mod surroundings;

@@ -81,6 +81,7 @@ pub(crate) struct SettingsFeature {
     draft_typography: ReaderTypography,
     draft_typesetting: ReaderTypesetting,
     draft_plugin_settings: PluginSettings,
+    custom_target: bool,
     draft_language: AppLanguage,
     draft_theme: AppTheme,
     draft_shortcuts: ShortcutPreferences,
@@ -189,6 +190,7 @@ impl SettingsFeature {
             draft_typography: applied.typography.clone(),
             draft_typesetting: applied.typesetting.clone(),
             draft_plugin_settings: applied.plugin_settings.clone(),
+            custom_target: false,
             draft_language: applied.language,
             draft_theme: applied.theme,
             draft_shortcuts: applied.shortcuts.clone(),
@@ -367,6 +369,7 @@ impl SettingsFeature {
                 self.applied.plugin_settings = plugins.clone();
                 self.applied.sync_password = password.clone();
                 self.draft_plugin_settings = plugins;
+                self.custom_target = false;
                 self.draft_sync_password = password;
                 self.credential_error = None;
                 self.revision = self.revision.wrapping_add(1);

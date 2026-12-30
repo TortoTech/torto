@@ -1,4 +1,5 @@
 //! Linux package selection and installation. Never overwrite a package manager's files.
+use crate::platform::open_external;
 use rebook_app_core::updates::{
     DownloadedUpdate, LinuxPackage, MAX_INSTALLER_BYTES, Platform, validate_asset,
     verify_installer_file,
@@ -167,26 +168,6 @@ fn replace(update: &DownloadedUpdate, dest: &Path, kind: LinuxPackage) -> io::Re
     temp.as_file().sync_all()?;
     temp.persist(dest).map_err(|e| e.error)?;
     Ok(())
-}
-
-fn open_external(path: &Path) -> Result<(), String> {
-    // Inside Flatpak, GIO forwards the file through the desktop portal.
-    let mut open = if Path::new("/usr/bin/gio").exists() {
-        let mut gio = Command::new("/usr/bin/gio");
-        gio.arg("open");
-        if Path::new("/.flatpak-info").exists() {
-            gio.env("GIO_USE_PORTALS", "1");
-        }
-        gio
-    } else {
-        Command::new("/usr/bin/xdg-open")
-    };
-    let status = open.arg(path).status().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Unable to open {}", path.display()))
-    }
 }
 
 pub(crate) enum Outcome {

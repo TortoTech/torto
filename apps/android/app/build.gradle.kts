@@ -36,6 +36,7 @@ val rustTasks = listOf("debug", "release").associateWith { variant ->
         inputs.files(repositoryRoot.resolve("Cargo.toml"), repositoryRoot.resolve("Cargo.lock"), repositoryRoot.resolve("rust-toolchain.toml"))
         inputs.dir(repositoryRoot.resolve("third_party"))
         inputs.dir(repositoryRoot.resolve("assets"))
+        inputs.dir(repositoryRoot.resolve("crates/app-core/locales"))
         inputs.file(repositoryRoot.resolve("scripts/build-android.py"))
         inputs.property("abis", rustAbis.joinToString(","))
         inputs.property("profile", variant)

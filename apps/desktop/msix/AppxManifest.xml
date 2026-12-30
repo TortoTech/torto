@@ -55,6 +55,9 @@
               <uap:FileType>.cbz</uap:FileType>
               <uap:FileType>.lit</uap:FileType>
               <uap:FileType>.txt</uap:FileType>
+              <uap:FileType>.md</uap:FileType>
+              <uap:FileType>.markdown</uap:FileType>
+              <uap:FileType>.mdz</uap:FileType>
               <uap:FileType>.pdf</uap:FileType>
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>

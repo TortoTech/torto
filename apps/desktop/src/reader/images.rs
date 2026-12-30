@@ -358,7 +358,7 @@ impl DesktopReader {
                 }
                 self.images.previous_offset = Some(viewport.offset_y);
                 let height = f64::from(viewport.size.y.max(1.0));
-                let view = self.pdf_zoom.visible_rect().filter(|_| self.fixed_epub());
+                let view = self.pdf_zoom.visible_rect().filter(|_| self.fixed_canvas());
                 let visible = Rect::new(
                     view.map_or(0., |v| v.x0),
                     f64::from(viewport.offset_y),

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
-use rebook_publication::{Metadata, RenditionLayout};
+use rebook_publication::Metadata;
 use sha2::{Digest, Sha256};
 
 use crate::source::{DirectBookSource, SectionContent, SourceBook, SourceSection, html_document};
@@ -16,7 +16,20 @@ pub(crate) fn open(
     file_name: &str,
     format: BookFormat,
 ) -> Result<DirectBookSource, FormatError> {
-    catch_unwind(AssertUnwindSafe(|| convert(bytes, file_name, format))).unwrap_or_else(|panic| {
+    open_with_index(bytes, file_name, format, None, None)
+}
+
+pub(crate) fn open_with_index(
+    bytes: &[u8],
+    file_name: &str,
+    format: BookFormat,
+    plan: Option<&mut kf8::indexed::Plan>,
+    id: Option<&str>,
+) -> Result<DirectBookSource, FormatError> {
+    catch_unwind(AssertUnwindSafe(|| {
+        convert(bytes, file_name, format, plan, id)
+    }))
+    .unwrap_or_else(|panic| {
         let message = panic
             .downcast_ref::<&str>()
             .copied()
@@ -31,9 +44,12 @@ fn convert(
     bytes: &[u8],
     file_name: &str,
     format: BookFormat,
+    mut plan: Option<&mut kf8::indexed::Plan>,
+    id: Option<&str>,
 ) -> Result<DirectBookSource, FormatError> {
     let kf8::MobiMetadata {
         title: metadata_title,
+        presentation,
         authors,
         languages,
         cover_path: metadata_cover_path,
@@ -43,8 +59,9 @@ fn convert(
     let mut sections = Vec::new();
     let table_of_contents;
     let resources;
-    if kf8::is_kf8(bytes) {
-        let parsed = kf8::parse(bytes, format)?;
+    let is_kf8 = kf8::is_kf8(bytes);
+    if is_kf8 {
+        let parsed = kf8::parse(bytes, format, plan.as_deref_mut())?;
         let kf8::Kf8Book {
             sections: kf8_sections,
             table_of_contents: kf8_toc,
@@ -53,7 +70,13 @@ fn convert(
         resources = kf8_resources;
         table_of_contents = kf8_toc;
         for section in kf8_sections {
-            let body = normalize_chapter(&section.html, &HashMap::new(), format)?;
+            // The index pass only needs markup for navigation and cross-chapter
+            // targets. Normalize the actual reading document on a section miss.
+            let body = if plan.is_some() {
+                section.html
+            } else {
+                normalize_chapter(&section.html, &HashMap::new(), format)?
+            };
             sections.push(SourceSection {
                 title: section.title,
                 content: SectionContent::Html(body),
@@ -108,9 +131,13 @@ fn convert(
             .trim()
             .to_owned()
     };
-    let cover_path = metadata_cover_path
-        .filter(|cover| resources.iter().any(|resource| resource.path == *cover));
-    if !kf8::is_kf8(bytes)
+    let cover_path = metadata_cover_path.filter(|cover| {
+        resources.iter().any(|resource| resource.path == *cover)
+            || plan
+                .as_ref()
+                .is_some_and(|plan| plan.images.contains_key(cover))
+    });
+    if !is_kf8
         && let Some(cover) = &cover_path
         && let Some(SourceSection {
             content: SectionContent::Html(html),
@@ -119,15 +146,21 @@ fn convert(
     {
         repair_legacy_cover_reference(html, cover, &resources);
     }
-    DirectBookSource::open(
+    let targets = (is_kf8 && plan.is_some())
+        .then(|| fragment_targets(&sections))
+        .flatten();
+    let canvas_options = presentation.canvas_options(&sections);
+    DirectBookSource::open_with_targets(
         SourceBook {
-            id: format!("{:x}", Sha256::digest(bytes)),
+            id: id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{:x}", Sha256::digest(bytes))),
             metadata: Metadata {
                 title,
                 authors,
                 languages,
-                layout: RenditionLayout::Reflowable,
                 details,
+                ..Metadata::default()
             },
             sections,
             table_of_contents,
@@ -135,7 +168,55 @@ fn convert(
             cover_path,
         },
         format,
+        targets.as_ref(),
+        canvas_options,
     )
+}
+
+// A dictionary can have hundreds of thousands of unreferenced aid attributes.
+// Only local href="#..." links consult the cross-document lookup. Per-section
+// anchors, NCX targets and reading positions are independent of this filter.
+fn fragment_targets(sections: &[SourceSection]) -> Option<std::collections::HashSet<String>> {
+    let mut targets = std::collections::HashSet::new();
+    for section in sections {
+        let SectionContent::Html(content) = &section.content else {
+            continue;
+        };
+        if content
+            .as_bytes()
+            .windows(7)
+            .any(|key| key.eq_ignore_ascii_case(b"filepos"))
+        {
+            return None; // legacy links are rewritten by normalize_chapter
+        }
+        if !content.contains('#') && !content.contains('&') {
+            continue;
+        }
+        let mut reader = Reader::from_str(content);
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(element) | Event::Empty(element) => {
+                    for attribute in element.attributes() {
+                        let attribute = attribute.ok()?;
+                        if attribute.key.as_ref().eq_ignore_ascii_case(b"href") {
+                            let href = attribute
+                                .decoded_and_normalized_value(
+                                    quick_xml::XmlVersion::Implicit1_0,
+                                    reader.decoder(),
+                                )
+                                .ok()?;
+                            if let Some(fragment) = href.strip_prefix('#') {
+                                targets.insert(fragment.to_owned());
+                            }
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    Some(targets)
 }
 
 fn repair_legacy_cover_reference(
@@ -326,6 +407,7 @@ mod tests {
     use rebook_publication::BookSource as _;
 
     mod toc_tests;
+    mod fixed_tests;
 
     #[test]
     fn cover_only_mobi_fragment_recovers_undeclared_svg_prefixes() {
@@ -417,12 +499,23 @@ mod tests {
     }
 
     fn mobi6_fixture_with_index(text: &[u8], index_records: &[Vec<u8>]) -> Vec<u8> {
+        mobi6_with_metadata(text, index_records, &[])
+    }
+
+    fn mobi6_with_metadata(
+        text: &[u8],
+        index_records: &[Vec<u8>],
+        extra: &[(u32, &[u8])],
+    ) -> Vec<u8> {
         let title = b"Native MOBI";
-        let exth = exth(&[
+        let cover_index = 0_u32.to_be_bytes();
+        let mut fields = vec![
             (100, b"Test Author".as_slice()),
             (524, b"en".as_slice()),
-            (201, 0_u32.to_be_bytes().as_slice()),
-        ]);
+            (201, cover_index.as_slice()),
+        ];
+        fields.extend_from_slice(extra);
+        let exth = exth(&fields);
         let mobi_header_length = 232usize;
         let exth_offset = 16 + mobi_header_length;
         let title_offset = exth_offset + exth.len();

@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,7 +35,7 @@ internal fun ShelfImportMenu(anchor: Rect?, dismiss: () -> Unit, files: () -> Un
         Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp)) {
             Text(tr("导入书籍", "Import books"), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
-            Text(tr("支持 ", "Supports ") + bookFormats.flatMap { it.split('/') }.joinToString(" / ").lowercase(),
+            Text(tr("支持 ", "Supports ") + bookFormats.flatMap { if (it == "Markdown") listOf("md", "markdown", "mdz", "zip") else it.split('/') }.joinToString(" / ").lowercase(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             HorizontalDivider(Modifier.padding(top = 18.dp, bottom = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
         }
@@ -140,4 +141,43 @@ internal fun FolderProgressDialog(progress: FolderProgress, cancel: () -> Unit) 
                 }
             }
         }, confirmButton = { ShelfTextButton(enabled = !progress.stopping, onClick = cancel) { Text(tr("取消", "Cancel")) } })
+}
+
+@Composable
+internal fun ImportProblemDialog(problem: ImportProblem, dismiss: () -> Unit, report: (String) -> Unit) {
+    val prefix = if (problem.folder) tr("从文件夹导入书籍时出错。", "Error importing books from a folder.")
+        else tr("导入本地书籍时出错。", "Error importing local books.")
+    AlertDialog(
+        onDismissRequest = dismiss,
+        modifier = Modifier.padding(horizontal = 18.dp).widthIn(max = 420.dp).fillMaxWidth(),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        containerColor = MaterialTheme.colorScheme.surface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        title = { Text(tr("导入结果", "Import results"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(problem.summary)
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(problem.failures.size) { index ->
+                        val item = problem.failures[index]
+                        Column {
+                            Text(item.name.ifEmpty { tr("所选文件夹", "Selected folder") }, fontWeight = FontWeight.Medium)
+                            val fallback = if (item.stage == "import") tr("导入失败", "Import failed")
+                                else tr("无法读取", "Unable to read")
+                            val reason = when (item.category) {
+                                "invalid_epub" -> tr("无法解压 EPUB 文件，请检查文件是否完整。", "Could not unpack the EPUB. Check that the file is complete.")
+                                "parser_panic" -> tr("解析书籍时发生异常，已跳过这本书。", "Unexpected parser error. This book was skipped.")
+                                else -> item.reason.ifBlank { fallback }
+                            }
+                            Text(reason, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { ShelfTextButton(onClick = { report(problem.draft(prefix)) }) { Text(tr("上报错误日志", "Report error log")) } },
+        dismissButton = { ShelfTextButton(onClick = dismiss) { Text(tr("关闭", "Close")) } },
+    )
 }

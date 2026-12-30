@@ -63,6 +63,7 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var working = false
     @Published private(set) var openFailed = false
     @Published private(set) var focusAvailable = false
+    @Published private(set) var markdown = false
     @Published private(set) var selection: SelectedText?
     @Published private(set) var toc: [TocItem] = []
     enum SearchState {
@@ -213,6 +214,7 @@ final class ReaderModel: ObservableObject {
                 let opened = try await core.openBook(id: book.id, viewport: viewport)
                 do {
                     let available = try await opened.focusModeAvailable()
+                    let isMarkdown = try await opened.isMarkdown()
                     let language = try await opened.bookLanguages()
                     let autoLayout = (try? await core.aiOptions().layoutEnabled) ?? false
                     let bookTranslated = opened.translationEnabled()
@@ -228,6 +230,7 @@ final class ReaderModel: ObservableObject {
                     }
                     reader = opened
                     focusAvailable = available
+                    markdown = isMarkdown
                     bookLanguages = language
                     selectionMode = mode
                     aiEnabled = autoLayout
@@ -542,16 +545,10 @@ final class ReaderModel: ObservableObject {
             let script = Locale.Language(identifier: identifier).script ??
                 Locale.Language(identifier: code + "-" + identifier.split(separator: "-").dropFirst().joined(separator: "-")).script
             if let value = script?.identifier, !["Zzzz", "Zyyy", "Zinh", "Zxxx"].contains(value) {
-                return value == "Latn"
+                return ["Latn", "Cyrl", "Jpan", "Hans", "Hant", "Hani"].contains(value)
             }
         }
         return true
-    }
-
-    var offersTranslation: Bool {
-        guard !translated, !bookLanguages.isEmpty, let system = Locale.preferredLanguages.first,
-              let code = Self.languageCode(system) else { return true }
-        return bookLanguages.contains { Self.languageCode($0) != code }
     }
 
     private static func languageCode(_ identifier: String) -> String? {
@@ -892,6 +889,7 @@ final class ReaderModel: ObservableObject {
     }
 
     private var scrollTask: Task<Void, Never>?
+    private var refineTask: Task<Void, Never>?
     private var pendingScroll: (target: Double, velocity: Float)?
 
     // Keep only the newest position while a tile is being rasterized.
@@ -899,9 +897,10 @@ final class ReaderModel: ObservableObject {
         guard let reader, let current = frame, current.info.vertical, !closing,
               operation == nil, selectionTask == nil, !finished, context == current.info.scrollContext else { return }
         showingChrome = false
+        refineTask?.cancel()
         pendingScroll = (target, velocity)
         guard scrollTask == nil else { return }
-        scrollTask = Task {
+        scrollTask = Task { [self] in
             defer {
                 pendingScroll = nil
                 scrollTask = nil
@@ -914,6 +913,17 @@ final class ReaderModel: ObservableObject {
                           !closing, context == frame?.info.scrollContext else { return }
                     frame = try ReadingFrame(page, viewport: current.viewport, retaining: frame)
                     if selection != nil { selection = try await reader.selection() }
+                }
+                // The last target can already have been submitted before the fling ends.
+                if let last = frame, last.info.scrollPreview, !closing {
+                    let id = last.raster.id
+                    let distance = last.info.scrollDistance
+                    refineTask = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                        guard let self, self.frame?.raster.id == id,
+                              self.frame?.info.scrollDistance == distance else { return }
+                        self.scroll(context, distance, 0)
+                    }
                 }
             } catch {
                 if !closing { self.error = message(error) }

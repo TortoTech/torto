@@ -22,6 +22,7 @@ fn blank_lines_have_no_highlight_but_remain_in_copied_text() {
             media_reference: None,
             color: Rgba::BLACK,
             underline: false,
+            strikethrough: false,
             baseline: TextBaseline::Normal,
             footnote_reference: false,
             footnote_reference_group: 0,

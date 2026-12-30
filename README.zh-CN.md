@@ -33,6 +33,8 @@
 
 在电脑上点书架的「+」，在手机上点「导入」。可以选择文件，或选择「从文件夹导入」并勾选格式。电脑和手机都会查找子文件夹里的书。书库保存在本机，无需注册账号。需要在其他设备续读时，可以连接自己的 WebDAV 服务。
 
+Markdown 文件（`.md`、`.markdown`）使用内置排版。图片请放在文档所在目录或其子目录中。手机上要连同图片一起导入，可以选择整个文件夹，也可以把一份 Markdown 文档和图片打成 ZIP 后直接选择该文件。批量扫描文件夹时，Markdown 压缩包的文件名需以 `.mdz`、`.md.zip` 或 `.markdown.zip` 结尾。
+
 ![新版桌面书架，按封面浏览、搜索和导入书籍](assets/screenshots/library.jpg)
 
 桌面端默认在当前窗口阅读。想对照两本书时，按住 `Shift` 单击书籍、用鼠标中键单击，或右键选择「在新窗口打开」。同一本书已打开时会切到已有窗口。要更改默认行为，打开「设置 → 系统 → 在新窗口打开书籍」。
@@ -52,7 +54,7 @@
 
 | 功能 | 使用方式 |
 | --- | --- |
-| 书籍格式 | 支持无 DRM 的 EPUB、MOBI、AZW、AZW3/KF8、FB2、FBZ、CBZ、CHM、TXT、LIT 和 PDF。 |
+| 书籍格式 | 支持无 DRM 的 EPUB、MOBI、AZW、AZW3/KF8、FB2、FBZ、CBZ、CHM、TXT、Markdown、LIT 和 PDF。 |
 | 翻页与主题 | 桌面端可选专注、分栏或滑动，分栏可选 1 或 2 栏。字号、字体和配色可以保存为阅读主题。手机支持专注、左右滑动和上下滚动。 |
 | 原书排版 | 流式书籍关闭专注后可启用「使用书籍排版」。支持书内字体、背景、图文绕排和 Ruby 注音等。 |
 | 固定版式 EPUB 与 PDF 原书 | 桌面端可单页、双页或连续滑动阅读，支持缩放、选择可识别的文字和翻译。固定页面保留原书版式。 |
@@ -101,7 +103,9 @@
 | Android，ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 或更高版本 |
 | Android，x86_64 | `Torto-*-android-x86_64.apk` | Android 8 或更高版本 |
 
-如 Windows 版在初始化显卡时闪退，请完全退出 Torto，在 `torto.exe` 所在目录打开命令提示符，依次运行 `set "TORTO_GPU_BACKEND=dx12"` 和 `torto.exe`。关闭该命令提示符即可取消设置。此选项还支持 `auto`（默认）和 `vulkan`。已发布的 v0.11.0 不支持此选项。
+Windows 版默认使用硬件加速。如果没有可用的硬件设备，Torto 会自动切换到纯 CPU 绘制。软件绘制在高分辨率屏幕上滚动时可能较慢。
+
+如果 Windows 版在启动时闪退，请完全退出 Torto，在 `torto.exe` 所在目录打开命令提示符，依次运行 `set "TORTO_GPU_BACKEND=cpu"` 和 `torto.exe`。这会跳过显卡初始化。关闭该命令提示符即可取消设置。排查问题时也可指定 `dx12` 或 `vulkan`。`warp` 会使用 Windows 软件渲染器显示界面，书页由 CPU 绘制。
 
 如果现有 GitHub macOS 版使用旧 Bundle ID，请[手动安装一次新 DMG](docs/mac-app-store.md)，之后即可继续使用应用内更新。
 

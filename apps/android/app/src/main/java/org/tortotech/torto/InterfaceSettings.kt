@@ -18,9 +18,7 @@ import androidx.compose.ui.unit.sp
     SettingsItem(tr("深色模式","Dark mode"),icon="moon",value=when(state.appTheme){
         "dark"->tr("深色模式","Dark mode");"light"->tr("浅色模式","Light mode");else->tr("跟随系统","Follow system")
     }){open("dark-mode")}
-    SettingsItem(tr("界面语言","Interface language"),icon="translate",value=when(state.language){
-        "zh-CN"->"中文";"en"->"English";else->tr("跟随系统","Follow system")
-    }){open("language")}
+    SettingsItem(tr("界面语言","Interface language"),icon="translate",value=interfaceLanguages().firstOrNull { it.first == state.language }?.second ?: tr("跟随系统","Follow system")){open("language")}
 }
 
 @Composable fun DarkModeScreen(state:ScreenState,model:ReaderModel){
@@ -33,10 +31,10 @@ import androidx.compose.ui.unit.sp
 }
 
 @Composable fun InterfaceLanguageScreen(state:ScreenState,model:ReaderModel){
-    val systemLanguage=if(LocalConfiguration.current.locales[0].language=="zh")"zh-CN"else"en"
+    val systemLanguage=InterfaceStrings.current.system
     InterfaceChoiceScreen(state.language,
         tr("开启后，将跟随系统设置界面语言","When enabled, the interface language follows your system settings"),
-        listOf("zh-CN" to "中文","en" to "English"),!state.busy,
+        interfaceLanguages(),!state.busy,
         onFollow={model.interfaceSettings(state.appTheme,if(it)"system"else systemLanguage)},
         onSelect={model.interfaceSettings(state.appTheme,it)})
 }

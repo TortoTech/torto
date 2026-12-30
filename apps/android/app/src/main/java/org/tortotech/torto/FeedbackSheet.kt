@@ -27,6 +27,9 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun FeedbackSheet(state:FeedbackUiState,model:FeedbackModel,brightness:Float=-1f){
     val context=LocalContext.current
+    val ebookPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.setEbook(context, uri)
+    }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(3)){model.addImages(context,it)}
     val waiting by produceState(false,state.retryUntil){
         val remaining=state.retryUntil.toLong()-System.currentTimeMillis()
@@ -54,19 +57,48 @@ import kotlinx.coroutines.withContext
                         FilterChip(state.kind=="feature",{model.edit(kind="feature")},label={Text(tr("功能","Feature"))},enabled=!disabled)
                     }
                     OutlinedTextField(state.description,{if(it.length<=10000)model.edit(description=it)},Modifier.fillMaxWidth().heightIn(min=180.dp).focusRequester(inputFocus).semantics {contentDescription=descriptionLabel},enabled=!disabled,
-                        placeholder={Text(if(state.kind=="bug")tr("发生了什么？如何重现？你期望出现什么结果？","What happened? How can we reproduce it? What did you expect?")else tr("希望增加什么功能？它能解决什么问题？","What feature would help, and what problem would it solve?"))},
+                        placeholder={Text(if(state.kind=="bug")tr("发生了什么？如何重现？你期望出现什么结果？\n若涉及电子书打开问题、加载问题，请在附件添加电子书，这样问题会被更快解决。","What happened? How can we reproduce it? What did you expect?\nIf a book won’t open or load, attach it to help us resolve the issue faster.")else tr("希望增加什么功能？它能解决什么问题？","What feature would help, and what problem would it solve?"))},
                         supportingText={Text(tr("至少 10 个非空白字符","At least 10 non-whitespace characters")+" · ${state.count}/5000",color=if(state.count>5000u)MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)})
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(12.dp)){
                         state.images.forEach {image->key(image.index,image.thumbnail){
                             val bitmap by produceState<android.graphics.Bitmap?>(null,image.thumbnail){value=withContext(Dispatchers.Default){BitmapFactory.decodeByteArray(image.thumbnail,0,image.thumbnail.size)}}
                             Column(horizontalAlignment=Alignment.CenterHorizontally){
                                 Box(Modifier.size(96.dp,76.dp).clickable(onClickLabel=tr("预览截图","Preview screenshot")){model.preview(image.index)}){
-                                    bitmap?.let {Image(it.asImageBitmap(),tr("截图 ${image.index+1u}","Screenshot ${image.index+1u}"),Modifier.fillMaxSize(),contentScale=ContentScale.Fit)}
+                                    bitmap?.let {Image(it.asImageBitmap(),tr("截图 {n}", "Screenshot {n}", "${image.index+1u}"),Modifier.fillMaxSize(),contentScale=ContentScale.Fit)}
                                 }
                                 if(!state.locked)TextButton({model.removeImage(image.index)},enabled=!disabled){Text(tr("移除","Remove"))}
                             }
                         }}
-                        if(state.images.size<3&&!state.locked)OutlinedButton(onClick={picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))},enabled=!disabled){AppIcon("image",size=IconSizes.Compact);Spacer(Modifier.width(8.dp));Text(tr("添加截图","Add screenshots"))}
+                        if (!state.locked && (state.images.size < 3 || state.ebookLabel == null)) {
+                            var expanded by remember { mutableStateOf(false) }
+                            Box {
+                                OutlinedButton(onClick = { expanded = true }, enabled = !disabled) {
+                                    Text(tr("添加附件", "Add attachment"))
+                                }
+                                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                    if (state.images.size < 3) {
+                                        DropdownMenuItem(text = { Text(tr("图片", "Images")) }, onClick = {
+                                            expanded = false
+                                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        })
+                                    }
+                                    if (state.ebookLabel == null) {
+                                        DropdownMenuItem(text = { Text(tr("电子书", "Ebook")) }, onClick = {
+                                            expanded = false
+                                            ebookPicker.launch(arrayOf("*/*"))
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    state.ebookLabel?.let { label ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(label)
+                            if (!state.locked) TextButton({ model.setEbook(context, null) }, enabled = !disabled) {
+                                Text(tr("移除电子书", "Remove ebook"))
+                            }
+                        }
                     }
                     if(state.working)LinearProgressIndicator(Modifier.fillMaxWidth())
                     if(state.kind=="bug"&&state.hasSectionArchive){
@@ -107,6 +139,7 @@ import kotlinx.coroutines.withContext
 }
 
 @Composable private fun feedbackError(code:String)=when(code){
+    "ebook"->tr("请选择支持的电子书文件，大小不超过 32 MiB。","Choose a supported ebook up to 32 MiB.")
     "network"->tr("无法连接反馈服务，内容已保留，请检查网络后重试","Cannot reach the feedback service. Your report is preserved; check your connection and retry")
     "rate_limited"->tr("提交过于频繁，请稍后重试","Too many submissions. Please retry later")
     "invalid"->tr("反馈内容不符合要求，请调整后重新提交","Please correct your report before submitting again")

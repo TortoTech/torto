@@ -106,11 +106,11 @@ pub fn resolve_chat_command(input: &str) -> ChatCommandResolution {
     }
 
     let prompt = match command.name {
-        "/summary" => "请用中文总结当前章节。先用一句话概括，再列出关键要点。单独解释重要术语。每个主要结论使用提供的 citation 就近引用。".into(),
+        "/summary" => "请使用用户的界面语言总结当前章节。先用一句话概括，再列出关键要点。单独解释重要术语。每个主要结论使用提供的 citation 就近引用。".into(),
         "/search" => format!(
-            "用 searchBook 搜索本书中与“{args}”相关的信息。需要完整章节时调用 getContent。用中文列出最相关的章节或段落，并简要解释上下文。"
+            "用 searchBook 搜索本书中与“{args}”相关的信息。需要完整章节时调用 getContent。使用用户的界面语言列出最相关的章节或段落，并简要解释上下文。"
         ),
-        "/extract" => "用中文提取当前章节的关键概念。先列出概念，再解释各自的含义、在本章中的作用和相互关系。具体内容使用对应段落的 citation 引用。".into(),
+        "/extract" => "使用用户的界面语言提取当前章节的关键概念。先列出概念，再解释各自的含义、在本章中的作用和相互关系。具体内容使用对应段落的 citation 引用。".into(),
         _ => unreachable!("every registered command has a prompt"),
     };
     ChatCommandResolution::Resolved {

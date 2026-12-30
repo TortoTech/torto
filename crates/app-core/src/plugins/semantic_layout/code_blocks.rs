@@ -51,6 +51,9 @@ pub(super) fn literal_text(text: &TextBlock) -> String {
 }
 
 fn candidate(t: &TextBlock) -> bool {
+    if t.style.code_role == Some(CodeRole::Confirmed) {
+        return false;
+    }
     matches!(
         t.kind,
         TextBlockKind::Blockquote | TextBlockKind::Preformatted

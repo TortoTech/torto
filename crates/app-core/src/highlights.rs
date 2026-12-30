@@ -41,6 +41,60 @@ impl StoredHighlight {
     }
 }
 
+/// Rebind legacy TXT highlights only when the exact selected text is still
+/// present at the old paragraph offset. Never guess after a decoding change.
+/// This runs in the book-open worker and holds at most one section at a time.
+pub fn rebind_txt_highlights(
+    source: &dyn rebook_publication::BookSource,
+    highlights: &mut [StoredHighlight],
+    repository: &dyn HighlightRepository,
+) {
+    use rebook_publication::Inline;
+    let book = source.book();
+    let mut by_section = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (index, h) in highlights.iter().enumerate() {
+        let [r] = h.ranges.as_slice() else { continue };
+        if r.start.node != r.end.node || r.start.text_offset >= r.end.text_offset {
+            continue;
+        }
+        if let Some(i) = book.txt_section_for(&r.start)
+            && book.sections[i].id != r.start.spine
+        {
+            by_section.entry(i).or_default().push(index);
+        }
+    }
+    let mut repairs=Vec::new();
+    let mut indices=Vec::new();
+    for (i,keys) in by_section {
+        let Ok(section)=source.parse_section(i) else {continue};
+        for index in keys{
+            let h=&highlights[index];
+            let mut r=h.ranges[0].clone();
+            let Some(block)=section.blocks.iter().flat_map(|b|b.text_blocks()).find(|b|
+                b.source.as_ref().is_some_and(|range|range.start.node==r.start.node)) else {continue};
+            let text=block.content.iter().filter_map(|item|match item {
+                Inline::Text(t)=>Some(t.text.clone()), Inline::Ruby(r)=>Some(r.base_text()),_=>None
+            }).collect::<String>();
+            let selected=text.chars().skip(r.start.text_offset as usize)
+                .take((r.end.text_offset-r.start.text_offset) as usize).collect::<String>();
+            if selected.is_empty() || selected!=h.quote {continue;}
+            book.rebind_txt_anchor(&mut r.start);
+            book.rebind_txt_anchor(&mut r.end);
+            repairs.push((h.clone(), vec![r]));
+            indices.push(index);
+        }
+    }
+    if !repairs.is_empty()
+        && let Ok(saved) = repository.repair_ranges_batch(&repairs)
+    {
+        for ((idx, (_, ranges)), updated) in indices.into_iter().zip(repairs).zip(saved) {
+            if updated {
+                highlights[idx].ranges = ranges;
+            }
+        }
+    }
+}
+
 pub trait HighlightRepository: Send + Sync {
     fn compact_conflicts(&self, _book_id: &str) -> HighlightResult<usize> {
         Ok(0)

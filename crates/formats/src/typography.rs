@@ -28,6 +28,9 @@ fn counts(t: &TextBlock) -> (usize, usize) {
         })
 }
 fn numbered(value: &str) -> bool {
+    if rebook_publication::numbered_heading_rank(value).is_some() {
+        return true;
+    }
     let prefix = value.split_whitespace().next().unwrap_or("");
     let numbered = prefix.trim_end_matches(['.', ')', '．', '）', '、', ':', '：']);
     (!numbered.is_empty()
@@ -202,7 +205,10 @@ fn recover_headings(section: &mut Section, bold_baseline: bool) {
 fn is_chapter_heading_text(value: &str) -> bool {
     let trimmed = value.trim();
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("chapter ")
+    matches!(
+        rebook_publication::numbered_heading_rank(trimmed),
+        Some(1 | 2)
+    ) || lower.starts_with("chapter ")
         || lower.starts_with("part ")
         || trimmed
             .strip_prefix('第')
@@ -213,7 +219,8 @@ fn is_chapter_heading_text(value: &str) -> bool {
 fn is_section_heading_text(value: &str) -> bool {
     let trimmed = value.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("section ")
+    if rebook_publication::numbered_heading_rank(trimmed) == Some(3)
+        || lower.starts_with("section ")
         || trimmed
             .strip_prefix('第')
             .is_some_and(|rest| rest.chars().take(12).any(|c| c == '节' || c == '節'))

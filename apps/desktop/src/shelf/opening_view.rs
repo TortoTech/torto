@@ -180,9 +180,7 @@ impl OpeningShell {
                 let header = egui::Rect::from_min_max(
                     header.min,
                     egui::pos2(
-                        (header.right()
-                            - crate::app::window_chrome::reserve_width(ui.ctx())
-                            - 44.0)
+                        crate::reader::chrome::toolbar_menu_left(ui.ctx(), header.right())
                             .max(header.left() + 1.0),
                         header.bottom(),
                     ),
@@ -200,7 +198,7 @@ impl OpeningShell {
                         crate::reader::chrome::dim_loading_controls(ui);
                         #[cfg(not(target_os = "macos"))]
                         ui.add_space(8.0);
-                        if icon_button(ui, Icon::PanelLeft)
+                        if icon_button(ui, Icon::PanelLeft { open: self.sidebar.open })
                             .action_tip(crate::ui::ActionTip::shortcut(language.text("目录", "Contents"), &shortcuts.toggle_left_sidebar))
                         .clicked()
                         {
@@ -224,7 +222,7 @@ impl OpeningShell {
                 let menu_left = header.right();
                 let is_focus = self.mode == crate::preferences::ReadingMode::Focus;
                 let slots = crate::reader::chrome::toolbar_slots(
-                    screen.right(), menu_left, header.top() + 6.0, is_focus,
+                    menu_left, header.top() + 6.0, is_focus,
                     crate::reader::chrome::pdf_toolbar_control_count(format),
                 );
                 let extra_rect = slots.extras;
@@ -282,7 +280,7 @@ impl OpeningShell {
                         ),
                     ),
                     (
-                        Icon::PanelRight,
+                        Icon::PanelRight { open: false },
                         slots.sidebar,
                         language.text(
                             "正文加载后可展开右侧栏",

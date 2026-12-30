@@ -37,3 +37,38 @@ fn premultiplied_load(point: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     let color = textureLoad(pixels, clamp(point, vec2(0), size - vec2(1)), 0);
     return vec4(color.rgb * color.a, color.a);
 }
+
+struct DimOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) block: vec4<f32>,
+    @location(1) @interpolate(flat) heading: vec4<f32>,
+    @location(2) @interpolate(flat) paper: vec4<f32>,
+}
+
+@vertex
+fn vs_dim(@builtin(vertex_index) index: u32,
+          @location(0) block: vec4<f32>, @location(1) heading: vec4<f32>,
+          @location(2) paper: vec4<f32>) -> DimOutput {
+    let corners = array<vec2<f32>, 6>(vec2(-1., -1.), vec2(1., -1.), vec2(-1., 1.),
+                                    vec2(-1., 1.), vec2(1., -1.), vec2(1., 1.));
+    return DimOutput(vec4(corners[index], 0., 1.), block, heading, paper);
+}
+
+fn pixel_coverage(rect: vec4<f32>, p: vec2<f32>) -> f32 {
+    let lo = max(rect.xy, p - vec2(0.5));
+    let hi = min(rect.zw, p + vec2(0.5));
+    let area = max(hi - lo, vec2(0.0));
+    return area.x * area.y;
+}
+
+@fragment
+fn fs_dim(input: DimOutput) -> @location(0) vec4<f32> {
+    // Match area antialiasing even while a focus animation or fractional DPI
+    // moves the rectangle across a pixel. Blend once over the finished page.
+    let p = input.position.xy;
+    let overlap = vec4(max(input.block.xy, input.heading.xy), min(input.block.zw, input.heading.zw));
+    let clear = pixel_coverage(input.block, p) + pixel_coverage(input.heading, p)
+              - pixel_coverage(overlap, p);
+    let alpha = input.paper.a * (1.0 - saturate(clear));
+    return vec4(input.paper.rgb * alpha, alpha);
+}

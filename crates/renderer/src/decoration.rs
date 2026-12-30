@@ -241,11 +241,12 @@ fn edges(r: Rect, sides: Sides, inside: bool, mut accept: impl FnMut(bool, f64, 
     }
 }
 
-pub(super) fn page(out: &mut Vec<DisplayCommand>, page: &PageLayout) -> Cells {
-    let mut budget = 4096;
+pub(super) fn fragments(
+    out: &mut Vec<DisplayCommand>, fragments: &[DecorationFragment], budget: &mut usize,
+) -> Cells {
     let mut cells = Cells::new();
-    for f in &page.decorations {
-        background(out, f, &mut budget);
+    for f in fragments {
+        background(out, f, budget);
         if f.cell {
             cells.insert(
                 key(f.rect.x, f.rect.y),

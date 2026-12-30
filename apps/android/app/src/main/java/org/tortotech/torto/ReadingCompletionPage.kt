@@ -85,17 +85,17 @@ import java.time.format.DateTimeFormatter
                                 Row(horizontalArrangement=Arrangement.spacedBy(24.dp)){
                                     CompletionMetric(tr("累计时长","Total reading time"),Modifier.weight(1f)){
                                         if(detail!=null)StatisticsTime(detail.total,size=28)else CompletionPlaceholder()
-                                        CompletionCaption(detail?.started?.let {tr("${completionDate(it)}开始阅读","Started ${completionDate(it)}")}.orEmpty())
+                                        CompletionCaption(detail?.started?.let {tr("{n}开始阅读", "Started {n}", "${completionDate(it)}")}.orEmpty())
                                     }
                                     CompletionMetric(tr("阅读天数","Reading days"),Modifier.weight(1f)){
-                                        if(detail!=null)StatisticsValue(listOf(detail.days.toString() to tr("天","days")))else CompletionPlaceholder()
-                                        CompletionCaption(detail?.last?.let {tr("上次阅读：${completionDate(it)}","Last read: ${completionDate(it)}")}.orEmpty())
+                                        if(detail!=null)StatisticsValue(listOf(detail.days.toString() to readingUnit(true, detail.days.toULong())))else CompletionPlaceholder()
+                                        CompletionCaption(detail?.last?.let {tr("上次阅读：{n}", "Last read: {n}", "${completionDate(it)}")}.orEmpty())
                                     }
                                 }
                                 Row(horizontalArrangement=Arrangement.spacedBy(24.dp)){
                                     CompletionMetric(tr("想法笔记","Notes and highlights"),Modifier.weight(1f)){
                                         if(detail!=null)StatisticsValue(listOf(detail.highlights.toString() to tr("条","notes")))else CompletionPlaceholder()
-                                        CompletionCaption(detail?.let {tr("${it.highlights-it.notes} 处高亮 · ${it.notes} 条批注","${it.highlights-it.notes} highlights · ${it.notes} comments")}.orEmpty())
+                                        CompletionCaption(detail?.let {tr("{n} 处高亮 · {n} 条批注", "{n} highlights · {n} comments", "${it.highlights-it.notes}", "${it.notes}")}.orEmpty())
                                     }
                                     CompletionMetric(tr("阅读明细","Reading history"),Modifier.weight(1f)){
                                         if(detail!=null)CompletionHistory(detail.distribution)else CompletionPlaceholder()

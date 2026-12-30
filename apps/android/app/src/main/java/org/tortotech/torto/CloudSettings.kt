@@ -50,8 +50,7 @@ internal fun localDateTime(ms:Long):String=if(ms<=0)"—" else DateTimeFormatter
                 val downloading = status.stage == "downloading" && status.booksTotal > 0u
                 if (uploading) {
                     Text(
-                        tr("已上传 ${status.completed}/${status.total} 本",
-                            "${status.completed}/${status.total} books uploaded"),
+                        tr("已上传 {n}/{n} 本", "{n}/{n} books uploaded", "${status.completed}", "${status.total}"),
                         style = MaterialTheme.typography.labelLarge
                     )
                     LinearProgressIndicator(
@@ -61,8 +60,7 @@ internal fun localDateTime(ms:Long):String=if(ms<=0)"—" else DateTimeFormatter
                 } else {
                     if (status.booksTotal > 0u) {
                         Text(
-                            tr("已就绪 ${status.booksCompleted}/${status.booksTotal} 本",
-                                "${status.booksCompleted}/${status.booksTotal} books ready"),
+                            tr("已就绪 {n}/{n} 本", "{n}/{n} books ready", "${status.booksCompleted}", "${status.booksTotal}"),
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -79,7 +77,7 @@ internal fun localDateTime(ms:Long):String=if(ms<=0)"—" else DateTimeFormatter
             } else if (retryPending) {
                 val time = DateTimeFormatter.ofPattern("HH:mm")
                     .format(Instant.ofEpochMilli(status.retryAt).atZone(ZoneId.systemDefault()))
-                Text(tr("同步暂缓 · 最早可重试时间 $time", "Sync paused · Earliest retry $time"))
+                Text(tr("同步暂缓 · 最早可重试时间 {n}", "Sync paused · Earliest retry {n}", "$time"))
             } else if (status.error != null) {
                 Text(tr("同步失败", "Sync failed"), color = MaterialTheme.colorScheme.error)
                 Text(status.error, color = MaterialTheme.colorScheme.error)

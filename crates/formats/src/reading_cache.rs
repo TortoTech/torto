@@ -26,7 +26,7 @@ use image_dimensions::ImageDimensions;
 
 // Bump when source parsing, structural heuristics, or the stored model changes.
 // Release versions additionally isolate caches from older executables.
-const REVISION: u32 = 31;
+const REVISION: u32 = 35;
 const MAGIC: &[u8; 8] = b"TRDIR\x02\0\0";
 const HEADER_BYTES: usize = 84;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
@@ -58,13 +58,21 @@ pub(super) fn open(
     }
     // Hash the same open descriptor used for lazy reads. A cache hit still
     // checks the complete file without retaining a full EPUB allocation.
-    let storage = if format == BookFormat::Epub {
+    let kindle = matches!(
+        format,
+        BookFormat::Azw | BookFormat::Azw3 | BookFormat::Mobi
+    );
+    let storage = if kindle {
+        Storage::open_file(path)?
+    } else if format == BookFormat::Epub {
         Storage::open(path).map_err(|error| FormatError::Epub(error.to_string()))?
     } else {
         Storage::from(fs::read(path)?)
     };
     let mut hash = blake3::Hasher::new();
-    storage.scan(|chunk| { hash.update(chunk); })?;
+    storage.scan(|chunk| {
+        hash.update(chunk);
+    })?;
     let digest = *hash.finalize().as_bytes();
     let root = directory.join(version_directory());
     // Keep formats and names distinct: some parsers use the file name as a
@@ -89,6 +97,44 @@ pub(super) fn open(
     let original = OnceLock::new();
     let index = if let Some(index) = cached {
         index
+    } else if kindle {
+        let library = path
+            .parent()
+            .filter(|books| books.file_name().is_some_and(|s| s == "books"))
+            .and_then(Path::parent);
+        let managed = known_id.zip(library).filter(|(id, _)| {
+            path.file_stem().and_then(|s| s.to_str()) == Some(*id) && valid_id(id)
+        });
+        let (cache, index_file) = match managed {
+            Some((id, library)) => kindle_location(library, id, format),
+            None => (directory.to_owned(), entry.join("kindle.bin")),
+        };
+        let source = match restore_kindle(&index_file, &digest, known_id, format, &storage) {
+            Some(source) => source,
+            None => build_kindle(
+                &storage.recovery_bytes()?,
+                name,
+                format,
+                None,
+                &storage,
+                &digest,
+                &cache,
+                &index_file,
+            )?,
+        };
+        let index = Index {
+            book: source.book().clone(),
+            origin: source.table_of_contents_origin(),
+            revision: source.content_revision(),
+            epub: None,
+        };
+        if !source.is_indexed_kindle() && index.book.metadata.layout == RenditionLayout::Reflowable {
+            enqueue(index_path, directory.to_owned(), digest, || {
+                Payload::Index(Box::new(index.clone()))
+            });
+        }
+        let _ = original.set(Ok(Arc::new(source) as Arc<dyn BookSource>));
+        index
     } else {
         let (source, epub) = if format == BookFormat::Epub {
             let source = EpubPublication::open_storage(storage.clone())
@@ -96,8 +142,13 @@ pub(super) fn open(
             let index = source.reading_index();
             (Arc::new(source) as Arc<dyn BookSource>, Some(index))
         } else {
-            let Storage::Bytes(bytes) = &storage else { unreachable!() };
-            (crate::open_shared_source(Arc::clone(bytes), name, format)?, None)
+            let Storage::Bytes(bytes) = &storage else {
+                unreachable!()
+            };
+            (
+                crate::open_shared_source(Arc::clone(bytes), name, format)?,
+                None,
+            )
         };
         if source.book().metadata.layout != RenditionLayout::Reflowable {
             return Ok(crate::finish_open(format, source, false));
@@ -130,6 +181,10 @@ pub(super) fn open(
     });
     Ok(crate::finish_open(format, source, false))
 }
+
+mod kindle;
+use kindle::*;
+pub use kindle::open_kindle_for_import;
 
 fn hex_digest(digest: &[u8; 32]) -> String {
     use std::fmt::Write;
@@ -183,8 +238,9 @@ impl CachedSource {
                         .map(|source| Arc::new(source) as Arc<dyn BookSource>)
                         .map_err(|e| e.to_string())
                 } else {
-                    let Storage::Bytes(bytes) = storage else {
-                        return Err("missing EPUB index".into());
+                    let bytes = match storage {
+                        Storage::Bytes(bytes) => bytes,
+                        _ => storage.recovery_bytes().map_err(|e| e.to_string())?.into_owned().into(),
                     };
                     crate::open_shared_source(bytes, &self.name, self.format)
                         .map_err(|e| e.to_string())
@@ -197,7 +253,7 @@ impl CachedSource {
 
 impl BookSource for CachedSource {
     fn fixed_document(&self, index: usize) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
-        if self.book().sections.get(index).is_some_and(|item| item.is_fixed_epub()) {
+        if self.book().sections.get(index).is_some_and(|item| item.is_fixed_canvas()) {
             self.original()?.fixed_document(index)
         } else {
             Ok(None)
@@ -469,7 +525,10 @@ fn write(path: &Path, digest: &[u8; 32], value: &impl Serialize) -> io::Result<(
     let checksum = checksum.finalize();
     let parent = path.parent().ok_or_else(invalid)?;
     fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     let result = (|| {
         let mut file = fs::File::create(&temporary)?;
         file.write_all(MAGIC)?;

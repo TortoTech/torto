@@ -97,6 +97,7 @@ impl StoredBlockTranslation {
 struct TranslationState {
     prepared_inputs: HashMap<(usize, usize), (Block, Block)>,
     target_writing_system: rebook_publication::WritingSystem,
+    target_language: TextLanguage,
     enabled: bool,
     mode: TranslationMode,
     sections: HashMap<usize, HashMap<usize, StoredBlockTranslation>>,
@@ -156,32 +157,23 @@ impl TranslationBookSource {
             .collect())
     }
     pub fn set_target_language(&self, language: &str) -> Result<(), String> {
-        let tag = match language.trim().to_lowercase().as_str() {
-            "simplified chinese"
-            | "traditional chinese"
-            | "chinese"
-            | "简体中文"
-            | "繁體中文"
-            | "繁体中文" => "zh",
-            "japanese" | "日语" | "日本語" => "ja",
-            "korean" | "韩语" | "한국어" => "ko",
-            "english" => "en",
-            "french" => "fr",
-            "german" => "de",
-            "spanish" => "es",
-            "portuguese" => "pt",
-            "italian" => "it",
-            _ => language,
+        let tag = match crate::preferences::target_code(language) {
+            "Chinese" | "chinese" => "zh",
+            "Korean" | "korean" | "韩语" | "한국어" => "ko",
+            "Italian" | "italian" => "it",
+            code => code,
         };
         let system = rebook_publication::Metadata {
             languages: vec![tag.to_owned()],
             ..Default::default()
         }
         .writing_system();
-        self.state
+        let mut state = self
+            .state
             .write()
-            .map_err(|_| "正文翻译状态已损坏".to_owned())?
-            .target_writing_system = system;
+            .map_err(|_| "正文翻译状态已损坏".to_owned())?;
+        state.target_writing_system = system;
+        state.target_language = TextLanguage::from_bcp47(tag);
         Ok(())
     }
     pub fn new(inner: Arc<dyn BookSource>, mode: TranslationMode) -> Self {
@@ -794,7 +786,7 @@ impl BookSource for TranslationBookSource {
                 .book()
                 .sections
                 .get(index)
-                .is_some_and(|s| s.is_fixed_epub());
+                .is_some_and(|s| s.is_fixed_canvas());
         let state = self
             .state
             .read()
@@ -943,6 +935,7 @@ impl BookSource for TranslationBookSource {
                         && run.style.display_writing_system.is_some()
                     {
                         run.style.display_writing_system = Some(state.target_writing_system);
+                        run.style.language = state.target_language;
                     }
                 }
             });
@@ -2205,7 +2198,7 @@ fn normalize_translation_line_spacing(line: &str) -> String {
     let mut collapsed = String::with_capacity(line.len());
     let mut pending_space = false;
     for character in line.chars() {
-        if character.is_whitespace() {
+        if character.is_whitespace() && !matches!(character, '\u{a0}' | '\u{202f}') {
             pending_space = !collapsed.is_empty();
             continue;
         }

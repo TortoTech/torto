@@ -24,6 +24,7 @@ struct ComicMetadata {
     title: Option<String>,
     authors: Vec<String>,
     language: Option<String>,
+    rtl: bool,
 }
 
 pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, FormatError> {
@@ -99,7 +100,7 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, Fo
         .title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| title_from_file_name(file_name));
-    DirectBookSource::open(
+    DirectBookSource::open_with_targets(
         SourceBook {
             id: format!("{:x}", Sha256::digest(bytes)),
             metadata: Metadata {
@@ -115,6 +116,11 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<DirectBookSource, Fo
             cover_path,
         },
         BookFormat::Cbz,
+        None,
+        Some(crate::fixed::CanvasOptions {
+            rtl: metadata.rtl,
+            ..Default::default()
+        }),
     )
 }
 
@@ -204,6 +210,7 @@ fn read_comic_info(
         title: field("Title"),
         authors,
         language: field("LanguageISO"),
+        rtl: field("Manga").is_some_and(|v| v.eq_ignore_ascii_case("YesAndRightToLeft")),
     })
 }
 
@@ -251,7 +258,7 @@ mod tests {
         archive.start_file("ComicInfo.xml", options).unwrap();
         archive
             .write_all(
-                r"<ComicInfo><Title>测试漫画</Title><Writer>甲, 乙</Writer><LanguageISO>zh-CN</LanguageISO></ComicInfo>"
+                r"<ComicInfo><Title>测试漫画</Title><Writer>甲, 乙</Writer><LanguageISO>zh-CN</LanguageISO><Manga>YesAndRightToLeft</Manga></ComicInfo>"
                     .as_bytes(),
             )
             .unwrap();
@@ -264,6 +271,15 @@ mod tests {
             RenditionLayout::PrePaginated
         );
         assert_eq!(publication.book().sections.len(), 2);
+        assert!(publication.book().is_fixed_canvas());
+        let pages = &publication.book().sections;
+        assert!(pages[0].fixed_property(rebook_publication::FIXED_CANVAS_RTL));
+        assert!(pages[0].fixed_property(rebook_publication::FIXED_CANVAS_PAIR));
+        assert!(pages[1].fixed_property(rebook_publication::FIXED_CANVAS_SECOND));
+        assert!(matches!(
+            publication.fixed_document(0).unwrap(),
+            Some(rebook_publication::FixedDocument::Image(href)) if href.path().ends_with("page-00001.jpg")
+        ));
         let first = publication.parse_section(0).unwrap();
         let Some(Block::Image(image)) = first.blocks.first() else {
             panic!("expected comic page image");

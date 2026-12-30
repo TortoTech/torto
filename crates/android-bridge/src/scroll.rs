@@ -1,4 +1,5 @@
 //! Bounded retained scroll strips; gesture frames translate pixels and overlays independently.
+mod fixed;
 mod tiles;
 
 use crate::*;
@@ -298,7 +299,11 @@ pub(crate) fn visible_ranges(s: &ReaderState) -> Vec<SourceRange> {
 // at most 24 MiB (or the existing single-viewport allowance for huge screens).
 const RASTER_BUDGET: usize = 24 * 1024 * 1024;
 pub(crate) struct Cache {
+    fixed_pages: Option<Box<fixed::Pages>>,
+    refill_seconds: f32,
     raster: Arc<MobilePage>,
+    sensitive: std::collections::HashSet<u64>,
+    colored: Option<Vec<u64>>,
     distance: f64,
     top: f32,
     height: f32,
@@ -311,6 +316,11 @@ pub(crate) struct Cache {
     underlay_fills: Vec<UnderlayFill>,
 }
 impl Cache {
+    fn prepare_fixed(&mut self, s: &mut ReaderState) {
+        if let Some(pages) = &mut self.fixed_pages {
+            pages.prepare(s, &self.slices, self.top, fixed::Preparation::Paint { width: self.raster.width() });
+        }
+    }
     fn covers(&self, distance: f64, viewport: f32, velocity: f32) -> bool {
         let delta = (distance - self.distance) as f32;
         if self.raster.tiles.is_empty() {
@@ -320,7 +330,11 @@ impl Cache {
         // Refill on the moving side only. Allow for the next coalesced
         // request and the time to draw, copy and upload the incoming tile.
         let margin = ((self.height - viewport) * 0.5).max(0.);
-        let ahead = (velocity * 0.085).clamp(-margin * 0.5, margin * 0.5);
+        let ahead = if self.fixed_pages.is_some() {
+            fixed::lead(velocity, self.refill_seconds, margin)
+        } else {
+            (velocity * 0.085).clamp(-margin * 0.5, margin * 0.5)
+        };
         let guard = margin * 0.23;
         // Only suppress prefetch when the actual edge fits inside the raster.
         // The surrounding layout can include an extra page above the strip.
@@ -358,17 +372,21 @@ fn bounds(unit: &interactions::FocusUnit) -> (f32, f32) {
     (rect.y,rect.y+rect.height)
 }
 pub(crate) fn active(s: &ReaderState) -> usize {
+    active_in(s, &s.focus_units)
+}
+
+fn active_in(s: &ReaderState, units: &[interactions::FocusUnit]) -> usize {
     s.focus_anchor
         .as_ref()
         .and_then(|a| {
-            s.focus_units.iter().position(|u| {
+            units.iter().position(|u| {
                 u.ranges
                     .iter()
                     .any(|r| r.start.spine == a.start.spine && r.start.node == a.start.node)
             })
         })
         .unwrap_or_else(|| {
-            s.focus_units
+            units
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
@@ -442,13 +460,42 @@ fn strip_size(s: &ReaderState) -> (u32, u32, f32, f32) {
         (viewport + 2 * pad) as f32 / scale,
     )
 }
-fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
+// Focus geometry and the dimming mask move on the host. A retained strip
+// only changes when an image, accent link or reference gains/loses focus.
+fn colored_owners(
+    unit: Option<&interactions::FocusUnit>,
+    sensitive: &std::collections::HashSet<u64>,
+) -> Option<Vec<u64>> {
+    let unit = unit?;
+    Some(
+        unit.ranges
+            .iter()
+            .map(rebook_publication::source_block_identity)
+            .filter(|id| sensitive.contains(id))
+            .collect(),
+    )
+}
+
+fn build_cache(s: &mut ReaderState, mut previous: Option<Cache>, velocity: f32) -> Result<Cache> {
+    let start = std::time::Instant::now();
+    let mut fixed_pages = if s.vertical() && s.session.book().is_fixed_canvas() {
+        Some(previous.as_mut()
+            .and_then(|old| old.fixed_pages.take())
+            .unwrap_or_default())
+    } else {
+        None
+    };
+    let mut refill_seconds = previous.as_ref().map_or(0.085, |old| old.refill_seconds);
     let (width, height, mut top, mut logical_height) = strip_size(s);
     let v = s.session.viewport();
     let scale = v.raster_scale;
     let viewport = (v.height as f32 * scale).ceil() as u32;
     let plan = s.vertical().then(|| {
-        tiles::Strip::plan(height, viewport, scale, s.scroll_distance, previous.as_ref())
+        let mut strip = tiles::Strip::plan(height, viewport, scale, s.scroll_distance, previous.as_ref());
+        if fixed_pages.is_some() && previous.is_some() {
+            strip.bias(viewport, scale, velocity, refill_seconds);
+        }
+        strip
     });
     if let Some(strip) = &plan {
         top = strip.top;
@@ -459,6 +506,9 @@ fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
     } else {
         vertical::Window {slices:window(s, top, top + logical_height)?,min:None,max:None}
     };
+    if let Some(pages) = &mut fixed_pages {
+        pages.prepare(s, &slices, top, fixed::Preparation::Layout);
+    }
     let specs=if s.focus() {interactions::focus_specs(s)?} else {vec![]};
     let mut units = Vec::<interactions::FocusUnit>::new();
     let mut regions = Vec::new();
@@ -539,16 +589,35 @@ fn build_cache(s: &mut ReaderState, previous: Option<Cache>) -> Result<Cache> {
             }
         }
     }
+    let units = interactions::arrange_focus_units(units, s.session.viewport().height as f32);
+    let sensitive = if s.focus() {
+        slices.iter().flat_map(|p| p.page.focus_color_owners()).collect()
+    } else {
+        Default::default()
+    };
+    let colored = colored_owners(units.get(active_in(s, &units)), &sensitive);
     let raster = if let Some(strip) = plan {
-        strip.rasterize(previous.as_ref(), &slices, s.scroll_distance, scale, |y, rows| {
-            paint_band(s, &slices, transparent, width, rows, y)
+        let priority = fixed_pages.as_ref().map(|_| (v.height as f32, velocity < 0.));
+        strip.rasterize(previous.as_ref(), &slices, s.scroll_distance, scale, priority, |y, rows| {
+            if let Some(pages) = &mut fixed_pages
+                && let Some(tile) = pages.band(s, &slices, width, rows, y)
+            {
+                return tile;
+            }
+            paint_band(s, &slices, transparent, width, rows, y, None)
         })
     } else {
-        paint_band(s, &slices, transparent, width, height, top)
+        paint_band(s, &slices, transparent, width, height, top, colored.as_deref())
     };
-    let units=interactions::arrange_focus_units(units,s.session.viewport().height as f32);
+    if fixed_pages.is_some() && previous.is_some() {
+        refill_seconds = fixed::estimate(refill_seconds, start.elapsed().as_secs_f32());
+    }
     Ok(Cache {
+        fixed_pages,
+        refill_seconds,
         raster,
+        sensitive,
+        colored,
         distance: s.scroll_distance,
         top,
         height: logical_height,
@@ -567,7 +636,10 @@ fn paint_band(
     width: u32,
     height: u32,
     top: f32,
+    colored: Option<&[u64]>,
 ) -> Arc<MobilePage> {
+    let text = s.session.style().foreground;
+    let focus = colored.map(|owners| (owners, Color::from_rgba8(text.red, text.green, text.blue, 255)));
     let scale = s.session.viewport().raster_scale;
     let logical_height = height as f32 / scale;
     let mut rasterizer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
@@ -636,8 +708,15 @@ fn paint_band(
                     f64::from(p.left + s.session.viewport().width as f32 / p.scale),
                     f64::from(p.origin + (top + logical_height - p.top).min(p.height) / p.scale),
                 );
-                p.page.paint_on_worker(scene, transform, clip, transparent, |request| resolve_image(s, request));
-                p.page.paint_footnote_icons_transformed(scene, reference_ink(s), transform);
+                // Long fixed canvases bypass staging but share the same decode allowance.
+                p.page.paint_worker_content(scene, transform, clip, transparent, focus, |request| {
+                    if !transparent && s.vertical() && s.session.book().is_fixed_canvas() {
+                        resolve_image_with_budget(s, request, fixed::DECODE_BYTES)
+                    } else {
+                        resolve_image(s, request)
+                    }
+                });
+                p.page.paint_worker_markers(scene, reference_ink(s), transform, focus);
                 scene.pop_layer();
             }
         },
@@ -649,9 +728,10 @@ pub(crate) fn render(s: &mut ReaderState) -> Result<Arc<MobilePage>> {
     render_with_progress(s,true)
 }
 pub(super) fn render_with_progress(s:&mut ReaderState,persist:bool)->Result<Arc<MobilePage>> {
-    render_moving(s, persist, 0.)
+    render_moving(s, persist, None)
 }
-pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -> Result<Arc<MobilePage>> {
+pub(super) fn render_moving(s: &mut ReaderState, persist: bool, motion: Option<f32>) -> Result<Arc<MobilePage>> {
+    let velocity = motion.unwrap_or_default();
     if s.vertical() && s.scroll_center {
         vertical::reset(s);
     } else if s.scroll_center {
@@ -669,14 +749,22 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -
         if let Some(min) = cache.min { s.scroll_distance = s.scroll_distance.max(cache.distance + f64::from(min)); }
         if let Some(max) = cache.max { s.scroll_distance = s.scroll_distance.min(cache.distance + f64::from(max)); }
     }
-    let previous = s.scroll_cache.take().filter(|cache| {
+    let mut previous = s.scroll_cache.take().filter(|cache| {
         let page = s.session.current_page_arc();
         let current = position(s);
         cache.slices.iter().any(|p| p.position == current && Arc::ptr_eq(&p.page, &page))
     });
+    if let Some(cache) = &mut previous
+        && let Some(pages) = &mut cache.fixed_pages
+    {
+        let delta = (s.scroll_distance - cache.distance) as f32;
+        let height = viewport.height as f32;
+        let runway = if velocity < 0. { delta - cache.top } else { cache.top + cache.height - delta - height };
+        pages.motion(velocity, height, runway, cache.refill_seconds);
+    }
     let mut cache = match previous {
         Some(cache) if cache.covers(s.scroll_distance, viewport.height as f32, velocity) => cache,
-        other => build_cache(s, other.filter(|c| s.vertical() && !c.raster.tiles.is_empty()))?,
+        other => build_cache(s, other.filter(|c| s.vertical() && !c.raster.tiles.is_empty()), velocity)?,
     };
     let delta = (s.scroll_distance - cache.distance) as f32;
     s.scroll_slices = cache.slices.clone();
@@ -717,6 +805,15 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -
     shift_bounds(&mut marks, delta);
     shift_bounds(&mut thought_marks, delta);
     let index = active(s);
+    if s.focus() {
+        let colored = colored_owners(s.focus_units.get(index), &cache.sensitive);
+        if colored != cache.colored {
+            let transparent = s.session.book().metadata.layout != rebook_publication::RenditionLayout::PrePaginated;
+            cache.raster = paint_band(s, &cache.slices, transparent, cache.raster.width(),
+                cache.raster.height(), cache.top, colored.as_deref());
+            cache.colored = colored;
+        }
+    }
     s.focus_anchor = s
         .focus_units
         .get(index)
@@ -758,6 +855,9 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -
     info.scroll_min = cache.min.map(|v| cache.distance + f64::from(v));
     info.scroll_max = cache.max.map(|v| cache.distance + f64::from(v));
     info.raster_top = cache.top - delta;
+    if cache.fixed_pages.is_some() {
+        info.scroll_preview = cache.refine_visible(s, info.raster_top, viewport.height as f32, motion.is_none());
+    }
     info.raster_height = cache.height;
     info.underlay_fills = cache
         .underlay_fills
@@ -770,6 +870,7 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, velocity: f32) -
         .collect();
     info.previous_focus = destination(s, index, false).map(|(_, t)| t);
     info.next_focus = destination(s, index, true).map(|(_, t)| t);
+    cache.prepare_fixed(s);
     let page = MobilePage::retained(&cache.raster, info);
     s.scroll_cache = Some(cache);
     Ok(page)
@@ -907,7 +1008,7 @@ impl MobileReader {
         // A small drag within the same passages must not regenerate just-deleted content.
         let before = s.auto_paused.then(|| vertical::visible_demand(s));
         let page = if s.vertical() {
-            let page = vertical::advance(s, delta, false, velocity)?;
+            let page = vertical::advance(s, delta, false, Some(velocity))?;
             vertical::defer_save(self, s);
             Ok(page)
         } else if s.focus() { scroll(s, delta, true) } else { render(s) }?;
@@ -940,6 +1041,10 @@ impl MobileReader {
                 return Ok(None);
             }
             let delta = (target - s.scroll_distance) as f32;
+            if delta == 0. && velocity == 0. && s.session.book().is_fixed_canvas() {
+                // Sharpening the same position is not a new progress event.
+                return render_with_progress(s, false).map(Some);
+            }
             self.apply_scroll(s, delta, velocity).map(Some)
         })).await
     }

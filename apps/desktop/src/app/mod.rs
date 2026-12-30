@@ -166,6 +166,9 @@ impl DesktopApp {
         self.view.feedback.complete_preview(message);
     }
     pub(crate) fn sync_lifecycle(&mut self,foreground:bool) {
+        if foreground && !self.view.focused {
+            rebook_app_core::preferences::refresh_desktop_languages();
+        }
         self.view.focused = foreground;
         if foreground {
             if let Some(reader) = &mut self.view.reader {
@@ -363,16 +366,17 @@ impl DesktopApp {
         }
         let feedback_requested = self.view.reader.as_mut().map_or_else(
             || self.shelf.take_feedback_request(),
-            DesktopReader::take_feedback_request,
+            |reader| reader.take_feedback_request().then(String::new),
         );
-        if feedback_requested || feedback_shortcut_requested {
-            let context = self.view.reader.as_ref().map_or_else(
+        if feedback_requested.is_some() || feedback_shortcut_requested {
+            let mut context = self.view.reader.as_ref().map_or_else(
                 || crate::feedback::OpenContext::shelf(ui.ctx()),
                 |reader| reader.feedback_context(ui.ctx()),
             );
             if let Some(reader) = &mut self.view.reader {
                 reader.prepare_feedback_request();
             }
+            context.initial_description = feedback_requested.unwrap_or_default();
             self.view.feedback.open(context);
         }
         if let Some(change) = self.view
@@ -607,8 +611,13 @@ impl DesktopApp {
             .is_some_and(DesktopReader::reader_animating)
     }
 
-    pub(crate) fn reader_scene(&mut self) -> Option<ReaderScene> {
-        self.view.reader.as_mut().map(DesktopReader::page_scene)
+    #[cfg(windows)]
+    pub(crate) fn cpu_reader_scene(&mut self, scale: f32) -> Option<anyrender::Scene> {
+        self.view.reader.as_mut().map(|reader| reader.cpu_page_scene(scale))
+    }
+
+    pub(crate) fn reader_scene(&mut self, scale: f32) -> Option<ReaderScene> {
+        self.view.reader.as_mut().map(|reader| reader.page_scene_at_scale(scale))
     }
 
     pub(crate) fn reader_layers(&mut self) -> Option<crate::reader::LayeredReaderScene> {
@@ -637,17 +646,24 @@ impl DesktopApp {
         if let Some((account,offer))=self.view.cloud_resume_accept.take()
             && self.settings.applied().sync_settings.enabled
             && account==crate::sync::account_key(&self.settings.applied().sync_settings)
-            && let Some((store,_,baseline))=self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
+            && let Some(check) = self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
             let wake=proxy.clone();
             runtime.spawn_blocking(move||{
-                let offer=store.resume_offer_current(&offer,&baseline).ok().filter(|ok|*ok).map(|_|offer);
+                let offer = check().and_then(|(store, _, baseline)| {
+                    store.resume_offer_current(&offer, &baseline).ok().filter(|ok| *ok).map(|_| offer)
+                });
                 let _=wake.send_event(UserEvent::CloudResumeAccepted {account,offer});
             });
         }
         if std::mem::take(&mut self.view.cloud_resume_check) {
-            if let Some((store,book,baseline))=self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
+            if let Some(check) = self.view.reader.as_ref().and_then(DesktopReader::cloud_resume_check) {
                 let account=crate::sync::account_key(&self.settings.applied().sync_settings);let wake=proxy.clone();
-                runtime.spawn_blocking(move||{let offer=store.resume_offer(&book,&baseline).ok().flatten();let _=wake.send_event(UserEvent::CloudResume {account,offer});});
+                runtime.spawn_blocking(move || {
+                    let offer = check().and_then(|(store, book, baseline)| {
+                        store.resume_offer(&book, &baseline).ok().flatten()
+                    });
+                    let _ = wake.send_event(UserEvent::CloudResume { account, offer });
+                });
             }
         }
         // Reader windows can stay active while the shelf is hidden.
@@ -830,7 +846,15 @@ impl DesktopApp {
     pub(crate) fn update_save_job(&mut self) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
         match self.view.reader.as_mut() {
             Some(reader) => reader.update_save_job(),
-            None => Box::new(crate::statistics::flush_checked),
+            None => {
+                let pending = self.shelf.pending_open_save();
+                Box::new(move || {
+                    if let Some(save) = pending {
+                        save.save().map_err(|error| error.to_string())?;
+                    }
+                    crate::statistics::flush_checked()
+                })
+            }
         }
     }
 
@@ -952,17 +976,18 @@ impl DesktopApp {
                     reader.take_reopen_notice(),
                     reader.take_reopen_error(),
                     reader.take_font_reopen_locator(),
+                    reader.progress_save(),
                 )
             })
         });
-        if let Some((path, notice, error, locator)) = reopen {
+        if let Some((path, notice, error, locator, progress)) = reopen {
             self.view.pending_reader_notice = notice;
             self.view.pending_reader_error = error;
             if locator.is_none() {
                 self.view.reading_panel_restore = self.view.reader.as_ref().map(DesktopReader::reading_panel_snapshot);
                 self.view.reader = None;
             }
-            self.shelf.reopen_reader(&path);
+            self.shelf.reopen_reader(&path, progress);
             if let Some(locator) = locator { self.shelf.restore_open_locator(locator); }
         }
         if let Some(reader) = self.view.reader.as_mut()
@@ -982,7 +1007,7 @@ impl DesktopApp {
                 // the layout. Start a new generation before showing it.
                 next_reader.apply_downloaded_fonts();
                 if let Some(path) = next_reader.take_reopen_request() {
-                    self.shelf.reopen_reader(&path);
+                    self.shelf.reopen_reader(&path, next_reader.progress_save());
                     if let Some(locator) = next_reader.take_font_reopen_locator() {
                         self.shelf.restore_open_locator(locator);
                     }

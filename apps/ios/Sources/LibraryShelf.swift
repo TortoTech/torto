@@ -118,7 +118,7 @@ struct LibraryShelf: View {
             }
             Button(mobileText("取消", "Cancel"), role: .cancel) {}
         } message: { item in
-            Text(mobileText("删除「\(item.name)」后，书籍会留在书架中。", "Books in “\(item.name)” will stay on the shelf."))
+            Text(mobileText("删除「{n}」后，书籍会留在书架中。", "Books in “{n}” will stay on the shelf.", "\(item.name)"))
         }
         .alert(mobileText("移出书架？", "Remove from library?"), isPresented: Binding(
             get: { !removal.isEmpty }, set: { if !$0 { removal = [] } }
@@ -132,8 +132,7 @@ struct LibraryShelf: View {
             }
             Button(mobileText("取消", "Cancel"), role: .cancel) {}
         } message: { ids in
-            Text(mobileText("将移除 \(ids.count) 本书的本机副本，云端和其他设备上的副本会保留。",
-                            "Remove \(ids.count) local copies? Copies in the cloud and on other devices will remain."))
+            Text(mobileText("将移除 {n} 本书的本机副本，云端和其他设备上的副本会保留。", "Remove {n} local copies? Copies in the cloud and on other devices will remain.", "\(ids.count)"))
         }
     }
 
@@ -144,7 +143,7 @@ struct LibraryShelf: View {
                 selection = all ? [] : ids
             }
             Spacer()
-            Text(mobileText("已选 \(selection.count) 本", "\(selection.count) selected"))
+            Text(mobileText("已选 {n} 本", "{n} selected", "\(selection.count)"))
             Spacer()
             if selection.count == 1, let book = library.books.first(where: { selection.contains($0.id) }) {
                 MobileIconButton(icon: "info", label: mobileText("阅读详情", "Reading details"), size: 22) {
@@ -228,7 +227,7 @@ struct LibraryShelf: View {
     }
 
     private func browseHeader(_ ids: Set<String>) -> some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
             if let group {
                 Menu {
                     Button { rename(group) } label: {
@@ -241,8 +240,9 @@ struct LibraryShelf: View {
                 Spacer()
             } else {
                 Text(mobileText("书架", "Library")).font(.system(size: 20, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(palette.icon).accessibilityAddTraits(.isHeader)
-                Spacer()
+                Spacer(minLength: 0)
                 Button(action: importBook) { headerAction("add_circle", mobileText("导入", "Import")) }
                     .anchorPreference(key: ImportAnchor.self, value: .bounds) { $0 }
             }
@@ -255,6 +255,7 @@ struct LibraryShelf: View {
         HStack(spacing: 4) {
             MobileIcon(icon, size: 20)
             Text(title).font(.system(size: 14, weight: .medium)).foregroundStyle(palette.icon)
+                .lineLimit(1).minimumScaleFactor(0.85)
         }.frame(minHeight: 44).contentShape(Rectangle())
     }
 

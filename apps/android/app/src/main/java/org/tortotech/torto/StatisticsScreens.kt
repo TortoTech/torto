@@ -128,11 +128,11 @@ private fun statisticsDate(ms:ULong?):String=if(ms==null||ms==0uL)"—" else Ins
             val ranked=stats.books.filter {it.milliseconds>0uL}
             item {Row(Modifier.padding(bottom=12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                 StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("阅读时长","Reading time")){StatisticsTime(stats.total)}}
-                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("阅读","Reading days")){StatisticsValue(listOf(stats.days.toString() to tr("天","days")))}}
+                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("阅读","Reading days")){StatisticsValue(listOf(stats.days.toString() to readingUnit(true, stats.days.toULong())))}}
             }}
             item {Row(Modifier.padding(bottom=12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("读过","Books read")){StatisticsValue(listOf(ranked.size.toString() to tr("本","books")))}}
-                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("读完","Finished")){StatisticsValue(listOf(stats.finished.toString() to tr("本","books")))}}
+                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("读过","Books read")){StatisticsValue(listOf(ranked.size.toString() to readingUnit(false, ranked.size.toULong())))}}
+                StatisticsCard(Modifier.weight(1f)){StatisticsMetric(tr("读完","Finished")){StatisticsValue(listOf(stats.finished.toString() to readingUnit(false, stats.finished.toULong())))}}
             }}
             item {StatisticsCard(Modifier.padding(bottom=12.dp)) {StatisticsTitle(tr("阅读时长分布","Reading time distribution"));ReadingDistribution(stats.distribution,state.statsKind,list.isScrollInProgress)}}
             item {StatisticsGroupItem(first=true,last=ranked.isEmpty()) {
@@ -182,12 +182,12 @@ private fun statisticsDate(ms:ULong?):String=if(ms==null||ms==0uL)"—" else Ins
         item {StatisticsCard(Modifier.padding(bottom=12.dp)) {
             Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                 StatisticsMetric(tr("累计阅读","Total reading"),Modifier.weight(1f)){StatisticsTime(detail.total)}
-                StatisticsMetric(tr("阅读天数","Reading days"),Modifier.weight(1f)){StatisticsValue(listOf(detail.days.toString() to tr("天","days")))}
+                StatisticsMetric(tr("阅读天数","Reading days"),Modifier.weight(1f)){StatisticsValue(listOf(detail.days.toString() to readingUnit(true, detail.days.toULong())))}
             }
             Text("${detail.highlights} "+tr("处高亮","highlights")+" · ${detail.notes} "+tr("条批注","notes"),Modifier.padding(top=12.dp),style=MaterialTheme.typography.bodySmall)
         }}
         item {StatisticsCard(Modifier.padding(bottom=12.dp)) {
-            for((label,value)in listOf(tr("加入书架","Added") to statisticsDate(detail.added),tr("开始阅读","Started") to statisticsDate(detail.started),tr("最近阅读","Last read") to statisticsDate(detail.last),tr("读完日期","Finished") to (detail.finished?.replace('-','/') ?: "—"))) {
+            for((label,value)in listOf(tr("加入书架","Added") to statisticsDate(detail.added),tr("开始阅读","Started") to statisticsDate(detail.started),tr("最近阅读","Last read") to statisticsDate(detail.last),tr("读完日期","Date finished") to (detail.finished?.replace('-','/') ?: "—"))) {
                 Row(Modifier.fillMaxWidth().padding(vertical=7.dp),verticalAlignment=Alignment.CenterVertically) {
                     Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium);Spacer(Modifier.width(12.dp))
                     Text(value,style=MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings="tnum"))

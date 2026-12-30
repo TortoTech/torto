@@ -52,6 +52,7 @@ data class ScreenState(
     val completionPage:Boolean=false,val completion:ReadingCompletion?=null,val completionLoading:Boolean=false,val completionError:String?=null,
     val hits: List<SearchHit> = emptyList(), val selected: SelectedText? = null,
     val folderProgress: FolderProgress? = null,
+    val importProblem: ImportProblem? = null,
     val busy: Boolean = false, val error: String? = null, val notice: String? = null,
     val services: ServiceSettings? = null,
     val cloud:CloudOptions?=null,val cloudPresets:List<CloudPreset> = emptyList(),val cloudStatus:CloudStatus=CloudStatus(),
@@ -77,7 +78,7 @@ data class ScreenState(
     val changes: List<ChatChange> = emptyList(), val translated: Boolean = false,
     val selectionMode: String = "free",
     val wordSelectionAvailable:Boolean=true,
-    val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
+    val interaction:ReaderInteraction?=null,val focus:Boolean=true,val focusAvailable:Boolean=false,val markdown:Boolean=false,val gestureOnboardingPending:Boolean=false,val chromeVisible:Boolean=true,val readerMoving:Boolean=false,val quietUpdate:Boolean=false,
     val processing:Boolean=false,val enhancing:Boolean=false,val autoLayout:Boolean=false,
     val appTheme: String = "system", val language: String = "system",
     val fontSize: Float = DefaultReadingFontSize, val unified: Boolean = false, val dark: Boolean = false,
@@ -142,13 +143,14 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private var viewportPending: ViewportScroll? = null
     private var scrollPending=0f
     private var scrollJob:Job?=null
+    private var refineJob: Job? = null
     private var selectionPending:FloatArray?=null
     private var selectionJob:Job?=null
     private var selectionHandle=false
     private val missingCovers = LruCache<String, Boolean>(256)
     private val covers = object : LruCache<String, Bitmap>(8 * 1024 * 1024) { override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount }
-    suspend fun feedbackSession(environment:FeedbackEnvironment):MobileFeedback = operations.withLock {
-        withContext(NonCancellable){core.openFeedback(reader,environment)}
+    suspend fun feedbackSession(environment:FeedbackEnvironment, shelfOnly:Boolean = false):MobileFeedback = operations.withLock {
+        withContext(NonCancellable){core.openFeedback(if (shelfOnly) null else reader,environment)}
     }
     fun cachedCover(id: String): Bitmap? = covers.get(id)
     suspend fun cover(id: String): Bitmap? {
@@ -361,7 +363,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0)}
                 throw e
             }catch(e:Exception){
-                mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0,notice=e.message ?: if(it.language=="en")"Font download failed" else "字体下载失败")}
+                mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0,notice=e.message ?: localized("字体下载失败", "Font download failed"))}
             }
         }
     }
@@ -381,9 +383,9 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }
             result.onSuccess {imported->
                 val catalog=runCatching {core.readerFontCatalog()}.getOrNull()
-                mutable.update {it.copy(fontCatalog=catalog ?: it.fontCatalog,notice=(if(it.language=="en")"Imported font: " else "已导入字体：")+imported.label)}
+                mutable.update {it.copy(fontCatalog=catalog ?: it.fontCatalog,notice=localized("已导入字体：{n}", "Imported font · {n}", imported.label))}
             }.onFailure {e->
-                mutable.update {it.copy(notice=e.message ?: if(it.language=="en")"Failed to import font" else "导入字体失败")}
+                mutable.update {it.copy(notice=e.message ?: localized("导入字体失败", "Failed to import font"))}
             }
         }
     }
@@ -715,6 +717,8 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(folderProgress = it.folderProgress?.copy(stopping = true)) }
     }
 
+    fun dismissImportProblem() = mutable.update { it.copy(importProblem = null) }
+
     fun importFolder(tree: Uri, groups: List<String>) = runOperation {
         if (groups.isEmpty()) return@runOperation
         val app = getApplication<Application>()
@@ -723,67 +727,75 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         try {
             val scan = withContext(Dispatchers.IO) {
                 app.getSharedPreferences("shelf", 0).edit().putStringSet("importFormats", groups.toSet()).apply()
-                app.contentResolver.scanBooks(tree, groups, stopImport::get)
+                try {
+                    app.contentResolver.scanBooks(tree, groups, stopImport::get)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    val failure = ImportFailure("", e.message.orEmpty().take(512), "scan")
+                    FolderScan(emptyList(), if (stopImport.get()) emptyList() else listOf(failure))
+                }
             }
-            importDocuments(scan.books.size, scan.unreadable) { index ->
+            importDocuments(scan.books.size, scan.failures, scan.books) { index ->
                 val book = scan.books[index]
-                android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id) to book.name
+                Triple(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id), book.name, book.directory)
             }
         } finally {
             mutable.update { it.copy(folderProgress = null) }
         }
     }
 
-    fun importBooks(uris: List<Uri>) = runOperation {
-        if (uris.isNotEmpty()) importDocuments(uris.size, null) { uris[it] to null }
+    private fun localized(chinese: String, english: String, vararg args: String): String {
+        val locales = getApplication<Application>().resources.configuration.locales.toLanguageTags()
+        return org.tortotech.torto.core.interfaceCatalog(state.value.language, locales.split(','))
+            .localized(chinese, english, *args)
     }
 
-    private suspend fun importDocuments(count: Int, unreadable: Int?, document: (Int) -> Pair<Uri, String?>) {
+    fun importBooks(uris: List<Uri>) = runOperation {
+        if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
+    }
+
+    private suspend fun importDocuments(count: Int, scanFailures: List<ImportFailure>?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
         val app = getApplication<Application>()
-        val folder = unreadable != null
-        val language = state.value.language
-        val zh = language == "zh-CN" || (language == "system" && app.resources.configuration.locales[0].language == "zh")
+        val folder = scanFailures != null
         var addedCount = 0
         var skippedCount = 0
-        var lastError: String? = null
+        val failures = scanFailures.orEmpty().toMutableList()
         var latestBooks: List<BookSummary>? = null
-        var attempted = 0
         for (index in 0 until count) {
             if (folder && stopImport.get()) break
-            val (uri, displayName) = document(index)
-            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, displayName.orEmpty())) }
-            attempted++
+            var label = documents?.get(index)?.relativeName ?: "#${index + 1}"
+            if (folder) mutable.update { it.copy(folderProgress = FolderProgress(index, count, label)) }
             val imported = try {
                 withContext(Dispatchers.IO) {
+                    val (uri, displayName, directory) = document(index)
                     val name = displayName ?: documentName(uri, "book.epub")
-                    val dir = File(app.cacheDir, "imports").apply { mkdirs() }
-                    val file = File(dir, name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" })
+                    if (!folder) label = name
+                    val safe = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "book.epub" }
+                    require(safe != "." && safe != "..")
+                    val dir = File(app.cacheDir, "imports/" + java.util.UUID.randomUUID())
+                    check(dir.mkdirs())
+                    val file = File(dir, safe)
                     try {
-                        app.contentResolver.openInputStream(uri).use { input ->
-                            requireNotNull(input) { "无法读取文件" }
-                            file.outputStream().use { out ->
-                                val buffer = ByteArray(64 * 1024); var total = 0L
-                                while (true) {
-                                    val n = input.read(buffer); if (n < 0) break
-                                    total += n; require(total <= 256L * 1024 * 1024) { "书籍超过 256 MiB" }
-                                    out.write(buffer, 0, n)
-                                }
-                            }
-                        }; file
-                    } catch (e: Exception) { file.delete(); throw e }
+                        app.contentResolver.stageBook(uri, file, directory, documents?.get(index)?.parentId) { folder && stopImport.get() }
+                        file
+                    } catch (e: Exception) { dir.deleteRecursively(); throw e }
                 }
-            } catch (e: Exception) {
-                lastError = e.message ?: "导入失败"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (folder && stopImport.get()) break
+                failures.add(ImportFailure(label, e.message.orEmpty().take(512), "read", index + 1))
                 continue
             }
             try {
                 val outcome = core.importBookOutcome(imported.absolutePath)
                 latestBooks = outcome.books
                 if (outcome.added) addedCount++ else skippedCount++
-            } catch (e: Exception) {
-                lastError = e.message ?: "导入失败"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val detail = (e as? CoreException.Operation)?.detail ?: e.message.orEmpty()
+                failures.add(ImportFailure(label, detail.take(512), "import", index + 1))
             } finally {
-                withContext(Dispatchers.IO) { imported.delete() }
+                withContext(Dispatchers.IO) { imported.parentFile?.deleteRecursively() }
             }
         }
         latestBooks?.let { books ->
@@ -792,31 +804,24 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 CloudRuntime.libraryChanged()
             }
         }
-        if (folder) {
-            val failed = attempted - addedCount - skippedCount
-            val summary = buildList {
-                if (stopImport.get()) add(if (zh) "已取消" else "Cancelled")
-                else if (count == 0) add(if (zh) "未找到匹配的书籍" else "No matching books found")
-                if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Added $addedCount")
-                if (skippedCount > 0) add(if (zh) "跳过 $skippedCount 本重复书籍" else "Skipped $skippedCount duplicates")
-                if (failed > 0) add(if (zh) "$failed 本导入失败" else "Failed $failed")
-                if (unreadable > 0) add(if (zh) "$unreadable 个文件夹无法读取" else "$unreadable unreadable folders")
-            }.joinToString(if (zh) "，" else ", ")
-            mutable.update { it.copy(notice = summary) }
-            return
-        }
-        if (lastError != null) {
-            val failed = count - addedCount - skippedCount
-            if (count == 1) throw IllegalStateException(lastError)
-            val parts = buildList {
-                if (addedCount > 0) add("已导入 $addedCount 本")
-                if (skippedCount > 0) add("$skippedCount 本已在书架")
-                add("$failed 本失败：$lastError")
-            }
-            val message = if (addedCount > 0 || skippedCount > 0) parts.joinToString("，") else lastError
-            mutable.update { it.copy(error = message) }
-        }
+        if (!folder && failures.isEmpty()) return
+        val unreadable = scanFailures?.size ?: 0
+        val failed = failures.size - unreadable
+        val catalog = org.tortotech.torto.core.interfaceCatalog(
+            state.value.language, app.resources.configuration.locales.toLanguageTags().split(',')
+        )
+        val summary = buildList {
+            if (folder && stopImport.get()) add(catalog.localized("已取消导入", "Import cancelled"))
+            else if (count == 0 && failures.isEmpty()) add(catalog.localized("未找到符合所选格式的书籍", "No books match the selected formats"))
+            if (addedCount > 0) add(catalog.localized("已导入 {n} 本", "Imported {n} books", addedCount.toString()))
+            if (skippedCount > 0) add(catalog.localized("重复 {n} 本", "Skipped {n} duplicates", skippedCount.toString()))
+            if (failed > 0) add(catalog.localized("失败 {n} 本", "{n} failed", failed.toString()))
+            if (unreadable > 0) add(catalog.localized("{n} 项无法访问", "{n} inaccessible entries", unreadable.toString()))
+        }.joinToString(if (catalog.active.startsWith("zh")) "，" else ", ")
+        if (failures.isEmpty()) mutable.update { it.copy(notice = summary) }
+        else mutable.update { it.copy(importProblem = ImportProblem(summary, failures, folder)) }
     }
+
     private suspend fun checkCloudResume(){
         val session=reader ?: return;val token=generation
         operations.withLock {
@@ -890,12 +895,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                             if (token != generation) { opened.shutdown(); opened.close(); return@withContext }
                             reader = opened; readerBook = book.id
                             val focusAvailable=opened.focusModeAvailable()
+                            val markdown = opened.isMarkdown()
                             val mode = if (!focusAvailable && preferredFocus) PageTurnMode.VERTICAL else preferredMode
                             val focus = mode == PageTurnMode.FOCUS
                             opened.pageTurnMode(mode).close()
                             if(token!=generation){opened.shutdown();opened.close();if(reader===opened){reader=null;readerBook=null};return@withContext}
                             val downloadedDuringOpen=ReadingFonts.state.value.let {it.revision!=fontRevision&&it.downloaded>0u}
-                            mutable.update {it.copy(focusAvailable=focusAvailable,focus=focus,fontApplyAvailable=downloadedDuringOpen)}
+                            mutable.update {it.copy(markdown=markdown,focusAvailable=focusAvailable,focus=focus,fontApplyAvailable=downloadedDuringOpen)}
                             val bookTranslated = opened.translationEnabled()
                             val toc = opened.toc()
                             val languages=opened.bookLanguages()
@@ -1238,10 +1244,12 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         val info = state.value.frame?.info ?: return
         if (!info.isScroll) return
         if (!state.value.readerMoving) cancelAi()
+        refineJob?.cancel()
         scrollPending += delta
         if(scrollJob?.isActive==true)return
         val token=generation
         scrollJob=viewModelScope.launch {
+            var published: ReaderFrame? = null
             while ((scrollPending != 0f || viewportPending != null) && token == generation) {
                 // A fling supersedes intermediate positions. Selection edge drags are relative.
                 val request = viewportPending
@@ -1255,6 +1263,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                             session.scrollTo(request.context, request.target, request.velocity) ?: return@let
                         } else session.scrollBy(amount)
                         val frame = nativeFrame(page)
+                        published = frame
                         val selected=if(state.value.selected != null) session.selection() else null
                         if(token==generation){
                             val movedAway=state.value.focusChatKey!=null&&frame.info.focusChatKey!=state.value.focusChatKey
@@ -1270,6 +1279,17 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                         if(token==generation)mutable.update {it.copy(error=e.message)}
                     }
                 }}}
+            }
+            // A fling can end at the last submitted target without a zero-speed event.
+            // Request exactly one sharp frame, even when the finger stays still.
+            val last = published ?: return@launch
+            if (token == generation && last === state.value.frame && last.info.scrollPreview) {
+                refineJob = viewModelScope.launch {
+                    delay(100)
+                    if (token == generation && state.value.frame === last) {
+                        scrollTo(last.info.scrollContext, last.info.scrollDistance, 0f)
+                    }
+                }
             }
         }
     }
@@ -1336,7 +1356,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         resizeJob?.cancel(); viewport = null
         mutable.update {
             val clearReaderNotice=it.notice=="默认字体下载完成"||it.notice=="发现其他设备进度"
-            it.copy(active = null, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
+            it.copy(active = null, markdown=false, focus=preferredFocus, focusAvailable=false, cloudResume=null, bookLanguages=emptyList(),messages=emptyList(),chatSources=emptyMap(),chatLoadingSources=emptySet(),chatSourceErrors=emptySet(), frame = null, openingBook=false, readerContentLoading=false, fontApplyAvailable=false, notice=if(clearReaderNotice)null else it.notice, fontNoticeUntil=if(it.notice=="默认字体下载完成")0 else it.fontNoticeUntil, completionPage=false,completion=null,completionLoading=false,completionError=null,annotationPreviewId=null, interaction=null,chromeVisible=true,processing=false, selected = null, toc = emptyList(),chatWorking=false,chatQuestion="",chatContent="",chatReasoning="",chatActivity="",chatStreamId="",chatDraft="",draftImages=emptyList(),sendingImages=emptyList(),focusChatKey=null,focusChatMessages=emptyList(),focusChatDraft="",focusChatWorking=false,focusChatQuestion="",focusChatContent="",focusChatReasoning="",focusChatActivity="")
         }
         runOperation {
             reader?.shutdown()
@@ -1376,9 +1396,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (removed.isNotEmpty()) CloudRuntime.libraryChanged()
         completed(removed)
         if (failures.isNotEmpty()) {
-            val message = if (state.value.language == "en")
-                "Removed ${removed.size} of ${ids.size} books"
-            else "已移除 ${removed.size} / ${ids.size} 本书"
+            val message = localized("已移除 {n} / {n} 本书", "Removed {n} of {n} books", removed.size.toString(), ids.size.toString())
             throw IllegalStateException("$message\n${failures.first().message}", failures.first())
         }
     }

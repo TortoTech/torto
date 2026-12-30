@@ -33,6 +33,8 @@
 
 Click **+** on desktop or tap **Import** on mobile. Pick individual files, or choose **Import from folder** and select the formats to include. Desktop and mobile both search subfolders. Your library stays on your device. No account is required. Connect your own WebDAV service to continue reading on another device.
 
+Markdown files (`.md` and `.markdown`) open with built-in formatting. To include local images on mobile, import the containing folder or select a ZIP with one Markdown file and its images. Keep images beside the document or in a subfolder. Folder scans recognize Markdown archives named `.mdz`, `.md.zip` or `.markdown.zip`.
+
 ![Desktop bookshelf with cover thumbnails, search and import controls](assets/screenshots/library-en.jpg)
 
 Books open in the current desktop window by default. To compare two books, Shift-click, middle-click or right-click a book and choose **Open in new window**. If the book is already open, Torto brings its window forward. Change the default under **Settings → System → Open books in a new window**.
@@ -52,7 +54,7 @@ Open a reflowable book and select **Focus** under **Layout → Page turning** in
 
 | Feature | How it works |
 | --- | --- |
-| Formats | Read DRM-free EPUB, MOBI, AZW, AZW3/KF8, FB2, FBZ, CBZ, CHM, TXT, LIT and PDF files. |
+| Formats | Read DRM-free EPUB, MOBI, AZW, AZW3/KF8, FB2, FBZ, CBZ, CHM, TXT, Markdown, LIT and PDF files. |
 | Navigation and themes | Desktop offers Focus, one or two columns, and continuous scrolling. Save fonts, text size and colors as a theme. Mobile offers Focus, horizontal swipes and vertical scrolling. |
 | Book formatting | Leave Focus to use the publisher’s styles in reflowable books, including embedded fonts, backgrounds, text wrapping and ruby annotations. |
 | Fixed-layout EPUB and original PDF pages | View one or two pages, scroll, zoom, select available text and translate it on desktop while preserving the original page design. |
@@ -101,7 +103,9 @@ Choose your platform on the [download page](https://tortotech.github.io/en/downl
 | Android, ARM64 | `Torto-*-android-arm64-v8a.apk` | Android 8 or later |
 | Android, x86_64 | `Torto-*-android-x86_64.apk` | Android 8 or later |
 
-If Torto crashes during graphics startup on Windows, quit all instances and open Command Prompt in the folder containing `torto.exe`. Run `set "TORTO_GPU_BACKEND=dx12"` followed by `torto.exe`. Close that prompt to discard the override. Builds with this option also accept `auto` (default) and `vulkan`. Version 0.11.0 ignores this setting.
+Torto on Windows uses hardware acceleration by default. If no usable hardware adapter is found, Torto automatically draws the window on the CPU. Scrolling may be slower on high-resolution displays in software mode.
+
+If Torto crashes during startup, quit all instances and open Command Prompt in the folder containing `torto.exe`. Run `set "TORTO_GPU_BACKEND=cpu"` followed by `torto.exe` to skip graphics driver initialization. Close that prompt to discard the override. For diagnostics, `dx12` and `vulkan` select a particular backend. `warp` uses Windows software rendering for the interface and CPU rendering for book pages.
 
 If your existing GitHub macOS installation uses the previous bundle ID, [install the new DMG once](docs/mac-app-store.md) to resume in-app updates.
 

@@ -11,9 +11,10 @@ pub(crate) mod image_preview;
 mod icons;
 mod interface_fonts;
 pub(crate) use interface_fonts::{
-    available_interface_font_families, resources_changed as font_resources_changed,
+    InterfaceWeight, available_interface_font_families, resources_changed as font_resources_changed,
 };
 mod loading_spinner;
+pub(crate) mod selector;
 mod svg_loader;
 #[cfg(test)]
 mod text_edit_tests;
@@ -381,28 +382,31 @@ fn interface_extra_text_line_spacing(font_size: f32) -> f32 {
 fn system_ui_font_candidates(language: AppLanguage) -> &'static [&'static str] {
     // CJK UI fonts also contain Latin glyphs. Using the same face for mixed
     // labels avoids egui vertically centering two different fallback metrics.
-    if language.resolved() == AppLanguage::SimplifiedChinese {
-        &["Microsoft YaHei UI", "Segoe UI"]
-    } else {
-        &["Segoe UI", "Microsoft YaHei UI"]
+    match language.resolved() {
+        AppLanguage::SimplifiedChinese => &["Microsoft YaHei UI", "Segoe UI"],
+        AppLanguage::TraditionalChinese => &["Microsoft JhengHei UI", "Segoe UI"],
+        AppLanguage::Japanese => &["Yu Gothic UI", "Meiryo UI", "Segoe UI"],
+        _ => &["Segoe UI", "Microsoft YaHei UI"],
     }
 }
 
 #[cfg(target_os = "macos")]
 fn system_ui_font_candidates(language: AppLanguage) -> &'static [&'static str] {
-    if language.resolved() == AppLanguage::SimplifiedChinese {
-        &["PingFang SC", ".AppleSystemUIFont", "Helvetica Neue"]
-    } else {
-        &[".AppleSystemUIFont", "PingFang SC", "Helvetica Neue"]
+    match language.resolved() {
+        AppLanguage::SimplifiedChinese => &["PingFang SC", ".AppleSystemUIFont", "Helvetica Neue"],
+        AppLanguage::TraditionalChinese => &["PingFang TC", ".AppleSystemUIFont", "Helvetica Neue"],
+        AppLanguage::Japanese => &["Hiragino Sans", ".AppleSystemUIFont", "Helvetica Neue"],
+        _ => &[".AppleSystemUIFont", "PingFang SC", "Helvetica Neue"],
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn system_ui_font_candidates(language: AppLanguage) -> &'static [&'static str] {
-    if language.resolved() == AppLanguage::SimplifiedChinese {
-        &["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"]
-    } else {
-        &["Noto Sans", "Noto Sans CJK SC", "DejaVu Sans"]
+    match language.resolved() {
+        AppLanguage::SimplifiedChinese => &["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"],
+        AppLanguage::TraditionalChinese => &["Noto Sans CJK TC", "Noto Sans", "DejaVu Sans"],
+        AppLanguage::Japanese => &["Noto Sans CJK JP", "Noto Sans", "DejaVu Sans"],
+        _ => &["Noto Sans", "Noto Sans CJK SC", "DejaVu Sans"],
     }
 }
 

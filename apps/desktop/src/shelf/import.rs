@@ -1,5 +1,8 @@
 //! Shelf file/folder import. The UI only owns selection and progress. The
 //! worker scans paths, parses one book at a time and commits the manifest once.
+mod failures;
+use failures::{Failure, FailureDialog};
+
 use super::{
     AppLanguage, Icon, LibraryBook, LibraryMetadataUpdate, ShelfFeature, SyncStore, TaskSlot,
     dialog_action_button, navigation_button, paint_icon, palette, prepare_shelf_menu,
@@ -17,7 +20,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const GROUPS: [(&str, &[BookFormat]); 8] = {
+const GROUPS: [(&str, &[BookFormat]); 9] = {
     use BookFormat::*;
     [
         ("EPUB", &[Epub]),
@@ -26,6 +29,7 @@ const GROUPS: [(&str, &[BookFormat]); 8] = {
         ("FB2/FBZ", &[Fb2, Fbz]),
         ("CBZ", &[Cbz]),
         ("TXT", &[Txt]),
+        ("Markdown", &[Markdown, MarkdownZip]),
         ("CHM", &[Chm]),
         ("LIT", &[Lit]),
     ]
@@ -64,6 +68,14 @@ impl Formats {
         else {
             return false;
         };
+        // Generic archives require explicit file selection. Do not claim
+        // arbitrary ZIPs while recursively scanning a user's folders.
+        if format == BookFormat::MarkdownZip {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".zip") && !name.ends_with(".md.zip") && !name.ends_with(".markdown.zip") {
+                return false;
+            }
+        }
         GROUPS
             .iter()
             .zip(self.0)
@@ -93,6 +105,7 @@ struct FolderDialog {
 pub(super) struct ImportState {
     task: TaskSlot<Request>,
     dialog: Option<FolderDialog>,
+    problem: Option<FailureDialog>,
     pub(super) saved_formats: Vec<String>,
     progress: Option<(usize, usize, String)>,
     pub(super) deferred_metadata: Vec<LibraryMetadataUpdate>,
@@ -115,7 +128,7 @@ impl Drop for ImportState {
 pub(crate) struct Report {
     added: Vec<LibraryBook>,
     duplicates: usize,
-    failed: usize,
+    failures: Vec<Failure>,
     unreadable: usize,
     cancelled: bool,
 }
@@ -195,7 +208,7 @@ fn scan(
     root: &Path,
     formats: Formats,
     cancel: &AtomicBool,
-    unreadable: &mut usize,
+    report: &mut Report,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut stack = vec![root.to_owned()];
@@ -203,11 +216,17 @@ fn scan(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        if rebook_formats::is_epub_directory(&dir) {
+            if formats.matches(&dir) {
+                paths.push(dir);
+            }
+            continue;
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(%error, path = %dir.display(), "cannot scan book directory");
-                *unreadable += 1;
+                report.inaccessible(&dir, &error);
                 continue;
             }
         };
@@ -215,9 +234,19 @@ fn scan(
             if cancel.load(Ordering::Relaxed) {
                 return paths;
             }
-            let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
-                *unreadable += 1;
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.inaccessible(&dir, &error);
+                    continue;
+                }
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    report.inaccessible(&entry.path(), &error);
+                    continue;
+                }
             };
             // Never descend through a link, including Windows junctions.
             if kind.is_symlink() {
@@ -228,8 +257,8 @@ fn scan(
                 use std::os::windows::fs::MetadataExt;
                 match entry.metadata() {
                     Ok(m) if m.file_attributes() & 0x400 != 0 => continue,
-                    Err(_) => {
-                        *unreadable += 1;
+                    Err(error) => {
+                        report.inaccessible(&entry.path(), &error);
                         continue;
                     }
                     _ => {}
@@ -255,7 +284,7 @@ fn run(
     let paths = match source {
         Source::Files(paths) => paths,
         Source::Folder(root, formats) => {
-            scan(&root, formats, cancel, &mut report.unreadable).into()
+            scan(&root, formats, cancel, &mut report).into()
         }
     };
     for (index, path) in paths.iter().enumerate() {
@@ -266,15 +295,17 @@ fn run(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match batch.add(path) {
+        match batch.add_cancellable(path, || cancel.load(Ordering::Relaxed)) {
+            Err(_) if cancel.load(Ordering::Relaxed) => break,
             Ok(true) => {}
             Ok(false) => report.duplicates += 1,
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "skipping unreadable book");
-                report.failed += 1;
+                report.failures.push(Failure::book(path, index + 1, error.as_ref()));
             }
         }
     }
+    report.log_failures();
     report.cancelled = cancel.load(Ordering::Relaxed);
     if !report.cancelled && !paths.is_empty() {
         progress(paths.len(), paths.len(), Path::new(""));
@@ -290,7 +321,7 @@ impl ImportState {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.dialog.is_some() || self.task.is_pending()
+        self.problem.is_some() || self.dialog.is_some() || self.task.is_pending()
     }
 
     pub(super) fn batch_pending(&self) -> bool {
@@ -331,6 +362,7 @@ impl ImportState {
 
     fn start(&mut self, source: Source) {
         self.dialog = None;
+        self.problem = None;
         self.progress = None;
         self.task
             .begin(Request::Import(source, Arc::new(AtomicBool::new(false))));
@@ -359,7 +391,7 @@ impl ShelfFeature {
                             "E-books",
                             &[
                                 "epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz", "chm", "lit",
-                                "txt", "pdf",
+                                "txt", "md", "markdown", "mdz", "zip", "pdf",
                             ],
                         )
                         .pick_files()
@@ -479,12 +511,9 @@ impl ShelfFeature {
                 self.language
                     .text("导入云端书籍失败", "Failed to import a cloud book")
             ));
-        } else if self.imports.task.complete(id).is_some() {
+        } else if let Some(request) = self.imports.task.complete(id) {
             self.imports.progress = None;
-            self.show_error(format!(
-                "{}: {error}",
-                self.language.text("导入失败", "Import failed")
-            ));
+            self.imports.problem = Some(FailureDialog::batch(self.language, &request, error));
         }
     }
 
@@ -519,23 +548,23 @@ impl ShelfFeature {
         self.imports.progress = None;
         let summary = report.summary(self.language);
         let imported = !report.added.is_empty();
-        let failed = !imported && (report.failed != 0 || report.unreadable != 0);
+        let failed = !report.failures.is_empty();
         if imported {
             self.shelf
                 .library
                 .adopt_imports(std::mem::take(&mut report.added));
             self.request_file_sync();
         }
-        if let Request::Import(Source::Folder(_, formats), _) = request
+        if let Request::Import(Source::Folder(_, formats), _) = &request
             && !report.cancelled
-            && !failed
+            && (!failed || imported)
             && (report.duplicates != 0 || imported)
         {
             self.imports.saved_formats = formats.saved();
             self.persist_shelf_ui_state();
         }
         if failed {
-            self.show_error(summary);
+            self.imports.problem = Some(FailureDialog::new(self.language, &request, summary, report.failures));
         } else {
             self.show_notice(summary);
         }
@@ -565,9 +594,9 @@ impl ShelfFeature {
 
 impl Report {
     fn summary(&self, language: AppLanguage) -> String {
-        let zh = language.resolved() == AppLanguage::SimplifiedChinese;
+        let zh = matches!(language.resolved(), AppLanguage::SimplifiedChinese | AppLanguage::TraditionalChinese);
         let count = self.added.len();
-        if !self.cancelled && count + self.duplicates + self.failed + self.unreadable == 0 {
+        if !self.cancelled && count + self.duplicates + self.failures.len() == 0 {
             return language
                 .text(
                     "未找到符合所选格式的书籍",
@@ -580,35 +609,19 @@ impl Report {
             parts.push(language.text("已取消导入", "Import cancelled").to_owned());
         }
         if count > 0 {
-            parts.push(if zh {
-                format!("已导入 {count} 本书")
-            } else {
-                format!("Imported {count} books")
-            });
+            parts.push(language.text("已导入 {n} 本", "Imported {n} books").replace("{n}", &count.to_string()));
         }
         if self.duplicates > 0 {
             let n = self.duplicates;
-            parts.push(if zh {
-                format!("跳过 {n} 本重复书籍")
-            } else {
-                format!("Skipped {n} duplicates")
-            });
+            parts.push(language.text("重复 {n} 本", "Skipped {n} duplicates").replace("{n}", &n.to_string()));
         }
-        if self.failed > 0 {
-            let n = self.failed;
-            parts.push(if zh {
-                format!("{n} 本导入失败")
-            } else {
-                format!("{n} failed")
-            });
+        let n = self.failures.len() - self.unreadable;
+        if n > 0 {
+            parts.push(language.text("失败 {n} 本", "{n} failed").replace("{n}", &n.to_string()));
         }
         if self.unreadable > 0 {
             let n = self.unreadable;
-            parts.push(if zh {
-                format!("{n} 项无法访问")
-            } else {
-                format!("{n} inaccessible entries")
-            });
+            parts.push(language.text("{n} 项无法访问", "{n} inaccessible entries").replace("{n}", &n.to_string()));
         }
         parts.join(if zh { "，" } else { ", " })
     }
@@ -622,6 +635,8 @@ impl ImportState {
         shortcut: &crate::preferences::ShortcutBindings,
     ) {
         egui::Popup::menu(button)
+            .align(egui::emath::RectAlign::BOTTOM_END)
+            .gap(5.0)
             .frame(crate::ui::popup_frame(&button.ctx.global_style(), 1.0))
             .show(|ui| {
                 let file = language.text("从本地文件导入", "Import from files");

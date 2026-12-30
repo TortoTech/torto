@@ -548,7 +548,12 @@ fn finish(
             Err(error) => {
                 if kind != Kind::Enhancement {
                     tracing::warn!(kind=?kind, error=%error, "Reader AI request failed after shared retries");
-                    state.error = Some(error.to_string());
+                    state.error = Some(if matches!(kind, Kind::Translation | Kind::Contents) {
+                        rebook_app_core::preferences::mobile_language()
+                            .translation_error(&error.to_string())
+                    } else {
+                        error.to_string()
+                    });
                     state.error_serial = state.error_serial.wrapping_add(1);
                     state.error_kind = if matches!(kind,Kind::Translation|Kind::Contents) {"translation"} else {"layout"}.into();
                 }

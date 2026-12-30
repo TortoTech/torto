@@ -81,7 +81,7 @@ struct CloudSheet: View {
                         syncProgress(status)
                     } else if let retry {
                         let time = retryTime(retry)
-                        Text(mobileText("同步暂缓 · 最早可重试时间 \(time)", "Sync paused · Earliest retry \(time)"))
+                        Text(mobileText("同步暂缓 · 最早可重试时间 {n}", "Sync paused · Earliest retry {n}", "\(time)"))
                     } else if let error = status.error {
                         Text(mobileText("同步失败", "Sync failed")).foregroundStyle(.red)
                         Text(error).foregroundStyle(.red)
@@ -115,14 +115,12 @@ struct CloudSheet: View {
     @ViewBuilder
     private func syncProgress(_ status: CloudSyncCoordinator.Status) -> some View {
         if status.stage == "uploading", status.total > 0 {
-            Text(mobileText("已上传 \(status.completed)/\(status.total) 本",
-                            "\(status.completed)/\(status.total) books uploaded"))
+            Text(mobileText("已上传 {n}/{n} 本", "{n}/{n} books uploaded", "\(status.completed)", "\(status.total)"))
                 .font(.subheadline.weight(.medium))
             ProgressView(value: Double(min(status.completed, status.total)), total: Double(status.total))
         } else {
             if status.booksTotal > 0 {
-                Text(mobileText("已就绪 \(status.booksCompleted)/\(status.booksTotal) 本",
-                                "\(status.booksCompleted)/\(status.booksTotal) books ready"))
+                Text(mobileText("已就绪 {n}/{n} 本", "{n}/{n} books ready", "\(status.booksCompleted)", "\(status.booksTotal)"))
                     .font(.subheadline.weight(.medium))
             }
             Text(stageTitle(status.stage))

@@ -203,10 +203,6 @@ impl MobileCore {
 
 #[uniffi::export]
 pub fn update_release_notes(markdown: String, language: String) -> String {
-    let language = if language == "zh-CN" {
-        rebook_app_core::preferences::AppLanguage::SimplifiedChinese
-    } else {
-        rebook_app_core::preferences::AppLanguage::English
-    };
+    let language = rebook_app_core::preferences::language_from_system_locale(&language);
     updates::localized_release_notes(&markdown, language).to_owned()
 }

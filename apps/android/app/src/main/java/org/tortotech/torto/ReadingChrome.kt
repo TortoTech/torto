@@ -125,10 +125,9 @@ internal fun readerPaperColor(state:ScreenState)=state.frame?.info?.focusFadeCol
         }
     }
     AnimatedVisibility(visible=state.chromeVisible&&panel==null&&state.interaction==null&&state.selected==null,enter=fadeIn(tween(180)),exit=if(fullPanel)ExitTransition.None else fadeOut(tween(180)),modifier=Modifier.align(Alignment.BottomEnd).padding(end=16.dp,bottom=safe.calculateBottomPadding()+ReaderBarHeight+16.dp)){
-        val showTranslation=showReadingTranslation(state.bookLanguages,LocalConfiguration.current.locales[0],state.translated)
         Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
             ReadingFloatingAction("ai",tr("阅读助手","Reading assistant"),!blocked){onPanel("chat")}
-            if(showTranslation)ReadingFloatingAction("translate",if(state.translated)tr("关闭翻译","Turn translation off")else tr("开启翻译","Turn translation on"),!blocked,state.translated,onTranslate)
+            ReadingFloatingAction("translate",if(state.translated)tr("关闭翻译","Turn translation off")else tr("开启翻译","Turn translation on"),!blocked,state.translated,onTranslate)
         }
     }
 }

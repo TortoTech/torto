@@ -2,6 +2,7 @@
 # Inspect the payloads without FUSE or a running desktop. Also works across architectures.
 set -euo pipefail
 export LC_ALL=C
+notices="$(cd "$(dirname "$0")/../assets/hyphenation" && pwd)"
 cd "${1:-target/linux}"
 id=org.tortotech.torto
 tmp=$(mktemp -d)
@@ -54,7 +55,11 @@ PY
     grep -Fx "runtime=org.freedesktop.Platform/$cpu/25.08" "$dir/flat/metadata"
     grep -Fx 'command=torto' "$dir/flat/metadata"
     for pair in tar:archive deb/usr:deb rpm/usr:rpm image/usr:appimage flat/files:flatpak; do
-        grep -Fxq "${pair#*:}" "$dir/${pair%:*}/share/doc/torto/package-format"
+        docs="$dir/${pair%:*}/share/doc/torto"
+        grep -Fxq "${pair#*:}" "$docs/package-format"
+        for notice in "$notices"/README_hyph_*.txt; do
+            cmp "$notice" "$docs/${notice##*/}"
+        done
     done
     for tree in deb/usr rpm/usr image/usr flat/files; do
         test -x "$dir/$tree/bin/torto"

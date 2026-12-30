@@ -22,7 +22,7 @@ struct ReadingCompletionSummary: View {
                         let highlights = $0.highlights >= $0.notes ? $0.highlights - $0.notes : 0
                         let highlightCount = highlights == 1 ? "1 highlight" : "\(highlights) highlights"
                         let commentCount = $0.notes == 1 ? "1 comment" : "\($0.notes) comments"
-                        return mobileText("\(highlights) 处高亮 · \($0.notes) 条批注", "\(highlightCount) · \(commentCount)")
+                        return mobileText("{n} 处高亮 · {n} 条批注", "{n} highlights · {n} comments", "\(highlights)", "\($0.notes)")
                     })
                     VStack(alignment: .leading, spacing: 8) {
                         label(mobileText("阅读明细", "Reading history"))
@@ -72,6 +72,6 @@ struct ReadingCompletionSummary: View {
 
     private func dateCaption(_ milliseconds: UInt64, started: Bool) -> String {
         let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000).formatted(date: .abbreviated, time: .omitted)
-        return started ? mobileText("\(date)开始阅读", "Started \(date)") : mobileText("最近阅读：\(date)", "Last read: \(date)")
+        return started ? mobileText("{n}开始阅读", "Started {n}", "\(date)") : mobileText("最近阅读：{n}", "Last read: {n}", "\(date)")
     }
 }

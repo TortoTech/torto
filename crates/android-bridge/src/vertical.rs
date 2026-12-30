@@ -11,7 +11,7 @@ fn fixed(s: &ReaderState) -> bool {
 }
 
 impl Slice {
-    fn continuous(s: &ReaderState, entry: ReaderSectionPage) -> Self {
+    pub(super) fn continuous(s: &ReaderState, entry: ReaderSectionPage) -> Self {
         let page = entry.page;
         let paper = fixed(s)
             .then(|| {
@@ -292,14 +292,16 @@ impl Anchor {
     }
 }
 
-pub(super) fn advance(s: &mut ReaderState, delta: f32, persist: bool, velocity: f32) -> Result<Arc<MobilePage>> {
-    if !delta.is_finite() || !velocity.is_finite() {
+pub(super) fn advance(s: &mut ReaderState, delta: f32, persist: bool, velocity: Option<f32>) -> Result<Arc<MobilePage>> {
+    if !delta.is_finite() || velocity.is_some_and(|v| !v.is_finite()) {
         return Err(error("Invalid scroll distance"));
     }
     let limit = 2. * s.session.viewport().height as f32;
     let delta = delta.clamp(-limit, limit);
     s.scroll_distance += f64::from(delta);
     s.scroll_offset += delta;
+    // The last drag event and the start of the next fling may both report zero
+    // velocity. Only a stationary request should block on sharpening old tiles.
     scroll::render_moving(s, persist, velocity)
 }
 

@@ -190,19 +190,19 @@ pub fn sentence_char_ranges(text: &str, language_hint: &str) -> Vec<Range<usize>
 }
 
 fn sentence_language_for_text(text: &str, language_hint: &str) -> String {
-    if text
-        .chars()
-        .any(|character| matches!(character, '\u{3040}'..='\u{30ff}'))
-    {
-        return "ja".to_owned();
+    let mut kana=0;let mut han=0;let mut alphabet=0;
+    for c in text.chars().take(1024) {
+        match c {
+            '\u{3040}'..='\u{30ff}' => kana+=1,
+            '\u{3400}'..='\u{9fff}'=>han+=1,
+            _ if c.is_alphabetic()=>alphabet+=1,
+            _=>()
+        }
     }
-    if text.chars().any(|character| {
-        matches!(
-            character,
-            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '。' | '！' | '？'
-        )
-    }) {
-        return "zh".to_owned();
+    if kana>0 && kana*3+han>alphabet {return "ja".into();}
+    if han>alphabet && !language_hint.starts_with("ja"){return "zh".into();}
+    if let Some(tag)=rebook_publication::TextLanguage::from_bcp47(language_hint).tag(){
+        return tag.split('-').next().unwrap().to_owned();
     }
     language_hint
         .split(['-', '_'])
@@ -554,7 +554,7 @@ impl SectionRepository {
                 self.source.parse_section(index).and_then(|mut section| {
                     let navigation = toc_navigation::prepare(self.source.as_ref(), index, &self.navigation[index], &mut section)?;
                     let mut prepared = prepare_section(section, &navigation.layout, &navigation.reading);
-                    if self.source.book().sections[index].is_fixed_epub() {
+                    if self.source.book().sections[index].is_fixed_canvas() {
                         // Named anchors are destinations on the same physical page.
                         prepared.reading_units.truncate(1);
                         if let Some(unit) = prepared.reading_units.first_mut() {
@@ -1082,7 +1082,7 @@ impl ReaderSession {
         if source.book().sections.is_empty() {
             return Err(ReaderError::EmptyBook);
         }
-        if source.book().is_fixed_epub() {
+        if source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = source.book().metadata.writing_system();
@@ -1442,19 +1442,36 @@ impl ReaderSession {
                 })
             })
             .ok_or(ReaderError::PageOutOfBounds(position))?;
-        let secondary = if visible_pages > 1 {
+        let secondary = if self.spread_count(position, visible_pages) > 1 {
             self.next_position(position)?
                 .map(|position| self.page_at(position))
                 .transpose()?
         } else {
             None
         };
-        let (primary_offset_x, secondary_offset_x) = resolve_spread_offsets(
-            &primary,
-            secondary.as_deref(),
-            secondary_offset_x,
-            self.style.column_gap == 0.0,
-        );
+        let item = &self.book().sections[position.section_index];
+        let rtl = item.fixed_property(rebook_publication::FIXED_CANVAS_RTL);
+        let compact = self.style.column_gap == 0.0;
+        let (primary_offset_x, secondary_offset_x) = match secondary.as_deref() {
+            Some(left) if rtl => {
+                let (l, r) =
+                    resolve_spread_offsets(left, Some(&primary), secondary_offset_x, compact);
+                (r, l)
+            }
+            None if visible_pages > 1 && item.is_fixed_canvas() => {
+                let right = item.fixed_property(rebook_publication::FIXED_CANVAS_RIGHT);
+                let left = item.fixed_property(rebook_publication::FIXED_CANVAS_LEFT);
+                let x = if item.fixed_property(rebook_publication::FIXED_CANVAS_CENTER) || left {
+                    0.0
+                } else if right {
+                    secondary_offset_x
+                } else {
+                    secondary_offset_x * 0.5
+                };
+                (x, secondary_offset_x)
+            }
+            other => resolve_spread_offsets(&primary, other, secondary_offset_x, compact),
+        };
         Ok(ReaderSpread {
             primary,
             secondary,
@@ -2187,7 +2204,7 @@ impl ReaderSession {
     }
 
     /// Returns the logical positions currently composed into the fixed-page
-    /// spread, in visual order from left to right.
+    /// spread, in logical reading order (including right-to-left books).
     pub fn current_spread_positions(&mut self) -> Result<Vec<ReaderPosition>, ReaderError> {
         Ok(self
             .current_spread_pages()?
@@ -2724,6 +2741,9 @@ impl ReaderSession {
     /// Navigates to a durable source anchor, resolving its page again under
     /// the current viewport and reader style.
     pub fn go_to_source(&mut self, anchor: &SourceAnchor) -> Result<NavigationResult, ReaderError> {
+        let mut restored = anchor.clone();
+        self.book().rebind_txt_anchor(&mut restored);
+        let anchor = &restored;
         let position = self.position_for_source_anchor(anchor)?;
         if self.hidden_sections.contains(&position.section_index) {
             let section_index = self
@@ -2993,7 +3013,7 @@ impl ReaderSession {
     }
 
     pub fn set_style(&mut self, mut style: ReaderStyle) -> Result<ReaderSnapshot, ReaderError> {
-        if self.source.book().is_fixed_epub() {
+        if self.source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = self.source.book().metadata.writing_system();
@@ -3063,7 +3083,7 @@ impl ReaderSession {
         target: Option<&PublicationUrl>,
         mut prepared: Option<Box<PreparedReaderFonts>>,
     ) -> Result<ReaderSnapshot, ReaderError> {
-        if self.source.book().is_fixed_epub() {
+        if self.source.book().is_fixed_canvas() {
             style.typesetting.mode = rebook_layout::TypesettingMode::Book;
         }
         style.writing_system = self.source.book().metadata.writing_system();
@@ -3405,7 +3425,7 @@ impl ReaderSession {
     fn previous_page(&mut self) -> Result<NavigationResult, ReaderError> {
         let original = self.current_position();
         let mut destination = original;
-        for _ in 0..self.current_visible_pages() {
+        for _ in 0..self.previous_spread_steps() {
             let Some(previous) = self.previous_position(destination)? else {
                 break;
             };
@@ -3439,7 +3459,7 @@ impl ReaderSession {
     fn try_previous_page(&mut self) -> Result<NavigationAttempt, ReaderError> {
         let original = self.current_position();
         let mut destination = original;
-        for _ in 0..self.current_visible_pages() {
+        for _ in 0..self.previous_spread_steps() {
             match self.try_previous_position(destination)? {
                 PositionAttempt::Ready(Some(previous)) => destination = previous,
                 PositionAttempt::Ready(None) => break,
@@ -3469,7 +3489,7 @@ impl ReaderSession {
             .get(&key)
             .expect("ready layout segment must remain cached")
             .visible_pages;
-        if visible_pages <= 1 {
+        if self.spread_count(position, visible_pages) <= 1 {
             return Ok(true);
         }
         Ok(matches!(
@@ -3842,10 +3862,52 @@ impl ReaderSession {
         })
     }
 
+    fn spread_count(&self, pos: ReaderPosition, raw: usize) -> usize {
+        let page = &self.book().sections[pos.section_index];
+        if raw > 1
+            && page.is_fixed_canvas()
+            && (!page.fixed_property(rebook_publication::FIXED_CANVAS_PAIR)
+                || !self
+                    .next_visible_section(pos.section_index)
+                    .is_some_and(|next| {
+                        self.book().sections[next]
+                            .fixed_property(rebook_publication::FIXED_CANVAS_SECOND)
+                    }))
+        {
+            return 1;
+        }
+        raw.max(1)
+    }
+
+    // The preceding spread can have a different page count (e.g. a solo cover).
+    fn previous_spread_steps(&self) -> usize {
+        let raw = self
+            .cache
+            .get(&self.current_key())
+            .map_or(1, |s| s.visible_pages.max(1));
+        if raw > 1
+            && self.current_page == 0
+            && self.current_segment == 0
+            && let Some(prev) = self.previous_visible_section(self.current_section)
+            && self.book().sections[prev].is_fixed_canvas()
+        {
+            return if self.book().sections[prev]
+                .fixed_property(rebook_publication::FIXED_CANVAS_SECOND)
+                && self.previous_visible_section(prev).is_some_and(|i| {
+                    self.book().sections[i].fixed_property(rebook_publication::FIXED_CANVAS_PAIR)
+                }) {
+                2
+            } else {
+                1
+            };
+        }
+        raw
+    }
+
     fn current_visible_pages(&self) -> usize {
         self.cache
             .get(&self.current_key())
-            .map_or(1, |segment| segment.visible_pages.max(1))
+            .map_or(1, |segment| self.spread_count(self.current_position(), segment.visible_pages))
     }
 
     fn install_position(&mut self, position: ReaderPosition) {
@@ -5309,6 +5371,15 @@ fn semantic_byte_range(
         return Some(selectable);
     }
     let ranges = match granularity {
+        SelectionGranularity::Word if source_text.chars().any(|c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}')) => {
+            let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+            let mut previous=0;
+            segmenter.segment_str(source_text).filter_map(|end| {
+                let start=std::mem::replace(&mut previous,end);
+                source_text[start..end].chars().any(char::is_alphanumeric)
+                    .then_some(selectable.start+start..selectable.start+end)
+            }).collect()
+        }
         SelectionGranularity::Word => source_text
             .unicode_word_indices()
             .map(|(start, word)| selectable.start + start..selectable.start + start + word.len())
@@ -6078,6 +6149,15 @@ mod tests {
             }))
         }
 
+        fn fixed_document(
+            &self,
+            index: usize,
+        ) -> Result<Option<rebook_publication::FixedDocument>, PublicationError> {
+            Ok(self.book.sections[index]
+                .is_fixed_canvas()
+                .then(|| rebook_publication::FixedDocument::Image(Self::href(index))))
+        }
+
         fn fixed_page_dimensions(
             &self,
             section_index: usize,
@@ -6635,6 +6715,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reverse_selection.text, "选择文字");
+    }
+
+    #[test]
+    fn language_specific_sentence_boundaries_survive_mixed_script_titles() {
+        for (lang, text) in [
+            ("pt-BR", "A Sra. Silva saiu. Ele chegou."),
+            ("ru", "Он живёт в г. Москве. Это его дом."),
+            ("fr", "Mme Dupont parle à M. Martin. Il répond."),
+            ("ja", "彼は「猫だ」と言った。明日は晴れだ。"),
+        ] {
+            assert_eq!(sentence_byte_ranges_with_language(text,lang).len(), 2, "{lang}");
+        }
+        assert_eq!(sentence_language_for_text("A Sra. Silva lê 猫.", "pt-BR"), "pt");
     }
 
     #[test]
@@ -9222,6 +9315,52 @@ mod tests {
             reader.reading_unit_location(),
             ReadingUnitLocation { index: 1, count: 4 }
         );
+    }
+
+    #[test]
+    fn rtl_cover_and_pairs_keep_spine_order_when_turning_both_ways() {
+        use rebook_publication::{
+            FIXED_CANVAS_PAIR, FIXED_CANVAS_PROPERTY, FIXED_CANVAS_RTL, FIXED_CANVAS_SECOND,
+        };
+        let mut source = LazyFixedSource::new(4);
+        let pages = &mut Arc::get_mut(&mut source).unwrap().book.sections;
+        for (page, marker) in pages.iter_mut().zip([
+            rebook_publication::FIXED_CANVAS_LEFT,
+            FIXED_CANVAS_PAIR,
+            FIXED_CANVAS_SECOND,
+            rebook_publication::FIXED_CANVAS_RIGHT,
+        ]) {
+            page.properties = vec![
+                FIXED_CANVAS_PROPERTY.into(),
+                FIXED_CANVAS_RTL.into(),
+                marker.into(),
+            ];
+        }
+        let mut reader = ReaderSession::open(
+            source,
+            viewport(1200, 900),
+            ReaderStyle {
+                spread: SpreadMode::Double,
+                ..ReaderStyle::default()
+            },
+        )
+        .unwrap();
+        let cover = reader.current_spread().unwrap();
+        assert!(cover.secondary.is_none() && cover.primary_offset_x == 0.);
+        reader.turn_page(PageDirection::Next).unwrap();
+        let pair = reader.current_spread_pages().unwrap();
+        assert_eq!((pair[0].0.section_index, pair[1].0.section_index), (1, 2));
+        assert!(pair[0].2 > pair[1].2);
+        reader.turn_page(PageDirection::Next).unwrap();
+        let last = reader.current_spread().unwrap();
+        assert!(last.secondary.is_none() && last.primary_offset_x > 0.);
+        assert!(matches!(
+            reader.try_turn_page(PageDirection::Previous).unwrap(),
+            NavigationAttempt::Ready(_)
+        ));
+        assert_eq!(reader.current_position().section_index, 1);
+        reader.turn_page(PageDirection::Previous).unwrap();
+        assert_eq!(reader.current_position().section_index, 0);
     }
 
     #[test]

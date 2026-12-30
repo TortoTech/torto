@@ -85,6 +85,7 @@ pub(crate) use egui_view::paint_toolbar_title;
 mod citation_tests;
 mod completion;
 mod continuous_scroll;
+mod progress;
 use continuous_scroll::ClassicWindow;
 mod egui_view;
 mod focus_lists;
@@ -359,9 +360,9 @@ pub(crate) fn open_reader_staged(
     if let Some(themes)=preferences::themes::live(){
         plugin_settings.semantic_layout.enabled=themes.draft.ai;
     }
-    let fixed_epub = canonical_source.book().is_fixed_epub();
+    let fixed_canvas = canonical_source.book().is_fixed_canvas();
     let layout = ReadingLayout::resolve(
-        fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
+        fixed_canvas || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
         reader_preferences.reading_mode,
         reader_preferences.spread,
     );
@@ -421,6 +422,7 @@ pub(crate) fn open_reader_staged(
     let highlights_started = Instant::now();
     let mut highlight_store = HighlightStore::from_repository(local_store.clone());
     let mut highlights = highlight_store.for_book(&book_id);
+    rebook_app_core::highlights::rebind_txt_highlights(source.as_ref(),&mut highlights,&local_store);
     if reader_preferences.selection_granularity == SelectionGranularity::Paragraph {
         // File-backed reflow formats have a stable content identity. PDF-derived
         // OCR/native caches can be rebuilt independently of the original file;
@@ -458,10 +460,12 @@ pub(crate) fn open_reader_staged(
         ..ReaderStyle::default()
     };
     layout.apply(&mut style, &reader_preferences.typesetting);
-    if fixed_epub || fixed_page {
+    if format.is_markdown() {
+        style.typesetting.mode = rebook_layout::TypesettingMode::Unified;
+    } else if fixed_canvas || fixed_page {
         style.typesetting.mode = rebook_layout::TypesettingMode::Book;
     }
-    if fixed_epub || fixed_page {
+    if fixed_canvas || fixed_page {
         style.column_gap = 0.0;
     }
     apply_theme_colors(&mut style, if reader_preferences.reader_theme.is_some_and(|t|t.is_dark()){egui::Theme::Dark}else{egui::Theme::Light});
@@ -531,7 +535,7 @@ pub(crate) fn open_reader_staged(
         Some(Arc::new(ScrollSectionLayout::initial(
             &mut reader,
             reading_mode != ReadingMode::Focus,
-            fixed_epub || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
+            fixed_canvas || (format == BookFormat::Pdf && pdf_ocr_mode == PdfOcrViewMode::Original),
         )?))
     } else {
         None
@@ -924,6 +928,7 @@ pub(super) struct DesktopReader {
     highlights: Vec<StoredHighlight>,
     annotation_edits: annotation_edits::AnnotationEdits,
     progress_store: Option<SyncStore>,
+    progress_writer: progress::ProgressWriter,
     selection_anchor: Option<ReaderTextHit>,
     selection: Option<ReaderSelection>,
     selection_granularity: SelectionGranularity,
@@ -2429,12 +2434,12 @@ impl DesktopReader {
         Some((top + padding - anchor.screen_y).max(0.0))
     }
 
-    pub(crate) fn fixed_epub(&self) -> bool {
-        self.reader.book().is_fixed_epub()
+    pub(crate) fn fixed_canvas(&self) -> bool {
+        self.reader.book().is_fixed_canvas()
     }
 
     fn focus_mode_allowed(&self) -> bool {
-        if self.fixed_epub() { return false; }
+        if self.fixed_canvas() { return false; }
         self.format != BookFormat::Pdf
             || self
                 .pdf_ocr_controller
@@ -3199,8 +3204,7 @@ impl DesktopReader {
             self.animate_focus_scroll_to(target);
         }
         self.bump_scene_revision();
-        if let Some(store)=&self.progress_store {store.wake().allow_progress(&self.book_id);}
-        self.persist_progress();
+        self.save_navigation_progress();
     }
 
     fn extend_focus_selection(&mut self, direction: PageDirection) {
@@ -3519,11 +3523,10 @@ impl DesktopReader {
 
     pub(crate) fn update_save_job(&mut self) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
         self.statistics.flush_pending();
-        let pending = self.progress_store.clone()
-            .map(|store| (store, self.book_id.clone(), self.progress_locator()));
+        let pending = self.progress_save();
         Box::new(move || {
-            if let Some((store, id, locator)) = pending {
-                store.save_progress(&id, &locator).map_err(|e| e.to_string())?;
+            if let Some(save) = pending {
+                save.save().map_err(|e| e.to_string())?;
             }
             crate::statistics::flush_checked()
         })
@@ -3531,9 +3534,6 @@ impl DesktopReader {
 
     pub(crate) fn activate_sync_reader(&self) {
         if let Some(store)=&self.progress_store {store.wake().active(Some(self.book_id.clone()));}
-    }
-    pub(crate) fn cloud_resume_check(&self)->Option<(SyncStore,String,rebook_publication::LocatorV1)> {
-        Some((self.progress_store.clone()?,self.book_id.clone(),self.progress_locator()))
     }
     pub(crate) fn cloud_resume_matches(&self,offer:&rebook_app_core::sync::ResumeOffer)->bool {
         self.book_id==offer.book_id&&self.progress_locator()==offer.baseline
@@ -3545,7 +3545,6 @@ impl DesktopReader {
         }
     }
     pub(crate) fn prepare_for_shutdown(&self) {
-        self.persist_progress();
         if let Some(store)=&self.progress_store {let wake=store.wake();if wake.snapshot().active.as_deref()==Some(&self.book_id){wake.active(None);wake.changed(rebook_app_core::sync::SyncChange::Flush);}}
     }
 
@@ -4664,6 +4663,7 @@ impl DesktopReader {
             page_scene_lru: VecDeque::new(),
             scroll_section: None,
             scroll_save_due: None,
+            progress_writer: Default::default(),
             scroll_viewport: None,
             scroll_target_position,
             scroll_target_source,

@@ -34,5 +34,6 @@ echo rpm > "%{buildroot}/usr/share/doc/torto/package-format"
 /usr/share/icons/hicolor/*/apps/org.tortotech.torto.png
 %dir /usr/share/doc/torto
 %license /usr/share/doc/torto/copyright
+%license /usr/share/doc/torto/README_hyph_*.txt
 /usr/share/doc/torto/package-format
 %doc /usr/share/doc/torto/README.md
