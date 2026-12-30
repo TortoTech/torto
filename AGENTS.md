@@ -88,6 +88,11 @@ Apply these principles when changing the shelf, statistics, reader, settings, or
 - Example English entry: `Keep the table of contents highlight on the section currently being read. — by [@Catapult291](https://github.com/Catapult291), [#3](https://github.com/TortoTech/torto/pull/3)`.
 - 对应中文条目：`目录高亮正确跟随当前阅读的章节。——感谢 [@Catapult291](https://github.com/Catapult291)，[PR #3](https://github.com/TortoTech/torto/pull/3)`。
 
+## Release Channels
+
+- **Beta** — Publish a GitHub prerelease only. Attach the direct Android APKs and the Windows, macOS and Linux downloads with their checksums. Skip Gitee, App Store Connect (including TestFlight and App Store review), the Mac App Store, F-Droid and the Microsoft Store. Do not trigger manual store upload workflows for Beta tags.
+- **Stable** — Publish on GitHub and verify the Gitee mirror for supported downloads. Keep Linux downloads on GitHub only. Upload the signed iOS build to App Store Connect and submit it to both TestFlight external testing and App Store review. Publish the signed Android APKs, submit or verify the F-Droid update for both ABIs, and upload the Windows MSIX to the Microsoft Store. Verify each channel separately and report any pending submission or review.
+
 ## Beta and Release Candidates
 
 - Use SemVer tags with a lowercase `v`, for example `v0.11.0-beta.1` or `v0.11.0-rc.1`. Packaging accepts sequence numbers 1–49 per stage. Set `[workspace.package].version` in `Cargo.toml` to the full version without the `v` and refresh the workspace package versions in `Cargo.lock` with `cargo update --workspace` before tagging. CI checks the full tag against the package version at that commit.

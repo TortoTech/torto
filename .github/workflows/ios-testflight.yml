@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Published Torto release tag (for example v0.12.0-beta.1)
+        description: Published Torto release tag (for example v0.12.0, Beta excluded)
         required: true
         type: string
       build_number:
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   upload:
-    if: github.repository == 'TortoTech/torto' && github.ref == 'refs/heads/main'
+    if: github.repository == 'TortoTech/torto' && github.ref == 'refs/heads/main' && !contains(inputs.release_tag, '-beta.')
     runs-on: macos-26
     environment: TestFlight
     timeout-minutes: 150
