@@ -2399,19 +2399,23 @@ impl ShelfFeature {
                     GroupDialogState::Create { name } | GroupDialogState::Rename { name, .. } => {
                         let id = ui.scope_id().with("group-name");
                         let first_frame = ctx.read_response(id).is_none();
-                        let mut edit = egui::TextEdit::singleline(name)
-                            .id(id)
-                            .desired_width(ui.available_width())
-                            .hint_text(self.language.text("输入分组名称", "Group name"))
-                            .show(ui);
+                        let entry = crate::ui::singleline_field(
+                            ui,
+                            ui.available_width(),
+                            egui::TextEdit::singleline(name)
+                                .id(id)
+                                .hint_text(self.language.text("输入分组名称", "Group name")),
+                        );
                         if first_frame {
-                            edit.response.request_focus();
-                            edit.state.cursor.set_char_range(Some(
-                                egui::text::CCursorRange::select_all(&edit.galley),
-                            ));
-                            edit.state.store(ctx, id);
+                            entry.request_focus();
+                            if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+                                state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::select_all_str(name),
+                                ));
+                                state.store(ctx, id);
+                            }
                         }
-                        if edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit = !name.trim().is_empty();
                         }
                         !name.trim().is_empty()

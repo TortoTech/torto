@@ -298,6 +298,8 @@ fn new_group_accepts_typing_and_queues_a_single_edit() {
         Some(GroupDialogState::Create { .. })
     ));
     let edited = w.frame(vec![Event::Text("Science".into())]);
+    let field = w.ctx.read_response(w.ctx.memory(|m| m.focused()).unwrap()).unwrap();
+    assert_eq!(field.rect.height(), 36.0);
     w.click(text_center(&edited, "Save"), PointerButton::Primary);
     assert!(w.feature.shelf.group_dialog.is_none());
     let edits: Vec<_> = w
@@ -310,6 +312,30 @@ fn new_group_accepts_typing_and_queues_a_single_edit() {
     let store = SyncStore::open_at(w.dir.path().join("test.sqlite3"), "test").unwrap();
     edits[0].apply(Some(&store)).unwrap();
     assert_eq!(store.list_book_groups().unwrap()[0].name, "Science");
+}
+
+#[test]
+fn rename_group_selects_the_existing_name_and_accepts_enter() {
+    let mut w = Window::new();
+    w.feature.shelf.group_dialog = Some(GroupDialogState::Rename {
+        id: "group-id".into(),
+        name: "旧分组 📖".into(),
+    });
+    w.frame(vec![]);
+    w.frame(vec![]);
+    w.frame(vec![Event::Text("Science".into())]);
+    w.frame(vec![Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+        repeat: false,
+    }]);
+    assert!(w.feature.shelf.group_dialog.is_none());
+    assert!(w.feature.shelf_edits.iter().any(|e| matches!(
+        e, ShelfEdit::EditGroup(GroupDialogState::Rename { id, name })
+            if id == "group-id" && name == "Science"
+    )));
 }
 
 #[test]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::preferences::ReadingMode;
 
 pub(crate) const TOOLBAR_HEIGHT: f32 = 44.0;
+pub(super) const TOOLBAR_RIGHT_PADDING: f32 = 12.0;
 pub(super) const HEADER_EDGE_FADE_HEIGHT: f32 = 16.0;
 const HEADER_SHADOW_HEIGHT: f32 = 6.0;
 
@@ -346,8 +347,19 @@ pub(crate) fn sidebar_book_summary(
     ui.add_space(10.0);
 }
 
+/// Keep the menu inside the reading column. The window controls only take
+/// space from that column when they extend past the docked assistant.
+pub(crate) fn toolbar_menu_left(ctx: &egui::Context, content_right: f32) -> f32 {
+    let caption_left = ctx.content_rect().right() - crate::app::window_chrome::reserve_width(ctx);
+    content_right.min(caption_left) - crate::ui::ICON_BUTTON_SIZE - TOOLBAR_RIGHT_PADDING
+}
+
+pub(super) fn toolbar_popup_offset(right_inset: f32, progress: f32) -> egui::Vec2 {
+    egui::vec2(-16.0 - right_inset, TOOLBAR_HEIGHT + progress * 8.0)
+}
+
 /// The opening shell and reader position their independently animated controls
-/// from the same right edge, including the two optional PDF actions.
+/// from the same menu, including the two optional PDF actions.
 pub(crate) struct ToolbarSlots {
     pub sidebar: f32,
     pub font: f32,
@@ -356,14 +368,13 @@ pub(crate) struct ToolbarSlots {
 }
 
 pub(crate) fn toolbar_slots(
-    content_right: f32,
     menu_left: f32,
     y: f32,
     focus: bool,
     pdf_controls: f32,
 ) -> ToolbarSlots {
     use crate::ui::{ICON_BUTTON_SIZE, TOOLBAR_GAP, TOOLBAR_STEP};
-    let sidebar = (menu_left - TOOLBAR_STEP).min(content_right - ICON_BUTTON_SIZE - 8.0);
+    let sidebar = menu_left - TOOLBAR_STEP;
     let font = sidebar - TOOLBAR_STEP;
     let selection = font - TOOLBAR_STEP;
     let right = if focus { font } else { selection };
@@ -567,7 +578,7 @@ mod tests {
     fn toolbar_actions_keep_two_point_gaps_in_classic_focus_and_pdf() {
         for focus in [false, true] {
             for pdf in [0.0, 2.0] {
-                let slots = toolbar_slots(900.0, 850.0, 6.0, focus, pdf);
+                let slots = toolbar_slots(850.0, 6.0, focus, pdf);
                 assert_eq!(850.0 - slots.sidebar, 34.0);
                 assert_eq!(slots.sidebar - slots.font, 34.0);
                 assert_eq!(slots.font - slots.selection, 34.0);

@@ -53,6 +53,7 @@ pub(crate) enum Icon {
     Languages,
     Library,
     GridView,
+    ListFilter,
     ListView,
     ListTree,
     WandSparkles,
@@ -91,7 +92,7 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 77] = [
+    const ALL: [Self; 78] = [
         Self::Chart,
         Self::ReadingStats,
         Self::Torto,
@@ -134,6 +135,7 @@ impl Icon {
         Self::Languages,
         Self::Library,
         Self::GridView,
+        Self::ListFilter,
         Self::ListView,
         Self::ListTree,
         Self::WandSparkles,
@@ -212,6 +214,7 @@ impl Icon {
             Self::Languages => asset!("languages"),
             Self::Library => asset!("library"),
             Self::GridView => asset!("grid-view"),
+            Self::ListFilter => asset!("list-filter"),
             Self::ListView => asset!("list-view"),
             Self::ListTree => asset!("list-tree"),
             Self::WandSparkles => asset!("wand-sparkles"),

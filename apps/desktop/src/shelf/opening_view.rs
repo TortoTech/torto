@@ -180,9 +180,7 @@ impl OpeningShell {
                 let header = egui::Rect::from_min_max(
                     header.min,
                     egui::pos2(
-                        (header.right()
-                            - crate::app::window_chrome::reserve_width(ui.ctx())
-                            - 44.0)
+                        crate::reader::chrome::toolbar_menu_left(ui.ctx(), header.right())
                             .max(header.left() + 1.0),
                         header.bottom(),
                     ),
@@ -224,7 +222,7 @@ impl OpeningShell {
                 let menu_left = header.right();
                 let is_focus = self.mode == crate::preferences::ReadingMode::Focus;
                 let slots = crate::reader::chrome::toolbar_slots(
-                    screen.right(), menu_left, header.top() + 6.0, is_focus,
+                    menu_left, header.top() + 6.0, is_focus,
                     crate::reader::chrome::pdf_toolbar_control_count(format),
                 );
                 let extra_rect = slots.extras;

@@ -49,6 +49,9 @@ impl Values {
             spread => spread,
         }
     }
+    pub fn scrolling(&self) -> bool {
+        self.spread == SpreadMode::Scroll
+    }
     pub fn set_spread(&mut self, spread: SpreadMode) {
         self.single_before_scroll =
             spread == SpreadMode::Scroll && self.paginated_spread() == SpreadMode::Single;
@@ -115,11 +118,11 @@ impl Themes {
         }
         result
     }
+    pub fn selected_theme(&self) -> Option<&Theme> {
+        self.list.iter().find(|p| p.id == self.selected)
+    }
     pub fn dirty(&self) -> bool {
-        self.list
-            .iter()
-            .find(|p| p.id == self.selected)
-            .is_some_and(|p| p.values != self.draft)
+        self.selected_theme().is_some_and(|p| p.values != self.draft)
     }
     pub fn select(&mut self, id: u64) {
         if let Some(p) = self.list.iter().find(|p| p.id == id) {

@@ -466,7 +466,7 @@ fn selected_image_layer_id() -> egui::LayerId {
 }
 
 fn constrained_panel_widths(
-    viewport_width: f32,
+    available: f32,
     sidebar_width: f32,
     assistant_width: f32,
     sidebar_consumes_width: bool,
@@ -474,7 +474,6 @@ fn constrained_panel_widths(
 ) -> (f32, f32) {
     let mut sidebar_width = sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
     let mut assistant_width = assistant_width.clamp(ASSISTANT_MIN_WIDTH, ASSISTANT_MAX_WIDTH);
-    let available = (viewport_width - MIN_READER_CONTENT_WIDTH).max(0.0);
 
     match (sidebar_consumes_width, assistant_consumes_width) {
         (true, true) => {
@@ -773,8 +772,8 @@ impl DesktopReader {
                 color32(self.reader.style().background),
             );
         }
-        self.window_menu(&ctx);
         if self.completion.is_some() {
+            self.window_menu(&ctx, chrome::toolbar_menu_left(&ctx, ctx.content_rect().right()));
             egui::Panel::top("completion-header-space")
                 .exact_size(TOOLBAR_HEIGHT)
                 .show(root_ui, |_| {});
@@ -799,13 +798,6 @@ impl DesktopReader {
                 let (header_rect, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), TOOLBAR_HEIGHT), egui::Sense::hover(),
                 );
-                toolbar_rect = header_rect;
-                {
-                    let right = (ctx.content_rect().right()
-                        - crate::app::window_chrome::reserve_width(&ctx)
-                        - TOOLBAR_CONTROL_SIZE - 12.0).min(header_rect.right());
-                    toolbar_rect.max.x = right.max(header_rect.left() + 1.0);
-                }
                 let scroll = self.is_scroll_mode();
                 let mut content_rect = Rect::from_min_max(
                     Pos2::new(header_rect.left(), header_rect.top() + chrome::content_top_inset(scroll)),
@@ -889,6 +881,9 @@ impl DesktopReader {
                 });
                 let opacity = self.toolbar_opacity();
                 paint_reader_header(ui.painter(), header_rect, background_ui, opacity, scroll);
+                toolbar_rect = header_rect;
+                toolbar_rect.max.x = chrome::toolbar_menu_left(&ctx, page_rect.right())
+                    .max(header_rect.left() + 1.0);
                 crate::app::window_chrome::set_controls_visibility(&ctx, opacity);
                 let toolbar_hover_blocked = interaction_blocked
                     || floating_sidebar_visible
@@ -905,7 +900,9 @@ impl DesktopReader {
         if floating_sidebar_visible {
             self.floating_sidebar(&ctx, sidebar_progress);
         }
-        self.header_sidebar_toggles(&ctx, page_rect, sidebar_progress);
+        let menu_left = toolbar_rect.right();
+        self.window_menu(&ctx, menu_left);
+        self.header_sidebar_toggles(&ctx, page_rect, sidebar_progress, menu_left);
         if self.toolbar_opacity() > 0.0 {
             paint_toolbar_title(
                 root_ui,
@@ -933,7 +930,7 @@ impl DesktopReader {
             assistant_progress,
             interaction_blocked,
         );
-        self.menu(&ctx);
+        self.menu(&ctx, (ctx.content_rect().right() - page_rect.right()).max(0.0));
         self.selected_image_overlay(&ctx, page_rect);
         if !self.is_focus_mode()
             && !interaction_blocked
@@ -1355,6 +1352,34 @@ impl DesktopReader {
         }
     }
 
+    fn available_panel_width(&self, ctx: &egui::Context, pinned: bool, docked: bool) -> f32 {
+        let screen = ctx.content_rect();
+        let minimum = if !docked {
+            MIN_READER_CONTENT_WIDTH
+        } else if self.is_focus_mode() {
+            FOCUS_MIN_READER_WIDTH
+        } else {
+            // Keep both navigation buttons and the complete right group usable
+            // even when both sidebars are open. Hover must not change pagination.
+            let leading = if pinned {
+                f32::from(SIDEBAR_PADDING)
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::app::window_chrome::left_edge(ctx) - screen.left()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    8.0
+                }
+            };
+            // Left sidebar, back, translation, selection, typography, right sidebar and menu.
+            let controls = 7.0 + self.pdf_ocr_toolbar_control_count();
+            leading + controls * crate::ui::TOOLBAR_STEP + chrome::TOOLBAR_RIGHT_PADDING
+        };
+        (screen.width() - minimum).max(0.0)
+    }
+
     fn show_side_panels(&mut self, root_ui: &mut egui::Ui) -> (f32, f32) {
         let viewport_width = root_ui.ctx().content_rect().width();
         if self.is_focus_mode()
@@ -1374,7 +1399,7 @@ impl DesktopReader {
         let assistant_consumes_width =
             self.assistant_is_docked() && self.ui.assistant_panel.is_some();
         let (sidebar_width, mut assistant_width) = constrained_panel_widths(
-            viewport_width,
+            self.available_panel_width(root_ui.ctx(), sidebar_consumes_width, assistant_consumes_width),
             self.ui.sidebar_width,
             self.ui.assistant_width,
             sidebar_consumes_width,
@@ -1456,13 +1481,15 @@ impl DesktopReader {
         let assistant_visible = self.assistant_is_docked()
             && self.ui.assistant_panel.is_some()
             && assistant_progress > 0.001;
+        let pinned = !self.is_focus_mode() && self.ui.sidebar_pinned && sidebar_progress > 0.001;
+        let available = self.available_panel_width(ctx, pinned, assistant_visible);
         if sidebar_progress >= 0.999 {
             let assistant_reservation = if self.ui.sidebar_pinned && assistant_visible {
                 self.ui.assistant_width
             } else {
                 0.0
             };
-            let sidebar_max = (viewport.width() - MIN_READER_CONTENT_WIDTH - assistant_reservation)
+            let sidebar_max = (available - assistant_reservation)
                 .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             if let Some(pointer_x) = panel_resize_pointer(
                 ctx,
@@ -1476,23 +1503,14 @@ impl DesktopReader {
             }
         }
         if assistant_visible && assistant_progress >= 0.999 {
-            let sidebar_reservation =
-                if !self.is_focus_mode() && self.ui.sidebar_pinned && sidebar_progress > 0.001 {
-                    self.ui.sidebar_display_width
-                } else {
-                    0.0
-                };
-            let minimum_reader_width = if self.is_focus_mode() {
-                FOCUS_MIN_READER_WIDTH
-            } else {
-                MIN_READER_CONTENT_WIDTH
-            };
-            let assistant_max = (viewport.width() - minimum_reader_width - sidebar_reservation)
-                .clamp(ASSISTANT_MIN_WIDTH, ASSISTANT_MAX_WIDTH);
+            let sidebar_reservation = if pinned { self.ui.sidebar_display_width } else { 0.0 };
+            let remaining = (available - sidebar_reservation).max(0.0);
+            let assistant_max = remaining.clamp(ASSISTANT_MIN_WIDTH, ASSISTANT_MAX_WIDTH);
             let assistant_width = self
                 .ui
                 .assistant_width
-                .clamp(ASSISTANT_MIN_WIDTH, assistant_max);
+                .clamp(ASSISTANT_MIN_WIDTH, assistant_max)
+                .min(remaining);
             if let Some(pointer_x) = panel_resize_pointer(
                 ctx,
                 "reader-assistant-resize",
@@ -2669,18 +2687,14 @@ impl DesktopReader {
         }
     }
 
-    fn window_menu(&mut self, ctx: &egui::Context) {
+    fn window_menu(&mut self, ctx: &egui::Context, menu_left: f32) {
         let toolbar_opacity = self.toolbar_opacity();
         if toolbar_opacity == 0.0 {
             return;
         }
-        let screen = ctx.content_rect();
         let origin = Pos2::new(
-            screen.right()
-                - crate::app::window_chrome::reserve_width(ctx)
-                - TOOLBAR_CONTROL_SIZE
-                - 12.0,
-            screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5,
+            menu_left,
+            ctx.content_rect().top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5,
         );
         egui::Area::new(egui::Id::unique("reader-window-menu"))
             .fade_in(false)
@@ -2707,6 +2721,7 @@ impl DesktopReader {
         ctx: &egui::Context,
         page_rect: Rect,
         sidebar_progress: f32,
+        menu_left: f32,
     ) {
         if self.focus_assistant_popup_visible() {
             return;
@@ -2722,10 +2737,6 @@ impl DesktopReader {
         };
         #[cfg(target_os = "macos")]
         let left = left.max(crate::app::window_chrome::left_edge(ctx));
-        let menu_left = screen.right()
-            - crate::app::window_chrome::reserve_width(ctx)
-            - TOOLBAR_CONTROL_SIZE
-            - 12.0;
         let y = screen.top() + (TOOLBAR_HEIGHT - TOOLBAR_CONTROL_SIZE) * 0.5;
         let left_opacity = self.left_toolbar_opacity(sidebar_progress) * toolbar_opacity;
         if left_opacity > 0.02 {
@@ -2769,7 +2780,6 @@ impl DesktopReader {
                 });
         }
         let slots = chrome::toolbar_slots(
-            page_rect.right(),
             menu_left,
             y,
             self.is_focus_mode(),
@@ -5742,10 +5752,9 @@ impl DesktopReader {
         clippy::too_many_lines,
         reason = "the compact reader menu keeps its mutually exclusive mode actions together"
     )]
-    fn menu(&mut self, ctx: &egui::Context) {
-        let assistant_inset = crate::app::window_chrome::reserve_width(ctx);
-        self.text_settings_popup(ctx, assistant_inset);
-        self.selection_mode_popup(ctx);
+    fn menu(&mut self, ctx: &egui::Context, right_inset: f32) {
+        self.text_settings_popup(ctx, right_inset);
+        self.selection_mode_popup(ctx, right_inset);
         if matches!(
             self.ui.overlay,
             ReaderOverlay::TextSettings | ReaderOverlay::SelectionMode
@@ -5777,10 +5786,7 @@ impl DesktopReader {
             .order(egui::Order::Tooltip)
             .anchor(
                 egui::Align2::RIGHT_TOP,
-                Vec2::new(
-                    -16.0,
-                    TOOLBAR_HEIGHT + 8.0 - (1.0 - progress) * 8.0,
-                ),
+                chrome::toolbar_popup_offset(right_inset, progress),
             )
             .show(ctx, |ui| {
                 ui.visuals_mut().interact_cursor = Some(egui::CursorIcon::PointingHand);
@@ -5818,7 +5824,7 @@ impl DesktopReader {
         }
     }
 
-    fn selection_mode_popup(&mut self, ctx: &egui::Context) {
+    fn selection_mode_popup(&mut self, ctx: &egui::Context, right_inset: f32) {
         let is_open = !self.is_focus_mode() && self.ui.overlay == ReaderOverlay::SelectionMode;
         let visible = ctx.animate_bool_with_time(
             egui::Id::unique("reader-selection-mode-modal-anim"),
@@ -5828,7 +5834,7 @@ impl DesktopReader {
         if visible <= 0.001 {
             return;
         }
-        let offset = Vec2::new(-16.0, TOOLBAR_HEIGHT + 8.0 - (1.0 - visible) * 8.0);
+        let offset = chrome::toolbar_popup_offset(right_inset, visible);
         let modal_id = egui::Id::unique("reader-selection-mode-modal");
         let modal_area = crate::ui::modal_area(ctx, modal_id)
             .anchor(egui::Align2::RIGHT_TOP, offset);
@@ -11078,14 +11084,19 @@ mod reference_suggestion_label_tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn three_column_headers_leave_caption_buttons_and_menu_clear() {
         use crate::app::window_chrome;
-        for width in [720.0, 1200.0] {
+        use rebook_formats::BookFormat;
+        for (width, format) in [
+            (720.0, BookFormat::Epub),
+            (720.0, BookFormat::Pdf),
+            (1200.0, BookFormat::Epub),
+        ] {
             for fullscreen in [false, true] {
                 for assistant in [false, true] {
                     let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+                    reader.format = format;
                     reader.reading_mode = crate::preferences::ReadingMode::Classic;
                     reader.ui.sidebar_pinned = true;
                     reader.ui.sidebar_open = true;
@@ -11149,14 +11160,10 @@ mod reference_suggestion_label_tests {
                     }
                     let geometry = window_chrome::geometry(&ctx);
                     let caption_left = width - window_chrome::reserve_width(&ctx);
-                    let menu = geometry
-                        .excluded
-                        .iter()
-                        .find(|rect| {
-                            (rect.width() - TOOLBAR_CONTROL_SIZE).abs() < 0.01
-                                && (rect.right() - (caption_left - 12.0)).abs() < 0.01
-                        })
-                        .expect("menu stays immediately left of window controls");
+                    let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("reader-window-menu"))).unwrap();
+                    let right = body.right().min(caption_left);
+                    assert!((menu.right() - (right - 12.0)).abs() < 1.0, "{menu:?} body={body:?}");
+                    assert!(geometry.excluded.iter().any(|r| r.contains(menu.center())));
                     assert!(menu.top() >= 0.0 && menu.bottom() <= TOOLBAR_HEIGHT);
                     assert!(
                         geometry
@@ -11182,10 +11189,17 @@ mod reference_suggestion_label_tests {
                         "left toggle {left_toggle:?} stays outside the sidebar, body={body:?}"
                     );
                     assert!(
-                        right_toggle.right() <= menu.left(),
-                        "right toggle stays inside content header"
+                        (right_toggle.right() + crate::ui::TOOLBAR_GAP - menu.left()).abs() < 1.0,
+                        "menu and right toggle must stay together"
                     );
                     if assistant {
+                        let extras = ctx.memory(|m| {
+                            m.area_rect(egui::Id::unique("reader-right-extra-controls"))
+                        }).unwrap();
+                        assert!(
+                            left_toggle.right() + crate::ui::TOOLBAR_STEP <= extras.left(),
+                            "back and translation overlap: left={left_toggle:?} extras={extras:?} body={body:?}"
+                        );
                         let assistant_left = egui::containers::panel::PanelState::load(
                             &ctx,
                             panel_id,
@@ -11194,20 +11208,59 @@ mod reference_suggestion_label_tests {
                         .outer_rect
                         .left();
                         assert!(
-                            right_toggle.right() <= assistant_left,
-                            "right toggle stays outside the assistant column"
+                            menu.right() <= assistant_left,
+                            "menu stays outside the assistant column"
                         );
                         assert!(
                             !geometry
                                 .excluded
                                 .iter()
                                 .any(|rect| rect.left() >= assistant_left
-                                    && rect.right() <= menu.left()
+                                    && rect.right() <= caption_left
+                                    && rect.width() >= TOOLBAR_CONTROL_SIZE
                                     && rect.top() < TOOLBAR_HEIGHT),
                             "assistant actions belong below the header"
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn menu_and_popup_follow_the_reading_column_when_the_assistant_resizes_and_closes() {
+        use crate::app::window_chrome;
+        use crate::preferences::ReadingMode;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1320.0, 820.0));
+        for mode in [ReadingMode::Classic, ReadingMode::Focus] {
+            let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
+            reader.reading_mode = mode;
+            reader.ui.assistant_presentation = super::super::AssistantPresentation::Sidebar;
+            reader.set_overlay(ReaderOverlay::Menu);
+            reader.ui.menu_motion = super::super::Motion::settled(1.0);
+            let ctx = egui::Context::default();
+            for width in [0.0, 340.0, 440.0, 0.0] {
+                reader.ui.assistant_width = width;
+                reader.ui.assistant_panel = (width > 0.0).then_some(AssistantPanel::Chat);
+                reader.ui.assistant_motion = super::super::Motion::settled(if width > 0.0 { 1.0 } else { 0.0 });
+                for _ in 0..2 {
+                    ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |root| {
+                            window_chrome::begin_frame(&ctx);
+                            let body = reader.ui(root, None, false).rect;
+                            assert!((body.right() - (screen.right() - width)).abs() < 1.0);
+                        },
+                    ).drop_without_applying_deltas();
+                }
+                let area = |name| ctx.memory(|m| m.area_rect(egui::Id::unique(name))).unwrap();
+                let menu = area("reader-window-menu");
+                let toggle = area("reader-right-sidebar-toggle");
+                let popup = area("reader-menu");
+                let edge = screen.right() - width.max(window_chrome::reserve_width(&ctx));
+                assert!((menu.right() - (edge - 12.0)).abs() < 1.0);
+                assert!((menu.left() - toggle.right() - crate::ui::TOOLBAR_GAP).abs() < 1.0);
+                assert!((popup.right() - (screen.right() - width - 16.0)).abs() < 1.0);
             }
         }
     }
@@ -11253,6 +11306,7 @@ mod reference_suggestion_label_tests {
                                 &ctx,
                                 window_chrome::body_rect(&ctx),
                                 progress,
+                                chrome::toolbar_menu_left(&ctx, screen.right()),
                             );
                             window_chrome::paint_controls(&ctx);
                         },
@@ -11361,7 +11415,7 @@ mod reference_suggestion_label_tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                     ..Default::default()
                 },
-                |_| reader.menu(&ctx),
+                |_| reader.menu(&ctx, 0.0),
             )
         };
         // The popup needs one sizing pass before it is painted.
@@ -11416,7 +11470,7 @@ mod reference_suggestion_label_tests {
                         });
                     assert!(!background.inner.hovered());
                     assert!(!background.inner.clicked());
-                    reader.menu(&ctx);
+                    reader.menu(&ctx, 0.0);
                 },
             );
             output.textures_delta.clear();
@@ -13788,15 +13842,15 @@ mod reference_suggestion_label_tests {
     #[test]
     fn side_panel_widths_leave_room_for_reader_content() {
         assert_eq!(
-            constrained_panel_widths(1_200.0, SIDEBAR_WIDTH, ASSISTANT_WIDTH, true, true),
+            constrained_panel_widths(1_000.0, SIDEBAR_WIDTH, ASSISTANT_WIDTH, true, true),
             (SIDEBAR_WIDTH, ASSISTANT_WIDTH)
         );
         assert_eq!(
-            constrained_panel_widths(740.0, SIDEBAR_MAX_WIDTH, ASSISTANT_MAX_WIDTH, true, true,),
+            constrained_panel_widths(540.0, SIDEBAR_MAX_WIDTH, ASSISTANT_MAX_WIDTH, true, true),
             (SIDEBAR_MIN_WIDTH, ASSISTANT_MIN_WIDTH)
         );
         assert_eq!(
-            constrained_panel_widths(720.0, SIDEBAR_MAX_WIDTH, ASSISTANT_MAX_WIDTH, false, true,),
+            constrained_panel_widths(520.0, SIDEBAR_MAX_WIDTH, ASSISTANT_MAX_WIDTH, false, true),
             (SIDEBAR_MAX_WIDTH, 520.0)
         );
     }
@@ -14602,7 +14656,7 @@ mod edge_gradient_tests {
             reader.ui.overlay = overlay;
             for _ in 0..2 {
                 ctx.run_ui(Default::default(), |_| {
-                    reader.header_sidebar_toggles(&ctx, page, 1.0);
+                    reader.header_sidebar_toggles(&ctx, page, 1.0, chrome::toolbar_menu_left(&ctx, page.right()));
                 }).drop_without_applying_deltas();
             }
             assert_eq!(ctx.memory(|m| m.areas().is_visible(&layer)), shown);
