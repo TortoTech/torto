@@ -178,6 +178,8 @@ pub use windows::{WindowBackground, monitor_work_area, set_outer_rect};
 mod frame;
 #[cfg(any(target_os = "windows", test))]
 mod maximize;
+#[cfg(any(target_os = "windows", test))]
+mod shadow;
 #[cfg(target_os = "windows")]
 pub use frame::{FrameLayout, WindowFrame, WindowPlacement};
 

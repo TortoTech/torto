@@ -2,7 +2,10 @@
 use windows_sys::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 // Win32 behavior for a client-drawn caption, retaining standard window styles.
 
+use crate::shadow::{Shadow, needs_custom_frame};
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -47,6 +50,14 @@ struct State {
     pressed: AtomicU32,
     restore_border: AtomicBool,
     maximized: AtomicBool,
+    custom_frame: bool,
+}
+
+// HWNDs belong to this UI thread. The last WindowFrame can outlive the
+// subclass, so keep the shadow windows out of the shared layout state.
+struct Subclass {
+    state: Arc<State>,
+    shadow: Option<Rc<RefCell<Shadow>>>,
 }
 
 pub struct WindowPlacement(WINDOWPLACEMENT);
@@ -60,8 +71,16 @@ impl WindowFrame {
         if hwnd == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HWND"));
         }
-        let state = Arc::new(State::default());
-        let pointer = Box::into_raw(Box::new(Arc::clone(&state)));
+        let state = Arc::new(State {
+            custom_frame: needs_custom_frame(hwnd as HWND),
+            ..Default::default()
+        });
+        let pointer = Box::into_raw(Box::new(Subclass {
+            state: Arc::clone(&state),
+            shadow: state
+                .custom_frame
+                .then(|| Rc::new(RefCell::new(Shadow::new(hwnd as HWND)))),
+        }));
         if unsafe {
             SetWindowSubclass(hwnd as HWND, Some(procedure), SUBCLASS_ID, pointer as usize)
         } == 0
@@ -84,7 +103,7 @@ impl WindowFrame {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        apply_dwm_frame(hwnd as HWND, false);
+        apply_dwm_frame(hwnd as HWND, false, state.custom_frame);
         Ok(Self { hwnd, state })
     }
     pub fn save_placement(&self) -> io::Result<WindowPlacement> {
@@ -166,6 +185,7 @@ impl WindowFrame {
         apply_dwm_frame(
             self.hwnd as HWND,
             fullscreen || self.state.maximized.load(Ordering::Relaxed),
+            self.state.custom_frame,
         );
         unsafe {
             ReleaseCapture();
@@ -191,7 +211,10 @@ impl WindowFrame {
     }
 }
 
-fn apply_dwm_frame(hwnd: HWND, flush: bool) {
+fn apply_dwm_frame(hwnd: HWND, flush: bool, custom_frame: bool) {
+    // Extending a native frame under a clipped Win10 window leaves white
+    // horizontal slivers outside its four corners.
+    let flush = flush || custom_frame;
     // Winit's client-drawn window can disable non-client rendering. Extending
     // the frame alone cannot restore a shadow while that policy is disabled.
     let policy = if flush {
@@ -223,8 +246,9 @@ fn apply_dwm_frame(hwnd: HWND, flush: bool) {
             std::mem::size_of_val(&policy) as u32,
         );
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        // Windows 10 does not support this attribute; failure must not prevent
-        // the window from opening.
+        if custom_frame {
+            return;
+        }
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -345,11 +369,12 @@ unsafe extern "system" fn procedure(
     if message == WM_NCDESTROY {
         unsafe {
             RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS_ID);
-            drop(Box::from_raw(pointer as *mut Arc<State>));
+            drop(Box::from_raw(pointer as *mut Subclass));
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
     }
-    let state = unsafe { &*(pointer as *const Arc<State>) };
+    let subclass = unsafe { &*(pointer as *const Subclass) };
+    let state = &subclass.state;
     let layout = state
         .layout
         .lock()
@@ -372,6 +397,7 @@ unsafe extern "system" fn procedure(
         apply_dwm_frame(
             hwnd,
             layout.fullscreen || state.maximized.load(Ordering::Relaxed),
+            state.custom_frame,
         );
     }
     if message == WM_WINDOWPOSCHANGING && !layout.fullscreen {
@@ -382,6 +408,30 @@ unsafe extern "system" fn procedure(
     }
     if matches!(message, WM_NCCALCSIZE | WM_WINDOWPOSCHANGED) {
         restore_maximized_frame(hwnd, state);
+    }
+    // Forward activation for winit's focus tracking without letting Windows
+    // paint a classic title bar over our caption.
+    let lparam = if message == WM_NCACTIVATE { -1 } else { lparam };
+    if matches!(
+        message,
+        WM_WINDOWPOSCHANGED
+            | WM_NCACTIVATE
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_DISPLAYCHANGE
+            | WM_DWMCOMPOSITIONCHANGED
+    ) && let Some(shadow) = &subclass.shadow
+    {
+        let shadow = Rc::clone(shadow);
+        // SetWindowRgn synchronously sends another WM_WINDOWPOSCHANGED.
+        // Skip the nested update, but always let winit handle its messages.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        if unsafe { IsWindow(hwnd) } != 0
+            && let Ok(mut shadow) = shadow.try_borrow_mut()
+        {
+            shadow.sync(hwnd, layout.fullscreen, message, wparam);
+        }
+        return result;
     }
     if message == WM_GETMINMAXINFO && !layout.fullscreen {
         // Let winit apply its tracking constraints first. When minimized,
@@ -452,7 +502,11 @@ unsafe extern "system" fn procedure(
     {
         // Winit applies the egui cursor only to HTCLIENT. Caption hit codes
         // let the shell recognize the maximize button for Snap Layouts.
-        let cursor = if layout.has_button(index) { IDC_HAND } else { IDC_ARROW };
+        let cursor = if layout.has_button(index) {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
         unsafe {
             SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
         }
@@ -575,11 +629,6 @@ unsafe extern "system" fn procedure(
     if message == WM_NCPAINT {
         return 0;
     }
-    if message == WM_NCACTIVATE {
-        // Forward activation for winit's focus tracking. Our Windows event
-        // loop honors the -1 no-paint request before calling DefWindowProc.
-        return unsafe { DefSubclassProc(hwnd, message, wparam, -1) };
-    }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
@@ -699,7 +748,7 @@ mod tests {
         let frame = WindowFrame::install(hwnd as isize).unwrap();
         let supports_dwm = non_client_rendering(hwnd).is_some();
         if supports_dwm {
-            assert_eq!(non_client_rendering(hwnd), Some(true));
+            assert_eq!(non_client_rendering(hwnd), Some(!frame.state.custom_frame));
         }
         let supports_corners = corner_preference(hwnd).is_some();
         if supports_corners {
@@ -743,7 +792,7 @@ mod tests {
         }
         frame.set_fullscreen(false);
         if supports_dwm {
-            assert_eq!(non_client_rendering(hwnd), Some(true));
+            assert_eq!(non_client_rendering(hwnd), Some(!frame.state.custom_frame));
         }
         if supports_corners {
             assert_eq!(corner_preference(hwnd), Some(DWMWCP_ROUND));
@@ -800,7 +849,10 @@ mod tests {
         {
             let x = 685 + index * 46;
             unsafe {
-                assert_eq!(SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, hit as LPARAM), 1);
+                assert_eq!(
+                    SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, hit as LPARAM),
+                    1
+                );
                 SendMessageW(hwnd, WM_NCMOUSEMOVE, hit as usize, 0);
             }
             assert_eq!(frame.hovered_button(), Some(index));
