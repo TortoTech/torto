@@ -226,7 +226,11 @@ impl DesktopReader {
                         if finished {
                             ui.painter().text(badge.center()+egui::vec2(0.0,-38.0), egui::Align2::CENTER_CENTER, language.text("累计读完", "Books finished"), egui::FontId::proportional(14.0), colors.on_accent);
                             let count = summary.unwrap().finished_books;
-                            let label = if language.resolved()==AppLanguage::SimplifiedChinese {format!("{count}本")} else {count.to_string()};
+                            let label = match language.resolved() {
+                                AppLanguage::SimplifiedChinese | AppLanguage::TraditionalChinese => format!("{count}本"),
+                                AppLanguage::Japanese => format!("{count}冊"),
+                                _ => count.to_string(),
+                            };
                             ui.painter().text(badge.center()+egui::vec2(0.0,13.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(46.0), colors.on_accent);
                         } else {
                             ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, language.text("完", "END"), egui::FontId::proportional(if language.resolved()==AppLanguage::SimplifiedChinese {92.0} else {42.0}), colors.accent_text);
@@ -245,7 +249,7 @@ impl DesktopReader {
                                 });
                                 ui.add_space(16.0);
                                 metric(ui, column, language.text("阅读天数", "Reading days"), |ui| {
-                                    value(ui, summary.map(|s| format!("{} {}", s.days, language.text("天", "days"))));
+                                    value(ui, summary.map(|s| format!("{} {}", s.days, language.reading_unit(true, s.days as u64))));
                                     caption(ui, &summary.and_then(|s| s.last).map(|ms| format!("{} {}", language.text("上次阅读：", "Last read:"), statistics::date(Some(ms)))).unwrap_or_default());
                                 });
                             });
@@ -253,7 +257,9 @@ impl DesktopReader {
                             ui.horizontal_top(|ui| {
                                 metric(ui, column, language.text("想法笔记", "Notes and highlights"), |ui| {
                                     value(ui, summary.map(|s| s.annotations.to_string()));
-                                    caption(ui, &summary.map(|s| if language.resolved()==AppLanguage::SimplifiedChinese {format!("{} 处高亮 · {} 条批注", s.annotations-s.notes,s.notes)} else {format!("{} highlights · {} comments",s.annotations-s.notes,s.notes)}).unwrap_or_default());
+                                    caption(ui, &summary.map(|s| language.text("{n} 处高亮 · {n} 条批注", "{n} highlights · {n} comments")
+                                        .replacen("{n}", &(s.annotations - s.notes).to_string(), 1)
+                                        .replace("{n}", &s.notes.to_string())).unwrap_or_default());
                                 });
                                 ui.add_space(16.0);
                                 metric(ui, column, language.text("阅读明细", "Reading history"), |ui| {

@@ -2,7 +2,43 @@ use rebook_publication::{
     Block, BookSource, Inline, RenditionLayout, SourceAnchor, SourceRange, TextBlock,
     TextBlockKind, TocEntry,
 };
-use regex::RegexBuilder;
+
+/// Keep matches tied to the source string even for ß → ss or decomposed accents.
+fn matches_in(text: &str, query: &str, limit: usize) -> Vec<std::ops::Range<usize>> {
+    if text.is_ascii() {
+        return text
+            .to_ascii_lowercase()
+            .match_indices(query)
+            .map(|(i, _)| i..i + query.len())
+            .take(limit)
+            .collect();
+    }
+    // Already normalized, caseless paragraphs (common for CJK) need no
+    // per-byte reverse mapping, even in books with exceptionally long blocks.
+    if !text.chars().any(|c| {
+        c.is_uppercase() || matches!(c, 'ß' | '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}')
+    }) {
+        return text
+            .match_indices(query)
+            .take(limit)
+            .map(|(i, _)| i..i + query.len())
+            .collect();
+    }
+    let (folded, offsets) = rebook_publication::fold_with_offsets(text);
+    folded
+        .match_indices(query)
+        .filter_map(|(start, m)| {
+            let end = start + m.len();
+            if (start > 0 && offsets[start - 1] == offsets[start])
+                || offsets.get(end) == Some(&offsets[end - 1])
+            {
+                return None;
+            }
+            Some(offsets[start].0..offsets[end - 1].1)
+        })
+        .take(limit)
+        .collect()
+}
 
 const DEFAULT_CONTEXT_CHARS: usize = 72;
 
@@ -48,11 +84,7 @@ fn search_sections(
     if query.is_empty() || max_results == 0 {
         return Ok(Vec::new());
     }
-    let matcher = RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .unicode(true)
-        .build()
-        .map_err(|error| format!("搜索表达式无效：{error}"))?;
+    let query = rebook_publication::fold_for_match(query);
     let mut results = Vec::new();
     for section_index in sections {
         let section = source
@@ -66,16 +98,16 @@ fn search_sections(
                         continue;
                     };
                     let text = text_block_text(cell);
-                    for found in matcher.find_iter(&text) {
-                        let range = text_block_match_range(cell, found.start(), found.end());
+                    for found in matches_in(&text, &query, max_results - results.len()) {
+                        let range = text_block_match_range(cell, found.start, found.end);
                         let (excerpt, excerpt_match) =
-                            excerpt(&text, found.start(), found.end(), DEFAULT_CONTEXT_CHARS);
+                            excerpt(&text, found.start, found.end, DEFAULT_CONTEXT_CHARS);
                         results.push(BookSearchResult {
                             section_index,
                             section_title: section_title.clone(),
                             excerpt,
                             excerpt_match,
-                            matched_text: found.as_str().to_owned(),
+                            matched_text: text[found.clone()].to_owned(),
                             block_kind: "table-cell".into(),
                             range,
                         });
@@ -103,17 +135,17 @@ fn search_sections(
                             continue;
                         };
                         let text = text_block_text(child);
-                        for found in matcher.find_iter(&text) {
+                        for found in matches_in(&text, &query, max_results - results.len()) {
                             let (excerpt, excerpt_match) =
-                                excerpt(&text, found.start(), found.end(), DEFAULT_CONTEXT_CHARS);
+                                excerpt(&text, found.start, found.end, DEFAULT_CONTEXT_CHARS);
                             results.push(BookSearchResult {
                                 section_index,
                                 section_title: section_title.clone(),
                                 excerpt,
                                 excerpt_match,
-                                matched_text: found.as_str().to_owned(),
+                                matched_text: text[found.clone()].to_owned(),
                                 block_kind: text_block_kind(child).to_owned(),
-                                range: text_block_match_range(child, found.start(), found.end()),
+                                range: text_block_match_range(child, found.start, found.end),
                             });
                             if results.len() >= max_results {
                                 return Ok(results);
@@ -135,17 +167,17 @@ fn search_sections(
                             continue;
                         }
                         let text = text_block_text(child);
-                        for found in matcher.find_iter(&text) {
+                        for found in matches_in(&text, &query, max_results - results.len()) {
                             let (excerpt, excerpt_match) =
-                                excerpt(&text, found.start(), found.end(), DEFAULT_CONTEXT_CHARS);
+                                excerpt(&text, found.start, found.end, DEFAULT_CONTEXT_CHARS);
                             results.push(BookSearchResult {
                                 section_index,
                                 section_title: section_title.clone(),
                                 excerpt,
                                 excerpt_match,
-                                matched_text: found.as_str().to_owned(),
+                                matched_text: text[found.clone()].to_owned(),
                                 block_kind: text_block_kind(child).to_owned(),
-                                range: text_block_match_range(child, found.start(), found.end()),
+                                range: text_block_match_range(child, found.start, found.end),
                             });
                             if results.len() >= max_results {
                                 return Ok(results);
@@ -162,20 +194,20 @@ fn search_sections(
                     continue;
                 }
             };
-            for found in matcher.find_iter(&text) {
+            for found in matches_in(&text, &query, max_results - results.len()) {
                 let range = if let Block::Text(block) = block {
-                    text_block_match_range(block, found.start(), found.end())
+                    text_block_match_range(block, found.start, found.end)
                 } else {
-                    source_range_for_match(source_range, &text, found.start(), found.end())
+                    source_range_for_match(source_range, &text, found.start, found.end)
                 };
                 let (excerpt, excerpt_match) =
-                    excerpt(&text, found.start(), found.end(), DEFAULT_CONTEXT_CHARS);
+                    excerpt(&text, found.start, found.end, DEFAULT_CONTEXT_CHARS);
                 results.push(BookSearchResult {
                     section_index,
                     section_title: section_title.clone(),
                     excerpt,
                     excerpt_match,
-                    matched_text: found.as_str().to_owned(),
+                    matched_text: text[found.clone()].to_owned(),
                     block_kind: block_kind.clone(),
                     range,
                 });
@@ -210,7 +242,9 @@ pub fn text_block_text(block: &TextBlock) -> String {
         .map(|inline| match inline {
             Inline::Text(run) => run.text.clone(),
             Inline::Ruby(run) => run.base_text(),
-            Inline::Math(run) => run.original_text().unwrap_or_else(|| run.source.copy_text().to_owned()),
+            Inline::Math(run) => run
+                .original_text()
+                .unwrap_or_else(|| run.source.copy_text().to_owned()),
             Inline::Image(image) => image
                 .image
                 .ocr_text
@@ -577,6 +611,23 @@ mod tests {
         fn resource(&self, _href: &PublicationUrl) -> Result<Resource, PublicationError> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn folded_matches_return_complete_original_spelling() {
+        for (s, q) in [
+            ("Straße", "strasse"),
+            ("Café", "café"),
+            ("cafe\u{301}", "café"),
+            ("МОСКВА", "москва"),
+            ("mañana", "mañana"),
+        ] {
+            let line = format!("({s})");
+            let hits = matches_in(&line, q, 1);
+            assert_eq!(&line[hits[0].clone()], s);
+        }
+        assert!(matches_in("ß", "s", 1).is_empty());
+        assert_eq!(matches_in("文文文", "文", 2).len(), 2);
     }
 
     #[test]

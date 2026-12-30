@@ -24,8 +24,8 @@ import org.tortotech.torto.core.*
     val minutes = (ms / 60000uL).toLong()
     return when {
         ms > 0uL && minutes == 0L -> tr("不到 1 分钟", "<1 min")
-        minutes < 60 -> tr("$minutes 分钟", "$minutes min")
-        else -> tr("${minutes / 60} 小时 ${minutes % 60} 分钟", "${minutes / 60} h ${minutes % 60} min")
+        minutes < 60 -> tr("{n} 分钟", "{n} min", "$minutes")
+        else -> tr("{n} 小时 {n} 分钟", "{n} h {n} min", "${minutes / 60}", "${minutes % 60}")
     }
 }
 
@@ -36,7 +36,7 @@ import org.tortotech.torto.core.*
                 Text(tr("阅读统计","Reading statistics"),style=MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(12.dp));Text(state.statistics?.let { durationLabel(it.today) } ?: "—",style=MaterialTheme.typography.headlineMedium)
                 Text(tr("今日阅读","Today"));Spacer(Modifier.height(8.dp))
-                Text(tr("本周","This week")+" ${state.statistics?.let { durationLabel(it.week) } ?: "—"} · ${state.statistics?.days ?: 0u} "+tr("天","days"),style=MaterialTheme.typography.bodyMedium)
+                Text(tr("本周","This week")+" ${state.statistics?.let { durationLabel(it.week) } ?: "—"} · ${state.statistics?.days ?: 0u} "+readingUnit(true, (state.statistics?.days ?: 0u).toULong()),style=MaterialTheme.typography.bodyMedium)
             };AppIcon("next",size=IconSizes.Chevron)}
         } }
     }

@@ -57,6 +57,38 @@ mod statistics_detail;
 
 uniffi::setup_scaffolding!();
 
+/// One snapshot per locale change. UI labels never cross the FFI per frame.
+#[derive(uniffi::Record)]
+pub struct InterfaceCatalog {
+    pub codes: Vec<String>,
+    pub labels: Vec<String>,
+    pub system: String,
+    pub active: String,
+    pub messages: std::collections::HashMap<String, String>,
+}
+
+#[uniffi::export]
+pub fn localized_reading_unit(language: String, days: bool, count: u64) -> String {
+    rebook_app_core::preferences::language_from_system_locale(&language)
+        .reading_unit(days, count)
+        .to_owned()
+}
+
+#[uniffi::export]
+pub fn interface_catalog(choice: String, locales: Vec<String>) -> InterfaceCatalog {
+    use rebook_app_core::preferences::*;
+    refresh_system_languages(&locales);
+    set_mobile_language(&choice);
+    let lang = mobile_language();
+    InterfaceCatalog {
+        codes: LANGUAGES.iter().map(|l| l.code().to_owned()).collect(),
+        labels: LANGUAGES.iter().map(|l| l.name().to_owned()).collect(),
+        system: AppLanguage::System.resolved().code().into(),
+        active: lang.code().into(),
+        messages: lang.catalog().clone(),
+    }
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct BookImportOutcome {
     pub books: Vec<BookSummary>,
@@ -591,6 +623,22 @@ impl MobileCore {
             });
             let store = services::store()?;
             store.register_book_if_missing(&id).map_err(error)?;
+            if source
+                .book()
+                .sections
+                .first()
+                .is_some_and(|s| s.media_type == "text/plain")
+                && let Ok(mut rows) =
+                    rebook_app_core::highlights::HighlightRepository::highlights_for_book(
+                        &store, &id,
+                    )
+            {
+                rebook_app_core::highlights::rebind_txt_highlights(
+                    source.as_ref(),
+                    &mut rows,
+                    &store,
+                );
+            }
             let mut restored_fraction = None;
             let restored_anchor = if let Some(progress) = store.load_progress(&id).map_err(error)? {
                 session.restore_locator(&progress.locator).map_err(error)?;

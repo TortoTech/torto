@@ -116,12 +116,16 @@ pub(super) fn read(
             .iter()
             .filter_map(|id| package.manifest.get(id))
     };
+    let mut appendix = None;
     for nav in items().filter(|item| item.properties.iter().any(|p| p == "nav")) {
         if let Ok(xml) = archive.read_content_xml(&nav.href)
             && let Ok(toc) = parse_epub_navigation(&xml, &nav.href)
             && let Some(toc) = usable(toc, archive, package)
         {
-            return (toc, TableOfContentsOrigin::Embedded);
+            if !licence_only(&toc) {
+                return (toc, TableOfContentsOrigin::Embedded);
+            }
+            appendix = Some(toc);
         }
     }
     let explicit_ncx = package
@@ -140,7 +144,10 @@ pub(super) fn read(
             && let Ok(toc) = parse_ncx(&xml, &ncx.href)
             && let Some(toc) = usable(toc, archive, package)
         {
-            return (toc, TableOfContentsOrigin::Embedded);
+            if !licence_only(&toc) {
+                return (toc, TableOfContentsOrigin::Embedded);
+            }
+            appendix = Some(toc);
         }
     }
     // EPUB 2 HTML guides are used only after both structured formats fail.
@@ -196,7 +203,21 @@ pub(super) fn read(
             }
         }
     }
-    // No eager chapter scan: human-readable file names give a stable, cheap
+    if !spine.iter().any(SpineItem::is_fixed_canvas)
+        && let Some(mut headings) = inferred_headings(archive, spine)
+    {
+        if let Some(appendix) = appendix {
+            headings.extend(appendix);
+        }
+        return (
+            rebook_publication::resolve_toc(headings),
+            TableOfContentsOrigin::Fallback,
+        );
+    }
+    if let Some(toc) = appendix {
+        return (toc, TableOfContentsOrigin::Embedded);
+    }
+    // Human-readable file names give a stable, cheap
     // index until authored headings become available on section workers.
     let toc = spine
         .iter()
@@ -290,4 +311,87 @@ pub(super) fn add_nonspine_targets(
     }
     let mut seen = spine.iter().map(|s| s.href.path().to_owned()).collect();
     visit(toc, package, archive, spine, &mut seen);
+}
+
+fn licence_only(toc: &[TocEntry]) -> bool {
+    matches!(toc,[entry] if entry.children.is_empty() && entry.label.replace('™', "").to_ascii_lowercase().contains("project gutenberg license"))
+}
+
+/// Only inspect small text-only candidates with no usable authored TOC. Stop
+/// before partial recovery could hide chapters in large or malformed books.
+fn inferred_headings(archive: &EpubArchive, spine: &[SpineItem]) -> Option<Vec<TocEntry>> {
+    let linear = spine
+        .iter()
+        .filter(|item| item.linear && item.media_type == "application/xhtml+xml");
+    if linear.clone().count() > 96 {
+        return None;
+    }
+    let mut budget = 8 * 1024 * 1024u64;
+    let mut toc = Vec::new();
+    for item in linear {
+        let size = archive.entries.get(item.href.path())?.size;
+        if size > 1024 * 1024 {
+            return None;
+        }
+        budget = budget.checked_sub(size)?;
+        let xml = archive.read_content_xml(&item.href).ok()?;
+        let doc = Document::parse(&xml).ok()?;
+        for node in doc
+            .descendants()
+            .filter(|n| n.is_element() && matches!(n.tag_name().name(), "h1" | "h2" | "h3" | "p"))
+        {
+            if node.ancestors().any(|n| {
+                n.has_tag_name("nav") || n.has_tag_name("aside") || n.has_tag_name("footer")
+            }) {
+                continue;
+            }
+            let Some(id) = node.attribute("id").filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if node
+                .descendants()
+                .filter_map(|n| n.is_text().then(|| n.text()).flatten())
+                .map(str::len)
+                .sum::<usize>()
+                > 400
+            {
+                continue;
+            }
+            let Some(label) = normalized_node_text(node) else {
+                continue;
+            };
+            // Some text conversions put the next heading on its own line at
+            // the end of the preceding paragraph. Use the existing ID so the
+            // entry still points at a real, selectable block.
+            let label = if node.has_tag_name("p") {
+                let title = node
+                    .text()
+                    .and_then(|s| s.lines().next_back())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with('第') && crate::txt::numbered_title(s).is_some())
+                    .unwrap_or(&label);
+                if crate::txt::numbered_title(title).is_none() {
+                    continue;
+                }
+                title.to_owned()
+            } else {
+                if label.to_ascii_lowercase().contains("project gutenberg") {
+                    continue;
+                }
+                label
+            };
+            if label.chars().count() > 100 {
+                continue;
+            }
+            toc.push(TocEntry {
+                label,
+                href: Some(item.href.resolve(&format!("#{id}")).ok()?),
+                children: Vec::new(),
+            });
+            if toc.len() > 4096 {
+                return None;
+            }
+        }
+    }
+    (toc.len() >= 2).then_some(toc)
 }

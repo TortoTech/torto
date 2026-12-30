@@ -2395,11 +2395,7 @@ impl ShelfFeature {
                 ui.set_width(modal_width);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.label(
-                    RichText::new(if self.language == AppLanguage::English {
-                        format!("Remove {} books", ids.len())
-                    } else {
-                        format!("移除 {} 本书籍", ids.len())
-                    })
+                    RichText::new(self.language.text("移除 {n} 本书籍","Remove {n} books").replace("{n}", &ids.len().to_string()))
                     .size(crate::ui::scaled_font_size(17.0))
                     .strong()
                     .color(palette().text),
@@ -2919,7 +2915,9 @@ fn shelf_search_hint(language: AppLanguage, book_count: usize) -> String {
         AppLanguage::SimplifiedChinese => "搜索书名或作者".into(),
         AppLanguage::English if book_count == 1 => "Search title or author in 1 book".into(),
         AppLanguage::English => format!("Search titles or authors in {book_count} books"),
-        AppLanguage::System => unreachable!(),
+        other => other
+            .text("搜索书名或作者", "Search by title or author")
+            .into(),
     }
 }
 

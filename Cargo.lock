@@ -920,6 +920,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chardetng"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13de944a44b5064ee5d3a5ceccc49a41bfec50f2580e66f82e87703acdb88b53"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2759,6 +2770,7 @@ version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82d07aafccd67af15d02512a6adf5896fbc5ed00f2e99b471d2efa14016db3db"
 dependencies = [
+ "core_maths",
  "icu_collections",
  "icu_locale_fallback",
  "icu_provider",
@@ -4723,6 +4735,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "blake3",
+ "chardetng",
  "crc32fast",
  "data-url",
  "encoding_rs",
@@ -4742,6 +4755,7 @@ dependencies = [
  "rebook-layout",
  "rebook-publication",
  "rebook-renderer",
+ "regex",
  "resvg",
  "roxmltree 0.21.1",
  "scraper",
@@ -4836,6 +4850,7 @@ dependencies = [
  "regex",
  "serde",
  "thiserror 2.0.19",
+ "unicode-normalization",
  "url",
 ]
 
@@ -4843,6 +4858,7 @@ dependencies = [
 name = "rebook-reader"
 version = "0.12.0"
 dependencies = [
+ "icu_segmenter",
  "rebook-formats",
  "rebook-layout",
  "rebook-publication",
@@ -6579,6 +6595,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

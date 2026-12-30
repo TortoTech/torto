@@ -37,7 +37,8 @@ struct Store {
 }
 
 pub(crate) fn file_name(book:&str,language:&str)->String{
-    let identity = serde_json::to_vec(&(book, normalize(language))).unwrap();
+    let language=crate::preferences::resolved_target(language,crate::preferences::AppLanguage::system_translation_target());
+    let identity = serde_json::to_vec(&(book, normalize(&language))).unwrap();
     format!("{:x}.json", Sha256::digest(identity))
 }
 
@@ -269,7 +270,7 @@ fn contains_term(text: &str, term: &str) -> bool {
     if term.is_empty() {
         return false;
     }
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let word = |c: char| c == '_' || (c.is_alphanumeric() && !matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}'));
     text.match_indices(term).any(|(i, _)| {
         (!term.chars().next().is_some_and(word) || !text[..i].chars().next_back().is_some_and(word))
             && (!term.chars().next_back().is_some_and(word)

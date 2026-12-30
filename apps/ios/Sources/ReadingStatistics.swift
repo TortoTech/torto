@@ -158,11 +158,11 @@ struct ReadingStatisticsSheet: View {
         let books = Dictionary(uniqueKeysWithValues: library.books.map { ($0.id, $0) })
         HStack(spacing: 12) {
             StatisticsCard { StatisticsMetric(mobileText("阅读时长", "Reading time"), parts: timeParts(stats.total)) }
-            StatisticsCard { StatisticsMetric(mobileText("阅读", "Reading days"), parts: [(stats.days.formatted(), mobileText("天", stats.days == 1 ? "day" : "days"))]) }
+            StatisticsCard { StatisticsMetric(mobileText("阅读", "Reading days"), parts: [(stats.days.formatted(), localizedReadingUnit(language: interfaceStrings.active, days: true, count: UInt64(stats.days)))]) }
         }.padding(.bottom, 12)
         HStack(spacing: 12) {
-            StatisticsCard { StatisticsMetric(mobileText("读过", "Books read"), parts: [(ranked.count.formatted(), mobileText("本", ranked.count == 1 ? "book" : "books"))]) }
-            StatisticsCard { StatisticsMetric(mobileText("读完", "Finished"), parts: [(stats.finished.formatted(), mobileText("本", stats.finished == 1 ? "book" : "books"))]) }
+            StatisticsCard { StatisticsMetric(mobileText("读过", "Books read"), parts: [(ranked.count.formatted(), localizedReadingUnit(language: interfaceStrings.active, days: false, count: UInt64(ranked.count)))]) }
+            StatisticsCard { StatisticsMetric(mobileText("读完", "Finished"), parts: [(stats.finished.formatted(), localizedReadingUnit(language: interfaceStrings.active, days: false, count: UInt64(stats.finished)))]) }
         }.padding(.bottom, 12)
         StatisticsCard {
             StatisticsHeading(mobileText("阅读时长分布", "Reading time distribution"))
@@ -255,16 +255,16 @@ struct BookDetailsScreen: View {
         StatisticsCard {
             HStack(spacing: 12) {
                 StatisticsMetric(mobileText("累计阅读", "Total reading"), parts: timeParts(stats.total))
-                StatisticsMetric(mobileText("阅读天数", "Reading days"), parts: [(stats.days.formatted(), mobileText("天", stats.days == 1 ? "day" : "days"))])
+                StatisticsMetric(mobileText("阅读天数", "Reading days"), parts: [(stats.days.formatted(), localizedReadingUnit(language: interfaceStrings.active, days: true, count: UInt64(stats.days)))])
             }
-            Text(mobileText("\(stats.highlights) 处高亮 · \(stats.notes) 条批注", "\(stats.highlights) highlights · \(stats.notes) notes"))
+            Text(mobileText("{n} 处高亮 · {n} 条批注", "{n} highlights · {n} notes", "\(stats.highlights)", "\(stats.notes)"))
                 .font(.footnote).foregroundStyle(palette.secondary)
         }.padding(.bottom, 12)
         StatisticsCard(spacing: 0) {
             dateRow(mobileText("加入书架", "Added"), statisticsDate(stats.added))
             dateRow(mobileText("开始阅读", "Started"), statisticsDate(stats.started))
             dateRow(mobileText("最近阅读", "Last read"), statisticsDate(stats.last))
-            dateRow(mobileText("读完日期", "Finished"), stats.finished.map(displayDay) ?? "—")
+            dateRow(mobileText("读完日期", "Date finished"), stats.finished.map(displayDay) ?? "—")
         }.padding(.bottom, 12)
         let days = stats.distribution.filter { $0.milliseconds >= 60_000 }.sorted { $0.day > $1.day }
         Section {

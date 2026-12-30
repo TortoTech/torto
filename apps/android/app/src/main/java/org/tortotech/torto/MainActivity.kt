@@ -539,7 +539,7 @@ class MainActivity : ComponentActivity() {
                 text = {
                     Text(
                         if (count == 1) tr("确定要删除当前段落的这条想法吗？", "Delete this thought on the current paragraph?")
-                        else tr("确定要删除当前段落的 $count 条想法吗？", "Delete $count thoughts on the current paragraph?")
+                        else tr("确定要删除当前段落的 {n} 条想法吗？", "Delete {n} thoughts on the current paragraph?", "$count")
                     )
                 },
                 confirmButton = {

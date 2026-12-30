@@ -41,6 +41,7 @@ for size in 16 24 32 48 64 128 256; do
     install -Dm644 "assets/windows/torto-$size.png" "$root/share/icons/hicolor/${size}x${size}/apps/$id.png"
 done
 install -Dm644 LICENSE "$root/share/doc/torto/copyright"
+install -m644 assets/hyphenation/README_hyph_*.txt "$root/share/doc/torto/"
 install -Dm644 docs/linux.md "$root/share/doc/torto/README.md"
 echo archive > "$root/share/doc/torto/package-format"
 mkdir "$stage/out"

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::plugins::{
     AiModelConfig, AiProviderKind, PdfOcrProviderKind, PluginSettings, ReasoningEffort,
-    TARGET_LANGUAGE_ENGLISH, TARGET_LANGUAGE_SIMPLIFIED_CHINESE, TARGET_LANGUAGE_SYSTEM,
+    TARGET_LANGUAGE_SYSTEM,
     TranslationMode,
 };
 use crate::preferences::{
@@ -919,8 +919,7 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                         SETTINGS_FONT_SELECT_WIDTH,
                         match state.draft_language {
                             AppLanguage::System => follow_system_label,
-                            AppLanguage::SimplifiedChinese => "简体中文",
-                            AppLanguage::English => "English",
+                            lang => lang.name(),
                         },
                         |ui| {
                             selector::value(
@@ -929,18 +928,9 @@ fn system_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                                 AppLanguage::System,
                                 follow_system_label,
                             );
-                            selector::value(
-                                ui,
-                                &mut state.draft_language,
-                                AppLanguage::SimplifiedChinese,
-                                "简体中文",
-                            );
-                            selector::value(
-                                ui,
-                                &mut state.draft_language,
-                                AppLanguage::English,
-                                "English",
-                            );
+                            for lang in rebook_app_core::preferences::LANGUAGES {
+                                selector::value(ui, &mut state.draft_language, lang, lang.name());
+                            }
                         },
                     );
                 });
@@ -1703,32 +1693,34 @@ fn translation_settings(ui: &mut egui::Ui, state: &mut SettingsFeature) {
                 });
                 ui.end_row();
 
+                let target=&mut settings.target_language;
+                let languages = rebook_app_core::preferences::LANGUAGES.map(AppLanguage::code);
+                let custom=state.custom_target || (target!=TARGET_LANGUAGE_SYSTEM && !languages.contains(&target.as_str()));
+                let custom_label=language.text("自定义语言","Custom language");
                 settings_row_label(ui, language.text("翻译为", "Translate to"));
                 settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
-                    let selected_language =
-                        target_language_label(&settings.target_language, language);
-                    settings_selector(
-                        ui,
-                        "translation-target",
-                        SETTINGS_MODEL_SELECT_WIDTH,
-                        selected_language,
-                        |ui| {
-                            for value in [
-                                TARGET_LANGUAGE_SYSTEM,
-                                TARGET_LANGUAGE_SIMPLIFIED_CHINESE,
-                                TARGET_LANGUAGE_ENGLISH,
-                            ] {
-                                selector::value(
-                                    ui,
-                                    &mut settings.target_language,
-                                    value.into(),
-                                    &target_language_label(value, language),
-                                );
+                    let label=if custom {custom_label.to_owned()} else {target_language_label(target,language)};
+                    settings_selector(ui,"translation-target",SETTINGS_MODEL_SELECT_WIDTH,label,|ui|{
+                        for value in std::iter::once(TARGET_LANGUAGE_SYSTEM).chain(languages){
+                            if selector::option(ui,&target_language_label(value,language),!custom && target==value).clicked(){
+                                *target=value.into();
+                                state.custom_target=false;
                             }
-                        },
-                    );
+                        }
+                        if selector::option(ui,custom_label,custom).clicked() && !custom{
+                            state.custom_target=true;
+                            target.clear();
+                        }
+                    });
                 });
                 ui.end_row();
+                if custom {
+                    settings_row_label(ui,custom_label);
+                    settings_row_control_sized(ui, SETTINGS_MODEL_SELECT_WIDTH, |ui| {
+                        text_field_sized_with_hint(ui,target,false,SETTINGS_MODEL_SELECT_WIDTH,language.text("输入语言","Enter a language"));
+                    });
+                    ui.end_row();
+                }
 
                 settings_row_label(ui, language.text("提取术语", "Extract terms"));
                 settings_row_control_sized(ui, 44.0, |ui| {
@@ -2104,31 +2096,34 @@ fn provider_credential_button(ui: &mut egui::Ui, url: &str, tooltip: &str) {
 }
 
 fn target_language_label(value: &str, language: AppLanguage) -> String {
-    match value {
-        TARGET_LANGUAGE_SYSTEM => language.text("跟随系统", "Follow system").into(),
-        TARGET_LANGUAGE_SIMPLIFIED_CHINESE => "简体中文".into(),
-        TARGET_LANGUAGE_ENGLISH => "English".into(),
-        _ => value.into(),
+    if value == TARGET_LANGUAGE_SYSTEM {
+        return language.text("跟随系统", "Follow system").into();
     }
+    rebook_app_core::preferences::LANGUAGES
+        .into_iter()
+        .find(|l| l.code() == value)
+        .map(|l| l.name())
+        .unwrap_or(value)
+        .to_owned()
 }
 
 fn ai_provider_kind_label(language: AppLanguage, kind: AiProviderKind) -> &'static str {
-    if language.resolved() == AppLanguage::SimplifiedChinese && kind == AiProviderKind::Custom {
-        "自定义"
+    if kind == AiProviderKind::Custom {
+        language.text("自定义", "Custom")
     } else {
         kind.label()
     }
 }
 
 fn cloud_provider_kind_label(language: AppLanguage, kind: CloudProviderKind) -> &'static str {
-    if language.resolved() == AppLanguage::SimplifiedChinese {
-        match kind {
-            CloudProviderKind::CstCloud => "中国科技云",
-            CloudProviderKind::Custom => "自定义",
+    match kind {
+        CloudProviderKind::CstCloud => match language.resolved() {
+            AppLanguage::SimplifiedChinese => "中国科技云",
+            AppLanguage::TraditionalChinese => "中國科技雲",
             _ => kind.label(),
-        }
-    } else {
-        kind.label()
+        },
+        CloudProviderKind::Custom => language.text("自定义", "Custom"),
+        _ => kind.label(),
     }
 }
 

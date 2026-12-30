@@ -22,6 +22,7 @@ pub(crate) struct TxtSource {
     sections: Vec<Chapter>,
     wrap_width: Option<usize>,
     cjk: bool,
+    aozora: bool,
 }
 
 #[derive(Debug)]
@@ -47,9 +48,22 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
     }
 
     let language = text_language(&text);
-    let cjk = language.is_some();
+    let cjk = matches!(language, Some("zh" | "zh-Hant" | "zh-Hans" | "ja" | "ko"));
     let wrap_width = hard_wrap_width(&text, cjk);
-    let title = metadata_value(&text, &["书名", "書名", "Title"]).unwrap_or_else(|| {
+    let title = metadata_value(
+        &text,
+        &[
+            "书名",
+            "書名",
+            "Title",
+            "Título",
+            "Titre",
+            "Titel",
+            "Название",
+            "書籍名",
+        ],
+    )
+    .unwrap_or_else(|| {
         Path::new(file_name)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -58,9 +72,12 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
     });
     let metadata = Metadata {
         title,
-        authors: metadata_value(&text, &["作者", "Author"])
-            .into_iter()
-            .collect(),
+        authors: metadata_value(
+            &text,
+            &["作者", "Author", "Autor", "Auteur", "Автор", "著者"],
+        )
+        .into_iter()
+        .collect(),
         languages: language.into_iter().map(str::to_owned).collect(),
         ..Default::default()
     };
@@ -72,12 +89,12 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
         let id = SpineItemId::new(format!("txt-{}", chapter.bytes.start))?;
         let href = PublicationUrl::parse(&format!("Text/{}.txt", chapter.bytes.start))?;
         if chapter.heading.is_some() {
-            let label = text[chapter.bytes.clone()]
+            let title = text[chapter.bytes.clone()]
                 .lines()
                 .next()
                 .unwrap_or_default()
-                .trim()
-                .to_owned();
+                .trim();
+            let label = aozora_heading(title).unwrap_or(title).to_owned();
             let entry = TocEntry {
                 label,
                 href: Some(href.clone()),
@@ -131,6 +148,7 @@ pub(crate) fn open(bytes: &[u8], file_name: &str) -> Result<TxtSource, FormatErr
     };
     Ok(TxtSource {
         book,
+        aozora: language == Some("ja") && text.contains("［＃") && text.contains('《'),
         text,
         sections,
         wrap_width,
@@ -171,6 +189,26 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<String> {
     // Two-byte controls/newlines also reveal UTF-16 with a missing BOM.
     let sample = &bytes[..bytes.len().min(32 * 1024)];
     let mut candidates = vec![GB18030, BIG5, WINDOWS_1252];
+    if !sample.contains(&0) {
+        use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+        use encoding_rs::{EUC_JP, SHIFT_JIS, WINDOWS_1251};
+        let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+        detector.feed(sample, sample.len() == bytes.len());
+        let guessed = detector.guess(None, Utf8Detection::Deny);
+        if [SHIFT_JIS, EUC_JP, WINDOWS_1251].contains(&guessed) {
+            if let Some(decoded) =
+                guessed.decode_without_bom_handling_and_without_replacement(bytes)
+            {
+                let mut script = decoded.chars().take(8192).filter(|c| match guessed.name() {
+                    "windows-1251" => matches!(c, '\u{0400}'..='\u{052f}'),
+                    _ => matches!(c, '\u{3041}'..='\u{30ff}'),
+                });
+                if script.nth(2).is_some() && looks_like_text(&decoded) {
+                    return Some(decoded.into_owned());
+                }
+            }
+        }
+    }
     if sample.contains(&0) {
         candidates = vec![UTF_16LE, UTF_16BE];
     }
@@ -227,28 +265,99 @@ fn encoding_score(text: &str) -> i64 {
 }
 
 pub(crate) fn text_language(text: &str) -> Option<&'static str> {
-    let mut han = 0;
-    let mut kana = 0;
-    let mut hangul = 0;
-    let mut latin = 0;
-    for ch in text.chars().take(12_000) {
+    let body = publication_body(text);
+    let mut sample = String::new();
+    for offset in [0, body.len() / 3, body.len() * 2 / 3] {
+        sample.extend(body[body.ceil_char_boundary(offset)..].chars().take(4000));
+        sample.push(' ');
+        if body.len() < 12000 {
+            break;
+        }
+    }
+    let (mut han, mut kana, mut hangul, mut latin, mut cyrillic, mut traditional, mut simplified) =
+        (0, 0, 0, 0, 0, 0, 0);
+    for ch in sample.chars() {
         match ch {
-            '\u{3400}'..='\u{9fff}' => han += 1,
+            '\u{3400}'..='\u{9fff}' => {
+                han += 1;
+                if "這個為來書學國體語發會時無與們後還長見裡說頭門開東風雲軍將讀過點萬數麼實經"
+                    .contains(ch)
+                {
+                    traditional += 1;
+                }
+                if "这个为来书学国体语发会时无与们后还长见里说头门开东风云军将读过点万数么实经"
+                    .contains(ch)
+                {
+                    simplified += 1;
+                }
+            }
             '\u{3040}'..='\u{30ff}' => kana += 1,
             '\u{ac00}'..='\u{d7af}' => hangul += 1,
-            'a'..='z' | 'A'..='Z' => latin += 1,
-            _ => {}
+            '\u{0400}'..='\u{052f}' => cyrillic += 1,
+            'a'..='z' | 'A'..='Z' | 'À'..='ɏ' => latin += 1,
+            _ => (),
         }
     }
     if kana * 4 > han + latin && kana > 0 {
-        Some("ja")
-    } else if hangul > han + latin {
-        Some("ko")
-    } else if han > latin && han > 0 {
-        Some("zh")
-    } else {
-        None
+        return Some("ja");
     }
+    if hangul > han + latin {
+        return Some("ko");
+    }
+    if han > latin && han > 0 {
+        return Some(if traditional >= 6 && traditional > simplified * 3 {
+            "zh-Hant"
+        } else if simplified >= 6 && simplified > traditional * 3 {
+            "zh-Hans"
+        } else {
+            "zh"
+        });
+    }
+    if cyrillic > latin && cyrillic >= 8 && !sample.contains(['ї', 'є', 'ґ', 'ў']) {
+        return Some("ru");
+    }
+    // Require evidence from several common words. A shared chapter name is insufficient.
+    let mut scores = [0u32; 5];
+    for w in sample.to_lowercase().split(|c: char| !c.is_alphabetic()) {
+        let index = match w {
+            "la" | "el" | "los" | "las" | "del" | "una" | "pero" | "como" | "para" | "muy"
+            | "está" | "había" | "también" | "después" | "más" | "con" => 0,
+            "da" | "do" | "dos" | "uma" | "um" | "na" | "não" | "com" | "mais" | "você"
+            | "tambem" | "também" | "foi" | "ao" | "sua" | "cidade" => 1,
+            "le" | "les" | "des" | "une" | "du" | "pour" | "dans" | "un" | "et" | "avec"
+            | "qui" | "sur" | "est" | "il" | "était" | "je" | "où" | "pleuvait" | "chapitre" => 2,
+            "der" | "das" | "den" | "die" | "und" | "in" | "auf" | "ein" | "eine" | "im"
+            | "dem" | "ist" | "zu" | "nicht" | "mit" | "ich" | "von" => 3,
+            "the" | "and" | "of" | "to" | "was" | "with" | "it" | "had" | "this" | "there"
+            | "that" | "from" | "for" | "on" | "is" => 4,
+            _ => continue,
+        };
+        scores[index] += 1;
+    }
+    let i = (0..scores.len()).max_by_key(|i| scores[*i])?;
+    let score = scores[i];
+    scores[i] = 0;
+    (score >= 3 && score * 2 > scores.into_iter().max()? * 3)
+        .then_some(["es", "pt", "fr", "de", "en"][i])
+}
+
+fn publication_body(text: &str) -> &str {
+    let Some(start) = text.find("*** START OF THE PROJECT GUTENBERG EBOOK") else {
+        return text;
+    };
+    let body = text[start..].split_once('\n').map_or(text, |(_, b)| b);
+    body.split_once("*** END OF THE PROJECT GUTENBERG EBOOK")
+        .map_or(body, |(b, _)| b)
+}
+
+fn aozora_heading(line: &str) -> Option<&str> {
+    let (label, marker) = line.rsplit_once("［＃「")?;
+    let (title, kind) = marker.split_once("」は")?;
+    if !matches!(kind, "大見出し］" | "中見出し］" | "小見出し］") || title.is_empty()
+    {
+        return None;
+    }
+    (label.rsplit('］').next()?.trim() == title).then_some(title)
 }
 
 fn metadata_value(text: &str, labels: &[&str]) -> Option<String> {
@@ -299,13 +408,24 @@ fn hard_wrap_width(text: &str, cjk: bool) -> Option<usize> {
 fn chinese_number(ch: char) -> bool {
     ch.is_ascii_digit()
         || matches!(ch, '０'..='９')
-        || "〇零一二三四五六七八九十百千万萬两兩壹贰貳叁參肆伍陆陸柒捌玖拾佰仟".contains(ch)
+        || "○〇零一二三四五六七八九十百千万萬两兩壹贰貳叁參肆伍陆陸柒捌玖拾佰仟".contains(ch)
+}
+
+pub(crate) fn numbered_title(line: &str) -> Option<u8> {
+    heading(line)?;
+    rebook_publication::numbered_heading_rank(line)
 }
 
 fn heading(line: &str) -> Option<Heading> {
     let line = line.trim();
     if line.is_empty() || line.chars().take(MAX_HEADING_CHARS + 1).count() > MAX_HEADING_CHARS {
         return None;
+    }
+    if rebook_publication::heading_boundary(line) || aozora_heading(line).is_some() {
+        return Some(Heading { level: 1 });
+    }
+    if matches!(line, "上巻" | "中巻" | "下巻" | "上冊" | "中冊" | "下冊") {
+        return Some(Heading { level: 1 });
     }
     if matches!(
         line,
@@ -337,6 +457,9 @@ fn heading(line: &str) -> Option<Heading> {
         rest = rest[ordinal_end..].trim_start();
         let unit = rest.chars().next()?;
         let level = rebook_publication::numbered_heading_rank(line)?;
+        if rebook_publication::heading_ordinal_key(line).is_some() {
+            return Some(Heading { level });
+        }
         let tail = &rest[unit.len_utf8()..];
         let separated = tail.starts_with(|ch: char| ch.is_whitespace() || "：:·—".contains(ch));
         if !separated
@@ -354,6 +477,9 @@ fn heading(line: &str) -> Option<Heading> {
         return Some(Heading { level });
     }
     let level = rebook_publication::numbered_heading_rank(line)?;
+    if rebook_publication::heading_ordinal_key(line).is_some() {
+        return Some(Heading { level });
+    }
     if line.starts_with(|c: char| c.is_ascii_digit() || ('０'..='９').contains(&c)) {
         return (!line.ends_with(['。', '.', '!', '！'])).then_some(Heading { level });
     }
@@ -370,14 +496,89 @@ fn heading(line: &str) -> Option<Heading> {
     Some(Heading { level })
 }
 
+fn standalone_roman(text: &str) -> Option<usize> {
+    let text = text.trim_end_matches('.');
+    if text.is_empty() || text.len() > 10 || !text.bytes().all(|c| b"IVXLC".contains(&c)) {
+        return None;
+    }
+    let mut rest = text;
+    let mut n = 0;
+    for (digit, value) in [
+        ("C", 100),
+        ("XC", 90),
+        ("L", 50),
+        ("XL", 40),
+        ("X", 10),
+        ("IX", 9),
+        ("V", 5),
+        ("IV", 4),
+        ("I", 1),
+    ] {
+        while let Some(r) = rest.strip_prefix(digit) {
+            rest = r;
+            n += value;
+        }
+    }
+    rest.is_empty().then_some(n)
+}
+
 fn split_sections(text: &str, hard_wrapped: bool) -> Vec<Chapter> {
     let mut position = 0;
     let mut start = 0;
     let mut current_heading = None;
     let mut sections = Vec::new();
     let mut previous_blank = true;
+    let body = publication_body(text);
+    let begin = body.as_ptr() as usize - text.as_ptr() as usize;
+    let mut roman_headings = std::collections::HashSet::new();
+    let mut roman = 0;
+    let mut first = 0;
+    let mut at = begin;
+    let mut contents = false;
+    let mut first_title = None;
+    let mut contents_end = 0;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(n) = standalone_roman(trimmed) {
+            if n == 1 {
+                first = at;
+                roman = 1;
+            } else if roman > 0 && n == roman + 1 && at - first > 128 {
+                roman = n;
+                roman_headings.insert(first);
+                roman_headings.insert(at);
+            }
+        }
+        // A printed index can precede the actual text. Only skip it when its
+        // opening title occurs again verbatim, close to the front of the book.
+        if at - begin < 32 * 1024 && contents_end == 0 {
+            if matches!(
+                trimmed.to_lowercase().as_str(),
+                "table des matières"
+                    | "contents"
+                    | "índice"
+                    | "inhaltsverzeichnis"
+                    | "目錄"
+                    | "目次"
+                    | "содержание"
+            ) {
+                contents = true;
+            } else if contents && !trimmed.is_empty() {
+                if first_title.is_none() {
+                    first_title = Some(trimmed);
+                } else if Some(trimmed) == first_title {
+                    contents_end = at;
+                }
+            }
+        }
+        at += line.len();
+    }
     for line in text.split_inclusive('\n') {
-        let inferred = if !hard_wrapped || previous_blank {
+        let inferred = if position < begin.max(contents_end) || position >= begin + body.len() {
+            None
+        } else if roman_headings.contains(&position) {
+            Some(Heading { level: 2 })
+        } else if !hard_wrapped || previous_blank {
             heading(line)
         } else {
             None
@@ -453,7 +654,7 @@ impl BookSource for TxtSource {
                     &mut blocks,
                     descriptor,
                     position,
-                    trimmed,
+                    aozora_heading(trimmed).unwrap_or(trimmed),
                     TextBlockKind::Heading(heading.level),
                 );
             } else {
@@ -474,6 +675,13 @@ impl BookSource for TxtSource {
             position += line.len();
         }
         push_paragraph(&mut blocks, descriptor, start, &paragraph);
+        if self.aozora {
+            for block in &mut blocks {
+                if let Block::Text(text) = block {
+                    aozora_ruby(text);
+                }
+            }
+        }
         Ok(Section {
             id: descriptor.id.clone(),
             href: descriptor.href.clone(),
@@ -484,6 +692,55 @@ impl BookSource for TxtSource {
 
     fn resource(&self, href: &PublicationUrl) -> Result<Resource, PublicationError> {
         Err(PublicationError::ResourceNotFound(href.to_string()))
+    }
+}
+
+// Aozora uses a vertical bar for an explicit base or the preceding
+// uninterrupted run of kanji. Keep the original paragraph node and byte ID.
+fn aozora_ruby(block: &mut TextBlock) {
+    let [Inline::Text(run)] = block.content.as_slice() else {
+        return;
+    };
+    if !run.text.contains('《') {
+        return;
+    }
+    static RUBY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:｜([^｜《》\r\n]{1,64})|([\p{Han}々ヶ]{1,64}))《([^《》\r\n]{1,64})》",
+        )
+        .unwrap()
+    });
+    let part = |s: &str| TextRun {
+        text: s.into(),
+        style: run.style.clone(),
+        link: run.link.clone(),
+    };
+    let mut output = Vec::new();
+    let mut start = 0;
+    let mut removed = 0;
+    for hit in RUBY.captures_iter(&run.text) {
+        let matched = hit.get(0).unwrap();
+        let base = hit.get(1).or_else(|| hit.get(2)).unwrap().as_str();
+        if matched.start() > start {
+            output.push(Inline::Text(part(&run.text[start..matched.start()])));
+        }
+        output.push(Inline::Ruby(Box::new(rebook_publication::RubyRun {
+            base: vec![part(base)],
+            annotation: vec![part(&hit[3])],
+            below: false,
+        })));
+        removed += matched.as_str().chars().count() - base.chars().count();
+        start = matched.end();
+    }
+    if start == 0 {
+        return;
+    }
+    if start < run.text.len() {
+        output.push(Inline::Text(part(&run.text[start..])));
+    }
+    block.content = output;
+    if let Some(range) = block.source.as_mut() {
+        range.end.text_offset = range.end.text_offset.saturating_sub(removed as u64);
     }
 }
 
@@ -544,6 +801,83 @@ fn push_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_headings_and_txt_rebinding() {
+        for (part, chapter) in [
+            ("Parte", "Capítulo"),
+            ("Partie", "Chapitre"),
+            ("Teil", "Kapitel"),
+            ("Часть", "Глава"),
+        ] {
+            let input = format!(
+                "{part} I\n{chapter} I\nuno\n{chapter} II\ndos\n{part} II\n{chapter} I\ntres\n{chapter} II\ncuatro"
+            );
+            let book = open(input.as_bytes(), "book.txt").unwrap();
+            assert_eq!(book.book.table_of_contents.len(), 2, "{part}");
+            assert!(
+                book.book
+                    .table_of_contents
+                    .iter()
+                    .all(|t| t.children.len() == 2),
+                "{part}"
+            );
+            let mut anchor = SourceAnchor {
+                spine: SpineItemId::new("txt-0").unwrap(),
+                node: format!("p{}", input.find("tres").unwrap()),
+                text_offset: 1,
+            };
+            book.book.rebind_txt_anchor(&mut anchor);
+            assert_eq!(anchor.spine, book.book.sections[4].id);
+        }
+    }
+
+    #[test]
+    fn aozora_readings_preserve_base_and_do_not_change_chinese_quotes() {
+        let book = open(
+            "［＃改ページ］\n吾輩《わがはい》は｜猫《ねこ》である。".as_bytes(),
+            "cat.txt",
+        )
+        .unwrap();
+        let section = book.parse_section(0).unwrap();
+        let Block::Text(block) = section.blocks.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            block
+                .content
+                .iter()
+                .filter(|i| matches!(i, Inline::Ruby(_)))
+                .count(),
+            2
+        );
+        assert_eq!(block.source.as_ref().unwrap().end.text_offset, 8);
+        let book = open("請看《三國演義》。".as_bytes(), "book.txt").unwrap();
+        let section = book.parse_section(0).unwrap();
+        let Block::Text(block) = section.blocks.first().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(block.content.as_slice(), [Inline::Text(_)]));
+    }
+
+    #[test]
+    fn decodes_legacy_japanese_and_cyrillic_with_script_evidence() {
+        for (text, encoding) in [
+            (
+                "雨が降っています。明日は晴れるでしょうか。",
+                encoding_rs::SHIFT_JIS,
+            ),
+            (
+                "雨が降っています。明日は晴れるでしょうか。",
+                encoding_rs::EUC_JP,
+            ),
+            ("Весь день в городе шёл дождь.", encoding_rs::WINDOWS_1251),
+        ] {
+            let (bytes, _, malformed) = encoding.encode(text);
+            assert!(!malformed);
+            assert_eq!(decode(&bytes).as_deref(), Some(text));
+        }
+    }
 
     #[test]
     fn decodes_legacy_chinese_without_replacing_text() {

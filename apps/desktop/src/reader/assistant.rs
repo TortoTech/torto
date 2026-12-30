@@ -1525,7 +1525,7 @@ impl DesktopReader {
                         crate::preferences::AppLanguage::English => {
                             format!("Found {} matches", results.len())
                         }
-                        crate::preferences::AppLanguage::System => unreachable!(),
+                        other => format!("{} · {}", other.text("匹配结果","Matches"),results.len()),
                     }
                 };
                 self.search.results = results;
@@ -2081,7 +2081,10 @@ impl DesktopReader {
             crate::preferences::AppLanguage::English => format!(
                 "Explain the selected text using the referenced source context. Cover its direct meaning, its role in the passage, and any background needed to understand it. Do not speculate beyond the source.\n\nSelected text:\n{selected_text}"
             ),
-            crate::preferences::AppLanguage::System => unreachable!(),
+            other => format!(
+                "Explain this selection in {} using the source context.\n\n{selected_text}",
+                other.translation_target()
+            ),
         };
         let references = selection_reference(
             self.source.as_ref(),
@@ -2632,6 +2635,7 @@ impl DesktopReader {
         }
 
         if let Err(error) = self.plugin_settings.translation_endpoint() {
+            let error = self.language.translation_error(&error);
             self.translation.show_error(error.clone(), Instant::now());
             self.error = Some(error);
             return;
@@ -2773,6 +2777,7 @@ impl DesktopReader {
                                     "reason":error}),
                             );
                         }
+                        let error = self.language.translation_error(&error);
                         self.error = Some(format!(
                             "{}: {error}",
                             self.language

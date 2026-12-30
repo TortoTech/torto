@@ -29,7 +29,12 @@ def package(executable: Path, output: Path, version: str) -> Path:
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
         bundle.write(executable, "torto.exe")
         bundle.writestr("torto-portable.json", '{"version":1}\n')
-        bundle.write(ROOT / "LICENSE", "LICENSE")
+        # Installed portable updaters accept exactly these four filenames.
+        # Distribute the dictionary notices inside the existing license file.
+        license_text = (ROOT / "LICENSE").read_bytes()
+        for notice in sorted((ROOT / "assets/hyphenation").glob("README_hyph_*.txt")):
+            license_text += b"\n\n" + notice.name.encode("ascii") + b"\n\n" + notice.read_bytes()
+        bundle.writestr("LICENSE", license_text)
         bundle.writestr("README.txt", README)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")

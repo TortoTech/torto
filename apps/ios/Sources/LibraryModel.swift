@@ -159,10 +159,10 @@ final class LibraryModel: ObservableObject {
         }
         if folderProgress?.stopping == true { parts.append(mobileText("已取消导入", "Import cancelled")) }
         else if urls.isEmpty && failures.isEmpty { parts.append(mobileText("未找到符合所选格式的书籍", "No books match the selected formats")) }
-        if added > 0 { parts.append(mobileText("已导入 \(added) 本", "Imported \(added) books")) }
-        if skipped > 0 { parts.append(mobileText("重复 \(skipped) 本", "Skipped \(skipped) duplicates")) }
-        if failed > 0 { parts.append(mobileText("失败 \(failed) 本", "\(failed) failed")) }
-        if !scanFailures.isEmpty { parts.append(mobileText("\(scanFailures.count) 项无法访问", "\(scanFailures.count) inaccessible entries")) }
+        if added > 0 { parts.append(mobileText("已导入 {n} 本", "Imported {n} books", "\(added)")) }
+        if skipped > 0 { parts.append(mobileText("重复 {n} 本", "Skipped {n} duplicates", "\(skipped)")) }
+        if failed > 0 { parts.append(mobileText("失败 {n} 本", "{n} failed", "\(failed)")) }
+        if !scanFailures.isEmpty { parts.append(mobileText("{n} 项无法访问", "{n} inaccessible entries", "\(scanFailures.count)")) }
         let summary = parts.joined(separator: mobileText("，", ", "))
         if !failures.isEmpty {
             importProblem = ImportProblem(summary: summary, failures: failures, folder: root != nil)
@@ -209,8 +209,7 @@ final class LibraryModel: ObservableObject {
             if firstFailure == nil { firstFailure = message(error) }
         }
         if let firstFailure {
-            let summary = mobileText("已移除 \(removed.count) / \(ids.count) 本书",
-                                     "Removed \(removed.count) of \(ids.count) books")
+            let summary = mobileText("已移除 {n} / {n} 本书", "Removed {n} of {n} books", "\(removed.count)", "\(ids.count)")
             error = summary + "\n" + firstFailure
         }
         return removed

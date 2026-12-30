@@ -68,10 +68,89 @@ fn number(s: &str) -> Option<u32> {
     sum.checked_add(digit)
 }
 
+/// Prefixes are deliberately narrow. A word such as "partie" or "Teil" alone
+/// is not evidence that a paragraph is a heading.
+fn division_pattern() -> &'static Regex {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        let unit = r"(?:parte|partie|libro|livro|livre|tomo|tome|teil|band|buch|том|часть|cap[ií]tulo|chapitre|kapitel|глава|secci[oó]n|se(?:c?ç|cc)[aã]o|section|abschnitt|раздел)";
+        let ordinal = r"(?:[0-9]{1,6}(?:[.ºª]|er|e|ème)?|[ivxlcdm]{1,9}(?:er|ère|e)?|primer[oa]?|primeir[oa]|premi(?:er|ère)|segund[oa]|deuxième|second[e]?|tercer[oa]?|terceir[oa]|troisième|quatrième|cinquième|sixième|septième|huitième|neuvième|dixième|(?:erst|zweit|dritt|viert|fünft|sechst|siebt|acht|neunt|zehnt|elft|zwölft)(?:es|er|e)|(?:перв|втор|трет|четв[её]рт|пят|шест|седьм|восьм|девят|десят)(?:ая|ья|ый|ий|ой))";
+        Regex::new(&format!(
+            r"(?i)^(?:({unit})\s+({ordinal})|({ordinal})\s+({unit}))(?:$|[\s.:—–-])"
+        ))
+        .unwrap()
+    });
+    &PREFIX
+}
+
+pub(crate) fn division(text: &str) -> Option<(u8, &str, &str)> {
+    let captures = division_pattern().captures(text)?;
+    let unit = captures.get(1).or_else(|| captures.get(4))?.as_str();
+    let num = captures.get(2).or_else(|| captures.get(3))?.as_str();
+    let rank = match unit.to_lowercase().as_str() {
+        "capitulo" | "capítulo" | "chapitre" | "kapitel" | "глава" => 2,
+        "seccion" | "sección" | "secção" | "seção" | "seccao" | "secçao" | "section"
+        | "abschnitt" | "раздел" => 3,
+        _ => 1,
+    };
+    Some((rank, num, &text[captures.get(0)?.end()..]))
+}
+
+pub fn heading_boundary(text: &str) -> bool {
+    // Boundary labels are short standalone strings. Avoid normalizing prose.
+    text.len() <= 36
+        && matches!(
+            crate::fold_for_match(text).as_str(),
+            "prólogo"
+                | "prólogo del autor"
+                | "prefacio"
+                | "epílogo"
+                | "introducción"
+                | "apéndice"
+                | "índice"
+                | "prefácio"
+                | "introdução"
+                | "apêndice"
+                | "agradecimentos"
+                | "préface"
+                | "prologue"
+                | "épilogue"
+                | "annexe"
+                | "sommaire"
+                | "table des matières"
+                | "avant-propos"
+                | "vorwort"
+                | "nachwort"
+                | "inhaltsverzeichnis"
+                | "einleitung"
+                | "anhang"
+                | "danksagung"
+                | "предисловие"
+                | "предисловіе"
+                | "пролог"
+                | "эпилог"
+                | "заключение"
+                | "содержание"
+                | "приложение"
+                | "目次"
+                | "あとがき"
+                | "まえがき"
+                | "はじめに"
+                | "おわりに"
+                | "序章"
+                | "目錄"
+                | "謝辭"
+                | "參考文獻"
+                | "附錄"
+                | "註釋"
+                | "序言"
+                | "後記"
+        )
+}
+
 fn marker(label: &str) -> Marker {
     static CN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"^第\s*([0-9零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]{1,10})\s*(部分|[卷部篇集章节節回幕话話册])").unwrap()
+        r"^第\s*([0-9零一二三四五六七八九十百千万萬壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]{1,10})\s*(部分|[卷巻部篇集章节節回幕话話册冊])").unwrap()
     });
     static EN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -92,14 +171,14 @@ fn marker(label: &str) -> Marker {
         .map(|c| match c {
             '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
             '．' => '.',
-            '〇' => '零',
+            '〇' | '○' => '零',
             '两' | '兩' => '二',
             _ => c.to_ascii_lowercase(),
         })
         .collect();
     if let Some(m) = CN.captures(&s) {
         return match &m[2] {
-            "卷" | "部" | "部分" | "篇" | "集" | "册" => Marker::Part,
+            "巻" | "卷" | "部" | "部分" | "篇" | "集" | "册" | "冊" => Marker::Part,
             "节" | "節" => Marker::Section,
             _ => Marker::Chapter(number(&m[1])),
         };
@@ -117,7 +196,21 @@ fn marker(label: &str) -> Marker {
             _ => Marker::Part,
         };
     }
-    if BOUNDARY.is_match(&s) {
+    let localized = crate::fold_for_match(&s);
+    if matches!(
+        localized.as_str(),
+        "上巻" | "中巻" | "下巻" | "上冊" | "中冊" | "下冊"
+    ) {
+        return Marker::Part;
+    }
+    if let Some((rank, n, _)) = division(&localized) {
+        return match rank {
+            1 => Marker::Part,
+            2 => Marker::Chapter(number(n.trim_end_matches('.'))),
+            _ => Marker::Section,
+        };
+    }
+    if BOUNDARY.is_match(&s) || heading_boundary(&localized) {
         return Marker::Boundary;
     }
     if let Some(m) = NUM.captures(&s) {
@@ -132,6 +225,25 @@ fn marker(label: &str) -> Marker {
 
 /// Extract TXT candidates with the same vocabulary as directory resolution.
 pub fn numbered_heading_rank(label: &str) -> Option<u8> {
+    let label = label.trim();
+    // TXT scanning tests every short line. Reject ordinary paragraphs before
+    // case folding and ordinal analysis. Check the same multilingual pattern
+    // used by the full classifier and keep decomposed accents eligible.
+    if label.len() > 12
+        && !label.starts_with(|c: char| matches!(c,'第'|'０'..='９'|'0'..='9'))
+        && !["chapter", "section", "part", "book"].iter().any(|p| {
+            label
+                .get(..p.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(p))
+        })
+        && !division_pattern().is_match(label)
+        && !label
+            .chars()
+            .take(24)
+            .any(|c| matches!(c, '\u{0300}'..='\u{036f}' | '½' | '¼' | '¾'))
+    {
+        return None;
+    }
     match marker(label) {
         Marker::Part => Some(1),
         Marker::Chapter(_) => Some(2),

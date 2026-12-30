@@ -7073,7 +7073,7 @@ mod tests {
         assert_eq!(run("American").style.language, TextLanguage::EnglishUs);
         assert_eq!(run("British").style.language, TextLanguage::EnglishGb);
         assert_eq!(run("manual").style.hyphenation, HyphenationMode::Manual);
-        assert_eq!(run("français").style.language, TextLanguage::Other);
+        assert_eq!(run("français").style.language, TextLanguage::French);
     }
 
     #[test]

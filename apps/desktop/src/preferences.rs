@@ -1568,7 +1568,7 @@ mod tests {
         );
         assert_eq!(
             language_from_system_locale("zh-TW"),
-            AppLanguage::SimplifiedChinese
+            AppLanguage::TraditionalChinese
         );
         assert_eq!(language_from_system_locale("en-US"), AppLanguage::English);
         assert_eq!(AppLanguage::default(), AppLanguage::System);

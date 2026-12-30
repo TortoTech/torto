@@ -154,7 +154,7 @@ struct AboutUpdates: View {
 
     @ViewBuilder private func release(_ update: AppUpdate) -> some View {
         status(mobileText("发现新版本 ", "New version available: ") + update.version)
-        let notes = updateReleaseNotes(markdown: update.notes, language: mobileText("zh-CN", "en"))
+        let notes = updateReleaseNotes(markdown: update.notes, language: interfaceStrings.active)
         if !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ReleaseNotesText(markdown: notes)
         }

@@ -594,7 +594,7 @@ impl ShelfFeature {
 
 impl Report {
     fn summary(&self, language: AppLanguage) -> String {
-        let zh = language.resolved() == AppLanguage::SimplifiedChinese;
+        let zh = matches!(language.resolved(), AppLanguage::SimplifiedChinese | AppLanguage::TraditionalChinese);
         let count = self.added.len();
         if !self.cancelled && count + self.duplicates + self.failures.len() == 0 {
             return language
@@ -609,35 +609,19 @@ impl Report {
             parts.push(language.text("已取消导入", "Import cancelled").to_owned());
         }
         if count > 0 {
-            parts.push(if zh {
-                format!("已导入 {count} 本")
-            } else {
-                format!("Imported {count} books")
-            });
+            parts.push(language.text("已导入 {n} 本", "Imported {n} books").replace("{n}", &count.to_string()));
         }
         if self.duplicates > 0 {
             let n = self.duplicates;
-            parts.push(if zh {
-                format!("重复 {n} 本")
-            } else {
-                format!("Skipped {n} duplicates")
-            });
+            parts.push(language.text("重复 {n} 本", "Skipped {n} duplicates").replace("{n}", &n.to_string()));
         }
         let n = self.failures.len() - self.unreadable;
         if n > 0 {
-            parts.push(if zh {
-                format!("失败 {n} 本")
-            } else {
-                format!("{n} failed")
-            });
+            parts.push(language.text("失败 {n} 本", "{n} failed").replace("{n}", &n.to_string()));
         }
         if self.unreadable > 0 {
             let n = self.unreadable;
-            parts.push(if zh {
-                format!("{n} 项无法访问")
-            } else {
-                format!("{n} inaccessible entries")
-            });
+            parts.push(language.text("{n} 项无法访问", "{n} inaccessible entries").replace("{n}", &n.to_string()));
         }
         parts.join(if zh { "，" } else { ", " })
     }

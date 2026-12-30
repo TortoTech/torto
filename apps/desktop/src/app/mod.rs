@@ -166,6 +166,9 @@ impl DesktopApp {
         self.view.feedback.complete_preview(message);
     }
     pub(crate) fn sync_lifecycle(&mut self,foreground:bool) {
+        if foreground && !self.view.focused {
+            rebook_app_core::preferences::refresh_desktop_languages();
+        }
         self.view.focused = foreground;
         if foreground {
             if let Some(reader) = &mut self.view.reader {

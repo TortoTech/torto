@@ -141,8 +141,8 @@ struct ReadingAssistantScreen: View {
             }
             VStack(spacing: 12) {
                 HStack(spacing: 6) {
-                    quick(mobileText("书籍亮点", "Highlights"), mobileText("请结合全书内容总结本书的主要亮点，并提供原文引源。", "Summarize the main highlights of this book and cite the sources."))
-                    quick(mobileText("背景解读", "Background"), mobileText("请解读本书相关的历史、文化与写作背景，结合书中内容并提供引源。", "Explain the historical, cultural and writing background of this book and cite the sources."))
+                    quick(mobileText("书籍亮点", "Book highlights"), mobileText("请结合全书内容总结本书的主要亮点，并提供原文引源。", "Summarize the main highlights of this book and cite the sources."))
+                    quick(mobileText("背景解读", "Book background"), mobileText("请解读本书相关的历史、文化与写作背景，结合书中内容并提供引源。", "Explain the historical, cultural and writing background of this book and cite the sources."))
                     quick(mobileText("关键概念", "Key concepts"), mobileText("请梳理本书的关键概念及它们的联系，并提供原文引源。", "Explain this book’s key concepts and their relationships with source citations."))
                 }
                 HStack(alignment: .bottom, spacing: 8) {
@@ -217,7 +217,7 @@ private struct AssistantAnswer: View {
         MobileGroup {
             VStack(alignment: .leading, spacing: 16) {
                 if !entry.progress.isEmpty || entry.thinkingSeconds != nil {
-                    DisclosureGroup(entry.thinkingSeconds.map { mobileText("已思考（用时 \($0) 秒）", "Thought for \($0) seconds") } ??
+                    DisclosureGroup(entry.thinkingSeconds.map { mobileText("已思考（用时 {n} 秒）", "Thought for {n} seconds", "\($0)") } ??
                                     mobileText("思考详情", "Reasoning"), isExpanded: history.disclosure(entry.id)) {
                         Text(entry.progress.joined(separator: "\n")).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 6).padding(.leading, 8)

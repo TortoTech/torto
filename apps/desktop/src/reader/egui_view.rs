@@ -4507,7 +4507,7 @@ impl DesktopReader {
                     crate::preferences::AppLanguage::English => {
                         format!("{} entries", draft.entries.len())
                     }
-                    crate::preferences::AppLanguage::System => unreachable!(),
+                    other => other.text("条目数", "Entries").to_owned() + " · " + &draft.entries.len().to_string(),
                 };
                 ui.label(
                     RichText::new(format!(
@@ -5407,7 +5407,7 @@ impl DesktopReader {
                         crate::preferences::AppLanguage::English => {
                             format!("AI requested {count} annotation action(s)")
                         }
-                        crate::preferences::AppLanguage::System => unreachable!(),
+                        other => format!("{} · {count}", other.text("AI 批注请求","AI annotation requests")),
                     })
                     .size(crate::ui::scaled_font_size(12.0))
                     .color(palette().text),
@@ -8507,16 +8507,10 @@ fn chat_reference_kind_label(
     language: crate::preferences::AppLanguage,
     kind: ChatReferenceKind,
 ) -> &'static str {
-    match (language.resolved(), kind) {
-        (crate::preferences::AppLanguage::SimplifiedChinese, ChatReferenceKind::Book) => "全文",
-        (crate::preferences::AppLanguage::SimplifiedChinese, ChatReferenceKind::Section) => "章节",
-        (crate::preferences::AppLanguage::SimplifiedChinese, ChatReferenceKind::Paragraph) => {
-            "段落"
-        }
-        (crate::preferences::AppLanguage::English, ChatReferenceKind::Book) => "Book",
-        (crate::preferences::AppLanguage::English, ChatReferenceKind::Section) => "Chapter",
-        (crate::preferences::AppLanguage::English, ChatReferenceKind::Paragraph) => "Paragraph",
-        (crate::preferences::AppLanguage::System, _) => unreachable!(),
+    match kind {
+        ChatReferenceKind::Book => language.text("全文","Book"),
+        ChatReferenceKind::Section => language.text("章节","Chapter"),
+        ChatReferenceKind::Paragraph => language.text("段落","Paragraph"),
     }
 }
 
@@ -8583,11 +8577,7 @@ fn chat_reference_suggestion_label(
     if reference.kind != ChatReferenceKind::Book {
         return format!("{kind}  {}", reference.label);
     }
-    let fallback = match language.resolved() {
-        crate::preferences::AppLanguage::SimplifiedChinese => "整本书",
-        crate::preferences::AppLanguage::English => "Entire book",
-        crate::preferences::AppLanguage::System => unreachable!(),
-    };
+    let fallback = language.text("整本书", "Entire book");
     if reference.description == fallback {
         kind.to_owned()
     } else {

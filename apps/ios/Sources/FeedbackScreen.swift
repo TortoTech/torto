@@ -196,7 +196,7 @@ struct FeedbackScreen: View {
                                 Image(uiImage: bitmap).resizable().scaledToFit().frame(width: 96, height: 76)
                                     .contentShape(Rectangle())
                             }.buttonStyle(MobileInkButtonStyle())
-                                .accessibilityLabel(mobileText("预览截图 \(image.index + 1)", "Preview screenshot \(image.index + 1)"))
+                                .accessibilityLabel(mobileText("预览截图 {n}", "Preview screenshot {n}", "\(image.index + 1)"))
                             if !report.locked {
                                 Button(mobileText("移除", "Remove")) {
                                     closePreview()

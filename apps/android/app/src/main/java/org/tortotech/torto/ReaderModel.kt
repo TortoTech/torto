@@ -363,7 +363,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0)}
                 throw e
             }catch(e:Exception){
-                mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0,notice=e.message ?: if(it.language=="en")"Font download failed" else "字体下载失败")}
+                mutable.update {it.copy(downloadingFontFamily=null,downloadingFontProgress=0,notice=e.message ?: localized("字体下载失败", "Font download failed"))}
             }
         }
     }
@@ -383,9 +383,9 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             }
             result.onSuccess {imported->
                 val catalog=runCatching {core.readerFontCatalog()}.getOrNull()
-                mutable.update {it.copy(fontCatalog=catalog ?: it.fontCatalog,notice=(if(it.language=="en")"Imported font: " else "已导入字体：")+imported.label)}
+                mutable.update {it.copy(fontCatalog=catalog ?: it.fontCatalog,notice=localized("已导入字体：{n}", "Imported font · {n}", imported.label))}
             }.onFailure {e->
-                mutable.update {it.copy(notice=e.message ?: if(it.language=="en")"Failed to import font" else "导入字体失败")}
+                mutable.update {it.copy(notice=e.message ?: localized("导入字体失败", "Failed to import font"))}
             }
         }
     }
@@ -739,6 +739,12 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun localized(chinese: String, english: String, vararg args: String): String {
+        val locales = getApplication<Application>().resources.configuration.locales.toLanguageTags()
+        return org.tortotech.torto.core.interfaceCatalog(state.value.language, locales.split(','))
+            .localized(chinese, english, *args)
+    }
+
     fun importBooks(uris: List<Uri>) = runOperation {
         if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
     }
@@ -746,8 +752,6 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
     private suspend fun importDocuments(count: Int, scanFailures: List<ImportFailure>?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
         val app = getApplication<Application>()
         val folder = scanFailures != null
-        val language = state.value.language
-        val zh = language == "zh-CN" || (language == "system" && app.resources.configuration.locales[0].language == "zh")
         var addedCount = 0
         var skippedCount = 0
         val failures = scanFailures.orEmpty().toMutableList()
@@ -798,14 +802,17 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (!folder && failures.isEmpty()) return
         val unreadable = scanFailures?.size ?: 0
         val failed = failures.size - unreadable
+        val catalog = org.tortotech.torto.core.interfaceCatalog(
+            state.value.language, app.resources.configuration.locales.toLanguageTags().split(',')
+        )
         val summary = buildList {
-            if (folder && stopImport.get()) add(if (zh) "已取消导入" else "Import cancelled")
-            else if (count == 0 && failures.isEmpty()) add(if (zh) "未找到符合所选格式的书籍" else "No books match the selected formats")
-            if (addedCount > 0) add(if (zh) "已导入 $addedCount 本" else "Imported $addedCount books")
-            if (skippedCount > 0) add(if (zh) "重复 $skippedCount 本" else "Skipped $skippedCount duplicates")
-            if (failed > 0) add(if (zh) "失败 $failed 本" else "$failed failed")
-            if (unreadable > 0) add(if (zh) "$unreadable 项无法访问" else "$unreadable inaccessible entries")
-        }.joinToString(if (zh) "，" else ", ")
+            if (folder && stopImport.get()) add(catalog.localized("已取消导入", "Import cancelled"))
+            else if (count == 0 && failures.isEmpty()) add(catalog.localized("未找到符合所选格式的书籍", "No books match the selected formats"))
+            if (addedCount > 0) add(catalog.localized("已导入 {n} 本", "Imported {n} books", addedCount.toString()))
+            if (skippedCount > 0) add(catalog.localized("重复 {n} 本", "Skipped {n} duplicates", skippedCount.toString()))
+            if (failed > 0) add(catalog.localized("失败 {n} 本", "{n} failed", failed.toString()))
+            if (unreadable > 0) add(catalog.localized("{n} 项无法访问", "{n} inaccessible entries", unreadable.toString()))
+        }.joinToString(if (catalog.active.startsWith("zh")) "，" else ", ")
         if (failures.isEmpty()) mutable.update { it.copy(notice = summary) }
         else mutable.update { it.copy(importProblem = ImportProblem(summary, failures, folder)) }
     }
@@ -1384,9 +1391,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (removed.isNotEmpty()) CloudRuntime.libraryChanged()
         completed(removed)
         if (failures.isNotEmpty()) {
-            val message = if (state.value.language == "en")
-                "Removed ${removed.size} of ${ids.size} books"
-            else "已移除 ${removed.size} / ${ids.size} 本书"
+            val message = localized("已移除 {n} / {n} 本书", "Removed {n} of {n} books", removed.size.toString(), ids.size.toString())
             throw IllegalStateException("$message\n${failures.first().message}", failures.first())
         }
     }

@@ -726,18 +726,40 @@ where
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|error| format!("创建翻译客户端失败：{error}"))?;
+    let target = settings
+        .resolved_target_language(crate::preferences::AppLanguage::system_translation_target());
+    let target_code = crate::preferences::target_code(&target);
+    // Free-form targets can contain user instructions. Only log known tags.
+    let locale = match target_code {
+        "zh-CN" | "zh-Hant" | "en" | "es" | "es-ES" | "es-MX" | "fr" | "pt" | "pt-BR" | "pt-PT"
+        | "ja" | "de" | "ru" => target_code,
+        _ => "custom",
+    };
     let batches = translation_batches(blocks, MAX_TRANSLATION_CHARS);
     for batch in batches {
         let translations = translate_block_batch(
             &client,
             provider,
             model,
-            settings.target_language.trim(),
+            &target,
             reasoning_effort,
             &batch,
             glossary.as_ref(),
         )
         .await?;
+        let unchanged = batch
+            .iter()
+            .zip(&translations)
+            .filter(|(original, result)| original.text.trim() == result.text.trim())
+            .count();
+        super::semantic_layout::translation_event(
+            provider,
+            model,
+            "translation.batch",
+            json!({
+                "target":locale, "blocks":batch.len(), "unchanged":unchanged
+            }),
+        );
         on_batch(translations);
     }
     Ok(())
@@ -1042,12 +1064,16 @@ fn leading_list_marker(text: &str) -> Option<(&str, usize)> {
         .or_else(|| token.strip_suffix('、'))
         .or_else(|| token.strip_suffix(')'))
         .or_else(|| token.strip_suffix('）'))?;
-    (!body.is_empty()
-        && body.chars().count() <= 6
-        && body
-            .chars()
-            .all(|character| character.is_ascii_digit() || character.is_ascii_alphabetic()))
-    .then_some((token, leading_bytes + token_end))
+    // A short sentence or an abbreviation (e.g. Hello., Hola., Dr.) is
+    // not a list marker. Replacing one used to discard the entire translation.
+    if trimmed[token_end..].trim().is_empty() || body.is_empty() || body.len() > 6 {
+        return None;
+    }
+    let numeric = body.bytes().all(|c| c.is_ascii_digit());
+    let letter = body.len() == 1 && body.as_bytes()[0].is_ascii_alphabetic();
+    let roman = body.bytes().all(|c| b"IVXLCDM".contains(&c))
+        || body.bytes().all(|c| b"ivxlcdm".contains(&c));
+    (numeric || letter || roman).then_some((token, leading_bytes + token_end))
 }
 
 fn parse_translation_object(content: &str, keys: &[String]) -> Result<Vec<String>, String> {
@@ -2763,6 +2789,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(output, vec!["第一段", "第二段"]);
+    }
+
+    #[test]
+    fn short_sentences_are_not_removed_as_list_prefixes() {
+        for (source, translation) in [
+            ("Hello.", "Hola."), ("Hola.", "Hallo."), ("Hello world.", "Hola. Bienvenido."),
+            ("Dr. Jones arrived.", "El Dr. Jones llegó."), ("你好。", "Salut."),
+        ] {
+            assert_eq!(preserve_leading_list_marker(source, translation),translation);
+        }
+        assert_eq!(preserve_leading_list_marker("II. Hello", "1. Hola"), "II. Hola");
     }
 
     #[test]

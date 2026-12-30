@@ -545,16 +545,10 @@ final class ReaderModel: ObservableObject {
             let script = Locale.Language(identifier: identifier).script ??
                 Locale.Language(identifier: code + "-" + identifier.split(separator: "-").dropFirst().joined(separator: "-")).script
             if let value = script?.identifier, !["Zzzz", "Zyyy", "Zinh", "Zxxx"].contains(value) {
-                return value == "Latn"
+                return ["Latn", "Cyrl", "Jpan", "Hans", "Hant", "Hani"].contains(value)
             }
         }
         return true
-    }
-
-    var offersTranslation: Bool {
-        guard !translated, !bookLanguages.isEmpty, let system = Locale.preferredLanguages.first,
-              let code = Self.languageCode(system) else { return true }
-        return bookLanguages.contains { Self.languageCode($0) != code }
     }
 
     private static func languageCode(_ identifier: String) -> String? {

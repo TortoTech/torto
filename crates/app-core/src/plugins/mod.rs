@@ -678,12 +678,7 @@ impl PluginSettings {
     }
 
     pub fn resolved_target_language(&self, system_language: &str) -> String {
-        match self.target_language.as_str() {
-            TARGET_LANGUAGE_SYSTEM => system_language.to_owned(),
-            TARGET_LANGUAGE_SIMPLIFIED_CHINESE => "简体中文".into(),
-            TARGET_LANGUAGE_ENGLISH => "English".into(),
-            custom => custom.to_owned(),
-        }
+        crate::preferences::resolved_target(&self.target_language, system_language)
     }
 
     fn endpoint<'a>(
@@ -901,14 +896,7 @@ fn normalized_models(models: Vec<AiModelConfig>) -> Vec<AiModelConfig> {
 }
 
 fn normalize_target_language(value: &str) -> String {
-    match value.trim() {
-        "" | "interface" | TARGET_LANGUAGE_SYSTEM => TARGET_LANGUAGE_SYSTEM.into(),
-        "简体中文" | TARGET_LANGUAGE_SIMPLIFIED_CHINESE => {
-            TARGET_LANGUAGE_SIMPLIFIED_CHINESE.into()
-        }
-        "English" | TARGET_LANGUAGE_ENGLISH => TARGET_LANGUAGE_ENGLISH.into(),
-        custom => custom.to_owned(),
-    }
+    crate::preferences::target_code(value).to_owned()
 }
 
 fn normalize_selection(providers: &[AiProvider], provider_id: &mut String, model: &mut String) {

@@ -422,6 +422,7 @@ pub(crate) fn open_reader_staged(
     let highlights_started = Instant::now();
     let mut highlight_store = HighlightStore::from_repository(local_store.clone());
     let mut highlights = highlight_store.for_book(&book_id);
+    rebook_app_core::highlights::rebind_txt_highlights(source.as_ref(),&mut highlights,&local_store);
     if reader_preferences.selection_granularity == SelectionGranularity::Paragraph {
         // File-backed reflow formats have a stable content identity. PDF-derived
         // OCR/native caches can be rebuilt independently of the original file;

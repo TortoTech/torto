@@ -236,7 +236,7 @@ struct ReaderScreen: View {
             Button(mobileText("删除", "Delete"), role: .destructive) { model.deleteThoughts(ids) }
             Button(mobileText("取消", "Cancel"), role: .cancel) {}
         } message: { ids in
-            Text(mobileText("确定删除当前段落的 \(ids.count) 条想法吗？", "Delete all thoughts on this paragraph (\(ids.count))?"))
+            Text(mobileText("确定删除当前段落的 {n} 条想法吗？", "Delete all thoughts on this paragraph ({n})?", "\(ids.count)"))
         }
         .alert("Torto", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK", role: .cancel) { model.error = nil }
@@ -423,10 +423,8 @@ struct ReaderScreen: View {
     private var floatingActions: some View {
         HStack(spacing: 10) {
             floating("ai", mobileText("阅读助手", "Reading assistant")) { assistant = true }
-            if model.offersTranslation {
-                floating("translate", model.translated ? mobileText("关闭翻译", "Turn translation off") :
+            floating("translate", model.translated ? mobileText("关闭翻译", "Turn translation off") :
                             mobileText("开启翻译", "Turn translation on"), selected: model.translated, action: model.toggleTranslation)
-            }
         }.frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal, 16).padding(.bottom, 16)
             .disabled(model.working)
     }
@@ -815,7 +813,7 @@ struct ReaderScreen: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text(book.title).font(.system(size: 18, weight: .semibold)).lineLimit(2)
-                                    Text(mobileText("共 \(model.notes.count) 条笔记", "\(model.notes.count) notes"))
+                                    Text(mobileText("共 {n} 条笔记", "{n} notes", "\(model.notes.count)"))
                                         .font(.system(size: 14)).foregroundStyle(palette.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                                 BookCover(id: book.id, core: core, revision: library.coverRevision).frame(width: 54)
@@ -871,7 +869,7 @@ struct ReaderScreen: View {
     }
 
     private func fallbackTitle(_ index: UInt32) -> String {
-        index == .max ? mobileText("未归类笔记", "Other notes") : mobileText("第 \(index + 1) 节", "Section \(index + 1)")
+        index == .max ? mobileText("未归类笔记", "Other notes") : mobileText("第 {n} 节", "Section {n}", "\(index + 1)")
     }
 
     private func noteGroups(_ matches: [Annotation]) -> [NoteGroup] {

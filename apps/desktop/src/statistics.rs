@@ -315,17 +315,17 @@ impl Page {
             (
                 language.text("阅读", "Reading days"),
                 reading_days.to_string(),
-                language.text("天", "days"),
+                language.reading_unit(true, reading_days as u64),
             ),
             (
                 language.text("读过", "Books read"),
                 books.len().to_string(),
-                language.text("本", "books"),
+                language.reading_unit(false, books.len() as u64),
             ),
             (
                 language.text("读完", "Finished"),
                 finished.to_string(),
-                language.text("本", "books"),
+                language.reading_unit(false, finished as u64),
             ),
         ];
         let metrics = metrics
@@ -447,6 +447,7 @@ impl Page {
             });
         });
         let (highlights, notes) = self.annotations.get(id).copied().unwrap_or_default();
+        let detail_days = daily(&book.valid_intervals).len();
         statistic_cards(
             ui,
             &[
@@ -458,8 +459,8 @@ impl Page {
                     language.text("阅读天数", "Reading days"),
                     statistic_text(
                         &[(
-                            daily(&book.valid_intervals).len().to_string(),
-                            language.text("天", "days"),
+                            detail_days.to_string(),
+                            language.reading_unit(true, detail_days as u64),
                         )],
                         28.0,
                     ),
@@ -487,7 +488,7 @@ impl Page {
                         (language.text("开始阅读", "Started"), date(book.started)),
                         (language.text("最近阅读", "Last read"), date(book.last)),
                         (
-                            language.text("读完日期", "Finished"),
+                            language.text("读完日期", "Date finished"),
                             book.finished
                                 .as_deref()
                                 .map(display_day)

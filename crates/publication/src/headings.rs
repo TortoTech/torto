@@ -4,15 +4,29 @@
 /// Appendix letters require the explicit prefix so index letters remain ordinary text.
 #[must_use]
 pub fn heading_ordinal_key(text: &str) -> Option<String> {
-    let normalized = text.trim().to_ascii_lowercase();
+    let normalized = crate::fold_for_match(text.trim());
     if normalized.len() > 96 {
         return None;
     }
     let trim = |ch: char| ch.is_whitespace() || matches!(ch, ':' | '.' | '-' | '–' | '—');
     let mut rest = normalized.trim_matches(trim);
-    if let Some(value) = rest
-        .strip_prefix("appendix")
-        .or_else(|| rest.strip_prefix("附录"))
+    if let Some((_, n, tail)) = crate::hierarchy::division(rest)
+        && tail.trim().is_empty()
+    {
+        return Some(n.trim_end_matches('.').to_owned());
+    }
+    if let Some(value) = [
+        "annexe",
+        "apéndice",
+        "apêndice",
+        "anhang",
+        "приложение",
+        "附錄",
+        "appendix",
+    ]
+    .iter()
+    .find_map(|prefix| rest.strip_prefix(prefix))
+    .or_else(|| rest.strip_prefix("附录"))
     {
         let value = value.trim_matches(trim);
         return (value.len() == 1 && value.bytes().all(|ch| ch.is_ascii_alphabetic()))
@@ -27,11 +41,13 @@ pub fn heading_ordinal_key(text: &str) -> Option<String> {
         }
     }
     if let Some(value) = rest.strip_prefix('第') {
-        rest = ["部分", "章", "部", "篇", "节", "卷", "册"]
-            .iter()
-            .find_map(|suffix| value.strip_suffix(suffix))
-            .unwrap_or(value)
-            .trim();
+        rest = [
+            "部分", "章", "部", "篇", "节", "卷", "册", "冊", "巻", "節", "話", "回",
+        ]
+        .iter()
+        .find_map(|suffix| value.strip_suffix(suffix))
+        .unwrap_or(value)
+        .trim();
     }
     if rest.is_empty() {
         return None;
@@ -61,7 +77,7 @@ pub fn heading_ordinal_key(text: &str) -> Option<String> {
     }
     if rest
         .chars()
-        .all(|ch| "一二三四五六七八九十百千〇零两".contains(ch))
+        .all(|ch| "一二三四五六七八九十百千〇○零两".contains(ch))
     {
         return Some(rest.to_owned());
     }

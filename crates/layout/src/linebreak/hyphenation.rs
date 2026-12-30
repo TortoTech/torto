@@ -1,4 +1,4 @@
-//! Dictionary-backed discretionary English hyphenation.
+//! Dictionary-backed language-specific hyphenation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
@@ -11,9 +11,14 @@ use rebook_publication::{HyphenationMode, TextLanguage};
 const WORD_CACHE_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EnglishLocale {
+enum DictionaryLocale {
     Us,
     Gb,
+    Es,
+    Pt,
+    Fr,
+    De,
+    Ru,
 }
 
 #[derive(Clone, Debug)]
@@ -24,9 +29,7 @@ pub(crate) struct HyphenationSpan {
     pub suppress: bool,
 }
 
-static EN_US: OnceLock<Result<Standard, String>> = OnceLock::new();
-static EN_GB: OnceLock<Result<Standard, String>> = OnceLock::new();
-type WordKey = (EnglishLocale, String);
+type WordKey = (DictionaryLocale, String);
 
 #[derive(Default)]
 struct WordCache {
@@ -35,11 +38,6 @@ struct WordCache {
 }
 
 static WORD_CACHE: OnceLock<Mutex<WordCache>> = OnceLock::new();
-
-const EN_US_DICTIONARY: &[u8] =
-    include_bytes!("../../../../assets/hyphenation/en-us.standard.bincode");
-const EN_GB_DICTIONARY: &[u8] =
-    include_bytes!("../../../../assets/hyphenation/en-gb.standard.bincode");
 
 pub(crate) fn break_opportunities(
     text: &str,
@@ -51,12 +49,15 @@ pub(crate) fn break_opportunities(
         return HashSet::new();
     }
     let fallback = publication_locale(publication_languages);
-    let paragraph_can_use_fallback = looks_predominantly_english(text);
+    let paragraph_can_use_fallback = fallback.is_some_and(|l| match l {
+        DictionaryLocale::Ru => text.chars().any(|c| ('А'..='я').contains(&c)),
+        _ => looks_predominantly_latin(text),
+    });
     let mut breaks = HashSet::new();
     let bytes = text.as_bytes();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if !bytes[cursor].is_ascii_alphabetic() {
+        if !text[cursor..].starts_with(hyphenatable) {
             cursor += char_len_at(text, cursor);
             continue;
         }
@@ -64,9 +65,9 @@ pub(crate) fn break_opportunities(
         let mut letters = 0;
         let mut authored = Vec::new();
         while cursor < bytes.len() {
-            if bytes[cursor].is_ascii_alphabetic() {
+            if text[cursor..].starts_with(hyphenatable) {
                 letters += 1;
-                cursor += 1;
+                cursor += char_len_at(text, cursor);
                 continue;
             }
             if text[cursor..].starts_with('\u{00ad}') {
@@ -99,14 +100,25 @@ pub(crate) fn break_opportunities(
             }
             continue;
         }
+        let Some(locale) = locale else { continue };
         if mode != HyphenationMode::Auto {
             continue;
         }
         let word = &text[start..end];
+        if !word
+            .chars()
+            .all(|c| ('Ѐ'..='ӿ').contains(&c) == (locale == DictionaryLocale::Ru))
+        {
+            continue;
+        }
         breaks.extend(
             word_breaks(locale, word)
                 .into_iter()
-                .filter(|offset| *offset >= 2 && word.len().saturating_sub(*offset) >= 3)
+                .filter(|&offset| {
+                    word.is_char_boundary(offset)
+                        && word[..offset].chars().count() >= 2
+                        && word[offset..].chars().count() >= 3
+                })
                 .map(|offset| start + offset),
         );
     }
@@ -117,9 +129,9 @@ fn word_policy(
     start: usize,
     end: usize,
     spans: &[HyphenationSpan],
-    fallback: Option<EnglishLocale>,
+    fallback: Option<DictionaryLocale>,
     paragraph_can_use_fallback: bool,
-) -> Option<(EnglishLocale, HyphenationMode)> {
+) -> Option<(Option<DictionaryLocale>, HyphenationMode)> {
     let mut covered = start;
     let mut locale = None;
     let mut mode = HyphenationMode::Auto;
@@ -130,7 +142,7 @@ fn word_policy(
         if span.range.start > covered || span.suppress {
             return None;
         }
-        let span_locale = locale_for_language(span.language, fallback, paragraph_can_use_fallback)?;
+        let span_locale = locale_for_language(span.language, fallback, paragraph_can_use_fallback);
         if locale.is_some_and(|current| current != span_locale) {
             return None;
         }
@@ -148,48 +160,74 @@ fn word_policy(
     (covered >= end).then_some((locale?, mode))
 }
 
-fn publication_locale(languages: &[String]) -> Option<EnglishLocale> {
-    languages
-        .iter()
-        .find_map(|language| match TextLanguage::from_bcp47(language) {
-            TextLanguage::EnglishUs | TextLanguage::English => Some(EnglishLocale::Us),
-            TextLanguage::EnglishGb => Some(EnglishLocale::Gb),
-            TextLanguage::Unspecified | TextLanguage::Other => None,
-        })
+fn hyphenatable(c: char) -> bool {
+    c.is_alphabetic() && matches!(c, 'A'..='z' | 'À'..='ɏ' | 'Ѐ'..='ӿ' | 'Ḁ'..='ỿ')
+}
+fn publication_locale(languages: &[String]) -> Option<DictionaryLocale> {
+    locale_for_language(TextLanguage::from_bcp47(languages.first()?), None, false)
 }
 
 fn locale_for_language(
     language: TextLanguage,
-    fallback: Option<EnglishLocale>,
+    fallback: Option<DictionaryLocale>,
     paragraph_can_use_fallback: bool,
-) -> Option<EnglishLocale> {
-    match language {
-        TextLanguage::EnglishUs => Some(EnglishLocale::Us),
-        TextLanguage::EnglishGb => Some(EnglishLocale::Gb),
-        TextLanguage::English => fallback.or(Some(EnglishLocale::Us)),
-        TextLanguage::Unspecified if paragraph_can_use_fallback => fallback,
-        TextLanguage::Unspecified | TextLanguage::Other => None,
+) -> Option<DictionaryLocale> {
+    use DictionaryLocale as L;
+    Some(match language {
+        TextLanguage::EnglishUs => L::Us,
+        TextLanguage::EnglishGb => L::Gb,
+        TextLanguage::English if fallback == Some(L::Gb) => L::Gb,
+        TextLanguage::English => L::Us,
+        TextLanguage::Spanish => L::Es,
+        TextLanguage::Portuguese
+        | TextLanguage::PortugueseBrazil
+        | TextLanguage::PortuguesePortugal => L::Pt,
+        TextLanguage::French => L::Fr,
+        TextLanguage::German => L::De,
+        TextLanguage::Russian => L::Ru,
+        TextLanguage::Unspecified if paragraph_can_use_fallback => return fallback,
+        _ => return None,
+    })
+}
+
+fn dictionary(locale: DictionaryLocale) -> Option<&'static Standard> {
+    macro_rules! load {
+        ($language:ident, $code:literal) => {{
+            static SLOT: OnceLock<Option<Standard>> = OnceLock::new();
+            SLOT.get_or_init(|| {
+                Standard::from_reader(
+                    Language::$language,
+                    &mut Cursor::new(include_bytes!(concat!(
+                        "../../../../assets/hyphenation/",
+                        $code,
+                        ".standard.bincode"
+                    ))),
+                )
+                .ok()
+            })
+            .as_ref()
+        }};
+    }
+    match locale {
+        DictionaryLocale::Us => load!(EnglishUS, "en-us"),
+        DictionaryLocale::Gb => load!(EnglishGB, "en-gb"),
+        DictionaryLocale::De => load!(German1996, "de-1996"),
+        DictionaryLocale::Es => load!(Spanish, "es"),
+        DictionaryLocale::Pt => load!(Portuguese, "pt"),
+        DictionaryLocale::Fr => load!(French, "fr"),
+        DictionaryLocale::Ru => load!(Russian, "ru"),
     }
 }
 
-fn dictionary(locale: EnglishLocale) -> Option<&'static Standard> {
-    let slot = match locale {
-        EnglishLocale::Us => &EN_US,
-        EnglishLocale::Gb => &EN_GB,
-    };
-    slot.get_or_init(|| {
-        let (language, bytes) = match locale {
-            EnglishLocale::Us => (Language::EnglishUS, EN_US_DICTIONARY),
-            EnglishLocale::Gb => (Language::EnglishGB, EN_GB_DICTIONARY),
-        };
-        Standard::from_reader(language, &mut Cursor::new(bytes)).map_err(|error| error.to_string())
-    })
-    .as_ref()
-    .ok()
-}
-
-fn word_breaks(locale: EnglishLocale, word: &str) -> Vec<usize> {
-    let key = (locale, word.to_ascii_lowercase());
+fn word_breaks(locale: DictionaryLocale, word: &str) -> Vec<usize> {
+    // Prevent long identifiers from entering the dictionary or word cache.
+    if word.len() > 256 {
+        return Vec::new();
+    }
+    let key = (locale, word.to_lowercase());
+    if key.1.len() != word.len() {
+        return Vec::new();
+    }
     let cache = WORD_CACHE.get_or_init(|| Mutex::new(WordCache::default()));
     if let Ok(mut cache) = cache.lock() {
         if let Some(cached) = cache.entries.get(&key).cloned() {
@@ -217,12 +255,12 @@ fn word_breaks(locale: EnglishLocale, word: &str) -> Vec<usize> {
     }
 }
 
-fn looks_predominantly_english(text: &str) -> bool {
+fn looks_predominantly_latin(text: &str) -> bool {
     let mut latin = 0_u32;
     let mut competing = 0_u32;
     for character in text.chars() {
         let value = character as u32;
-        if character.is_ascii_alphabetic() {
+        if hyphenatable(character) && !(0x0400..=0x052f).contains(&value) {
             latin += 1;
         } else if matches!(
             value,
@@ -256,8 +294,8 @@ fn char_len_at(text: &str, offset: usize) -> usize {
 
 fn visible_letters(text: &str, start: usize, end: usize) -> usize {
     text[start..end]
-        .bytes()
-        .filter(u8::is_ascii_alphabetic)
+        .chars()
+        .filter(|&c| hyphenatable(c))
         .count()
 }
 
@@ -274,6 +312,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn localized_dictionaries_keep_unicode_offsets() {
+        for (tag, word) in [
+            ("de", "Bücherregale"),
+            ("es", "biblioteca"),
+            ("pt", "computador"),
+            ("fr", "bibliothèque"),
+            ("ru", "библиотека"),
+        ] {
+            let breaks =
+                break_opportunities(word, &[span(word, TextLanguage::from_bcp47(tag))], &[], &[]);
+            assert!(!breaks.is_empty(), "{tag} {word}");
+            assert!(breaks.iter().all(|i| word.is_char_boundary(*i)));
+        }
+    }
     #[test]
     fn finds_dictionary_breaks_without_rewriting_source_text() {
         let text = "hyphenation";
@@ -317,6 +370,11 @@ mod tests {
     #[test]
     fn manual_mode_uses_only_authored_soft_hyphens() {
         let text = "hy\u{00ad}phenation";
+        let other = span(text, TextLanguage::Other);
+        assert_eq!(
+            break_opportunities(text, &[other], &[], &[]),
+            HashSet::from(["hy\u{00ad}".len()])
+        );
         let mut manual = span(text, TextLanguage::EnglishUs);
         manual.mode = HyphenationMode::Manual;
         let breaks = break_opportunities(text, &[manual], &["en-US".into()], &[]);

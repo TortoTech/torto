@@ -15,6 +15,18 @@ struct Entry {
     input: String,
     text: String,
 }
+impl Entry {
+    fn usable(&self) -> bool {
+        // Older builds could turn "Hello." → "Hola." into the source word
+        // plus one trailing space by treating both as numbered list labels.
+        // Invalidate only this exact artifact, never equal names or acronyms.
+        if self.text.trim().is_empty() {return false;}
+        let Some(original)=self.text.strip_suffix(' ') else {return true;};
+        let malformed=original.strip_suffix('.').is_some_and(|word|
+            (2..=6).contains(&word.len()) && word.bytes().all(|c|c.is_ascii_alphabetic()));
+        !malformed || self.input != blake3::hash(original.as_bytes()).to_hex().as_str()
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Stored {
     version: u8,
@@ -38,7 +50,10 @@ pub fn configuration_key(settings: &PluginSettings) -> io::Result<String> {
         .iter()
         .find(|p| p.id == settings.translation_provider);
     let bytes = serde_json::to_vec(&(
-        &settings.target_language,
+        crate::preferences::resolved_target(
+            &settings.target_language,
+            crate::preferences::AppLanguage::system_translation_target(),
+        ),
         &settings.translation_provider,
         &settings.translation_model,
         &settings.translation_reasoning_effort,
@@ -162,6 +177,7 @@ impl TranslationCache {
         if self.ticket.as_ref().is_some_and(|t| !t.valid()){return Vec::new()}
         self.entries
             .iter()
+            .filter(|(_,entry)|entry.usable())
             .filter_map(|(key, entry)| {
                 self.inputs
                     .get(key)
@@ -242,6 +258,33 @@ mod tests {
         assert_eq!(loaded.len(),2);assert_eq!(loaded[0].text,"第一");assert_eq!(loaded[1].text,"第二");
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn only_reject_corrupt_list_marker_artifacts() {
+        let stored=|text:&str|Entry{input:blake3::hash(b"Hello.").to_hex().to_string(),text:text.into()};
+        assert!(!stored("Hello. ").usable());
+        assert!(!stored("").usable());
+        assert!(stored("Hello.").usable());
+        assert!(stored("Hola. ").usable());
+    }
+
+    #[test]
+    fn aliases_share_entries_but_different_scripts_and_regions_do_not() {
+        let key = |language: &str| {
+            let mut settings = PluginSettings::default();
+            settings.target_language = language.into();
+            configuration_key(&settings).unwrap()
+        };
+        assert_eq!(key("es"), key("Español"));
+        assert_eq!(key("ja"), key("日本語"));
+        assert_ne!(key("es"), key("de"));
+        assert_ne!(key("pt-PT"), key("pt-BR"));
+        assert_ne!(key("zh-CN"), key("zh-Hant"));
+        assert_eq!(
+            key("system"),
+            key(crate::preferences::AppLanguage::system_translation_target())
+        );
+    }
+
     #[test]
     fn restart_reuses_only_matching_source_language_and_model() {
         let root =

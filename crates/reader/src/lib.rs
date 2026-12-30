@@ -190,19 +190,19 @@ pub fn sentence_char_ranges(text: &str, language_hint: &str) -> Vec<Range<usize>
 }
 
 fn sentence_language_for_text(text: &str, language_hint: &str) -> String {
-    if text
-        .chars()
-        .any(|character| matches!(character, '\u{3040}'..='\u{30ff}'))
-    {
-        return "ja".to_owned();
+    let mut kana=0;let mut han=0;let mut alphabet=0;
+    for c in text.chars().take(1024) {
+        match c {
+            '\u{3040}'..='\u{30ff}' => kana+=1,
+            '\u{3400}'..='\u{9fff}'=>han+=1,
+            _ if c.is_alphabetic()=>alphabet+=1,
+            _=>()
+        }
     }
-    if text.chars().any(|character| {
-        matches!(
-            character,
-            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '。' | '！' | '？'
-        )
-    }) {
-        return "zh".to_owned();
+    if kana>0 && kana*3+han>alphabet {return "ja".into();}
+    if han>alphabet && !language_hint.starts_with("ja"){return "zh".into();}
+    if let Some(tag)=rebook_publication::TextLanguage::from_bcp47(language_hint).tag(){
+        return tag.split('-').next().unwrap().to_owned();
     }
     language_hint
         .split(['-', '_'])
@@ -2741,6 +2741,9 @@ impl ReaderSession {
     /// Navigates to a durable source anchor, resolving its page again under
     /// the current viewport and reader style.
     pub fn go_to_source(&mut self, anchor: &SourceAnchor) -> Result<NavigationResult, ReaderError> {
+        let mut restored = anchor.clone();
+        self.book().rebind_txt_anchor(&mut restored);
+        let anchor = &restored;
         let position = self.position_for_source_anchor(anchor)?;
         if self.hidden_sections.contains(&position.section_index) {
             let section_index = self
@@ -5368,6 +5371,15 @@ fn semantic_byte_range(
         return Some(selectable);
     }
     let ranges = match granularity {
+        SelectionGranularity::Word if source_text.chars().any(|c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}')) => {
+            let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+            let mut previous=0;
+            segmenter.segment_str(source_text).filter_map(|end| {
+                let start=std::mem::replace(&mut previous,end);
+                source_text[start..end].chars().any(char::is_alphanumeric)
+                    .then_some(selectable.start+start..selectable.start+end)
+            }).collect()
+        }
         SelectionGranularity::Word => source_text
             .unicode_word_indices()
             .map(|(start, word)| selectable.start + start..selectable.start + start + word.len())
@@ -6703,6 +6715,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reverse_selection.text, "选择文字");
+    }
+
+    #[test]
+    fn language_specific_sentence_boundaries_survive_mixed_script_titles() {
+        for (lang, text) in [
+            ("pt-BR", "A Sra. Silva saiu. Ele chegou."),
+            ("ru", "Он живёт в г. Москве. Это его дом."),
+            ("fr", "Mme Dupont parle à M. Martin. Il répond."),
+            ("ja", "彼は「猫だ」と言った。明日は晴れだ。"),
+        ] {
+            assert_eq!(sentence_byte_ranges_with_language(text,lang).len(), 2, "{lang}");
+        }
+        assert_eq!(sentence_language_for_text("A Sra. Silva lê 猫.", "pt-BR"), "pt");
     }
 
     #[test]

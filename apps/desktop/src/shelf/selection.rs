@@ -176,11 +176,9 @@ impl ShelfFeature {
         let count = self.shelf.selected_book_ids.len();
         // shelf_content has already removed IDs outside the current filter.
         let all = count == books.len();
-        let count_label = if lang.resolved() == AppLanguage::English {
-            format!("{count} selected")
-        } else {
-            format!("已选择 {count} 本")
-        };
+        let count_label = lang
+            .text("已选择 {n} 本", "{n} selected")
+            .replace("{n}", &count.to_string());
         let captions = [
             if all {
                 lang.text("取消全选", "Deselect all")

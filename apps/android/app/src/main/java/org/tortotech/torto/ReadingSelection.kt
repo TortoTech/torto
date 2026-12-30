@@ -19,7 +19,7 @@ internal fun bookSupportsWordSelection(languages:List<String>):Boolean {
         val canonical=Locale.Builder().setLocale(parsed).setLanguage(wordLanguageAliases[language]?:parsed.language).build()
         val locale=ULocale.forLocale(canonical)
         val script=locale.script.ifBlank {ULocale.addLikelySubtags(locale).script}
-        if(script.isNotBlank()&&script !in setOf("Zzzz","Zyyy","Zinh","Zxxx"))return script=="Latn"
+        if(script.isNotBlank()&&script !in setOf("Zzzz","Zyyy","Zinh","Zxxx"))return script in setOf("Latn","Cyrl","Jpan","Hans","Hant","Hani")
     }
     return true
 }

@@ -76,6 +76,7 @@ plutil -replace NSHumanReadableCopyright -string 'Copyright © 2026 TortoTech' "
 plutil -replace NSLocalNetworkUsageDescription -string 'Connect to your local WebDAV server or AI provider when you enable those features.' "$plist"
 cp LICENSE "$app/Contents/Resources/Torto-LICENSE.txt"
 cp crates/math/LICENSE-NEWCM "$app/Contents/Resources/NewCM-LICENSE.txt"
+cp assets/hyphenation/README_hyph_*.txt "$app/Contents/Resources/"
 plutil -lint "$plist" "$entitlements"
 
 if [[ "$mode" == distribution ]]; then

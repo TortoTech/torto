@@ -1096,6 +1096,14 @@ fn apply_sentence_structure_mode(
     language_hint: &str,
     split_semicolons: bool,
 ) {
+    // A translated companion or an explicitly tagged passage can differ from the book.
+    let language_hint = block
+        .content
+        .iter()
+        .flat_map(Inline::text_runs)
+        .filter_map(|r| Some((r.text.len(), r.style.language.tag()?)))
+        .max_by_key(|(n, _)| *n)
+        .map_or(language_hint, |(_, lang)| lang);
     let atoms = paragraph_atoms_for_content_mode(&block.content, language_hint, split_semicolons);
     if atoms.len() < 2 {
         return;

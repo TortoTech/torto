@@ -95,7 +95,7 @@ internal fun visibleContents(items:List<TocItem>,collapsed:Set<String>)=items.fi
         }
         if(search){
             if(submitted){
-                Text(if(state.busy)tr("正在搜索…","Searching…")else tr("找到 ${state.hits.size} 处结果","${state.hits.size} results"),Modifier.padding(horizontal=20.dp,vertical=4.dp),style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if(state.busy)tr("正在搜索…","Searching…")else tr("找到 {n} 处结果", "{n} results", "${state.hits.size}"),Modifier.padding(horizontal=20.dp,vertical=4.dp),style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 LazyColumn(state=searchScroll,modifier=Modifier.weight(1f),contentPadding=PaddingValues(bottom=16.dp)){
                     items(state.hits){hit->
                         Column(Modifier.fillMaxWidth().clickable {model.jump(hit);onClose()}.padding(horizontal=20.dp,vertical=16.dp)){

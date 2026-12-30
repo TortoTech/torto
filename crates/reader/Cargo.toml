@@ -11,6 +11,7 @@ rebook-layout = { path = "../layout" }
 rebook-publication = { path = "../publication" }
 rebook-renderer = { path = "../renderer" }
 sentencex.workspace = true
+icu_segmenter.workspace = true
 thiserror.workspace = true
 unicode-segmentation.workspace = true
 

@@ -41,10 +41,9 @@ impl SystemFonts {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             backend: OnceLock::new(),
-            locale: if language.resolved() == crate::preferences::AppLanguage::SimplifiedChinese {
-                "zh-CN"
-            } else {
-                "en-US"
+            locale: match language.resolved() {
+                crate::preferences::AppLanguage::English => "en-US",
+                language => language.code(),
             },
             #[cfg(test)]
             completed: std::sync::Condvar::new(),

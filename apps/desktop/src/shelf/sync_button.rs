@@ -158,14 +158,12 @@ fn sync_progress_text(
     total: u64,
     (ready, books_total): (u64, u64),
 ) -> String {
-    let chinese = language.resolved() == AppLanguage::SimplifiedChinese;
     let phase = match stage {
         SyncStage::UploadingBooks if total > 0 => {
-            return if chinese {
-                format!("已上传 {completed}/{total} 本")
-            } else {
-                format!("{completed}/{total} books uploaded")
-            };
+            return language
+                .text("已上传 {n}/{n} 本", "{n}/{n} books uploaded")
+                .replacen("{n}", &completed.to_string(), 1)
+                .replace("{n}", &total.to_string());
         }
         SyncStage::Uploading | SyncStage::UploadingBooks => {
             language.text("上传书籍", "Uploading books")
@@ -193,11 +191,10 @@ fn sync_progress_text(
     if books_total == 0 {
         return phase.into();
     }
-    let readiness = if chinese {
-        format!("已就绪 {ready}/{books_total} 本")
-    } else {
-        format!("{ready}/{books_total} books ready")
-    };
+    let readiness = language
+        .text("已就绪 {n}/{n} 本", "{n}/{n} books ready")
+        .replacen("{n}", &ready.to_string(), 1)
+        .replace("{n}", &books_total.to_string());
     format!("{readiness}\n{phase}")
 }
 

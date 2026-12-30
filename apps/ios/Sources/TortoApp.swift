@@ -81,7 +81,7 @@ private struct HomeView: View {
                                         }
                                         if let totals {
                                             Text(mobileText("本周", "This week") + " \(mobileDuration(totals.week)) · " +
-                                                 mobileText("\(totals.days) 天", "\(totals.days) days"))
+                                                 mobileText("{n} 天", "{n} days", "\(totals.days)"))
                                                 .font(.system(size: 14))
                                         }
                                     }.frame(maxWidth: .infinity, alignment: .leading)

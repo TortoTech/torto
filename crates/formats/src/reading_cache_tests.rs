@@ -389,6 +389,9 @@ fn intrinsic_dimensions_survive_reopen_without_reopening_the_resource_source() {
     let bytes = image_epub(240, 160);
     fs::write(&path, &bytes).unwrap();
     let publication = open(&path, None, &root).unwrap();
+    // Opening a cold book can fill the bounded writer with the index and
+    // typography samples. Isolate the dimensions write from queue saturation.
+    drain();
     let href = publication.book().cover.as_ref().unwrap();
     assert_eq!(
         publication
@@ -439,6 +442,9 @@ fn damaged_dimensions_fall_back_and_replacing_the_book_invalidates_old_sizes() {
     let bytes = image_epub(240, 160);
     fs::write(&path, &bytes).unwrap();
     let publication = open(&path, None, &root).unwrap();
+    // Opening a cold book can fill the bounded writer with the index and
+    // typography samples. Isolate the dimensions write from queue saturation.
+    drain();
     let href = publication.book().cover.as_ref().unwrap();
     assert_eq!(
         publication

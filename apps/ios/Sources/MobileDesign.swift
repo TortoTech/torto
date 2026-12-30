@@ -1,9 +1,36 @@
 import SwiftUI
 
-func mobileText(_ chinese: String, _ english: String) -> String {
-    let choice = UserDefaults.standard.string(forKey: "interface.language") ?? "system"
-    let language = choice == "system" ? Locale.preferredLanguages.first ?? "en" : choice
-    return language.lowercased().hasPrefix("zh") ? chinese : english
+private final class InterfaceStrings: @unchecked Sendable {
+    static let shared = InterfaceStrings()
+    private let lock = NSLock()
+    private var cached: (String, [String], InterfaceCatalog)?
+
+    func current() -> InterfaceCatalog {
+        let choice = UserDefaults.standard.string(forKey: "interface.language") ?? "system"
+        let locales = Locale.preferredLanguages
+        lock.lock()
+        defer { lock.unlock() }
+        if let (previous, languages, catalog) = cached, choice == previous, locales == languages { return catalog }
+        let catalog = interfaceCatalog(choice: choice, locales: locales)
+        cached = (choice, locales, catalog)
+        return catalog
+    }
+}
+
+var interfaceStrings: InterfaceCatalog { InterfaceStrings.shared.current() }
+
+var interfaceLanguages: [MobileChoice] {
+    let catalog = interfaceStrings
+    return zip(catalog.codes, catalog.labels).map { MobileChoice($0, $1) }
+}
+
+func mobileText(_ chinese: String, _ english: String, _ arguments: String...) -> String {
+    let catalog = interfaceStrings
+    let text = catalog.active == "zh-CN" ? chinese : (catalog.messages[english] ?? english)
+    guard !arguments.isEmpty else { return text }
+    return text.components(separatedBy: "{n}").enumerated().map { index, part in
+        part + (index < arguments.count ? arguments[index] : "")
+    }.joined()
 }
 
 struct MobilePalette {
@@ -409,6 +436,6 @@ struct ReadingCapsuleSlider: View {
 func mobileDuration(_ milliseconds: UInt64) -> String {
     let minutes = milliseconds / 60_000
     if milliseconds > 0 && minutes == 0 { return mobileText("不到 1 分钟", "<1 min") }
-    if minutes < 60 { return mobileText("\(minutes) 分钟", "\(minutes) min") }
-    return mobileText("\(minutes / 60) 小时 \(minutes % 60) 分钟", "\(minutes / 60) h \(minutes % 60) min")
+    if minutes < 60 { return mobileText("{n} 分钟", "{n} min", "\(minutes)") }
+    return mobileText("{n} 小时 {n} 分钟", "{n} h {n} min", "\(minutes / 60)", "\(minutes % 60)")
 }

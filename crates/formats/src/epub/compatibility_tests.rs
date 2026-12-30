@@ -39,6 +39,22 @@ fn png() -> Vec<u8> {
 }
 
 #[test]
+fn licence_alone_preserves_addressable_chapters_including_a_joined_heading() {
+    let opf = OPF
+        .replace("application/x-dtbncx+xml", "application/octet-stream")
+        .replace(" toc=\"ncx\"", "");
+    let nav = NAV.replace("EPUB 3 chapter", "THE FULL PROJECT GUTENBERG™ LICENSE");
+    let body = "<html><body><p id='first'>第一回：春</p><p id='second'>上文。\n第二回：夏</p><h2 id='one'>THE FULL PROJECT GUTENBERG™ LICENSE</h2></body></html>";
+    let source = EpubPublication::open_bytes(archive(&opf, body, Some(&nav), &[])).unwrap();
+    let toc = &source.book().table_of_contents;
+    assert_eq!(toc.len(), 3);
+    assert_eq!(toc[1].label, "第二回：夏");
+    assert_eq!(toc[1].href.as_ref().unwrap().fragment(), Some("second"));
+    let original = EpubPublication::open_bytes(archive(&opf, body, Some(NAV), &[])).unwrap();
+    assert_eq!(original.book().table_of_contents.len(), 1);
+}
+
+#[test]
 fn broken_missing_and_unlinked_nav_fall_back_to_ncx_without_losing_prose() {
     for nav in [
         None,

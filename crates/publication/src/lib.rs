@@ -5,7 +5,7 @@ mod fixed;
 pub use fixed::*;
 mod headings;
 mod hierarchy;
-pub use hierarchy::{numbered_heading_rank, resolve_toc};
+pub use hierarchy::{heading_boundary, numbered_heading_rank, resolve_toc};
 pub mod links;
 pub mod media_notes;
 pub mod media_references;
@@ -517,6 +517,25 @@ pub struct Book {
     pub sections: Vec<SpineItem>,
     /// Hierarchical navigation entries.
     pub table_of_contents: Vec<TocEntry>,
+}
+
+impl Book {
+    /// TXT chapters may move after heading detection improves. Paragraph nodes
+    /// retain the byte position within the same decoded publication.
+    pub fn txt_section_for(&self, anchor:&SourceAnchor) -> Option<usize> {
+        anchor.spine.as_str().strip_prefix("txt-")?.parse::<usize>().ok()?;
+        let offset=anchor.node.strip_prefix('p')?.parse::<usize>().ok()?;
+        let first=self.sections.first()?;
+        if first.media_type!="text/plain" || !first.id.as_str().starts_with("txt-"){return None;}
+        self.sections.partition_point(|s|s.id.as_str().strip_prefix("txt-")
+            .and_then(|start|start.parse::<usize>().ok()).is_some_and(|start|start<=offset)).checked_sub(1)
+    }
+
+    pub fn rebind_txt_anchor(&self, anchor:&mut SourceAnchor) {
+        if let Some(i)=self.txt_section_for(anchor) {
+            anchor.spine.clone_from(&self.sections[i].id);
+        }
+    }
 }
 
 /// Fully parsed, renderer-independent section.
@@ -1469,36 +1488,21 @@ pub enum TextLanguage {
     EnglishUs,
     EnglishGb,
     Other,
+    Spanish,
+    Portuguese,
+    PortugueseBrazil,
+    PortuguesePortugal,
+    French,
+    Japanese,
+    Russian,
+    German,
+    Chinese,
+    SimplifiedChinese,
+    TraditionalChinese,
 }
 
-impl TextLanguage {
-    #[must_use]
-    pub fn from_bcp47(tag: &str) -> Self {
-        let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
-        let mut subtags = normalized.split('-').filter(|subtag| !subtag.is_empty());
-        let Some(language) = subtags.next() else {
-            return Self::Unspecified;
-        };
-        if !matches!(language, "en" | "eng") {
-            return Self::Other;
-        }
-        let mut region = None;
-        for subtag in subtags {
-            if subtag == "us" {
-                region = Some(Self::EnglishUs);
-                break;
-            }
-            if matches!(subtag, "gb" | "uk") {
-                region = Some(Self::EnglishGb);
-                break;
-            }
-            if subtag.len() == 2 && subtag != "latn" {
-                return Self::Other;
-            }
-        }
-        region.unwrap_or(Self::English)
-    }
-}
+mod language;
+pub use language::{fold_for_match, fold_with_offsets};
 
 /// CSS-compatible automatic hyphenation policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1865,6 +1869,7 @@ fn is_scheme_character(character: char) -> bool {
 
 fn writing_system_from_language_tag(language: &str) -> Option<WritingSystem> {
     let normalized = language.trim().replace('_', "-").to_ascii_lowercase();
+    let language = TextLanguage::from_bcp47(&normalized);
     let mut subtags = normalized.split('-');
     let primary = subtags.next()?;
     if primary.is_empty() || primary == "und" {
@@ -1882,6 +1887,7 @@ fn writing_system_from_language_tag(language: &str) -> Option<WritingSystem> {
         return Some(WritingSystem::Latin);
     }
 
+    let primary = language.tag().unwrap_or(primary).split('-').next()?;
     match primary {
         "zh" | "ja" | "ko" => Some(WritingSystem::Cjk),
         "af" | "ca" | "cs" | "cy" | "da" | "de" | "en" | "es" | "et" | "eu" | "fi" | "fr"

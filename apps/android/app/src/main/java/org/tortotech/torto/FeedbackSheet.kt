@@ -64,7 +64,7 @@ import kotlinx.coroutines.withContext
                             val bitmap by produceState<android.graphics.Bitmap?>(null,image.thumbnail){value=withContext(Dispatchers.Default){BitmapFactory.decodeByteArray(image.thumbnail,0,image.thumbnail.size)}}
                             Column(horizontalAlignment=Alignment.CenterHorizontally){
                                 Box(Modifier.size(96.dp,76.dp).clickable(onClickLabel=tr("预览截图","Preview screenshot")){model.preview(image.index)}){
-                                    bitmap?.let {Image(it.asImageBitmap(),tr("截图 ${image.index+1u}","Screenshot ${image.index+1u}"),Modifier.fillMaxSize(),contentScale=ContentScale.Fit)}
+                                    bitmap?.let {Image(it.asImageBitmap(),tr("截图 {n}", "Screenshot {n}", "${image.index+1u}"),Modifier.fillMaxSize(),contentScale=ContentScale.Fit)}
                                 }
                                 if(!state.locked)TextButton({model.removeImage(image.index)},enabled=!disabled){Text(tr("移除","Remove"))}
                             }
