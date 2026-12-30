@@ -835,6 +835,7 @@
   "Update check failed": "更新の確認に失敗しました",
   "Update this theme or save a copy.": "このテーマを更新するか、コピーを保存するか",
   "Update “{theme}”": "「{theme}」を更新",
+  "Updates are managed by F-Droid. Enable automatic updates in your F-Droid client.": "このバージョンの更新は F-Droid が管理します。F-Droid アプリで自動更新を有効にできます。",
   "Updates are managed by Microsoft Store.": "更新はMicrosoft Storeで管理されます。",
   "Upload current section content to help diagnose": "現在のセクションの内容をアップロードして問題診断をサポートします",
   "Uploading books": "本のアップロード中",

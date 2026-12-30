@@ -835,6 +835,7 @@
   "Update check failed": "Проверка обновления не удалась",
   "Update this theme or save a copy.": "Обновить эту тему или сохранить копию.",
   "Update “{theme}”": "Обновить «{theme}»",
+  "Updates are managed by F-Droid. Enable automatic updates in your F-Droid client.": "Обновлениями управляет F-Droid. В приложении F-Droid можно включить автоматическое обновление.",
   "Updates are managed by Microsoft Store.": "Обновления управляются через Microsoft Store.",
   "Upload current section content to help diagnose": "Загрузите содержимое текущего раздела, чтобы помочь в диагностике",
   "Uploading books": "Загрузка книг",

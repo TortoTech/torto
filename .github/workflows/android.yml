@@ -138,6 +138,14 @@ jobs:
           path: dist/android/*-x86_64.apk*
           if-no-files-found: error
 
+      - name: Verify F-Droid builds without publishing or signing
+        if: github.event_name == 'pull_request' && !contains(steps.version.outputs.version, '-')
+        run: |
+          for abi in arm64-v8a x86_64; do
+            (cd apps/android && ./gradlew :app:assembleRelease -Pfdroid=true -PrustAbis="$abi")
+            python3 scripts/check-fdroid-apk.py apps/android/app/build/outputs/apk/release/app-release-unsigned.apk --abi "$abi"
+          done
+
   publish:
     if: >-
       github.repository == 'TortoTech/torto' &&

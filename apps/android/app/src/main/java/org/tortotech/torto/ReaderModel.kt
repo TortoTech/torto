@@ -550,6 +550,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             finally{if(token==statsGeneration)mutable.update {it.copy(statsLoading=false)}}}
     }
     fun setAcceptBetaUpdates(enabled: Boolean) {
+        if (BuildConfig.FDROID) return
         if (enabled == state.value.acceptBetaUpdates) return
         getApplication<Application>().getSharedPreferences("interface", 0)
             .edit().putBoolean("acceptBetaUpdates", enabled).apply()
@@ -566,6 +567,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
 
     fun checkUpdatesIfNeeded(){if(!updateCheckStarted)checkUpdates()}
     fun checkUpdates(){
+        if (BuildConfig.FDROID) return
         if(!state.value.loaded||state.value.appVersion.isBlank()||state.value.checkingUpdate||state.value.downloadingUpdate||state.value.downloadedUpdate!=null)return
         updateCheckStarted=true
         val token=++updateGeneration;val snapshot=state.value;mutable.update {it.copy(checkingUpdate=true,updateChecked=false,updateError=null,appUpdate=null,downloadedUpdate=null)}
@@ -575,6 +577,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             finally{if(token==updateGeneration)mutable.update {it.copy(checkingUpdate=false)}}}
     }
     fun downloadUpdate(){
+        if (BuildConfig.FDROID) return
         val snapshot=state.value
         if(snapshot.downloadingUpdate||snapshot.downloadedUpdate!=null)return
         val update=snapshot.appUpdate ?: return;val token=updateGeneration;val request=ChatRequest();updateRequest=request
@@ -585,7 +588,9 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             finally{request.close();if(updateRequest===request)updateRequest=null;if(token==updateGeneration)mutable.update {it.copy(downloadingUpdate=false)}}}
     }
     fun cancelUpdate(){updateRequest?.cancel()}
-    fun prepareInstall(context:android.content.Context){val path=state.value.downloadedUpdate ?: return
+    fun prepareInstall(context:android.content.Context){
+        if (BuildConfig.FDROID) return
+        val path=state.value.downloadedUpdate ?: return
         viewModelScope.launch {try{withContext(Dispatchers.IO){verifyDownloadedApk(context,path)};installDownloadedApk(context,path)}catch(e:Exception){mutable.update {it.copy(downloadedUpdate=null,updateError=e.message)}}}
     }
     fun exportDiagnostics(context:android.content.Context){viewModelScope.launch {

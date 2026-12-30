@@ -21,10 +21,6 @@ import org.tortotech.torto.core.updateReleaseNotes
 
 @Composable fun AboutScreen(state:ScreenState,model:ReaderModel){
     val context=LocalContext.current
-    val cache=remember{AssistantAssetCache()}
-    val language=InterfaceStrings.current.active
-    val notes=remember(state.appUpdate?.notes,language){updateReleaseNotes(state.appUpdate?.notes.orEmpty(),language)}
-    LaunchedEffect(state.loaded){if(state.loaded)model.checkUpdatesIfNeeded()}
     Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surfaceContainerLowest){
         LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(horizontal=24.dp,vertical=32.dp),verticalArrangement=Arrangement.SpaceBetween,horizontalAlignment=Alignment.CenterHorizontally){
             item {
@@ -35,37 +31,15 @@ import org.tortotech.torto.core.updateReleaseNotes
                     Spacer(Modifier.height(12.dp))
                     Text(state.appVersion,fontSize=14.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(16.dp))
-                    SettingsGroup {
-                        SettingsSwitch(
-                            tr("接受Beta版更新", "Receive Beta updates"),
-                            checked = state.acceptBetaUpdates,
-                            enabled = state.loaded,
-                            change = model::setAcceptBetaUpdates,
+                    if (BuildConfig.FDROID) {
+                        Text(
+                            tr("此版本由 F-Droid 管理更新。可在客户端开启自动更新。",
+                                "Updates are managed by F-Droid. Enable automatic updates in your F-Droid client."),
+                            fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                         )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text(when {
-                        state.checkingUpdate||!state.updateChecked&&state.updateError==null->tr("正在检查更新","Checking for updates")
-                        state.appUpdate!=null->tr("发现新版本 ","New version available: ")+state.appUpdate.version
-                        state.updateError!=null->tr("暂时无法检查更新","Unable to check for updates")
-                        else->tr("当前已是最新版本","You are up to date")
-                    },fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,textAlign=TextAlign.Center)
-                    if(state.updateError!=null&&state.appUpdate==null)TextButton(onClick=model::checkUpdates){Text(tr("重试","Retry"))}
-                    state.appUpdate?.let {
-                        Spacer(Modifier.height(24.dp))
-                        Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                            if(notes.isNotBlank())AssistantRichText(notes,cache){url->if(url.startsWith("https://"))context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}
-                            when {
-                                state.downloadingUpdate->{
-                                    LinearProgressIndicator(progress={state.updateProgress.toFloat()/100f},modifier=Modifier.fillMaxWidth())
-                                    Text("${state.updateProgress}%",Modifier.fillMaxWidth(),textAlign=TextAlign.Center)
-                                    TextButton(onClick=model::cancelUpdate,modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("停止下载","Stop download"))}
-                                }
-                                state.downloadedUpdate!=null->Button(onClick={model.prepareInstall(context)},modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("安装更新","Install update"))}
-                                else->Button(onClick=model::downloadUpdate,modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("下载更新","Download update"))}
-                            }
-                            state.updateError?.let {Text(it,color=MaterialTheme.colorScheme.error)}
-                        }
+                    } else {
+                        DirectUpdates(state, model)
                     }
                 }
             }
@@ -75,6 +49,46 @@ import org.tortotech.torto.core.updateReleaseNotes
                     TextButton(onClick={context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://tortotech.github.io/")))}){Text(tr("官方网站","Website"),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)}
                 }
             }
+        }
+    }
+}
+
+@Composable private fun ColumnScope.DirectUpdates(state: ScreenState, model: ReaderModel) {
+    val context = LocalContext.current
+    val cache=remember{AssistantAssetCache()}
+    val language=InterfaceStrings.current.active
+    val notes=remember(state.appUpdate?.notes,language){updateReleaseNotes(state.appUpdate?.notes.orEmpty(),language)}
+    LaunchedEffect(state.loaded){if(state.loaded)model.checkUpdatesIfNeeded()}
+    SettingsGroup {
+        SettingsSwitch(
+            tr("接受Beta版更新", "Receive Beta updates"),
+            checked = state.acceptBetaUpdates,
+            enabled = state.loaded,
+            change = model::setAcceptBetaUpdates,
+        )
+    }
+    Spacer(Modifier.height(12.dp))
+    Text(when {
+        state.checkingUpdate||!state.updateChecked&&state.updateError==null->tr("正在检查更新","Checking for updates")
+        state.appUpdate!=null->tr("发现新版本 ","New version available: ")+state.appUpdate.version
+        state.updateError!=null->tr("暂时无法检查更新","Unable to check for updates")
+        else->tr("当前已是最新版本","You are up to date")
+    },fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,textAlign=TextAlign.Center)
+    if(state.updateError!=null&&state.appUpdate==null)TextButton(onClick=model::checkUpdates){Text(tr("重试","Retry"))}
+    state.appUpdate?.let {
+        Spacer(Modifier.height(24.dp))
+        Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(12.dp)){
+            if(notes.isNotBlank())AssistantRichText(notes,cache){url->if(url.startsWith("https://"))context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}
+            when {
+                state.downloadingUpdate->{
+                    LinearProgressIndicator(progress={state.updateProgress.toFloat()/100f},modifier=Modifier.fillMaxWidth())
+                    Text("${state.updateProgress}%",Modifier.fillMaxWidth(),textAlign=TextAlign.Center)
+                    TextButton(onClick=model::cancelUpdate,modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("停止下载","Stop download"))}
+                }
+                state.downloadedUpdate!=null->Button(onClick={model.prepareInstall(context)},modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("安装更新","Install update"))}
+                else->Button(onClick=model::downloadUpdate,modifier=Modifier.align(Alignment.CenterHorizontally)){Text(tr("下载更新","Download update"))}
+            }
+            state.updateError?.let {Text(it,color=MaterialTheme.colorScheme.error)}
         }
     }
 }

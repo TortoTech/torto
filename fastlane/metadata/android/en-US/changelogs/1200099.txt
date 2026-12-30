@@ -1,0 +1,1 @@
+Switch between Focus mode, page turns and vertical scrolling. Import books by file type from a folder and its subfolders. Read fixed-layout EPUBs in their original layout.

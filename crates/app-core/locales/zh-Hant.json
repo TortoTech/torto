@@ -835,6 +835,7 @@
   "Update check failed": "檢查更新失敗",
   "Update this theme or save a copy.": "更新當前主題，或另存為新主題。",
   "Update “{theme}”": "更新主題「{theme}」",
+  "Updates are managed by F-Droid. Enable automatic updates in your F-Droid client.": "此版本由 F-Droid 管理更新。可在 F-Droid 用戶端開啟自動更新。",
   "Updates are managed by Microsoft Store.": "更新由 Microsoft Store 管理。",
   "Upload current section content to help diagnose": "上傳當前小節內容輔助排查",
   "Uploading books": "上傳書籍",

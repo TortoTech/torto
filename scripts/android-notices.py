@@ -30,6 +30,8 @@ def license_files(folder):
             key=store(file.read_bytes())
             if key:found.append(key)
     return found
+verifier=root/'apps/android/third_party/rustls-platform-verifier'
+rows.append(dict(name='org.rustls:rustls-platform-verifier',version='0.2.0',license='MIT OR Apache-2.0',url='https://github.com/rustls/rustls-platform-verifier',texts=license_files(verifier),ecosystem='Android'))
 for key in sorted(seen):
     pkg=packages[key];folder=Path(pkg['manifest_path']).parent
     files=license_files(folder)
