@@ -406,17 +406,47 @@ fn check_more_menu_source(w: &mut Window, button: Pos2, book: Pos2, radius: f32,
     ] {
         let menu = w.click(pos, mouse);
         let item = text_center(&menu, "Open in new window");
+        let reveal = text_center(&menu, reveal_label(AppLanguage::English));
+        assert!(item.y < reveal.y && reveal.y < text_center(&menu, "Add to To Read").y);
         text_center(&menu, "Remove from shelf");
         let inside = w.frame(vec![Event::PointerMoved(item)]);
         assert!(egui::Popup::is_any_open(&w.ctx));
         assert_eq!(active(&inside), from_button);
         assert!(w.feature.take_launch().is_none());
         assert!(!w.feature.shelf.has_selection());
-        w.escape();
+        w.click(reveal, PointerButton::Primary);
+        let path = w.feature.pending_reveal.take().expect("queued a reveal");
+        let books = w.feature.shelf_list();
+        assert_eq!(path, books.books[0].path);
+        assert_ne!(path.file_name().unwrap(), books.books[0].file_name.as_str());
+        assert!(w.feature.take_launch().is_none());
+        assert!(!w.feature.shelf.has_selection());
         let closed = w.frame(vec![Event::PointerMoved(pos2(4., 4.))]);
         assert!(!egui::Popup::is_any_open(&w.ctx));
         assert!(!active(&closed));
     }
+}
+
+#[test]
+fn missing_local_book_shows_a_transient_error_without_opening_reader() {
+    let mut w = with_books();
+    let path = w.feature.shelf_list().books[0].path.clone();
+    std::fs::remove_file(&path).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (wake, events) = std::sync::mpsc::channel();
+    w.feature.reveal_job.start(
+        &runtime,
+        move || FileReveal::run(path),
+        move || wake.send(()).unwrap(),
+    );
+    events.recv_timeout(Duration::from_secs(5)).unwrap();
+    w.feature.poll_background();
+    assert_eq!(
+        w.feature.shelf.error.as_deref(),
+        Some("Local book file not found")
+    );
+    assert!(w.feature.shelf.error_dismiss_at.is_some());
+    assert!(w.feature.take_launch().is_none());
 }
 
 #[test]

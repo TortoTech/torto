@@ -26,9 +26,7 @@ use sync_schedule::SyncSchedule;
 pub(crate) use sync_button::SyncButtonState;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +36,7 @@ use rebook_app_core::shelf::{self, BookOrder, Filter, Order};
 
 use crate::async_task::{TaskResult, TaskSlot};
 use crate::library::{LibraryBook, LibraryMetadataUpdate, LocalLibrary};
+use crate::platform::{FileReveal, RevealError};
 use crate::preferences::{self, AppLanguage};
 use crate::reader::{BookDisplayMetadata, DesktopReader};
 use crate::settings::AppliedSettings;
@@ -134,6 +133,8 @@ pub(crate) struct ShelfFeature {
     publication_info: list::PublicationCache,
     shelf_edits: VecDeque<ShelfEdit>,
     shelf_edit_job: BackgroundJob<(ShelfEdit, Result<(), String>)>,
+    pending_reveal: Option<PathBuf>,
+    reveal_job: BackgroundJob<FileReveal>,
     legacy_to_read: Vec<String>,
     cover_attempts: std::collections::HashSet<String>,
 }
@@ -332,10 +333,39 @@ fn prepare_shelf_menu(ui: &mut egui::Ui, width: f32) {
     ui.set_width(width);
 }
 
+fn reveal_label(language: AppLanguage) -> &'static str {
+    if cfg!(target_os = "macos") {
+        language.text("在访达中显示", "Show in Finder")
+    } else if cfg!(target_os = "windows") {
+        language.text("打开所在文件夹", "Show in File Explorer")
+    } else {
+        language.text("打开所在文件夹", "Show in Folder")
+    }
+}
+
 fn prepare_book_menu(ui: &mut egui::Ui, language: AppLanguage) {
-    let label = language.text("标记为仍在阅读", "Remove from To Read");
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let width = ui.painter().layout_no_wrap(label.into(), font, palette().text).size().x;
+    let label_width = |label: &str| {
+        ui.painter()
+            .layout_no_wrap(label.into(), font.clone(), palette().text)
+            .size()
+            .x
+    };
+    // The group submenu has a trailing chevron in addition to the leading icon.
+    let group_width = label_width(language.text("分组至...", "Move to group…")) + 19.0;
+    let width = [
+        language.text("在新窗口打开", "Open in new window"),
+        reveal_label(language),
+        language.text("添加到待读", "Add to To Read"),
+        language.text("从待读移除", "Remove from To Read"),
+        language.text("标记为仍在阅读", "Mark as reading"),
+        language.text("标记为读完", "Mark as finished"),
+        language.text("从分组移除", "Remove from group"),
+        language.text("移出书架", "Remove from shelf"),
+    ]
+    .into_iter()
+    .map(label_width)
+    .fold(group_width, f32::max);
     prepare_shelf_menu(ui, (width + 54.0).max(180.0));
 }
 
@@ -611,6 +641,8 @@ impl ShelfFeature {
             publication_info: Default::default(),
             shelf_edits: VecDeque::new(),
             shelf_edit_job: BackgroundJob::default(),
+            pending_reveal: None,
+            reveal_job: BackgroundJob::default(),
             legacy_to_read: shelf_ui_state.to_read_book_ids,
             cover_attempts: std::collections::HashSet::new(),
         };
@@ -862,6 +894,23 @@ impl ShelfFeature {
     }
 
     fn poll_background(&mut self) {
+        if let Some(reveal) = self.reveal_job.poll()
+            && self.pending_reveal.is_none()
+            && self.shelf.library.books().iter().any(|book| book.path == reveal.path)
+            && let Err(error) = reveal.finish()
+        {
+            let message = match error {
+                RevealError::Missing => self
+                    .language
+                    .text("未找到本地书籍文件", "Local book file not found"),
+                RevealError::Unavailable(error) => {
+                    tracing::warn!(%error, "could not reveal the book in the file manager");
+                    self.language
+                        .text("无法打开所在文件夹", "Could not open the containing folder")
+                }
+            };
+            self.show_error(message.into());
+        }
         if let Some((edit, result)) = self.shelf_edit_job.poll() {
             match result {
                 Ok(()) => {
@@ -1063,6 +1112,19 @@ impl ShelfFeature {
         runtime: &tokio::runtime::Runtime,
         proxy: &winit::event_loop::EventLoopProxy<crate::platform::UserEvent>,
     ) {
+        if !self.reveal_job.is_running()
+            && let Some(path) = self.pending_reveal.take()
+            && self.shelf.library.books().iter().any(|book| book.path == path)
+        {
+            let wake = proxy.clone();
+            self.reveal_job.start(
+                runtime,
+                move || FileReveal::run(path),
+                move || {
+                    let _ = wake.send_event(crate::platform::UserEvent::RepaintAfter(Duration::ZERO));
+                },
+            );
+        }
         if !self.shelf_edit_job.is_running()
             && let Some(edit) = self.shelf_edits.pop_front()
         {
@@ -1862,6 +1924,12 @@ impl ShelfFeature {
                         false,
                     ).clicked() {
                         open = Some(OpenTarget::NewWindow);
+                        ui.close();
+                    }
+                    if navigation_button(ui, Icon::FolderOpen, reveal_label(self.language), false)
+                        .clicked()
+                    {
+                        self.pending_reveal = Some(book.path.clone());
                         ui.close();
                     }
                     shelf_context_menu_separator(ui);

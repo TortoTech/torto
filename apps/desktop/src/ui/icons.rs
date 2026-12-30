@@ -38,6 +38,7 @@ pub(crate) enum Icon {
     ExternalLink,
     File,
     Folder,
+    FolderOpen,
     FolderMove,
     Globe,
     Highlighter,
@@ -90,7 +91,7 @@ pub(crate) enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 76] = [
+    const ALL: [Self; 77] = [
         Self::Chart,
         Self::ReadingStats,
         Self::Torto,
@@ -118,6 +119,7 @@ impl Icon {
         Self::ExternalLink,
         Self::File,
         Self::Folder,
+        Self::FolderOpen,
         Self::FolderMove,
         Self::Globe,
         Self::Highlighter,
@@ -201,6 +203,7 @@ impl Icon {
             Self::ExternalLink => asset!("external-link"),
             Self::File => asset!("file"),
             Self::Folder => asset!("folder"),
+            Self::FolderOpen => asset!("folder-open"),
             Self::FolderMove => asset!("folder-move"),
             Self::Globe => asset!("globe"),
             Self::Highlighter => asset!("highlighter"),

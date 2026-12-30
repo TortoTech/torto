@@ -3,6 +3,10 @@ mod clipboard;
 #[cfg(test)]
 mod egui_alpha_tests;
 mod egui_surface;
+mod file_manager;
+pub(crate) use file_manager::{FileReveal, RevealError};
+#[cfg(target_os = "linux")]
+pub(crate) use file_manager::open_external;
 mod gpu;
 #[cfg(target_os = "linux")]
 mod linux;

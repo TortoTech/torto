@@ -189,6 +189,12 @@ pub mod instance;
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
+mod reveal;
+#[cfg(target_os = "windows")]
+pub use reveal::reveal_in_explorer;
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod memory;
 #[cfg(target_os = "windows")]
 pub use memory::process_memory;
