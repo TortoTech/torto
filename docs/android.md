@@ -4,6 +4,8 @@ Android 已纳入 `torto` workspace；独立的 `torto-app` Flutter 仓库仅作
 
 ## 安装与阅读
 
+[专注模式示例（Android 测试文本）](images/android-focus-example.png)演示了当前段落与前后文的明暗区别。
+
 在[官方下载页](https://tortotech.github.io/download/)选择 Android 安装包。系统要求 Android 8 或更高版本，常见手机选 ARM64，x86_64 设备选对应版本。
 
 - 书架的「导入」可选择文件或文件夹。选择文件夹后，按勾选的格式扫描所有子文件夹。
@@ -112,7 +114,7 @@ Linux 构建宿主还需安装 `pkg-config` 和 `libfontconfig1-dev`（Debian／
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk --version 4.1.2 --locked
-sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358'
 export ANDROID_HOME=/path/to/android/sdk
 export JAVA_HOME=/path/to/jdk17
 cd apps/android
@@ -136,6 +138,23 @@ Release 使用 Rust release profile，保留独立 `.dbg` 后剥离库符号，R
 - `TORTO_ANDROID_KEY_PASSWORD`
 
 APK：`apps/android/app/build/outputs/apk/`；Rust 符号：`apps/android/app/build/generated/rust/release/symbols/`。`.github/workflows/android.yml` 在 PR/main 构建 debug/device-test APK 与 unsigned release，仅保存 Actions 产物。稳定版本 tag 构建独立的 ARM64／x86_64 正式签名 APK；也可手动填写 `release_tag`，严格检出该 tag 对应提交。
+
+**F-Droid 构建与更新**
+
+F-Droid 版沿用 `org.tortotech.torto`，只跟踪 `v主版本.次版本.修订号` 正式标签。它不调用直装版的更新检查和安装流程，不请求安装 APK 的权限。客户端的自动安装取决于用户设置和 Android 授权。若发行渠道使用不同签名，不能直接覆盖安装，切换前请先备份书库。
+
+发布正式版时，更新 Cargo 工作区版本后运行 `python3 scripts/release_version.py fdroid`，把 `apps/android/gradle.properties` 的变化一起提交。F-Droid 的标签扫描器只读取文件，不执行 Gradle。版本测试会阻止静态值与实际构建版本不一致。商店中英文素材放在 `fastlane/metadata/android` 下。
+
+在仓库根目录分别构建和验证两个架构。下一个架构的构建会覆盖前一个 APK。
+
+```sh
+for abi in arm64-v8a x86_64; do
+  (cd apps/android && ./gradlew :app:assembleRelease -Pfdroid=true -PrustAbis="$abi")
+  python3 scripts/check-fdroid-apk.py apps/android/app/build/outputs/apk/release/app-release-unsigned.apk --abi "$abi"
+done
+```
+
+F-Droid 元数据使用 `AutoUpdateMode: Version` 和 `UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$`。从 `apps/android/gradle.properties` 读取 `fdroidVersionCode`，从标签去掉首字母 v 得到版本名。`VercodeOperation` 依次为 x86_64 分配 `%c - 1`、为 ARM64 分配 `%c`。两个架构都使用同一提交，按正式版递增。仅在 F-Droid 分发的稳定版本中使用此映射。
 
 正式签名需要在 `TortoTech/torto` 仓库配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`，复用旧 `torto-app` 的证书。证书／密码只在签名步骤注入，临时证书随步骤清理，不进入产物。`scripts/package-android-release.py` 校验实际包名、版本、非 debuggable、正式证书 SHA-256、单架构和 16 KiB 对齐，生成 `Torto-{version}-android-{abi}.apk` 及 `.sha256`。证书指纹固定为旧正式证书的公开指纹；更换证书需单独设计升级兼容方案。
 

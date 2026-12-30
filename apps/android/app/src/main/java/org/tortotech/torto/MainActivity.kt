@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
             // Let a shelf frame finish before starting discovery or networking.
             withFrameNanos {};withFrameNanos {}
             ReadingFonts.start(context)
-            model.checkUpdatesIfNeeded()
+            if (!BuildConfig.FDROID) model.checkUpdatesIfNeeded()
         }
     }
     val lifecycle=LocalLifecycleOwner.current.lifecycle
@@ -556,7 +556,7 @@ class MainActivity : ComponentActivity() {
                 },
             )
         }
-        val pendingUpdate = state.appUpdate
+        val pendingUpdate = if (BuildConfig.FDROID) null else state.appUpdate
         var hiddenUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
         var autoInstalledVersion by rememberSaveable { mutableStateOf<String?>(null) }
         var requestedInstallPermissionVersion by rememberSaveable { mutableStateOf<String?>(null) }
