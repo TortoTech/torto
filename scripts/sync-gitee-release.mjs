@@ -384,7 +384,16 @@ export async function cleanupAttachments(expired, api, dryRun, log = console.log
   }
 }
 
-export async function uploadAttachment(url, token, { asset, bytes }, { log = console.log, timeoutSeconds = 3600 } = {}) {
+export function uploadTimeoutSeconds(byteLength) {
+  // A 60 MB APK can take over 80 minutes on the observed 12 KiB/s route.
+  // Allow for slower transfers while keeping each attempt bounded.
+  const seconds = Math.ceil(byteLength / (8 * 1024));
+  return Math.min(7200, Math.max(3600, seconds));
+}
+
+export async function uploadAttachment(url, token, { asset, bytes }, {
+  log = console.log, timeoutSeconds = uploadTimeoutSeconds(bytes.length),
+} = {}) {
   verifyAsset(asset, bytes);
   if (/[\r\n\0]/.test(token)) throw new Error('Invalid Gitee token');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'torto-upload-'));
@@ -394,7 +403,7 @@ export async function uploadAttachment(url, token, { asset, bytes }, { log = con
   const started = performance.now();
   try {
     fs.writeFileSync(file, bytes, { mode: 0o600 });
-    log(`Uploading ${asset.name} (${bytes.length} bytes) with curl`);
+    log(`Uploading ${asset.name} (${bytes.length} bytes) with curl, timeout=${timeoutSeconds}s`);
     const stats = ['http_code', 'size_upload', 'speed_upload', 'time_connect', 'time_starttransfer', 'time_total'];
     const args = ['--disable', '--config', '-', '--silent', '--show-error',
       '--connect-timeout', '30', '--max-time', String(timeoutSeconds),

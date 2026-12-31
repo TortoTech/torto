@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createArtifactSource, createAssetDownloader, artifactName } from './sync-gitee-release.mjs';
-import { isBetaTag, mirrorRelease, requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment } from './sync-gitee-release.mjs';
+import { isBetaTag, mirrorRelease, requiredAssets, validateRelease, verifyAsset, planAssets, syncRelease, updateManifest, request, uploadAttachment, uploadTimeoutSeconds } from './sync-gitee-release.mjs';
 import { gitPushDiagnostics } from './sync-gitee-release.mjs';
 import { macosUpdateManifest, androidUpdateManifest } from './sync-gitee-release.mjs';
 import { cleanupAttachments, listPages, retentionWindow } from './sync-gitee-release.mjs';
@@ -249,6 +249,15 @@ test('Actions selection rejects stale rebuilds, skips expired artifacts and extr
   assert.deepEqual(await source(assets[1]), bytes);
   assert.equal(lists, 1);
   assert.deepEqual(extracted, [2, 1]);
+});
+
+test('Gitee timeouts cover slow APK transfers and stay bounded for each attempt', () => {
+  assert.equal(uploadTimeoutSeconds(512), 3600);
+  assert.equal(uploadTimeoutSeconds(40 * 1024 * 1024), 5120);
+  const apkBytes = 60_742_936;
+  assert.ok(uploadTimeoutSeconds(apkBytes) > apkBytes / 11_778);
+  assert.equal(uploadTimeoutSeconds(apkBytes), 7200);
+  assert.equal(uploadTimeoutSeconds(512 * 1024 * 1024), 7200);
 });
 
 test('curl uploads authenticated multipart bytes, reports metrics and redacts HTTP errors', async () => {
