@@ -89,6 +89,7 @@ pub(super) fn focus_scope(blocks: &[&Block], mut range: Range<usize>) -> FocusGr
     let share_notes_when_split = range.start == original_start;
     FocusGroupScope {
         range,
+        is_list: true,
         share_notes_when_split,
     }
 }

@@ -1,3 +1,5 @@
+pub mod startup;
+
 #[derive(Clone, Copy)]
 pub enum Field<'a> {
     Text(&'static str, &'static str),
@@ -28,6 +30,7 @@ mod imp {
         if !matches!(
             event,
             "app.start"
+                | "startup.failure"
                 | "startup.timing"
                 | "startup.ui_fonts"
                 | "app.exit"
@@ -158,11 +161,18 @@ mod imp {
         let executable = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        log("app.start", &[Field::Detail("executable", &executable)]);
+        super::log("app.start", &[Field::Detail("executable", &executable)]);
     }
 }
 
 pub fn log(event: &'static str, fields: &[Field<'_>]) {
+    // The executable, panic text and other free-form fields are local only.
+    match event {
+        "app.start" | "render.fatal" | "gpu.observer_failed" | "window.protocol" => {
+            startup::event(event);
+        }
+        _ => {}
+    }
     #[cfg(any(test, feature = "test-support"))]
     if open_capture::record(event, fields) {
         return;

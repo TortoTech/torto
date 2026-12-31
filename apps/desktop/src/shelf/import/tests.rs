@@ -82,7 +82,7 @@ fn recursive_import_skips_links_and_bad_books_and_commits_before_cancellation() 
     let mut visits = 0;
     let report = run_test(
         library.begin_import_batch(),
-        Source::Folder(source.clone(), Formats::from_saved(&[])),
+        Source::Folder(source.clone(), Formats::from_saved(&[]), None),
         &stop,
         |done, total, _| {
             assert_eq!(total, 4);
@@ -133,6 +133,7 @@ fn dialog_requires_a_folder_and_a_format_and_closes_on_escape() {
     let ctx = egui::Context::default();
     let mut state = ImportState::default();
     state.dialog = Some(FolderDialog {
+        destination: None,
         folder: None,
         formats: Formats::from_saved(&[]),
     });
@@ -143,7 +144,7 @@ fn dialog_requires_a_folder_and_a_format_and_closes_on_escape() {
                 events,
                 ..Default::default()
             },
-            |_| state.modal(&ctx, AppLanguage::English),
+            |_| state.modal(&ctx, AppLanguage::English, &[], &mut None),
         );
         output.textures_delta.clear();
         output
@@ -223,9 +224,9 @@ fn plus_menu_opens_the_form_or_the_native_file_picker() {
                     let plus = crate::ui::small_icon_button(ui, Icon::Plus);
                     button = plus.rect.center();
                     if !state.visible() {
-                        state.menu(&plus, AppLanguage::English, &shortcuts.import_books);
+                        state.menu(&plus, AppLanguage::English, &shortcuts.import_books, None);
                     }
-                    state.modal(&ctx, AppLanguage::English);
+                    state.modal(&ctx, AppLanguage::English, &[], &mut None);
                 },
             );
             output.textures_delta.clear();
@@ -457,4 +458,176 @@ fn partial_import_shows_a_result_but_duplicates_alone_do_not() {
     assert!(feature.imports.problem.take().is_some());
     import(&mut feature, vec![valid]);
     assert!(!feature.imports.visible());
+}
+
+#[test]
+fn folder_group_uses_only_committed_books_even_after_cancel_or_a_concurrent_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let store = SyncStore::open_at(dir.path().join("state.sqlite"), "test").unwrap();
+    let other = store.create_book_group("Other").unwrap();
+    let group = store.create_book_group("Economics").unwrap();
+    let mut library = LocalLibrary::load_from(root.clone()).unwrap();
+    let source = dir.path().join("folder");
+    fs::create_dir(&source).unwrap();
+    let existing = source.join("1.txt");
+    let concurrent = source.join("2.txt");
+    let new = source.join("3.txt");
+    fs::write(&existing, "Already grouped").unwrap();
+    fs::write(&concurrent, "Published while scanning").unwrap();
+    fs::write(&new, "New to this group").unwrap();
+    fs::write(source.join("4.txt"), "New to this group").unwrap();
+    let (old, _) = library.import_for_open(&existing).unwrap();
+    store.set_books_group(&[old.id.clone()], Some(&other.id)).unwrap();
+    let stop = AtomicBool::new(false);
+    let source = Source::Folder(source, Formats::from_saved(&["TXT".into()]), Some((&group).into()));
+    let job = run(library.begin_import_batch(), source, &stop, |_, _, _| {});
+    let (download, _) = library.import_for_open(&concurrent).unwrap();
+    store.set_books_group(&[download.id.clone()], Some(&other.id)).unwrap();
+    let Published::Local(report) = job.publish(&root, Some(store.clone()), &crate::sync::SyncSettings::new_device()).unwrap()
+        else { panic!() };
+    assert_eq!(report.duplicates, 3);
+    assert_eq!(report.added.len(), 1);
+    assert!(report.summary(AppLanguage::English).contains("Economics"));
+    let assigned = store.book_group_map().unwrap();
+    assert_eq!(assigned[&old.id], other.id);
+    assert_eq!(assigned[&download.id], other.id);
+    assert_eq!(assigned[&report.added[0].id], group.id);
+
+    let source = dir.path().join("cancel");
+    fs::create_dir(&source).unwrap();
+    for n in 0..4 {
+        fs::write(source.join(format!("{n}.txt")), format!("Cancel after two {n}")).unwrap();
+    }
+    let job = run(library.begin_import_batch(),
+        Source::Folder(source, Formats::from_saved(&["TXT".into()]), Some((&group).into())),
+        &stop, |done, _, _| { if done == 2 { stop.store(true, Ordering::Relaxed); } });
+    let Published::Local(report) = job.publish(&root, Some(store.clone()), &crate::sync::SyncSettings::new_device()).unwrap()
+        else { panic!() };
+    assert!(report.cancelled);
+    assert_eq!(report.added.len(), 2);
+    let assigned = store.book_group_map().unwrap();
+    assert!(report.added.iter().all(|book| assigned.get(&book.id) == Some(&group.id)));
+}
+
+#[test]
+fn folder_import_status_applies_only_to_new_books_and_never_uses_a_group_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let store = SyncStore::open_at(dir.path().join("state.sqlite"), "test").unwrap();
+    let named_group = store.create_book_group("Finished").unwrap();
+    let import = |destination| {
+        let library = LocalLibrary::load_from(root.clone()).unwrap();
+        let job = run(
+            library.begin_import_batch(),
+            Source::Folder(source.clone(), Formats::from_saved(&["TXT".into()]), Some(destination)),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        );
+        let Published::Local(report) = job.publish(&root, Some(store.clone()), &crate::sync::SyncSettings::new_device()).unwrap()
+            else { panic!() };
+        assert!(report.failures.is_empty() && !report.group_failed);
+        report
+    };
+    let add = |name: &str| fs::write(source.join(name), format!("{name} {}", dir.path().display())).unwrap();
+    add("original.txt");
+    let original = import((&named_group).into()).added.remove(0).id;
+    add("later.txt");
+    let later = import(ImportDestination::ToRead);
+    assert_eq!(later.duplicates, 1);
+    assert!(later.summary(AppLanguage::English).contains("To Read"));
+    add("finished.txt");
+    let done = import(ImportDestination::Finished);
+    assert_eq!(done.duplicates, 2);
+    assert!(done.summary(AppLanguage::English).contains("Finished"));
+    assert!(import(ImportDestination::ToRead).added.is_empty());
+    let snapshot = store.to_read_states().unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert!(snapshot[0].enabled && snapshot[0].book_id == later.added[0].id);
+    let finished = crate::statistics::finished_book_ids().unwrap();
+    assert!(finished.contains(&done.added[0].id));
+    assert!(!finished.contains(&original) && !finished.contains(&later.added[0].id));
+    let assigned = store.book_group_map().unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[&original], named_group.id);
+}
+
+#[test]
+fn folder_groups_once_and_reimport_does_not_move_books_or_wake_sync() {
+    check_grouped_folder_import(2);
+}
+
+#[test]
+#[ignore = "writes and reimports 1,024 files to exercise large folders"]
+fn large_folder_group_import() {
+    check_grouped_folder_import(64);
+}
+
+fn check_grouped_folder_import(books_per_folder: usize) {
+    let total = 16 * books_per_folder;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let store = SyncStore::open_at(dir.path().join("state.sqlite"), "test").unwrap();
+    let target = store.create_book_group("Archive").unwrap();
+    let other = store.create_book_group("Archive").unwrap();
+    let source = dir.path().join("source");
+    for i in 0..16 {
+        let folder = source.join(format!("volume-{i}"));
+        fs::create_dir_all(&folder).unwrap();
+        for j in 0..books_per_folder {
+            fs::write(folder.join(format!("{j}.txt")), format!("Volume {i}, book {j}")).unwrap();
+        }
+    }
+    let import = |group: &BookGroupState| {
+        let library = LocalLibrary::load_from(root.clone()).unwrap();
+        let job = run(
+            library.begin_import_batch(),
+            Source::Folder(source.clone(), Formats::from_saved(&["TXT".into()]), Some(group.into())),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        );
+        let result = job.publish(&root, Some(store.clone()), &crate::sync::SyncSettings::new_device()).unwrap();
+        let Published::Local(report) = result else { panic!() };
+        assert!(report.failures.is_empty() && !report.group_failed);
+        report
+    };
+    let wake = store.wake();
+    let before = wake.snapshot().library;
+    let first = import(&target);
+    assert_eq!(first.added.len(), total);
+    // One membership write and one group assignment, independent of the count.
+    assert_eq!(wake.snapshot().library, before + 2);
+    let second = import(&other);
+    assert_eq!(second.duplicates, total);
+    assert!(second.added.is_empty());
+    assert_eq!(wake.snapshot().library, before + 2);
+    let assigned = store.book_group_map().unwrap();
+    assert_eq!(assigned.len(), total);
+    assert!(first.added.iter().all(|book| assigned.get(&book.id) == Some(&target.id)));
+}
+
+#[test]
+fn deleted_import_group_does_not_undo_the_import_or_report_a_book_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    let store = SyncStore::open_at(dir.path().join("state.sqlite"), "test").unwrap();
+    let group = store.create_book_group("Private group").unwrap();
+    let library = LocalLibrary::load_from(root.clone()).unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("book.txt"), "Still on the shelf").unwrap();
+    let job = run(library.begin_import_batch(),
+        Source::Folder(source, Formats::from_saved(&["TXT".into()]), Some((&group).into())),
+        &AtomicBool::new(false), |_, _, _| {});
+    store.delete_book_group(&group.id).unwrap();
+    let Published::Local(report) = job.publish(&root, Some(store.clone()), &crate::sync::SyncSettings::new_device()).unwrap()
+        else { panic!() };
+    assert!(report.group_failed && report.failures.is_empty());
+    assert_eq!(LocalLibrary::load_from(root).unwrap().books().len(), 1);
+    assert!(store.book_group_map().unwrap().is_empty());
+    let summary = report.summary(AppLanguage::English);
+    assert!(summary.contains("Could not add"));
+    assert!(!summary.contains(&group.name));
 }

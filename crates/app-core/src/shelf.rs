@@ -16,6 +16,40 @@ pub enum Filter {
     Finished,
 }
 
+/// Folder imports offer reading states and user groups in one picker. Only
+/// user groups have an ID. The display name is never used to assign books.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportDestination {
+    ToRead,
+    Finished,
+    Group { id: String, name: String },
+}
+
+impl From<&crate::sync::BookGroupState> for ImportDestination {
+    fn from(group: &crate::sync::BookGroupState) -> Self {
+        Self::Group { id: group.id.clone(), name: group.name.clone() }
+    }
+}
+
+impl ImportDestination {
+    /// Use only the IDs returned by the final manifest commit, after deduplication.
+    pub fn apply(
+        &self,
+        store: Option<&crate::sync::SyncStore>,
+        added_ids: &[String],
+    ) -> crate::sync::SyncResult<()> {
+        if added_ids.is_empty() {
+            return Ok(());
+        }
+        let store = || store.ok_or("Local reading database unavailable");
+        match self {
+            Self::ToRead => store()?.set_to_read(added_ids, true),
+            Self::Finished => crate::statistics::set_shelf_finished(added_ids, true),
+            Self::Group { id, .. } => store()?.set_books_group(added_ids, Some(id)),
+        }
+    }
+}
+
 impl Filter {
     pub fn matches(self, to_read: bool, finished: bool) -> bool {
         match self {

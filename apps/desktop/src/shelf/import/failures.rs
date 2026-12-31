@@ -87,7 +87,7 @@ impl FailureDialog {
         failures: Vec<Failure>,
     ) -> Self {
         let root = match request {
-            Request::Import(Source::Folder(root, _), _) => Some(root.clone()),
+            Request::Import(Source::Folder(root, ..), _) => Some(root.clone()),
             _ => None,
         };
         let source = if root.is_some() {

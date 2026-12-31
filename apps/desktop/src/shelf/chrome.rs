@@ -6,7 +6,7 @@ use egui::{FontId, Rect, Response, Sense, Ui, UiBuilder, pos2, vec2};
 
 pub(super) const SIDEBAR_WIDTH: f32 = 242.0;
 const OVERLAY_BREAKPOINT: f32 = 810.0;
-const SECTION_GAP: f32 = 20.0;
+const SECTION_GAP: f32 = 30.0;
 
 impl ShelfState {
     pub(super) fn enter_filter(&mut self, filter: ShelfFilter) {
@@ -211,7 +211,9 @@ impl ShelfFeature {
             .on_hover_text(title);
         }
         if stats {
-            self.statistics_content(&mut child(ui, "statistics", layout.content), blocked);
+            let mut content = layout.content;
+            content.min.y -= self.statistics.period_button_top_inset();
+            self.statistics_content(&mut child(ui, "statistics", content), blocked);
             return;
         }
 
@@ -248,8 +250,7 @@ impl ShelfFeature {
             self.language.text("导入", "Import"),
         );
         if !blocked {
-            self.imports
-                .menu(&import, self.language, &self.import_books_shortcut);
+            self.imports.menu(&import, self.language, &self.import_books_shortcut, Some(&self.shelf));
         }
         let mut views = child(&mut toolbar, "views", layout.views);
         views.horizontal(|ui| {

@@ -1,5 +1,60 @@
 use super::*;
 
+#[test]
+fn startup_draft_is_bounded_and_keeps_private_error_text_out_of_the_issue() {
+    use crate::diagnostics::{StartupReport, startup};
+    startup::begin();
+    startup::event("previous.launch");
+    startup::begin();
+    for _ in 0..100 {
+        startup::event("gpu.instance");
+    }
+    startup::adapter("vulkan", 0x8086, 0x1234);
+    startup::event("gpu.device");
+    let error = std::io::Error::other(
+        r"C:\Users\private-name\book.epub https://example.invalid/?key=user-secret",
+    );
+    let report = StartupReport::for_error(&error);
+    let draft = startup_draft(&report).unwrap();
+    rebook_app_core::feedback::store::validate(&draft, true).unwrap();
+    let text = &draft.payload.description;
+    assert!(text.starts_with("Startup failure: gpu.device"));
+    assert!(text.contains("vendor=0x8086"));
+    assert!(text.contains("app.exit success=false"));
+    assert!(text.ends_with("```"));
+    assert!(text.lines().count() <= 55);
+    assert!(draft.payload.context.book.is_none());
+    let body = serde_json::to_string(&draft.payload).unwrap();
+    for private in ["previous.launch", "private-name", "book.epub", "user-secret", "example.invalid"] {
+        assert!(!body.contains(private));
+    }
+}
+
+#[test]
+fn startup_draft_keeps_index_failure_distinct_from_an_early_profile_error() {
+    use crate::diagnostics::{StartupReport, startup};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private-user");
+    let index = root.join("library.json");
+    std::fs::create_dir_all(&index).unwrap();
+    startup::begin();
+    startup::event("profile.installed");
+    let error = crate::library::LocalLibrary::load_from(root.clone()).err().unwrap();
+    let report = StartupReport::for_error(error.as_ref());
+    assert!(report.description().contains("library.index.read type=directory"));
+    assert!(report.description().contains("os error"));
+    assert!(!report.description().contains("private-user"));
+
+    std::fs::remove_dir(&index).unwrap();
+    std::fs::write(&index, r#"{"books":"private-title"}"#).unwrap();
+    startup::begin();
+    let error = crate::library::LocalLibrary::load_from(root).err().unwrap();
+    let report = StartupReport::for_error(error.as_ref());
+    assert!(report.description().contains("library.index.decode · JSON"));
+    assert!(!report.description().contains("private-title"));
+    assert!(!report.description().contains("profile.installed"));
+}
+
 fn draft() -> Draft {
     let seed = OpenContext::shelf(&egui::Context::default());
     Draft {

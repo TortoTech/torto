@@ -31,11 +31,8 @@ fn text_selection_color() -> Color {
 }
 
 fn focus_list_group_color() -> Color {
-    if crate::ui::palette().dark {
-        Color::from_rgba8(180, 180, 180, 24)
-    } else {
-        Color::from_rgba8(90, 90, 90, 20)
-    }
+    let [r, g, b, a] = rebook_renderer::focus_list_tint(crate::ui::palette().dark);
+    Color::from_rgba8(r, g, b, a)
 }
 
 fn focus_block_border_color() -> Color {
@@ -438,7 +435,7 @@ impl DesktopReader {
                     f64::from(rect.right()),
                     f64::from(rect.bottom() + content_padding - viewport.offset_y),
                 ),
-                7.0,
+                f64::from(rebook_renderer::FOCUS_LIST_RADIUS),
             );
             bounds = Some(background.bounding_box());
             scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &background);
@@ -462,7 +459,7 @@ impl DesktopReader {
                     f64::from(rect.right()),
                     f64::from(rect.bottom() + content_padding - viewport.offset_y),
                 ),
-                7.0,
+                f64::from(rebook_renderer::FOCUS_LIST_RADIUS),
             );
             let neutral = focus_list_group_color();
             let rect = background.bounding_box();
@@ -513,15 +510,10 @@ impl DesktopReader {
         }
         // Reuse the highlight mode's oversized-list backdrop, rather than the
         // active item's green tint. Preserve this backdrop when dimming ink.
-        let paper = self.reader.style().background;
-        let tint = focus_list_group_color().to_rgba8();
-        let mix = |paper: u8, tint_channel: u8| {
-            ((u32::from(paper) * (255 - u32::from(tint.a))
-                + u32::from(tint_channel) * u32::from(tint.a) + 127) / 255) as u8
-        };
-        Some((group.rect, Color::from_rgb8(
-            mix(paper.red, tint.r), mix(paper.green, tint.g), mix(paper.blue, tint.b),
-        )))
+        let [r, g, b] = rebook_renderer::focus_list_paper(
+            self.reader.style().background, crate::ui::palette().dark,
+        );
+        Some((group.rect, Color::from_rgb8(r, g, b)))
     }
 
     pub(super) fn paint_scroll_bridges(

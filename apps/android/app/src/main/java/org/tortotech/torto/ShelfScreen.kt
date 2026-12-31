@@ -271,9 +271,6 @@ internal fun ShelfScreen(
                         onDelete = { deleteGroup = selectedGroup },
                     )
                     Spacer(Modifier.weight(1f))
-                    ShelfHeaderAction("check-circle", tr("选择", "Select"), visibleIds.isNotEmpty() && !state.busy) {
-                        onMode(ShelfMode.Select)
-                    }
                 }
                 else -> {
                     androidx.compose.foundation.text.BasicText(
@@ -286,17 +283,19 @@ internal fun ShelfScreen(
                         ),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Box(Modifier.onGloballyPositioned { coordinates ->
-                            val start = coordinates.localToScreen(Offset.Zero)
-                            if (start.isSpecified) importAnchor = Rect(start.x, start.y,
-                                start.x + coordinates.size.width, start.y + coordinates.size.height)
-                        }) {
-                            ShelfHeaderAction("add-circle", tr("导入", "Import"), !state.busy) { importMenu = true }
-                        }
-                        ShelfHeaderAction("check-circle", tr("选择", "Select"), visibleIds.isNotEmpty() && !state.busy) {
-                            onMode(ShelfMode.Select)
-                        }
+                }
+            }
+            if (!selecting) {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Box(Modifier.onGloballyPositioned { coordinates ->
+                        val start = coordinates.localToScreen(Offset.Zero)
+                        if (start.isSpecified) importAnchor = Rect(start.x, start.y,
+                            start.x + coordinates.size.width, start.y + coordinates.size.height)
+                    }) {
+                        ShelfHeaderAction("add-circle", tr("导入", "Import"), !state.busy) { importMenu = true }
+                    }
+                    ShelfHeaderAction("check-circle", tr("选择", "Select"), visibleIds.isNotEmpty() && !state.busy) {
+                        onMode(ShelfMode.Select)
                     }
                 }
             }
@@ -443,9 +442,11 @@ internal fun ShelfScreen(
 
     if (importMenu) ShelfImportMenu(importAnchor, { importMenu = false },
         { importMenu = false; onImport() }, { importMenu = false; folderDialog = true })
-    if (folderDialog) FolderImportDialog(state.busy, { folderDialog = false }) { tree, formats ->
+    if (folderDialog) FolderImportDialog(
+        state.busy, state.bookGroups, selectedGroup, bookFilter, model::createImportGroup, { folderDialog = false },
+    ) { tree, formats, destination ->
         folderDialog = false
-        model.importFolder(tree, formats)
+        model.importFolder(tree, formats, destination)
     }
     when (dialog) {
         ShelfDialog.Assign -> if (!createGroup) ShelfGroupAssignment(
@@ -485,20 +486,11 @@ internal fun ShelfScreen(
 
     if (createGroup || editGroup != null) {
         val group = editGroup
-        var name by remember(group) { mutableStateOf(group?.name.orEmpty()) }
         fun close() { createGroup = false; editGroup = null }
-        AlertDialog(
-            onDismissRequest = ::close,
-            title = { Text(if (group == null) tr("新建分组", "New group") else tr("修改名称", "Rename group")) },
-            text = { OutlinedTextField(name, { name = it }, label = { Text(tr("分组名称", "Group name")) }, singleLine = true) },
-            confirmButton = {
-                ShelfTextButton(enabled = name.isNotBlank() && !state.busy, onClick = {
-                    if (group == null) model.createBookGroup(name.trim()) else model.renameBookGroup(group.id, name.trim())
-                    close()
-                }) { Text(tr("保存", "Save")) }
-            },
-            dismissButton = { ShelfTextButton(onClick = ::close) { Text(tr("取消", "Cancel")) } },
-        )
+        ShelfGroupNameDialog(group, state.busy, ::close) { name ->
+            if (group == null) model.createBookGroup(name) else model.renameBookGroup(group.id, name)
+            close()
+        }
     }
     deleteGroup?.let { group ->
         AlertDialog(
@@ -514,6 +506,22 @@ internal fun ShelfScreen(
             dismissButton = { ShelfTextButton(onClick = { deleteGroup = null }) { Text(tr("取消", "Cancel")) } },
         )
     }
+}
+
+@Composable
+internal fun ShelfGroupNameDialog(group: BookGroup?, busy: Boolean, dismiss: () -> Unit, save: (String) -> Unit) {
+    var name by rememberSaveable(group?.id) { mutableStateOf(group?.name.orEmpty()) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(if (group == null) tr("新建分组", "New group") else tr("修改名称", "Rename group")) },
+        text = { OutlinedTextField(name, { name = it }, label = { Text(tr("分组名称", "Group name")) }, singleLine = true) },
+        confirmButton = {
+            ShelfTextButton(enabled = name.isNotBlank() && !busy, onClick = { save(name.trim()) }) {
+                Text(tr("保存", "Save"))
+            }
+        },
+        dismissButton = { ShelfTextButton(onClick = dismiss) { Text(tr("取消", "Cancel")) } },
+    )
 }
 
 @Composable

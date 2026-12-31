@@ -302,6 +302,11 @@ struct ReadingCanvas: UIViewRepresentable {
                     row += rows
                 }
             }
+            let listPath = info.listBackdrop.map { card in
+                let rect = CGRect(x: CGFloat(card.x), y: CGFloat(card.y),
+                                  width: CGFloat(card.width), height: CGFloat(card.height))
+                return UIBezierPath(roundedRect: rect, cornerRadius: CGFloat(card.radius)).cgPath
+            }
             if info.transparentBackground {
                 let paper = (info.focusFadeColor & 0x00FF_FFFF) | 0xFF00_0000
                 ctx.setFillColor(Self.color(paper).cgColor)
@@ -316,6 +321,11 @@ struct ReadingCanvas: UIViewRepresentable {
                     } else {
                         ctx.fill(rect)
                     }
+                }
+                if let listPath, let card = info.listBackdrop {
+                    ctx.setFillColor(Self.color(card.color).cgColor)
+                    ctx.addPath(listPath)
+                    ctx.fillPath()
                 }
                 if !info.marks.isEmpty {
                     ctx.setFillColor(Self.color(annotationHighlightColor()).cgColor)
@@ -359,8 +369,19 @@ struct ReadingCanvas: UIViewRepresentable {
                     ctx.addRect(rectangle(area).insetBy(dx: -8, dy: -2))
                     ctx.clip(using: .evenOdd)
                 }
+                // Keep the card uniform while dimming only the inactive ink.
+                let area = viewport.insetBy(dx: -width, dy: -height)
+                if let listPath, let card = info.listBackdrop {
+                    let fade = (card.color & 0x00FF_FFFF) | (info.focusFadeColor & 0xFF00_0000)
+                    ctx.setFillColor(Self.color(fade).cgColor)
+                    ctx.addPath(listPath)
+                    ctx.fillPath()
+                    ctx.addRect(area)
+                    ctx.addPath(listPath)
+                    ctx.clip(using: .evenOdd)
+                }
                 ctx.setFillColor(Self.color(info.focusFadeColor).cgColor)
-                ctx.fill(viewport.insetBy(dx: -width, dy: -height))
+                ctx.fill(area)
                 ctx.restoreGState()
             }
             if let selection {

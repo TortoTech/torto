@@ -76,10 +76,16 @@ fn observe(
     let Message::Parent { handle, pid } = next().ok()? else {
         return None;
     };
+    crate::diagnostics::startup::begin();
+    crate::diagnostics::startup::event("observer.attached");
     let mut progress = Progress::default();
     loop {
         match next() {
             Ok(Message::Stage(stage, detail, dx12)) => {
+                if dx12 && !progress.dx12 {
+                    crate::diagnostics::startup::event("gpu.dx12");
+                }
+                crate::diagnostics::startup::event(stage.event());
                 progress.update(stage, detail, dx12);
                 if stage == Stage::FirstPresent {
                     break;
@@ -214,15 +220,16 @@ mod windows {
     }
 
     fn recover(progress: &Progress, book: Option<&Path>) {
+        let report = crate::diagnostics::StartupReport::access_violation(ACCESS_VIOLATION);
         if Backend::configured().is_ok_and(|backend| progress.retry_allowed(backend)) {
             if let Err(error) = retry_dx12(book) {
                 crate::show_startup_error(&format!(
                     "{}\n无法启动 DX12 重试：{error}",
                     progress.describe()
-                ));
+                ), &report);
             }
         } else {
-            crate::show_startup_error(&progress.describe());
+            crate::show_startup_error(&progress.describe(), &report);
         }
     }
 }
@@ -267,6 +274,11 @@ mod tests {
         let report = progress.describe();
         assert!(report.contains("0xC0000005") && report.contains("gpu.device"));
         assert!(report.contains("Intel") && !report.contains("private-book"));
+        let public = crate::diagnostics::StartupReport::access_violation(ACCESS_VIOLATION);
+        assert!(public.description().contains("0xC0000005"));
+        assert!(public.description().contains("gpu.instance"));
+        assert!(public.description().contains("gpu.device"));
+        assert!(!public.description().contains("private-book"));
         assert!(progress.retry_allowed(Backend::Auto));
         assert!(!progress.retry_allowed(Backend::Dx12));
         assert!(!progress.retry_allowed(Backend::Vulkan));

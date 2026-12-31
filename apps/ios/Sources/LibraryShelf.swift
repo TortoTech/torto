@@ -5,7 +5,7 @@ struct LibraryShelf: View {
     @Binding var immersive: Bool
     @Binding var selected: BookSummary?
     @Binding var details: BookSummary?
-    let importBook: () -> Void
+    let openImport: (ImportDestination?) -> Void
     @AppStorage("shelf.directory") private var directory = false
     @State private var searching = false
     @State private var assigning = false
@@ -40,6 +40,18 @@ struct LibraryShelf: View {
     }
 
     private var group: BookGroup? { library.shelf.groups.first { $0.id == groupID } }
+    private func importBook() {
+        if let group {
+            openImport(.group(id: group.id, name: group.name))
+        } else {
+            switch search.filter {
+            case .all: openImport(nil)
+            case .toRead: openImport(.toRead)
+            case .finished: openImport(.finished)
+            }
+        }
+    }
+
     private var search: Search {
         Search(books: library.books, shelf: library.shelf,
                filter: searching || directory || group != nil ? .all : filter, group: searching ? nil : group?.id,
@@ -98,17 +110,12 @@ struct LibraryShelf: View {
         .onChange(of: ready ? ids : nil) { _, ids in if let ids { selection.formIntersection(ids) } }
         .onChange(of: group?.id) { _, id in if id == nil { groupID = nil; finishSelection() } }
         .sheet(isPresented: $assigning) { assignment }
-        .alert(editing == nil ? mobileText("新建分组", "New group") : mobileText("修改名称", "Rename group"), isPresented: $naming) {
-            TextField(mobileText("分组名称", "Group name"), text: $groupName)
-            Button(mobileText("保存", "Save")) {
-                let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let id = editing?.id
-                change { core in
-                    if let id { return try await core.renameBookGroup(id: id, name: name) }
-                    return try await core.createBookGroup(name: name)
-                }
-            }.disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        .shelfGroupNameAlert(isPresented: $naming, name: $groupName, renaming: editing != nil) { name in
+            let id = editing?.id
+            change { core in
+                if let id { return try await core.renameBookGroup(id: id, name: name) }
+                return try await core.createBookGroup(name: name)
+            }
         }
         .alert(mobileText("删除分组？", "Delete group?"), isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
@@ -243,9 +250,9 @@ struct LibraryShelf: View {
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .foregroundStyle(palette.icon).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
-                Button(action: importBook) { headerAction("add_circle", mobileText("导入", "Import")) }
-                    .anchorPreference(key: ImportAnchor.self, value: .bounds) { $0 }
             }
+            Button(action: importBook) { headerAction("add_circle", mobileText("导入", "Import")) }
+                .anchorPreference(key: ImportAnchor.self, value: .bounds) { $0 }
             Button { selecting = true } label: { headerAction("check_circle", mobileText("选择", "Select")) }
                 .disabled(ids.isEmpty)
         }.padding(.horizontal, 18).frame(minHeight: 48).disabled(library.working)
@@ -503,18 +510,13 @@ struct LibraryShelf: View {
         }
         .disabled(library.working)
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-        .alert(mobileText("新建分组", "New group"), isPresented: $creatingDestination) {
-            TextField(mobileText("分组名称", "Group name"), text: $groupName)
-            Button(mobileText("保存", "Save")) {
-                let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                Task {
-                    // Keep the selection and wait for an explicit destination.
-                    if !(await library.applyShelfChange({ try await $0.createBookGroup(name: name) })) {
-                        assigning = false
-                    }
+        .shelfGroupNameAlert(isPresented: $creatingDestination, name: $groupName) { name in
+            Task {
+                // Keep the selection and wait for an explicit destination.
+                if !(await library.applyShelfChange({ try await $0.createBookGroup(name: name) })) {
+                    assigning = false
                 }
-            }.disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+            }
         }
     }
 
@@ -527,5 +529,19 @@ struct LibraryShelf: View {
                 if current { MobileIcon("check", size: 18, tint: palette.accent) }
             }.padding(.horizontal, 20).frame(minHeight: 52).contentShape(Rectangle())
         }.accessibilityAddTraits(current ? .isSelected : [])
+    }
+}
+
+extension View {
+    func shelfGroupNameAlert(isPresented: Binding<Bool>, name: Binding<String>, renaming: Bool = false,
+                             save: @escaping (String) -> Void) -> some View {
+        alert(renaming ? mobileText("修改名称", "Rename group") : mobileText("新建分组", "New group"),
+              isPresented: isPresented) {
+            TextField(mobileText("分组名称", "Group name"), text: name)
+            Button(mobileText("保存", "Save")) {
+                save(name.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            }.disabled(name.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button(mobileText("取消", "Cancel"), role: .cancel) {}
+        }
     }
 }

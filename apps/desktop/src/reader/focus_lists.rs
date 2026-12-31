@@ -14,7 +14,9 @@ pub(super) struct ListGroup {
 }
 
 fn must_split(height: f32, viewport: f32, line_count: usize, was_split: bool) -> bool {
-    rebook_layout::should_split_focus_list(height, viewport, line_count, was_split)
+    rebook_layout::should_split_focus_list(
+        height, viewport, line_count, rebook_layout::DEFAULT_FOCUS_GROUP_LINE_LIMIT, was_split,
+    )
 }
 
 fn emit(group: ListGroup, output: &mut Vec<FocusUnit>) {

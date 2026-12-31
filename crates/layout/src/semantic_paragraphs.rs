@@ -63,19 +63,22 @@ fn paragraph_groups(blocks: &[&Block], lists: &[Range<usize>]) -> Vec<Range<usiz
 
 pub struct FocusGroupScope {
     pub range: Range<usize>,
+    pub is_list: bool,
     pub share_notes_when_split: bool,
 }
 
-/// Shared Desktop/Mobile focus-list split rule (#221):
-/// split into lead-in + individual items when the list exceeds 50% of the
-/// usable reading viewport height or spans more than 8 visual lines.
+pub const DEFAULT_FOCUS_GROUP_LINE_LIMIT: usize = 8;
+
+/// Split groups that exceed half the usable viewport or the host's visual
+/// line limit. Keep the same height hysteresis when resizing a split group.
 pub fn should_split_focus_list(
     list_height: f32,
     viewport_height: f32,
     line_count: usize,
+    line_limit: usize,
     was_split: bool,
 ) -> bool {
-    if line_count > 8 {
+    if line_count > line_limit {
         return true;
     }
     let threshold = (viewport_height * 0.5).max(1.0) + if was_split { -1.0 } else { 0.0 };
@@ -119,6 +122,7 @@ pub fn focus_group_scopes(blocks: &[&Block]) -> Vec<FocusGroupScope> {
             }
             FocusGroupScope {
                 range,
+                is_list: false,
                 share_notes_when_split: false,
             }
         }))

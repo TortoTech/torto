@@ -55,6 +55,8 @@ pub(crate) struct FocusUnit {
     pub headings: Vec<Rect>,
     pub leading: bool,
     pub group: Option<rebook_app_core::focus_content::Group>,
+    /// All loaded parts of the split list. Never use this for navigation or hit testing.
+    pub list_bounds: Option<Rect>,
 }
 fn union_rects(rects: &[Rect]) -> Option<Rect> {
     rects.iter().cloned().reduce(|a,b| Rect {
@@ -64,6 +66,20 @@ fn union_rects(rects: &[Rect]) -> Option<Rect> {
     })
 }
 impl FocusUnit {
+    pub(crate) fn list_backdrop(&self, s: &ReaderState) -> Option<UnderlayFill> {
+        let rect = self.list_bounds.as_ref()?;
+        let paper = s.session.style().background;
+        let [r, g, b] = rebook_renderer::focus_list_paper(paper, paper.red < 128);
+        Some(UnderlayFill {
+            x: rect.x - 8.0,
+            y: rect.y - 4.0,
+            width: rect.width + 16.0,
+            height: rect.height + 8.0,
+            radius: rebook_renderer::FOCUS_LIST_RADIUS,
+            color: u32::from_be_bytes([255, r, g, b]),
+        })
+    }
+
     pub(crate) fn navigation_bounds(&self) -> Option<Rect> {
         let mut bounds=self.bounds.clone();
         if self.leading { bounds.extend_from_slice(&self.headings); }
@@ -79,6 +95,10 @@ impl FocusUnit {
         self.lines.extend(other.lines);self.headings.extend(other.headings);
     }
 }
+/// Narrow phone viewports wrap the same list onto more lines. Keep the
+/// half-screen cap and the normal limit for non-list paragraph groups.
+const MOBILE_LIST_LINE_LIMIT: usize = 16;
+
 /// Keep tall lists/containers navigable by top-level parts, as on desktop.
 /// Missing parts beyond the bounded raster are never mistaken for a short group.
 pub(crate) fn arrange_focus_units(units: Vec<FocusUnit>, height:f32) -> Vec<FocusUnit> {
@@ -94,15 +114,30 @@ pub(crate) fn arrange_focus_units(units: Vec<FocusUnit>, height:f32) -> Vec<Focu
                 .iter()
                 .flat_map(|unit| unit.lines.iter().map(|r| (r.y, r.y + r.height))),
         );
+        let limit = if group.is_list {
+            MOBILE_LIST_LINE_LIMIT
+        } else {
+            rebook_layout::DEFAULT_FOCUS_GROUP_LINE_LIMIT
+        };
+        let group_bounds = union_rects(&bounds);
         let fits = parts.len() == group.parts
-            && union_rects(&bounds).is_some_and(|rect| {
-                !rebook_layout::should_split_focus_list(rect.height, height, line_count, false)
+            && group_bounds.as_ref().is_some_and(|rect| {
+                !rebook_layout::should_split_focus_list(rect.height, height, line_count, limit, false)
             });
         if fits {
             first=parts.remove(0);
             for part in parts {first.merge(part);}
             output.push(first);
-        }else {output.extend(parts);}
+        } else {
+            // Match desktop surrounding dim, including the separately numbered
+            // introduction exception. Leave ordinary paragraph groups alone.
+            if group.is_list && group.share_notes_when_split {
+                for part in &mut parts {
+                    part.list_bounds = group_bounds.clone();
+                }
+            }
+            output.extend(parts);
+        }
     }
     output
 }
@@ -126,7 +161,7 @@ pub(crate) fn focus_units_on(specs:&[rebook_app_core::focus_content::Unit],displ
         let headings=rects(display.source_content_bounds(&unit.headings));
         if bounds.is_empty()&&headings.is_empty(){return None;}
         let lines=rects(display.source_rects(&unit.ranges));
-        Some(FocusUnit {ranges:unit.ranges.clone(),bounds,lines,headings,leading:unit.leading,group:unit.group.clone()})
+        Some(FocusUnit {ranges:unit.ranges.clone(),bounds,lines,headings,leading:unit.leading,group:unit.group.clone(),list_bounds:None})
     }).collect()
 }
 pub(crate) fn linked(

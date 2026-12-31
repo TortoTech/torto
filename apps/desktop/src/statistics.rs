@@ -128,6 +128,15 @@ impl Page {
         self.selected.is_some()
     }
 
+    pub(crate) fn period_button_top_inset(&self) -> f32 {
+        // Align the period labels with the shelf covers without shrinking the 32-point buttons.
+        if self.loaded && !self.has_detail() && self.error.is_none() && !has_write_failure() {
+            10.0
+        } else {
+            0.0
+        }
+    }
+
     pub(crate) fn close_detail(&mut self) -> bool {
         self.selected.take().is_some()
     }

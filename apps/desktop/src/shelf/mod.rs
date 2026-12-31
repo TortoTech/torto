@@ -1423,7 +1423,11 @@ impl ShelfFeature {
             if self.imports.show_problem(&ctx, self.language, &mut self.feedback_requested) {
                 return;
             }
-            self.imports.modal(&ctx, self.language);
+            if self.shelf.group_dialog.is_some() {
+                self.group_modal(&ctx);
+            } else {
+                self.imports.modal(&ctx, self.language, &self.shelf.groups, &mut self.shelf.group_dialog);
+            }
         } else if !interaction_blocked {
             self.dialogs(&ctx);
         }
@@ -2439,6 +2443,11 @@ impl ShelfFeature {
         cancel |= modal.should_close();
         if submit {
             self.shelf.group_dialog = None;
+            if let GroupDialogState::Create { name } = &dialog
+                && self.imports.create_group(name)
+            {
+                return;
+            }
             self.shelf_edits.push_back(ShelfEdit::EditGroup(dialog));
         } else if cancel {
             self.shelf.group_dialog = None;

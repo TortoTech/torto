@@ -417,6 +417,7 @@ fn destination(s: &ReaderState, index: usize, forward: bool) -> Option<(usize, F
                 FocusTarget {
                     delta,
                     bounds: s.focus_units[index].paint_bounds(),
+                    list_backdrop: s.focus_units[index].list_backdrop(s),
                 },
             ));
         }
@@ -441,6 +442,7 @@ fn destination(s: &ReaderState, index: usize, forward: bool) -> Option<(usize, F
         FocusTarget {
             delta,
             bounds: s.focus_units[next].paint_bounds(),
+            list_backdrop: s.focus_units[next].list_backdrop(s),
         },
     ))
 }
@@ -777,6 +779,7 @@ pub(super) fn render_moving(s: &mut ReaderState, persist: bool, motion: Option<f
         shift_bounds(&mut u.bounds, delta);
         shift_bounds(&mut u.lines, delta);
         shift_bounds(&mut u.headings, delta);
+        shift_bounds(u.list_bounds.as_mut_slice(), delta);
     }
     let mut regions = cache.regions.clone();
     for r in &mut regions {

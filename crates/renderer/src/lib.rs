@@ -7,6 +7,8 @@ mod decoration;
 mod fixed;
 #[cfg(test)]
 mod heading_tests;
+#[cfg(target_os = "ios")]
+mod ios_emoji;
 #[cfg(test)]
 mod table_focus_tests;
 
@@ -36,6 +38,22 @@ pub fn synthetic_embolden_em(actual: f32, requested: f32) -> f64 {
 
 /// Inactive focus content is blended toward its paper on every platform.
 pub const FOCUS_INACTIVE_OPACITY: f64 = 0.45;
+
+pub const FOCUS_LIST_RADIUS: f32 = 7.0;
+
+pub fn focus_list_tint(dark: bool) -> [u8; 4] {
+    if dark { [180, 180, 180, 24] } else { [90, 90, 90, 20] }
+}
+
+/// Both the paper under the list and the inactive ink fade use this color.
+pub fn focus_list_paper(paper: Rgba, dark: bool) -> [u8; 3] {
+    let [r, g, b, a] = focus_list_tint(dark);
+    let alpha = u32::from(a);
+    let mix = |base: u8, tint: u8| {
+        ((u32::from(base) * (255 - alpha) + u32::from(tint) * alpha + 127) / 255) as u8
+    };
+    [mix(paper.red, r), mix(paper.green, g), mix(paper.blue, b)]
+}
 
 /// Which out-of-focus markers survive the foreground pass.
 #[derive(Clone, Copy)]
@@ -2896,6 +2914,21 @@ impl GlyphCommand {
     }
 
     fn paint_in_color(&self, scene: &mut impl PaintScene, page_transform: Affine, color: Color) {
+        #[cfg(target_os = "ios")]
+        if ios_emoji::is_apple_emoji(&self.font) {
+            self.paint_ios_emoji(scene, page_transform, color);
+            return;
+        }
+        self.paint_glyphs(scene, page_transform, color, &self.glyphs);
+    }
+
+    fn paint_glyphs(
+        &self,
+        scene: &mut impl PaintScene,
+        page_transform: Affine,
+        color: Color,
+        glyphs: &[Glyph],
+    ) {
         scene.draw_glyphs(
             &self.font,
             self.font_size,
@@ -2907,7 +2940,7 @@ impl GlyphCommand {
             1.0,
             page_transform * self.transform,
             self.glyph_transform,
-            self.glyphs.iter().copied(),
+            glyphs.iter().copied(),
         );
     }
 }

@@ -232,9 +232,17 @@ impl From<&LibraryBook> for StoredBook {
 
 fn read_manifest(root: &Path) -> LibraryResult<StoredLibrary> {
     let manifest_path = root.join(MANIFEST_FILE);
-    let stored = if manifest_path.exists() {
-        let stored: StoredLibrary = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let stored = if manifest_path.try_exists().inspect_err(|_| {
+        crate::diagnostics::startup::file_error("library.index.stat", &manifest_path)
+    })? {
+        let bytes = fs::read(&manifest_path).inspect_err(|_| {
+            crate::diagnostics::startup::file_error("library.index.read", &manifest_path)
+        })?;
+        let stored: StoredLibrary = serde_json::from_slice(&bytes).inspect_err(|_| {
+            crate::diagnostics::startup::file_error("library.index.decode", &manifest_path)
+        })?;
         if stored.version != LIBRARY_VERSION {
+            crate::diagnostics::startup::file_error("library.index.version", &manifest_path);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("不支持的本地书架版本：{}", stored.version),
@@ -267,8 +275,15 @@ fn open_import_snapshot(
 
 impl LocalLibrary {
     pub fn load_from(root: PathBuf) -> LibraryResult<Self> {
-        fs::create_dir_all(root.join(BOOKS_DIRECTORY))?;
-        fs::create_dir_all(root.join(COVERS_DIRECTORY))?;
+        for (directory, stage) in [
+            (BOOKS_DIRECTORY, "library.books.create"),
+            (COVERS_DIRECTORY, "library.covers.create"),
+        ] {
+            let path = root.join(directory);
+            fs::create_dir_all(&path).inspect_err(|_| {
+                crate::diagnostics::startup::file_error(stage, &path)
+            })?;
+        }
         let stored = read_manifest(&root)?;
 
         let mut books = stored

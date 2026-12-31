@@ -138,7 +138,7 @@ fn translated_reference_previews_follow_display_order_and_ignore_invented_refere
 fn reference_navigation_arrows_work_while_loading_and_do_not_dismiss_the_popup() {
     let mut reader = reference_reader("<p>See Table 2, Figure 1 and Figure 3.</p>");
     let ctx = egui::Context::default();
-    assert!(reader.open_focus_reference_preview(&ctx));
+    assert!(reader.open_current_media_preview(&ctx));
     let frame = |reader: &mut super::super::DesktopReader, events| {
         let mut output = ctx.run_ui(egui::RawInput {
             time:Some(1.0), screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.0,700.0),
@@ -293,6 +293,27 @@ fn local_book_page_location_resolves_the_original_and_translated_figure_8_2_refe
 }
 
 #[test]
+fn focus_toolbar_resolves_only_current_references_without_starting_a_preview() {
+    let mut reader = reference_reader("<p>See Table 2 and Figure 1.</p><p>Missing Figure 99.</p>");
+    let original = reader.focus_unit_index;
+    assert!(reader.can_preview_current_focus());
+    assert!(reader.can_preview_current_focus());
+    assert!(reader.media_preview.active.is_none());
+    assert!(reader.media_preview.worker.as_ref().unwrap().pending.load().is_none());
+
+    let missing = reader.focus_units.iter().position(|u| u.text.contains("Missing")).unwrap();
+    reader.select_focus_unit(missing);
+    assert!(!reader.can_preview_current_focus());
+    reader.select_focus_unit(original);
+    assert!(reader.can_preview_current_focus());
+    assert!(reader.open_current_media_preview(&egui::Context::default()));
+    let active = reader.media_preview.active.as_ref().unwrap();
+    assert_eq!(active.items.len(), 2);
+    assert_eq!(active.key.kind, MediaKind::Table);
+    assert!(reader.media_preview.toolbar_items.is_none());
+}
+
+#[test]
 fn numbered_table_shortcut_previews_itself_and_missing_references_do_not_open_a_popup() {
     let mut reader = reference_reader("<p>See Figure 99.</p>");
     let ctx = egui::Context::default();
@@ -300,6 +321,7 @@ fn numbered_table_shortcut_previews_itself_and_missing_references_do_not_open_a_
     assert!(reader.media_preview.active.is_none());
     let index = reader.focus_units.iter().position(|u|u.is_table && u.media_key.as_ref().is_some_and(|key| key.number == "2")).unwrap();
     reader.select_focus_unit(index);
+    assert!(reader.can_preview_current_focus());
     preview_key(&mut reader,&ctx,egui::Key::Num0);
     let active = reader.media_preview.active.as_ref().unwrap();
     assert_eq!(active.items.len(),1);

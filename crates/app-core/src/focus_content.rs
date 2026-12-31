@@ -40,6 +40,8 @@ pub fn is_body(block: &Block, unified: bool) -> bool {
 pub struct Group {
     pub key: SourceRange,
     pub parts: usize,
+    pub is_list: bool,
+    pub share_notes_when_split: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +167,8 @@ pub fn units_in_ranges(
         let group = Group {
             key,
             parts: end - index,
+            is_list: scope.is_list,
+            share_notes_when_split: scope.share_notes_when_split,
         };
         for unit in &mut units[index..end] {
             unit.group = Some(group.clone());
@@ -293,6 +297,7 @@ mod tests {
         );
         assert_eq!(parts[0].group, parts[1].group);
         assert_eq!(parts[0].group.as_ref().unwrap().parts, 2);
+        assert!(parts[0].group.as_ref().unwrap().is_list);
         assert!(parts[2].group.is_none());
         let blocks = parse(
             "<p>Before.</p><h2>Title</h2><div><p>One.</p><p>Two.</p><p>Three.</p></div><p>After.</p>",
@@ -300,6 +305,7 @@ mod tests {
         let parts = units(&blocks, true);
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[1].group.as_ref().unwrap().parts, 3);
+        assert!(!parts[1].group.as_ref().unwrap().is_list);
         assert_eq!(parts[1].group, parts[3].group);
         assert!(parts[0].group.is_none() && parts[4].group.is_none());
         let mut blocks =

@@ -109,14 +109,12 @@ import org.tortotech.torto.core.updateReleaseNotes
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(tr("发现新版本", "Update available"))
-                if (state.appVersion.isNotBlank()) {
-                    Text(
-                        "${state.appVersion}  →  ${update.version}",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
+                Text(
+                    update.version,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
         },
         text = {

@@ -703,13 +703,20 @@ pub(super) struct MediaPreviewController {
     pub(super) links_revision: u64,
     worker: Option<Worker>,
     active: Option<Preview>,
+    // At most one focused block's metadata while the Space toolbar is open.
+    toolbar_items: Option<(usize, Vec<PreviewItem>)>,
     restore_parent: bool,
     content_version: u64,
     presentation: Option<(u64, Option<u64>, ReaderStyle, u32)>,
 }
 
 impl MediaPreviewController {
+    pub(super) fn clear_toolbar_items(&mut self) {
+        self.toolbar_items = None;
+    }
+
     pub(super) fn invalidate_content(&mut self) {
+        self.clear_toolbar_items();
         self.content_version = self.content_version.wrapping_add(1);
         if let Some(worker) = &self.worker {
             worker.generation.fetch_add(1, Ordering::AcqRel);
@@ -788,27 +795,43 @@ impl super::DesktopReader {
         self.open_media_items(ctx, items, index);
     }
 
-    /// Use already loaded IR and stable source identity. Parsing and raster work
-    /// stay on the preview worker, including unnumbered tables and figures.
+    pub(super) fn can_preview_current_focus(&mut self) -> bool {
+        let Some(unit) = self.focus_units.get(self.focus_unit_index) else { return false; };
+        if unit.is_image || unit.media_block.is_some() || unit.media_key.is_some() {
+            return true;
+        }
+        if !self.media_preview.links.as_ref().is_some_and(|links| links.has_preview_targets()) {
+            return false;
+        }
+        if let Some((index, items)) = &self.media_preview.toolbar_items
+            && *index == self.focus_unit_index
+        {
+            return !items.is_empty();
+        }
+        let items = self.reference_previews_for(unit);
+        let available = !items.is_empty();
+        self.media_preview.toolbar_items = Some((self.focus_unit_index, items));
+        available
+    }
+
     pub(super) fn open_current_media_preview(&mut self, ctx: &egui::Context) -> bool {
         let Some(unit) = self.focus_units.get(self.focus_unit_index) else { return false; };
-        let Some(sections) = self.reader.cached_reading_unit_content() else { return false; };
-        let found = sections.iter().find_map(|(index, section)| {
-            section.blocks.iter().find_map(|block| {
-            if !matches!(block, Block::Figure(_) | Block::Table(_)) { return None; }
-            let origin = super::block_source_range(block)?;
-            if origin.start.spine != unit.range.start.spine || origin.start.node != unit.range.start.node { return None; }
-            let kind = if matches!(block, Block::Table(_)) { MediaKind::Table } else { MediaKind::Figure };
-            Some((*index, origin.clone(), kind))
-        })
-        });
-        let Some((index, origin, kind)) = found else { return false; };
-        let destination = Some((index, origin.start.node.clone()));
-        let key = unit.media_key.clone().unwrap_or(MediaKey { kind, number: String::new(),
-        });
-        self.open_media_items(ctx, vec![PreviewItem { origin, key, destination,
-            }], 0,
-        );
+        let items = if let Some((section, kind)) = unit.media_block {
+            // Direct figures and tables do not need a number or a reference lookup.
+            vec![PreviewItem {
+                origin: unit.range.clone(),
+                key: unit.media_key.clone().unwrap_or(MediaKey { kind, number: String::new() }),
+                destination: Some((section, unit.range.start.node.clone())),
+            }]
+        } else if let Some((index, items)) = self.media_preview.toolbar_items.take()
+            && index == self.focus_unit_index
+        {
+            items
+        } else {
+            self.reference_previews_for(unit)
+        };
+        if items.is_empty() { return false; }
+        self.open_media_items(ctx, items, 0);
         true
     }
 
@@ -854,14 +877,16 @@ impl super::DesktopReader {
             .any(|range| super::source_range_contains_anchor(range, &origin.start))
         }) else { return vec![];
         };
+        self.reference_previews_for(unit)
+    }
+
+    fn reference_previews_for(&self, unit: &super::FocusUnit) -> Vec<PreviewItem> {
         if unit.is_image || unit.is_table || unit.media_key.is_some() { return vec![]; }
         let ranges = unit.list_group.as_ref().map_or(unit.paint_ranges.as_slice(), |group| {
                 group.paint_ranges.as_slice()
             });
-        let Some(links) = &self.media_preview.links else { return vec![];
-        };
-        let Ok(sections) = self.reader.current_reading_unit_content() else { return vec![];
-        };
+        let Some(links) = &self.media_preview.links else { return vec![]; };
+        let Some(sections) = self.reader.cached_reading_unit_content() else { return vec![]; };
         let mut seen = Vec::new();
         let mut items = Vec::new();
         let mut bytes = 0;
@@ -885,15 +910,6 @@ impl super::DesktopReader {
             }
         }
         items
-    }
-
-    pub(super) fn open_focus_reference_preview(&mut self, ctx: &egui::Context) -> bool {
-        let Some(unit) = self.focus_units.get(self.focus_unit_index) else { return false;
-        };
-        let items = self.focus_reference_previews(&unit.range);
-        if items.is_empty() { return false; }
-        self.open_media_items(ctx, items, 0);
-        true
     }
 
     fn open_media_items(&mut self, ctx: &egui::Context, items: Vec<PreviewItem>, index: usize) {

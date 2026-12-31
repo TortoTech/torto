@@ -48,8 +48,8 @@ pub use raster_cache::{
 };
 pub use semantic_lists::semantic_list_groups;
 pub use semantic_paragraphs::{
-    FocusGroupScope, count_distinct_visual_lines, focus_group_scopes, semantic_paragraph_groups,
-    should_split_focus_list,
+    DEFAULT_FOCUS_GROUP_LINE_LIMIT, FocusGroupScope, count_distinct_visual_lines, focus_group_scopes,
+    semantic_paragraph_groups, should_split_focus_list,
 };
 
 /// Avoid copying blocks without footnotes, especially image-heavy chapters.

@@ -43,6 +43,8 @@ const ASSISTANT_SLIDE_DISTANCE: f32 = 8.0;
 const ASSISTANT_SCROLLBAR_GUTTER: f32 = 14.0;
 const FOCUS_MIN_TEXT_WIDTH: f32 = 400.0;
 const FOCUS_OVERLAY_GAP: f32 = 12.0;
+const FOCUS_TOOLBAR_BUTTON_SIZE: f32 = 34.0;
+const FOCUS_TOOLBAR_SPACING: f32 = 8.0;
 const FOCUS_OVERLAY_INSET: f32 = 16.0;
 const FOCUS_NOTE_MIN_WIDTH: f32 = 120.0;
 const FOCUS_NOTE_MAX_WIDTH: f32 = 338.0;
@@ -912,6 +914,8 @@ impl DesktopReader {
                 3.0 + self.pdf_ocr_toolbar_control_count(),
             );
         }
+        // Handle outside clicks before the toolbar can open a new footnote popup.
+        self.focus_footnote_overlay(&ctx, page_rect);
         if self.is_focus_mode() {
             self.focus_actions_overlay(&ctx, page_rect);
             self.focus_assistant_overlay(&ctx, page_rect);
@@ -923,7 +927,6 @@ impl DesktopReader {
             self.thought_popup_overlay(&ctx, page_rect, thought_right_edge);
         }
         self.pdf_zoom_controls(&ctx, page_rect, interaction_blocked);
-        self.focus_footnote_overlay(&ctx, page_rect);
         self.resize_side_panels(
             &ctx,
             sidebar_progress,
@@ -1872,10 +1875,6 @@ impl DesktopReader {
         true
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "page geometry is GPU-bounded"
-    )]
     pub(super) fn focus_image_preview_shortcut(
         &mut self,
         ctx: &egui::Context,
@@ -1896,16 +1895,28 @@ impl DesktopReader {
         if !ctx.input_mut(|input| self.shortcuts.focus_image_preview.consume(input)) {
             return false;
         }
-        if self.open_current_media_preview(ctx) { return true; }
-        if self.open_focus_reference_preview(ctx) { return true; }
-        if !(self.current_focus_unit_is_image() || self.focus_units.get(self.focus_unit_index).is_some_and(|unit| unit.media_key.is_some())) {
-            return true;
+        self.open_focus_preview(ctx);
+        true
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "page geometry is GPU-bounded"
+    )]
+    fn open_focus_preview(&mut self, ctx: &egui::Context) {
+        if self.open_current_media_preview(ctx) {
+            self.ui.focus_actions_visible = false;
+            return;
         }
+        if !(self.current_focus_unit_is_image() || self.focus_units.get(self.focus_unit_index).is_some_and(|unit| unit.media_key.is_some())) {
+            return;
+        }
+        self.ui.focus_actions_visible = false;
         if let Some(unit) = self.focus_units.get(self.focus_unit_index)
             && let Some(key) = unit.media_key.clone()
         {
             self.open_media_preview(ctx, unit.range.clone(), key);
-            return true;
+            return;
         }
         let ranges = self.focus_units[self.focus_unit_index].paint_ranges.clone();
         let hit = self.current_scroll_layout().ok().and_then(|layout| {
@@ -1928,7 +1939,6 @@ impl DesktopReader {
                 Ok(None) => {}
             }
         }
-        true
     }
 
     pub(super) fn formula_notes_shortcut_requested(&mut self, ctx: &egui::Context) -> bool {
@@ -2013,17 +2023,20 @@ impl DesktopReader {
             return true;
         }
         if self.toggle_focused_formula_notes(ctx) { return true; }
-        let can_open = self.focus_units.get(self.focus_unit_index)
-            .is_some_and(|unit| !unit.popup_footnotes().is_empty());
-        if can_open {
-            self.ui.focus_footnotes_visible = true;
-            self.ui.focus_footnote_scroll_delta = 0.0;
-            self.ui.focus_actions_visible = false;
-            self.cancel_text_selection();
-            ctx.memory_mut(egui::Memory::stop_text_input);
-            ctx.request_repaint();
-        }
+        self.open_focus_footnotes(ctx);
         true
+    }
+
+    fn open_focus_footnotes(&mut self, ctx: &egui::Context) {
+        if self.popup_footnotes().is_empty() {
+            return;
+        }
+        self.ui.focus_footnotes_visible = true;
+        self.ui.focus_footnote_scroll_delta = 0.0;
+        self.ui.focus_actions_visible = false;
+        self.cancel_text_selection();
+        ctx.memory_mut(egui::Memory::stop_text_input);
+        ctx.request_repaint();
     }
 
     fn close_focus_footnotes(&mut self) {
@@ -4015,6 +4028,9 @@ impl DesktopReader {
         reason = "the compact focus toolbar keeps its actions and editor transitions together"
     )]
     fn focus_actions_overlay(&mut self, ctx: &egui::Context, page_rect: Rect) {
+        if !self.ui.focus_actions_visible {
+            self.media_preview.clear_toolbar_items();
+        }
         let pending = self.focus_units.get(self.focus_unit_index)
             .is_some_and(|unit| self.passage_chart_pending(&unit.range));
         if !self.ui.focus_actions_visible && !pending {
@@ -4034,11 +4050,10 @@ impl DesktopReader {
             ((content_right + FOCUS_OVERLAY_GAP).min(viewport.right() - 52.0), 40.0)
         };
         let chart_control = self.current_focus_chart_control();
-        let mut y = focus_actions_overlay_y(note_open, anchor_y, viewport);
-        if !note_open && (chart_control.is_some() || pending) {
-            y = y.min((viewport.bottom() - 190.0).max(viewport.top() + 12.0));
-        }
+        let y = focus_actions_overlay_y(note_open, anchor_y, viewport);
+        let mut preview = false;
         let mut chat = false;
+        let mut footnotes = false;
         let mut highlight = false;
         let mut open_note = false;
         let mut structure = false;
@@ -4047,6 +4062,11 @@ impl DesktopReader {
         let mut cancel_note = false;
         let can_annotate = self.focus_has_annotatable_units();
         let can_structure = self.focus_has_structurable_units();
+        let can_preview = self.ui.focus_actions_visible
+            && !note_open
+            && supports_image_preview(self.format, self.pdf_ocr.mode)
+            && self.can_preview_current_focus();
+        let can_open_footnotes = !self.popup_footnotes().is_empty();
         let chat_hover = crate::ui::ActionTip::shortcut(
             self.language.text("聊天", "Chat"),
             &self.shortcuts.focus_chat,
@@ -4088,8 +4108,7 @@ impl DesktopReader {
                     });
                 } else {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        // Keep the four numbered actions above Chat (Tab), even while charting.
+                        ui.spacing_mut().item_spacing.y = FOCUS_TOOLBAR_SPACING;
                         ui.add_enabled_ui(can_annotate, |ui| {
                             highlight = focus_toolbar_circle_button(
                                 ui,
@@ -4115,7 +4134,7 @@ impl DesktopReader {
                             .clicked();
                         if pending {
                             let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(FOCUS_TOOLBAR_BUTTON_SIZE), egui::Sense::hover());
                             let painter = ui.painter();
                             let radius = rect.width() * 0.5;
                             painter.add(egui::epaint::Shadow {
@@ -4156,13 +4175,39 @@ impl DesktopReader {
                                 .action_tip(visualize_hover)
                                 .clicked();
                         }
+                        preview = ui
+                            .add_enabled_ui(can_preview, |ui| {
+                                focus_toolbar_circle_button(ui, Icon::Eye, false)
+                            })
+                            .inner
+                            .action_tip(crate::ui::ActionTip::shortcut(
+                                self.language.text("预览", "Preview"),
+                                &self.shortcuts.focus_image_preview,
+                            ))
+                            .disabled_action_tip(self.language.text("预览", "Preview"))
+                            .clicked();
                         chat = focus_toolbar_circle_button(ui, Icon::SelectionAi, false)
                             .action_tip(chat_hover)
+                            .clicked();
+                        footnotes = ui
+                            .add_enabled_ui(can_open_footnotes, |ui| {
+                                focus_toolbar_circle_button(ui, Icon::Footnote, false)
+                            })
+                            .inner
+                            .action_tip(crate::ui::ActionTip::shortcut(
+                                self.language.text("脚注", "Footnotes"),
+                                &self.shortcuts.focus_footnotes,
+                            ))
+                            .disabled_action_tip(self.language.text("脚注", "Footnotes"))
                             .clicked();
                     });
                 }
             });
-        if chat {
+        if preview {
+            self.open_focus_preview(ctx);
+        } else if footnotes {
+            self.open_focus_footnotes(ctx);
+        } else if chat {
             self.ui.focus_actions_visible = false;
             self.ui.assistant_presentation = super::AssistantPresentation::Popup;
             self.attach_current_focus_reference();
@@ -8720,7 +8765,7 @@ fn focus_unit_index_for_scroll_offset(
 }
 
 fn focus_toolbar_circle_button(ui: &mut egui::Ui, icon: Icon, active: bool) -> egui::Response {
-    let size = egui::vec2(34.0, 34.0);
+    let size = Vec2::splat(FOCUS_TOOLBAR_BUTTON_SIZE);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let pal = palette();
@@ -8803,8 +8848,7 @@ fn focus_side_overlay_bounds(content_right: f32, right_edge: f32, max_width: f32
 
 fn focus_actions_overlay_y(note_open: bool, anchor_y: f32, viewport: Rect) -> f32 {
     if !note_open {
-        // 5 circular buttons (34pt) + 4 gaps (8pt) = 202pt total height.
-        let toolbar_height = 5.0 * 34.0 + 4.0 * 8.0;
+        let toolbar_height = 7.0 * FOCUS_TOOLBAR_BUTTON_SIZE + 6.0 * FOCUS_TOOLBAR_SPACING;
         return (anchor_y - toolbar_height * 0.5).clamp(
             viewport.top() + 12.0,
             (viewport.bottom() - toolbar_height - 12.0).max(viewport.top() + 12.0),
@@ -12925,15 +12969,18 @@ mod reference_suggestion_label_tests {
         );
     }
 
-    #[test]
-    fn focus_toolbar_opens_chat_from_the_bottom_button() {
+    fn focus_toolbar_reader() -> DesktopReader {
         let (mut reader, _, _) = crate::reader::semantic_layout::tests::fixture();
         let layout = reader.current_scroll_layout().unwrap();
         reader.rebuild_focus_units(&layout);
-        reader.ui.focus_actions_visible = true;
+        reader.ui.sidebar_open = false;
         reader.ui.assistant_panel = None;
+        reader
+    }
+
+    fn click_focus_toolbar(reader: &mut DesktopReader, index: usize) {
         let ctx = egui::Context::default();
-        let page = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let page = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 520.0));
         let frame = |reader: &mut DesktopReader, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -12941,26 +12988,40 @@ mod reference_suggestion_label_tests {
                     events,
                     ..Default::default()
                 },
-                |_| reader.focus_actions_overlay(&ctx, page),
+                |_| {
+                    reader.keyboard_shortcuts(&ctx, false);
+                    reader.focus_footnote_overlay(&ctx, page);
+                    reader.focus_actions_overlay(&ctx, page);
+                    reader.image_preview_overlay(&ctx);
+                    reader.media_preview_overlay(&ctx);
+                },
             );
             output.textures_delta.clear();
             output.shapes
         };
-        // Allow the floating area to measure itself before inspecting the buttons.
-        let _ = frame(&mut reader, vec![]);
-        let shapes = frame(&mut reader, vec![]);
-        let buttons: Vec<_> = shapes
+        let _ = frame(reader, vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let shapes = frame(reader, vec![]);
+        let mut buttons: Vec<_> = shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::Circle(circle) => Some(circle.center),
                 _ => None,
             })
             .collect();
-        assert_eq!(buttons.len(), 5);
-        let pos = *buttons.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(buttons.len(), 7);
+        assert!(buttons[0].y - FOCUS_TOOLBAR_BUTTON_SIZE / 2.0 >= 12.0);
+        assert!(buttons[6].y + FOCUS_TOOLBAR_BUTTON_SIZE / 2.0 <= page.bottom() - 12.0);
+        let pos = buttons[index];
         for pressed in [true, false] {
             let _ = frame(
-                &mut reader,
+                reader,
                 vec![
                     egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
@@ -12972,11 +13033,54 @@ mod reference_suggestion_label_tests {
                 ],
             );
         }
+        let _ = frame(reader, vec![]);
+    }
+
+    #[test]
+    fn focus_toolbar_opens_preview_above_chat() {
+        let mut reader = focus_toolbar_reader();
+        let index = reader.focus_units.iter().position(|unit| unit.is_image).unwrap();
+        reader.select_focus_unit(index);
+        click_focus_toolbar(&mut reader, 4);
+        assert!(reader.image_preview.is_some());
+        assert!(!reader.ui.focus_actions_visible);
+    }
+
+    #[test]
+    fn focus_toolbar_opens_chat_between_preview_and_footnotes() {
+        let mut reader = focus_toolbar_reader();
+        click_focus_toolbar(&mut reader, 5);
         assert!(matches!(
             reader.ui.assistant_panel,
             Some(super::super::AssistantPanel::Chat)
         ));
         assert!(!reader.ui.focus_actions_visible);
+    }
+
+    #[test]
+    fn focus_toolbar_opens_footnotes_below_chat() {
+        let mut reader = focus_toolbar_reader();
+        reader.focus_units[reader.focus_unit_index].footnotes.push(super::super::FocusFootnote {
+            stable_id: None,
+            owner: None,
+            number: 1,
+            citation: None,
+            text: "A footnote".into(),
+        });
+        click_focus_toolbar(&mut reader, 6);
+        assert!(reader.ui.focus_footnotes_visible);
+        assert!(!reader.ui.focus_actions_visible);
+    }
+
+    #[test]
+    fn focus_toolbar_disables_unavailable_preview_and_footnotes() {
+        for index in [4, 6] {
+            let mut reader = focus_toolbar_reader();
+            click_focus_toolbar(&mut reader, index);
+            assert!(reader.ui.focus_actions_visible);
+            assert!(!reader.preview_is_open());
+            assert!(!reader.ui.focus_footnotes_visible);
+        }
     }
 
     #[test]

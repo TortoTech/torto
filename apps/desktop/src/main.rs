@@ -31,6 +31,7 @@ mod ui;
 mod updater;
 
 use std::env;
+#[cfg(any(windows, all(target_os = "macos", not(feature = "mac-app-store"))))]
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -69,23 +70,38 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("torto failed: {error}");
+            let report = diagnostics::StartupReport::for_error(error.as_ref());
+            if profile::configured() {
+                diagnostics::log("startup.failure", &[diagnostics::Field::Detail("report", report.description())]);
+            }
+            if smoke::enabled() {
+                eprintln!("{}", report.description());
+            }
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             if !smoke::enabled() {
-                show_startup_error(&error.to_string());
+                show_startup_error(&error.to_string(), &report);
             }
             ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-fn show_startup_error(error_text: &str) {
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn show_startup_error(error_text: &str, report: &diagnostics::StartupReport) {
+    #[cfg(target_os = "linux")]
+    if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    let mut message = format!("Torto 无法正常启动 / Startup failed\n\n{error_text}");
+    #[cfg(target_os = "linux")]
+    if profile::configured() && let Some(paths) = rebook_app_core::environment::paths() {
+        message.push_str(&format!("\n\nLogs: {}", paths.data.join("logs").display()));
+    }
+    message.push_str("\n\n是否将错误摘要、系统信息和本次运行的脱敏日志公开上报至 GitHub Issue？");
     let choice = rfd::MessageDialog::new()
         .set_title("Torto")
         .set_level(rfd::MessageLevel::Error)
-        .set_description(format!(
-            "Torto 无法正常启动：\n\n{error_text}\n\n是否将此错误信息上报至 GitHub Issue？"
-        ))
+        .set_description(message)
         .set_buttons(rfd::MessageButtons::OkCancelCustom(
             "上报问题".into(),
             "关闭".into(),
@@ -94,7 +110,7 @@ fn show_startup_error(error_text: &str) {
     if matches!(choice, rfd::MessageDialogResult::Ok)
         || matches!(choice, rfd::MessageDialogResult::Custom(ref label) if label == "上报问题")
     {
-        let result_message = match feedback::submit_startup_error(error_text) {
+        let result_message = match feedback::submit_startup_error(report) {
             Ok(url) => format!("问题已上报，感谢反馈！\n{url}"),
             Err(submit_err) => format!("上报失败：{submit_err}"),
         };
@@ -106,28 +122,14 @@ fn show_startup_error(error_text: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn show_startup_error(error: &str) {
-    if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
-    }
-    let mut message = format!("Torto 无法启动 / Startup failed\n\n{error}");
-    if profile::configured() && let Some(paths) = rebook_app_core::environment::paths() {
-        message.push_str(&format!("\n\nLogs: {}", paths.data.join("logs").display()));
-    }
-    rfd::MessageDialog::new()
-        .set_title("Torto")
-        .set_level(rfd::MessageLevel::Error)
-        .set_description(message)
-        .show();
-}
-
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    diagnostics::startup::event("arguments.parse");
     let (launch, bypass_update_lock) = parse_arguments()?;
     let ipc_request = match &launch {
         LaunchMode::Shelf => instance::InstanceRequest::activate(),
         LaunchMode::Open(path) => instance::InstanceRequest::open_book(path),
     };
+    diagnostics::startup::event("profile.initialize");
     let profile = match profile::initialize(ipc_request, bypass_update_lock)? {
         profile::StartupOutcome::Ready(profile) => profile,
         profile::StartupOutcome::Forwarded => return Ok(()),
@@ -168,6 +170,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         diagnostics::log("gpu.observer_failed", &[diagnostics::Field::Detail("error", &error.to_string())]);
     }
     diagnostics::startup_step("observer_ms");
+    diagnostics::startup::event("credentials.initialize");
     credentials::initialize_core()?;
     diagnostics::startup_step("credentials_ms");
     diagnostics::install_panic_hook();
@@ -191,14 +194,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     diagnostics::startup_step("pdf_fonts_ms");
 
-    let library =
-        crate::library::load_default().map_err(|error| io::Error::other(error.to_string()))?;
+    diagnostics::startup::event("library.load");
+    let library = crate::library::load_default()
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     diagnostics::startup_step("library_ms");
     let mut state = DesktopApp::new(library, Arc::default());
     diagnostics::startup_step("app_ms");
     if let LaunchMode::Open(path) = launch {
         state.open_book(&path);
     }
+    diagnostics::startup::event("event_loop.create");
     platform::run(state, &profile)
 }
 

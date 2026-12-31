@@ -143,7 +143,7 @@ impl DesktopReader {
         let opacity = ((1.0 - FOCUS_INACTIVE_OPACITY) * 255.0).round() as u8;
         let card = self.focus_list_backdrop().map(|(rect, color)| {
             let color = color.to_rgba8();
-            (RoundedRect::from_rect(translate(rect), 7.0), Color::from_rgba8(color.r, color.g, color.b, opacity))
+            (RoundedRect::from_rect(translate(rect), f64::from(rebook_renderer::FOCUS_LIST_RADIUS)), Color::from_rgba8(color.r, color.g, color.b, opacity))
         });
         Some(Surroundings {
             bounds,

@@ -219,7 +219,7 @@ impl ShelfFeature {
                 &self.import_books_shortcut,
             ));
             self.imports
-                .menu(&quick, language, &self.import_books_shortcut);
+                .menu(&quick, language, &self.import_books_shortcut, None);
         }
         let statistics = line(first_y + height + 1.0);
         if row(

@@ -147,6 +147,15 @@ impl Startup {
     }
 
     pub(super) fn begin(&mut self, backend: Backend) {
+        diagnostics::startup::event(match backend {
+            Backend::Auto => "gpu.request.auto",
+            Backend::Dx12 => "gpu.request.dx12",
+            Backend::Vulkan => "gpu.request.vulkan",
+            #[cfg(any(windows, test))]
+            Backend::Warp => "gpu.request.warp",
+            #[cfg(any(windows, test))]
+            Backend::Cpu => "gpu.request.cpu",
+        });
         self.tried_dx12 |= backend == Backend::Dx12;
         #[cfg(windows)]
         {
@@ -158,6 +167,9 @@ impl Startup {
     }
 
     pub(super) fn record(&self, stage: Stage, detail: String) {
+        // Keep the last actual milestone even if a driver dump is queued
+        // afterwards. No free-form driver or renderer strings are captured.
+        diagnostics::startup::event(stage.event());
         #[cfg(windows)]
         crate::startup_watch::record(stage, &detail, self.tried_dx12);
         self.log(stage.event(), detail);
@@ -209,6 +221,7 @@ impl Startup {
         }
         .await?;
         let info = adapter.get_info();
+        diagnostics::startup::adapter(info.backend.to_str(), info.vendor, info.device);
         self.tried_dx12 |= info.backend == wgpu::Backend::Dx12;
         self.record(
             Stage::Selected,

@@ -28,6 +28,7 @@ struct FolderProgress {
     var total = 0
     var current = ""
     var stopping = false
+    var saving = false
 }
 
 struct ImportFailure {

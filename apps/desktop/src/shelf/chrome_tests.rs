@@ -197,7 +197,7 @@ fn overlay_and_multi_selection_do_not_change_the_wide_sidebar_setting() {
 }
 
 #[test]
-fn toolbar_keeps_one_row_and_a_twenty_point_content_gap() {
+fn toolbar_keeps_one_row_and_a_thirty_point_content_gap() {
     let ctx = Context::default();
     let mut output = ctx.run_ui(RawInput::default(), |ui| {
         for width in [480.0, 570.0, 720.0, 998.0, 1400.0] {
@@ -221,14 +221,36 @@ fn toolbar_keeps_one_row_and_a_twenty_point_content_gap() {
                 );
                 assert_eq!(
                     header.content.top() + f32::from(COVER_INSET) - header.import.bottom(),
-                    20.0
+                    30.0
                 );
                 let stats = PageHeader::new(ui, page, lang, true);
-                assert_eq!(stats.content.top() - stats.title.bottom(), 20.0);
+                assert_eq!(stats.content.top() - stats.title.bottom(), 30.0);
             }
         }
     });
     output.textures_delta.clear();
+}
+
+#[test]
+fn statistics_offsets_only_the_period_buttons_and_keeps_their_full_height() {
+    let mut w = Window::new();
+    w.feature.statistics.open();
+    assert_eq!(w.feature.statistics.period_button_top_inset(), 0.0);
+    w.feature.statistics.apply_shelf_snapshot(Default::default());
+    let out = w.frame(vec![]);
+    let week = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Week" => Some(s.clip_rect),
+            _ => None,
+        })
+        .expect("period selector");
+    let title_bottom = window_chrome::HEIGHT + title_center_y() + toolbar_height() / 2.;
+    assert_eq!(week.top() - title_bottom, 30.0 - 10.0);
+    assert_eq!(week.height(), 32.0);
+    w.feature.statistics.shelf_snapshot_failed("Unavailable".into());
+    assert_eq!(w.feature.statistics.period_button_top_inset(), 0.0);
 }
 
 #[test]
@@ -960,4 +982,80 @@ fn sidebar_filters_update_the_title_without_tabs_and_restore_the_view_position()
         assert!((w.feature.shelf.scroll_offset() - 145.).abs() < 1.);
         assert_eq!(w.feature.shelf.list_view, list);
     }
+}
+
+#[test]
+fn folder_import_preselects_status_and_can_switch_or_clear_it_without_custom_groups() {
+    for (filter, current, other) in [
+        (ShelfFilter::ToRead, "To Read", "Finished"),
+        (ShelfFilter::Finished, "Finished", "To Read"),
+        (ShelfFilter::All, "No group", "To Read"),
+    ] {
+        let mut w = Window::new();
+        w.feature.shelf.groups.clear();
+        w.feature.shelf.enter_filter(filter);
+        let out = w.frame(vec![]);
+        let menu = w.click(text_center(&out, "Import"), PointerButton::Primary);
+        w.click(text_center(&menu, "Import from folder"), PointerButton::Primary);
+        let dialog = w.frame(vec![]);
+        let label = text_center(&dialog, "Import into group");
+        let choice = |out: &FullOutput, name: &str| out.shapes.iter().rev().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == name && t.pos.x > label.x =>
+                Some(t.pos + t.galley.size() / 2.),
+            _ => None,
+        }).unwrap_or_else(|| panic!("Missing import option {name}"));
+        let selected = choice(&dialog, current);
+        assert!((selected.y - label.y).abs() < 6.);
+        let menu = w.click(selected, PointerButton::Primary);
+        let dialog = w.click(choice(&menu, other), PointerButton::Primary);
+        let menu = w.click(choice(&dialog, other), PointerButton::Primary);
+        let dialog = w.click(choice(&menu, "No group"), PointerButton::Primary);
+        assert!((choice(&dialog, "No group").y - label.y).abs() < 6.);
+    }
+}
+
+#[test]
+fn folder_import_group_selector_uses_current_group_and_selects_created_group() {
+    let mut w = Window::new();
+    let store = SyncStore::open_at(w.dir.path().join("groups.sqlite3"), "test").unwrap();
+    let first = store.create_book_group("Science").unwrap();
+    let second = store.create_book_group("Literature").unwrap();
+    w.feature.shelf.groups = vec![first.clone(), second];
+    w.feature.local_store = Some(store);
+    w.feature.shelf.enter_filter(ShelfFilter::Group(first.id));
+    let out = w.frame(vec![]);
+    let menu = w.click(text_center(&out, "Import"), PointerButton::Primary);
+    w.click(text_center(&menu, "Import from folder"), PointerButton::Primary);
+    let dialog = w.frame(vec![]);
+    let label = text_center(&dialog, "Import into group");
+    let value = |out: &FullOutput| out.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(t) if (t.pos.y + t.galley.size().y / 2. - label.y).abs() < 6.
+                && t.pos.x > label.x + 40. => Some((t.galley.job.text.clone(), t.pos + t.galley.size() / 2.)),
+        _ => None,
+    }).expect("group selector is in the label row");
+    let (current, selector) = value(&dialog);
+    assert_eq!(current, "Science");
+    let menu = w.click(selector, PointerButton::Primary);
+    text_center(&menu, "No group");
+    let item = menu.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(t) if t.galley.job.text == "Literature" && t.pos.x > label.x =>
+            Some(t.pos + t.galley.size() / 2.),
+        _ => None,
+    }).unwrap();
+    let dialog = w.click(item, PointerButton::Primary);
+    let (current, selector) = value(&dialog);
+    assert_eq!(current, "Literature");
+    let menu = w.click(selector, PointerButton::Primary);
+    w.click(text_center(&menu, "New group"), PointerButton::Primary);
+    let edited = w.frame(vec![Event::Text("New destination".into())]);
+    w.click(text_center(&edited, "Save"), PointerButton::Primary);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    w.feature.spawn_import(&runtime, move |message| send.send(message).unwrap());
+    w.feature.complete_import(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    let dialog = w.frame(vec![]);
+    assert_eq!(value(&dialog).0, "New destination");
+    assert!(w.feature.shelf.groups.iter().any(|g| g.name == "New destination"));
+    w.escape();
+    assert!(!w.feature.imports.visible());
 }

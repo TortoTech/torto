@@ -36,7 +36,7 @@ data class ImportFailure(val name: String, val reason: String, val stage: String
     }
 
     fun diagnostic(): String {
-        if (index == 0) return "scan"
+        if (index == 0) return if (stage == "batch") "batch" else "scan"
         val format = knownSuffixes.firstOrNull { name.endsWith(it, ignoreCase = true) }
             ?.drop(1)?.uppercase() ?: "unknown"
         return "#$index $format · $category"
@@ -197,4 +197,4 @@ internal fun ContentResolver.stageBook(uri: Uri, target: File, directory: Boolea
     check(!stopped()) { "已取消" }
 }
 
-data class FolderProgress(val done: Int = 0, val total: Int = 0, val current: String = "", val stopping: Boolean = false)
+data class FolderProgress(val done: Int = 0, val total: Int = 0, val current: String = "", val stopping: Boolean = false, val saving: Boolean = false)

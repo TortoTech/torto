@@ -2,6 +2,59 @@ use super::*;
 use rebook_app_core::plugins;
 mod ai_parity;
 
+#[test]
+fn mobile_lists_keep_up_to_sixteen_lines_together_only_when_the_whole_group_fits() {
+    use crate::interactions::{FocusUnit, arrange_focus_units};
+    use rebook_app_core::focus_content::Group;
+    use rebook_publication::{SourceAnchor, SpineItemId};
+
+    let arrange = |is_list: bool, count: usize, viewport: f32, parts: usize| {
+        let anchor = |node: &str| SourceAnchor {
+            spine: SpineItemId::new("chapter").unwrap(),
+            node: node.to_owned(),
+            text_offset: 0,
+        };
+        let group = Group {
+            key: SourceRange { start: anchor("intro"), end: anchor("item") },
+            parts,
+            is_list,
+            share_notes_when_split: is_list,
+        };
+        let unit = |node: &str, rows: std::ops::Range<usize>| {
+            let lines: Vec<_> = rows.map(|row| Rect {
+                x: 10.0, y: row as f32 * 20.0, width: 300.0, height: 20.0,
+            }).collect();
+            FocusUnit {
+                ranges: vec![SourceRange { start: anchor(node), end: anchor(node) }],
+                bounds: lines.clone(),
+                lines,
+                headings: vec![],
+                leading: false,
+                group: Some(group.clone()),
+                list_bounds: None,
+            }
+        };
+        arrange_focus_units(vec![unit("intro", 0..1), unit("item", 1..count)], viewport)
+    };
+
+    let merged = arrange(true, 16, 640.0, 2);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].ranges.len(), 2);
+    assert!(merged[0].list_bounds.is_none());
+    let split = arrange(true, 17, 900.0, 2);
+    assert_eq!(split.len(), 2);
+    for part in &split {
+        let rect = part.list_bounds.as_ref().unwrap();
+        assert_eq!((rect.y, rect.height), (0.0, 340.0));
+        assert!(part.navigation_bounds().unwrap().height < rect.height);
+    }
+    assert_eq!(arrange(true, 16, 639.0, 2).len(), 2);
+    assert_eq!(arrange(true, 13, 914.0, 3).len(), 2, "missing a part");
+    assert_eq!(arrange(false, 9, 914.0, 2).len(), 2);
+    assert!(arrange(false, 9, 914.0, 2).iter().all(|u| u.list_bounds.is_none()));
+    assert_eq!(arrange(false, 8, 914.0, 2).len(), 1);
+}
+
 fn root() -> PathBuf {
     std::env::temp_dir().join(format!("torto-android-test-{}", uuid::Uuid::new_v4()))
 }
@@ -109,7 +162,8 @@ async fn focus_membership_and_heading_masks_follow_desktop_across_pages_and_resi
         for (height,expected) in [(640,3),(120,1)] {
             reader.clone().resize(Viewport {width:360,height,scale:1.0,
             }).await.unwrap();
-            reader.clone().go_to_source(grouped.clone()).await.unwrap();
+            let paragraph = reader.clone().go_to_source(grouped.clone()).await.unwrap().info();
+            assert!(paragraph.list_backdrop.is_none());
             reader.with(|s| {
                 let group=s.focus_units.iter().find(|u| {
                         u.ranges.iter().any(|r| {
@@ -120,7 +174,11 @@ async fn focus_membership_and_heading_masks_follow_desktop_across_pages_and_resi
             }).unwrap();
         }
         let child=reader.clone().search("Nested child".into()).await.unwrap().remove(0).source;
-        reader.clone().go_to_source(child.clone()).await.unwrap();
+        let split = reader.clone().go_to_source(child.clone()).await.unwrap().info();
+        let card = split.list_backdrop.as_ref().expect("split list needs a shared backdrop");
+        let preview = split.next_focus.as_ref().unwrap().list_backdrop.as_ref().unwrap();
+        assert_eq!((card.y, card.height, card.color), (preview.y, preview.height, preview.color));
+        assert!(card.height > split.focus_bounds[0].height);
         reader.with(|s| {
             let unit=s.focus_units.iter().find(|u| {
                     u.ranges.iter().any(|r| {
@@ -129,6 +187,9 @@ async fn focus_membership_and_heading_masks_follow_desktop_across_pages_and_resi
                 }).unwrap();
             assert_eq!(unit.ranges.len(),3,"a tall list splits by root items, retaining both nested children with their parent");Ok(())
         }).unwrap();
+        reader.clone().resize(Viewport { width: 360, height: 640, scale: 1.0 }).await.unwrap();
+        let whole = reader.clone().go_to_source(child).await.unwrap().info();
+        assert!(whole.list_backdrop.is_none(), "resizing to fit clears the split-list background");
         reader.shutdown().await.unwrap();
 }
 fn fixture(path: &std::path::Path) {

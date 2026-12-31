@@ -46,6 +46,10 @@ impl Source {
             }).collect()
     }
 
+    pub(super) fn has_preview_targets(&self) -> bool {
+        self.catalog.load().as_ref().is_some_and(|catalog| !catalog.entries.is_empty())
+    }
+
     pub(super) fn changes_display(&self) -> bool {
         self.catalog
             .load()

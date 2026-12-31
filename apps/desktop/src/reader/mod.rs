@@ -1070,6 +1070,8 @@ struct ScrollQuoteBridge {
 
 #[derive(Clone)]
 struct FocusUnit {
+    // Preserve the original section even if a preceding heading supplies the page position.
+    media_block: Option<(usize, rebook_publication::media_references::MediaKind)>,
     media_key: Option<rebook_publication::media_references::MediaKey>,
     list_group: Option<Arc<focus_lists::ListGroup>>,
     range: SourceRange,
@@ -2926,6 +2928,11 @@ impl DesktopReader {
                 (text.kind == rebook_publication::TextBlockKind::Caption).then(|| rebook_publication::media_references::caption_label(&text_block_focus_text(text)).map(|label| label.key)).flatten()
             } else { None };
             let unit = FocusUnit {
+                media_block: match block {
+                    Block::Figure(_) => Some((source_section_index, rebook_publication::media_references::MediaKind::Figure)),
+                    Block::Table(_) => Some((source_section_index, rebook_publication::media_references::MediaKind::Table)),
+                    _ => None,
+                },
                 media_key,
                 list_group: None,
                 range,
@@ -3016,6 +3023,7 @@ impl DesktopReader {
                 self.focus_anchor = Some(unit.range.start.clone());
             }
         }
+        self.media_preview.clear_toolbar_items();
         self.focus_units = units;
         self.focus_units_ready = true;
         self.refresh_thought_popup(None);
@@ -3133,6 +3141,7 @@ impl DesktopReader {
 
     fn invalidate_focus_units(&mut self) {
         self.footnote_loader.reset();
+        self.media_preview.clear_toolbar_items();
         self.focus_units.clear();
         self.focus_units_ready = false;
     }
@@ -6482,6 +6491,7 @@ mod tests {
         let image_range = range("image", 0);
         let caption_range = range("caption", 18);
         let mut image = FocusUnit {
+            media_block: None,
             media_key: None,
             list_group: None,
             range: image_range.clone(),
@@ -6506,6 +6516,7 @@ mod tests {
             footnotes: Vec::new(),
         };
         let caption = FocusUnit {
+            media_block: None,
             media_key: None,
             list_group: None,
             range: caption_range.clone(),
@@ -6555,6 +6566,7 @@ mod tests {
             text_offset: 0,
         };
         FocusUnit {
+            media_block: None,
             media_key: None,
             list_group: None,
             range: SourceRange {
@@ -6846,6 +6858,7 @@ mod tests {
             page_index: 0,
         };
         let unit = |node: &str, text: &str, y: f32| FocusUnit {
+            media_block: None,
             media_key: None,
             list_group: None,
             range: range(node),
@@ -6919,6 +6932,7 @@ mod tests {
             page_index: 0,
         };
         let units = ["previous", "target"].map(|node| FocusUnit {
+            media_block: None,
             media_key: None,
             list_group: None,
             range: range(node),

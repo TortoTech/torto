@@ -17,6 +17,7 @@ mod chat_media;
 mod cloud;
 mod documents;
 mod feedback;
+mod folder_import;
 mod interactions;
 #[cfg(any(target_os = "ios", feature = "ios-interop"))]
 mod ios;
@@ -209,6 +210,8 @@ pub struct SelectedText {
 pub struct FocusTarget {
     pub delta: f32,
     pub bounds: Vec<Rect>,
+    #[uniffi(default = None)]
+    pub list_backdrop: Option<UnderlayFill>,
 }
 #[uniffi::export]
 pub fn reading_font_sizes() -> Vec<f32> {
@@ -323,6 +326,8 @@ pub struct PageInfo {
     pub can_go_back: bool,
     pub transparent_background: bool,
     pub underlay_fills: Vec<UnderlayFill>,
+    #[uniffi(default = None)]
+    pub list_backdrop: Option<UnderlayFill>,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct Viewport {
@@ -1250,6 +1255,7 @@ fn finish_page_info(
         marks,
         thought_marks,
         focus_bounds,
+        list_backdrop: s.focus_units.get(index).and_then(|u| u.list_backdrop(s)),
         focus_highlight: false,
         is_scroll,
         vertical: s.vertical(),

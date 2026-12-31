@@ -14,5 +14,10 @@ peniko.workspace = true
 rebook-layout = { path = "../layout" }
 rebook-publication = { path = "../publication" }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+core-graphics = "0.23.2"
+core-text = "20.1.0"
+read-fonts.workspace = true
+
 [lints]
 workspace = true

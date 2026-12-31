@@ -831,8 +831,7 @@ fn save_draft(path:&std::path::Path,draft:&Draft)->std::io::Result<()> {
     rebook_app_core::feedback::store::save(path,draft)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
+fn startup_draft(report: &crate::diagnostics::StartupReport) -> Result<Draft, String> {
     #[cfg(windows)]
     let (width, height, scale) = rebook_windows_window_background::graphics::display();
     #[cfg(not(windows))]
@@ -850,7 +849,12 @@ pub(crate) fn submit_startup_error(error: &str) -> Result<String, String> {
     };
     let mut draft = rebook_app_core::feedback::store::new_draft(context)?;
     draft.payload.kind = model::Kind::Bug;
-    draft.payload.description = clipped(&format!("Startup failure: {error}"), 5000);
+    draft.payload.description = clipped(report.description(), 5000);
+    Ok(draft)
+}
+
+pub(crate) fn submit_startup_error(report: &crate::diagnostics::StartupReport) -> Result<String, String> {
+    let draft = startup_draft(report)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

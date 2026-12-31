@@ -26,6 +26,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.customview.widget.ExploreByTouchHelper
 import org.tortotech.torto.core.SelectedText
+import org.tortotech.torto.core.FocusTarget
+import org.tortotech.torto.core.UnderlayFill
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -133,7 +135,7 @@ class ReaderView(context: Context) : View(context) {
     private var pointerX = 0f; private var pointerY = 0f
     private var displayPosition=0.0
     private var previousFrame:ReaderFrame?=null
-    private var focusPreview:Pair<Double,List<org.tortotech.torto.core.Rect>>?=null
+    private var focusPreview: Pair<Double, FocusTarget>? = null
     private var motion:ValueAnimator?=null
     private var motionTarget:Double?=null
     private var motionClipped=false
@@ -383,7 +385,7 @@ class ReaderView(context: Context) : View(context) {
             // No adjacent-unit text is included in the retained drag strip.
             animateBoundaryTurn(forward);return
         }
-        focusPreview=current.info.scrollDistance to target.bounds
+        focusPreview=current.info.scrollDistance to target
         pendingFocusTarget=current.info.scrollDistance+target.delta
         onTurn?.invoke(forward)
         animateTo(current.info.scrollDistance+target.delta,velocity)
@@ -670,12 +672,54 @@ class ReaderView(context: Context) : View(context) {
             }
         }
     }
+    private val listPath = Path()
+    private fun drawListPaper(canvas: Canvas, card: UnderlayFill?, shift: Float = 0f) {
+        if (card == null) return
+        val r = card.radius * density
+        listPath.rewind()
+        listPath.addRoundRect(card.x * density, (card.y + shift) * density,
+            (card.x + card.width) * density, (card.y + shift + card.height) * density,
+            r, r, Path.Direction.CW)
+        underlayPaint.color = card.color.toInt()
+        canvas.drawPath(listPath, underlayPaint)
+    }
+
+    // Fade each inactive pixel once, towards the paper actually behind it.
+    private fun drawFocus(canvas: Canvas, frame: ReaderFrame, card: UnderlayFill?,
+                          top: Float, bottom: Float, preview: FocusTarget? = null, shift: Float = 0f) {
+        val bounds = preview?.bounds ?: frame.info.focusBounds
+        if (bounds.isEmpty()) return
+        if (frame.info.focusHighlight) {
+            drawMergedRects(canvas, bounds, highlight, padX = 4f, padY = 2f, shiftY = shift)
+            return
+        }
+        val layer = canvas.save()
+        for (r in bounds) {
+            canvas.clipOutRect((r.x - 8) * density, (r.y + shift - 2) * density,
+                (r.x + r.width + 8) * density, (r.y + shift + r.height + 2) * density)
+        }
+        val fade = frame.info.focusFadeColor.toInt()
+        if (card != null) {
+            focusShade.color = (card.color.toInt() and 0xffffff) or (fade and 0xff000000.toInt())
+            canvas.drawPath(listPath, focusShade)
+            canvas.clipOutPath(listPath)
+        }
+        focusShade.color = fade
+        canvas.drawRect(0f, top, width.toFloat(), bottom, focusShade)
+        canvas.restoreToCount(layer)
+    }
+
     private fun drawStaticLayer(canvas: Canvas, current: ReaderFrame) {
         val paperColor = (current.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt()
+        val preview = focusPreview
+        val focusShift = preview?.let { (it.first - current.info.scrollDistance).toFloat() } ?: 0f
+        // An outgoing list must disappear when the preview has no card.
+        val card = if (preview != null) preview.second.listBackdrop else current.info.listBackdrop
         if (current.info.transparentBackground) {
             canvas.drawColor(paperColor)
             canvas.save(); canvas.translate(0f, -pendingOffset)
             drawUnderlayFills(canvas, current.info.underlayFills)
+            drawListPaper(canvas, card, focusShift)
             drawMergedRects(canvas, current.info.marks, savedHighlight)
             if (!selectionPath.isEmpty) {
                 val layer = canvas.save()
@@ -702,25 +746,9 @@ class ReaderView(context: Context) : View(context) {
             drawMergedRects(canvas, current.info.marks, savedHighlight)
         }
         drawThoughtUnderlines(canvas, current.info.thoughtMarks)
-        val focusShift = focusPreview?.let { (it.first - current.info.scrollDistance).toFloat() } ?: 0f
-        (focusPreview?.second ?: current.info.focusBounds).takeIf { it.isNotEmpty() }?.let { bounds ->
-            if (current.info.focusHighlight) {
-                drawMergedRects(canvas, bounds, highlight, padX = 4f, padY = 2f, shiftY = focusShift)
-            } else {
-                focusShade.color = current.info.focusFadeColor.toInt(); canvas.save()
-                bounds.forEach { r ->
-                    canvas.clipOutRect(
-                        ((r.x - 8) * density).coerceAtLeast(0f),
-                        (r.y + focusShift - 2) * density,
-                        ((r.x + r.width + 8) * density).coerceAtMost(width.toFloat()),
-                        (r.y + focusShift + r.height + 2) * density,
-                    )
-                }
-                val totalGap = inlineGaps.sumOf { it.second.toDouble() }.toFloat()
-                canvas.drawRect(0f, pendingOffset - inlineShiftY, width.toFloat(), height + pendingOffset + inlineShiftY + totalGap, focusShade)
-                canvas.restore()
-            }
-        }
+        drawFocus(canvas, current, card, pendingOffset - inlineShiftY,
+            height + pendingOffset + inlineShiftY + inlineGaps.sumOf { it.second.toDouble() }.toFloat(),
+            preview?.second, focusShift)
         if (!current.info.transparentBackground && !selectionPath.isEmpty) {
             val layer = canvas.save()
             canvas.scale(density, density)
@@ -782,6 +810,7 @@ class ReaderView(context: Context) : View(context) {
                     if(f.info.isScroll){
                         canvas.save();canvas.translate(0f,-shift)
                         drawUnderlayFills(canvas, f.info.underlayFills)
+                        drawListPaper(canvas, f.info.listBackdrop)
                         drawMergedRects(canvas, f.info.marks, savedHighlight)
                         canvas.restore()
                         val top=(f.info.rasterTop*density-shift).roundToInt().toFloat()
@@ -789,6 +818,7 @@ class ReaderView(context: Context) : View(context) {
                         canvas.translate(0f,-shift)
                     }else{
                         drawUnderlayFills(canvas, f.info.underlayFills)
+                        drawListPaper(canvas, f.info.listBackdrop)
                         drawMergedRects(canvas, f.info.marks, savedHighlight)
                         canvas.drawBitmap(f.bitmap,null,Rect(0,0,width,height),paint)
                     }
@@ -801,11 +831,7 @@ class ReaderView(context: Context) : View(context) {
                     drawMergedRects(canvas, f.info.marks, savedHighlight)
                 }
                 drawThoughtUnderlines(canvas, f.info.thoughtMarks)
-                if(f.info.focusBounds.isNotEmpty()){
-                    if(f.info.focusHighlight)drawMergedRects(canvas, f.info.focusBounds, highlight, padX = 4f, padY = 2f)
-                    else {val fade=canvas.save();f.info.focusBounds.forEach {r->canvas.clipOutRect((r.x-8)*density,(r.y-2)*density,(r.x+r.width+8)*density,(r.y+r.height+2)*density)}
-                        focusShade.color=f.info.focusFadeColor.toInt();canvas.drawRect(0f,shift,width.toFloat(),height+shift,focusShade);canvas.restoreToCount(fade)}
-                }
+                drawFocus(canvas, f, f.info.listBackdrop, shift, height + shift)
                 canvas.restoreToCount(layer)
             }
             canvas.drawColor((current.info.focusFadeColor.toInt() and 0xFFFFFF) or 0xFF000000.toInt())

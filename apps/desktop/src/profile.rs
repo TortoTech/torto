@@ -1,5 +1,6 @@
 //! Select the deployment before any settings, credentials, fonts or workers.
 use rebook_app_core::environment;
+use crate::diagnostics::startup;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 use std::io::Write;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -72,10 +73,13 @@ pub(crate) fn initialize(
     }
     #[cfg(target_os = "windows")]
     {
+        startup::event("profile.executable");
         let executable = std::env::current_exe()?;
+        startup::event("profile.portable.marker");
         if let Some((root, data)) = resolve_windows_portable(&executable)? {
+            startup::event("profile.portable");
             crate::smoke::validate_portable_directory(&root)?;
-            fs::create_dir_all(&data)?;
+            fs::create_dir_all(&data).inspect_err(|_| startup::file_error("profile.data.create", &data))?;
             let (lock, server) = match acquire_or_forward_desktop(
                 &data,
                 &request,
@@ -87,7 +91,9 @@ pub(crate) fn initialize(
                 DesktopAcquire::Busy(msg) => return Ok(StartupOutcome::Busy(msg)),
             };
             let paths = finish_portable_directories(&root, data)?;
+            startup::event("profile.portable.environment");
             environment::initialize(paths)?;
+            startup::event("profile.portable.machine");
             environment::initialize_portable_machine(machine_scope()?)?;
             PORTABLE.store(true, Ordering::Relaxed);
             CONFIGURED.store(true, Ordering::Relaxed);
@@ -99,13 +105,16 @@ pub(crate) fn initialize(
     }
     #[cfg(target_os = "macos")]
     {
+        startup::event("profile.executable");
         let executable = std::env::current_exe()?;
+        startup::event("profile.portable.detect");
         let portable = if cfg!(feature = "mac-app-store") {
             None
         } else {
             resolve_macos_portable(&executable)?
         };
         if let Some((root, data)) = portable {
+            startup::event("profile.portable");
             crate::smoke::validate_portable_directory(&root)?;
             let (lock, server) = match acquire_or_forward_desktop(
                 &data,
@@ -118,7 +127,9 @@ pub(crate) fn initialize(
                 DesktopAcquire::Busy(msg) => return Ok(StartupOutcome::Busy(msg)),
             };
             let paths = finish_portable_directories(&root, data)?;
+            startup::event("profile.portable.environment");
             environment::initialize(paths)?;
+            startup::event("profile.portable.machine");
             environment::initialize_portable_machine(machine_scope()?)?;
             PORTABLE.store(true, Ordering::Relaxed);
             CONFIGURED.store(true, Ordering::Relaxed);
@@ -133,6 +144,7 @@ pub(crate) fn initialize(
     if crate::smoke::portable() {
         return Err("Portable fixture data directory is missing".into());
     }
+    startup::event("profile.installed");
     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
     let paths = {
         let home = std::path::PathBuf::from(objc2_foundation::NSHomeDirectory().to_string());
@@ -148,7 +160,7 @@ pub(crate) fn initialize(
     let paths = environment::paths().ok_or("Application profile unavailable")?;
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let (lock, server) = {
-        fs::create_dir_all(&paths.data)?;
+        fs::create_dir_all(&paths.data).inspect_err(|_| startup::file_error("profile.data.create", &paths.data))?;
         match acquire_or_forward_desktop(&paths.data, &request, bypass_update_lock)? {
             DesktopAcquire::Owned(lock, server) => (Some(lock), Some(std::sync::Arc::new(server))),
             DesktopAcquire::Forwarded => return Ok(StartupOutcome::Forwarded),
@@ -158,6 +170,7 @@ pub(crate) fn initialize(
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let (lock, server) = (None, None);
+    startup::event("profile.environment");
     environment::initialize(paths)?;
     CONFIGURED.store(true, Ordering::Relaxed);
     Ok(StartupOutcome::Ready(Profile {
@@ -216,6 +229,7 @@ fn acquire_or_forward_desktop(
 ) -> io::Result<DesktopAcquire> {
     use std::time::{Duration, Instant};
 
+    startup::event("profile.instance");
     let try_claim = || -> io::Result<Option<(File, crate::instance::InstanceServer)>> {
         // Hold the shared update lock while attempting to acquire `.instance.lock`
         // so an update helper cannot race in between.
@@ -229,6 +243,7 @@ fn acquire_or_forward_desktop(
         };
         match try_lock_data_raw(data)? {
             Ok(lock) => {
+                startup::event("profile.ipc.start");
                 let server = crate::instance::InstanceServer::start(data)?;
                 Ok(Some((lock, server)))
             }
@@ -273,17 +288,20 @@ fn acquire_or_forward_desktop(
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn try_lock_data_raw(data: &Path) -> io::Result<Result<File, ()>> {
+    let path = data.join(crate::instance::INSTANCE_LOCK);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(data.join(crate::instance::INSTANCE_LOCK))?;
+        .open(&path)
+        .inspect_err(|_| startup::file_error("profile.instance_lock.open", &path))?;
     match lock.try_lock() {
         Ok(()) => Ok(Ok(lock)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(Err(())),
         Err(std::fs::TryLockError::Error(error)) => {
-            Err(io::Error::new(error.kind(), "无法锁定书库数据目录"))
+            startup::file_error("profile.instance_lock.acquire", &path);
+            Err(error)
         }
     }
 }
@@ -322,11 +340,16 @@ fn resolve_windows_portable(executable: &Path) -> io::Result<Option<(std::path::
     let root = executable
         .parent()
         .ok_or_else(|| io::Error::other("无法确定便携版目录"))?;
-    let marker = match fs::read(root.join(MARKER)) {
+    let path = root.join(MARKER);
+    let marker = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => {
+            startup::file_error("profile.portable.marker.read", &path);
+            return Err(error);
+        }
     };
+    startup::event("profile.portable.marker.decode");
     let marker: Marker = serde_json::from_slice(&marker)
         .map_err(|_| io::Error::other("便携版标记无效，未使用系统配置目录"))?;
     if marker.version != 1 {
@@ -343,25 +366,27 @@ fn finish_portable_directories(root: &Path, data: std::path::PathBuf) -> io::Res
         roaming: data.clone(),
         data: data.clone(),
     };
-    for directory in [
-        root,
-        data.as_path(),
-        &paths.config,
-        &paths.cache,
-        &data.join("library"),
-        &data.join("fonts"),
+    for (stage, directory) in [
+        ("portable.root", root),
+        ("portable.data", data.as_path()),
+        ("portable.config", &paths.config),
+        ("portable.cache", &paths.cache),
+        ("portable.library", &data.join("library")),
+        ("portable.fonts", &data.join("fonts")),
     ] {
-        fs::create_dir_all(directory)?;
+        startup::event(stage);
+        fs::create_dir_all(directory).inspect_err(|_| startup::file_error("directory.create", directory))?;
         let probe = directory.join(format!(".torto-write-{}", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&probe)?;
+            .open(&probe)
+            .inspect_err(|_| startup::file_error("probe.create", directory))?;
         let result = file.write_all(b"Torto").and_then(|_| file.sync_all());
         drop(file);
         let cleanup = fs::remove_file(probe);
-        result?;
-        cleanup?;
+        result.inspect_err(|_| startup::file_error("probe.write", directory))?;
+        cleanup.inspect_err(|_| startup::file_error("probe.remove", directory))?;
     }
     Ok(paths)
 }
@@ -511,6 +536,17 @@ pub(crate) use rebook_app_core::environment::lock_portable_data;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_lock_error_is_reportable_before_the_profile_is_ready() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(crate::instance::INSTANCE_LOCK)).unwrap();
+        startup::begin();
+        let error = try_lock_data_raw(root.path()).unwrap_err();
+        let report = crate::diagnostics::StartupReport::for_error(&error);
+        assert!(report.description().contains("profile.instance_lock.open type=directory"));
+        assert!(!report.description().contains(&*root.path().to_string_lossy()));
+    }
+
     fn mac_fixture(root: &Path, name: &str) -> std::path::PathBuf {
         let executable = root.join(name).join("Contents/MacOS/torto");
         fs::create_dir_all(executable.parent().unwrap()).unwrap();

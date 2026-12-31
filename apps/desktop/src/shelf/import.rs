@@ -9,8 +9,10 @@ use super::{
 };
 use crate::async_task::TaskResult;
 use crate::library::{LibraryImportBatch, LocalLibrary};
-use crate::ui::{ActionTipExt as _, dialog_actions, dialog_submit_button};
+use crate::sync::BookGroupState;
+use crate::ui::{ActionTipExt as _, dialog_actions, dialog_submit_button, selector};
 use egui::{RichText, Vec2};
+use rebook_app_core::shelf::ImportDestination;
 use rebook_formats::BookFormat;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -86,19 +88,21 @@ impl Formats {
 #[derive(Clone)]
 enum Source {
     Files(Arc<[PathBuf]>),
-    Folder(PathBuf, Formats),
+    Folder(PathBuf, Formats, Option<ImportDestination>),
 }
 
 #[derive(Clone)]
 enum Request {
     PickFiles,
     PickFolder,
+    CreateGroup(String),
     Import(Source, Arc<AtomicBool>),
 }
 
 struct FolderDialog {
     folder: Option<PathBuf>,
     formats: Formats,
+    destination: Option<ImportDestination>,
 }
 
 #[derive(Default)]
@@ -127,6 +131,8 @@ impl Drop for ImportState {
 #[derive(Default)]
 pub(crate) struct Report {
     added: Vec<LibraryBook>,
+    destination: Option<ImportDestination>,
+    group_failed: bool,
     duplicates: usize,
     failures: Vec<Failure>,
     unreadable: usize,
@@ -135,6 +141,7 @@ pub(crate) struct Report {
 
 pub(crate) enum Event {
     Picked(Vec<PathBuf>),
+    GroupCreated(BookGroupState),
     Progress(usize, usize, String),
     Ready(Commit),
     Committed(Result<Published, String>),
@@ -175,10 +182,20 @@ impl Commit {
                 let staged = batch.staged_books().len();
                 report.added = batch.finish()?;
                 report.duplicates += staged - report.added.len();
-                if let Some(store) = store {
-                    for book in &report.added {
-                        if let Err(error) = store.set_book_present(&book.id, true) {
+                if !report.added.is_empty() {
+                    // Only the final commit knows which books were new. A cloud
+                    // download may have published a duplicate during the scan.
+                    if let Some(store) = &store {
+                        let ids = report.added.iter().map(|b| b.id.as_str());
+                        if let Err(error) = store.set_books_present(ids, true) {
                             tracing::warn!(%error, "failed to register imported book membership");
+                        }
+                    }
+                    if let Some(target) = &report.destination {
+                        let ids: Vec<_> = report.added.iter().map(|b| b.id.clone()).collect();
+                        if let Err(error) = target.apply(store.as_ref(), &ids) {
+                            tracing::warn!(%error, "failed to apply import destination");
+                            report.group_failed = true;
                         }
                     }
                 }
@@ -283,7 +300,8 @@ fn run(
     let mut report = Report::default();
     let paths = match source {
         Source::Files(paths) => paths,
-        Source::Folder(root, formats) => {
+        Source::Folder(root, formats, destination) => {
+            report.destination = destination;
             scan(&root, formats, cancel, &mut report).into()
         }
     };
@@ -354,6 +372,14 @@ impl ImportState {
         }
     }
 
+    pub(super) fn create_group(&mut self, name: &str) -> bool {
+        if self.dialog.is_none() || self.task.is_pending() {
+            return false;
+        }
+        self.task.begin(Request::CreateGroup(name.to_owned()));
+        true
+    }
+
     pub(super) fn pick_files(&mut self) {
         if !self.visible() {
             self.task.begin(Request::PickFiles);
@@ -404,6 +430,16 @@ impl ShelfFeature {
                     files.into_iter().map(|f| f.path().to_owned()).collect(),
                 )));
             }),
+            Request::CreateGroup(name) => {
+                let store = self.local_store.clone();
+                runtime.spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let store = store.ok_or_else(|| "Local reading database unavailable".to_owned())?;
+                        store.create_book_group(&name).map_err(|e| e.to_string())
+                    }).await.map_err(|e| e.to_string()).and_then(|r| r);
+                    notify(result.map(Event::GroupCreated));
+                })
+            }
             Request::Import(source, cancel) => {
                 let batch = self.shelf.library.begin_import_batch();
                 let send = notify.clone();
@@ -513,7 +549,12 @@ impl ShelfFeature {
             ));
         } else if let Some(request) = self.imports.task.complete(id) {
             self.imports.progress = None;
-            self.imports.problem = Some(FailureDialog::batch(self.language, &request, error));
+            if let Request::CreateGroup(name) = request {
+                self.shelf.group_dialog = Some(super::GroupDialogState::Create { name });
+                self.show_error(error);
+            } else {
+                self.imports.problem = Some(FailureDialog::batch(self.language, &request, error));
+            }
         }
     }
 
@@ -526,6 +567,17 @@ impl ShelfFeature {
             Ok(Event::Progress(done, total, name)) => {
                 if matches!(self.imports.task.in_flight(id), Some(Request::Import(..))) {
                     self.imports.progress = Some((done, total, name));
+                }
+            }
+            Ok(Event::GroupCreated(group)) => {
+                if let Some(Request::CreateGroup(_)) = self.imports.task.complete(id)
+                    && let Some(dialog) = &mut self.imports.dialog
+                {
+                    dialog.destination = Some((&group).into());
+                    if !self.shelf.groups.iter().any(|g| g.id == group.id) {
+                        self.shelf.groups.push(group);
+                    }
+                    self.refresh_read_activity();
                 }
             }
             Ok(Event::Picked(paths)) => match self.imports.task.complete(id) {
@@ -550,12 +602,26 @@ impl ShelfFeature {
         let imported = !report.added.is_empty();
         let failed = !report.failures.is_empty();
         if imported {
+            if !report.group_failed {
+                match &report.destination {
+                    Some(ImportDestination::Group { id, .. }) => {
+                        self.shelf.book_groups.extend(report.added.iter().map(|b| (b.id.clone(), id.clone())));
+                    }
+                    Some(ImportDestination::ToRead) => {
+                        self.shelf.to_read_book_ids.extend(report.added.iter().map(|b| b.id.clone()));
+                    }
+                    Some(ImportDestination::Finished) => {
+                        self.sync.schedule.request(super::SyncMode::Full { force_statistics: true });
+                    }
+                    None => {}
+                }
+            }
             self.shelf
                 .library
                 .adopt_imports(std::mem::take(&mut report.added));
             self.request_file_sync();
         }
-        if let Request::Import(Source::Folder(_, formats), _) = &request
+        if let Request::Import(Source::Folder(_, formats, _), _) = &request
             && !report.cancelled
             && (!failed || imported)
             && (report.duplicates != 0 || imported)
@@ -565,6 +631,8 @@ impl ShelfFeature {
         }
         if failed {
             self.imports.problem = Some(FailureDialog::new(self.language, &request, summary, report.failures));
+        } else if report.group_failed {
+            self.show_error(summary);
         } else {
             self.show_notice(summary);
         }
@@ -609,7 +677,17 @@ impl Report {
             parts.push(language.text("已取消导入", "Import cancelled").to_owned());
         }
         if count > 0 {
-            parts.push(language.text("已导入 {n} 本", "Imported {n} books").replace("{n}", &count.to_string()));
+            // The summary is included in error feedback, so keep group names
+            // out of failure drafts.
+            if let Some(target) = &self.destination && !self.group_failed && self.failures.is_empty() {
+                parts.push(language.text("已导入 {n} 本至「{n}」", "Imported {n} books into “{n}”")
+                    .replacen("{n}", &count.to_string(), 1).replacen("{n}", destination_label(target, language), 1));
+            } else {
+                parts.push(language.text("已导入 {n} 本", "Imported {n} books").replace("{n}", &count.to_string()));
+            }
+            if self.group_failed {
+                parts.push(language.text("书籍已导入书架，但未能加入分组。", "Could not add the imported books to the group. They are still in your library.").to_owned());
+            }
         }
         if self.duplicates > 0 {
             let n = self.duplicates;
@@ -633,6 +711,7 @@ impl ImportState {
         button: &egui::Response,
         language: AppLanguage,
         shortcut: &crate::preferences::ShortcutBindings,
+        shelf: Option<&super::ShelfState>,
     ) {
         egui::Popup::menu(button)
             .align(egui::emath::RectAlign::BOTTOM_END)
@@ -662,6 +741,12 @@ impl ImportState {
                 }
                 if navigation_button(ui, Icon::Folder, folder, false).clicked() {
                     self.dialog = Some(FolderDialog {
+                        destination: shelf.and_then(|s| match &s.active_filter {
+                            super::ShelfFilter::ToRead => Some(ImportDestination::ToRead),
+                            super::ShelfFilter::Finished => Some(ImportDestination::Finished),
+                            super::ShelfFilter::Group(id) => s.groups.iter().find(|g| &g.id == id).map(Into::into),
+                            super::ShelfFilter::All => None,
+                        }),
                         folder: None,
                         formats: Formats::from_saved(&self.saved_formats),
                     });
@@ -670,7 +755,13 @@ impl ImportState {
             });
     }
 
-    pub(super) fn modal(&mut self, ctx: &egui::Context, language: AppLanguage) {
+    pub(super) fn modal(
+        &mut self,
+        ctx: &egui::Context,
+        language: AppLanguage,
+        groups: &[BookGroupState],
+        group_dialog: &mut Option<super::GroupDialogState>,
+    ) {
         if !self.batch_pending() && self.dialog.is_none() {
             return;
         }
@@ -710,6 +801,10 @@ impl ImportState {
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                                         }
                                     });
+                                }
+                                ui.add_space(4.0);
+                                if group_selector(ui, language, groups, &mut dialog.destination) {
+                                    *group_dialog = Some(super::GroupDialogState::Create { name: String::new() });
                                 }
                                 ui.add_space(2.0);
                                 ui.label(RichText::new(language.text(
@@ -766,10 +861,71 @@ impl ImportState {
                 && let Some(folder) = &dialog.folder
                 && dialog.formats.any()
             {
-                self.start(Source::Folder(folder.clone(), dialog.formats));
+                self.start(Source::Folder(folder.clone(), dialog.formats, dialog.destination.clone()));
             }
         }
     }
+}
+
+fn destination_label(target: &ImportDestination, language: AppLanguage) -> &str {
+    match target {
+        ImportDestination::ToRead => language.text("待读", "To Read"),
+        ImportDestination::Finished => language.text("已读完", "Finished"),
+        ImportDestination::Group { name, .. } => name,
+    }
+}
+
+fn group_selector(
+    ui: &mut egui::Ui,
+    language: AppLanguage,
+    groups: &[BookGroupState],
+    selected: &mut Option<ImportDestination>,
+) -> bool {
+    let title = language.text("导入分组", "Import into group");
+    let none = language.text("不分组", "No group");
+    if let Some(ImportDestination::Group { id, name }) = selected
+        && let Some(group) = groups.iter().find(|g| g.id == *id)
+        && *name != group.name
+    {
+        name.clone_from(&group.name);
+    }
+    let mut create = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).color(palette().muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let width = ui.available_width().min(crate::ui::interface_size(180.0));
+            let name = selected.as_ref().map_or(none, |target| destination_label(target, language));
+            let button = selector::button(ui, title, name, Some(width));
+            selector::menu(&button, width.max(210.0), |ui| {
+                if selector::option(ui, none, selected.is_none()).clicked() {
+                    *selected = None;
+                }
+                for target in [ImportDestination::ToRead, ImportDestination::Finished] {
+                    if selector::option(ui, destination_label(&target, language), selected.as_ref() == Some(&target)).clicked() {
+                        *selected = Some(target);
+                    }
+                }
+                if !groups.is_empty() {
+                    ui.separator();
+                }
+                let row_height = selector::option_height(ui);
+                egui::ScrollArea::vertical().max_height(row_height * 5.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, groups.len(), |ui, rows| {
+                        for group in &groups[rows] {
+                            let current = matches!(selected, Some(ImportDestination::Group { id, .. }) if *id == group.id);
+                            if selector::option(ui, &group.name, current).clicked() {
+                                *selected = Some(group.into());
+                            }
+                        }
+                    });
+                ui.separator();
+                create = navigation_button(ui, Icon::Plus, language.text("新建分组", "New group"), false).clicked();
+                if create { ui.close(); }
+            });
+        });
+    });
+    create
 }
 
 fn folder_button(ui: &mut egui::Ui, path: Option<&Path>, language: AppLanguage) -> bool {

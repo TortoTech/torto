@@ -719,7 +719,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissImportProblem() = mutable.update { it.copy(importProblem = null) }
 
-    fun importFolder(tree: Uri, groups: List<String>) = runOperation {
+    fun importFolder(tree: Uri, groups: List<String>, destination: ImportDestination? = null) = runOperation {
         if (groups.isEmpty()) return@runOperation
         val app = getApplication<Application>()
         stopImport.set(false)
@@ -735,7 +735,7 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                     FolderScan(emptyList(), if (stopImport.get()) emptyList() else listOf(failure))
                 }
             }
-            importDocuments(scan.books.size, scan.failures, scan.books) { index ->
+            importDocuments(scan.books.size, scan.failures, scan.books, destination) { index ->
                 val book = scan.books[index]
                 Triple(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, book.id), book.name, book.directory)
             }
@@ -754,12 +754,32 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
         if (uris.isNotEmpty()) importDocuments(uris.size, null) { Triple(uris[it], null, false) }
     }
 
-    private suspend fun importDocuments(count: Int, scanFailures: List<ImportFailure>?, documents: List<BookDocument>? = null, document: (Int) -> Triple<Uri, String?, Boolean>) {
+    private fun importBatchFailure(e: Exception): ImportFailure {
+        val detail = (e as? CoreException.Operation)?.detail ?: e.message.orEmpty()
+        return ImportFailure("", detail.take(512), "batch")
+    }
+
+    private suspend fun importDocuments(
+        count: Int, scanFailures: List<ImportFailure>?, documents: List<BookDocument>? = null,
+        destination: ImportDestination? = null, document: (Int) -> Triple<Uri, String?, Boolean>,
+    ) {
         val app = getApplication<Application>()
         val folder = scanFailures != null
         var addedCount = 0
         var skippedCount = 0
         val failures = scanFailures.orEmpty().toMutableList()
+        val batch = try {
+            if (folder && count > 0) core.beginFolderImport() else null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            failures.add(importBatchFailure(e))
+            val problem = ImportProblem(localized("导入失败", "Import failed"), failures, true)
+            mutable.update { it.copy(importProblem = problem) }
+            return
+        }
+        var staged = 0
+        var groupFailed = false
+        var refreshFailed = false
         var latestBooks: List<BookSummary>? = null
         for (index in 0 until count) {
             if (folder && stopImport.get()) break
@@ -787,9 +807,14 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 continue
             }
             try {
-                val outcome = core.importBookOutcome(imported.absolutePath)
-                latestBooks = outcome.books
-                if (outcome.added) addedCount++ else skippedCount++
+                if (batch != null) {
+                    if (stopImport.get()) break
+                    if (batch.stageBook(imported.absolutePath)) staged++ else skippedCount++
+                } else {
+                    val outcome = core.importBookOutcome(imported.absolutePath)
+                    latestBooks = outcome.books
+                    if (outcome.added) addedCount++ else skippedCount++
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 val detail = (e as? CoreException.Operation)?.detail ?: e.message.orEmpty()
@@ -798,22 +823,54 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { imported.parentFile?.deleteRecursively() }
             }
         }
-        latestBooks?.let { books ->
-            mutable.update { it.copy(books = books) }
+        val unreadable = scanFailures?.size ?: 0
+        var failed = failures.size - unreadable
+        if (batch != null) {
+            mutable.update { it.copy(folderProgress = it.folderProgress?.copy(saving = true)) }
+            try {
+                val result = batch.finish(destination)
+                addedCount = result.addedIds.size
+                skippedCount += staged - addedCount
+                groupFailed = result.groupFailed
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                failures.add(importBatchFailure(e))
+                failed += staged
+            } finally { batch.close() }
             if (addedCount > 0) {
                 CloudRuntime.libraryChanged()
+                try {
+                    val books = core.books()
+                    latestBooks = books
+                    val shelf = core.bookGroups()
+                    mutable.update { it.withShelfSnapshot(shelf).copy(books = books) }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    latestBooks?.let { books -> mutable.update { it.copy(books = books) } }
+                    failures.add(importBatchFailure(e))
+                    refreshFailed = true
+                }
+            }
+        } else {
+            latestBooks?.let { books ->
+                mutable.update { it.copy(books = books) }
+                if (addedCount > 0) CloudRuntime.libraryChanged()
             }
         }
         if (!folder && failures.isEmpty()) return
-        val unreadable = scanFailures?.size ?: 0
-        val failed = failures.size - unreadable
         val catalog = org.tortotech.torto.core.interfaceCatalog(
             state.value.language, app.resources.configuration.locales.toLanguageTags().split(',')
         )
         val summary = buildList {
+            if (refreshFailed) add(catalog.localized("书架刷新失败", "Shelf refresh failed"))
             if (folder && stopImport.get()) add(catalog.localized("已取消导入", "Import cancelled"))
             else if (count == 0 && failures.isEmpty()) add(catalog.localized("未找到符合所选格式的书籍", "No books match the selected formats"))
-            if (addedCount > 0) add(catalog.localized("已导入 {n} 本", "Imported {n} books", addedCount.toString()))
+            if (addedCount > 0) {
+                if (destination != null && !groupFailed && failures.isEmpty()) {
+                    add(catalog.localized("已导入 {n} 本至「{n}」", "Imported {n} books into “{n}”", addedCount.toString(), destination.label(catalog)))
+                } else add(catalog.localized("已导入 {n} 本", "Imported {n} books", addedCount.toString()))
+                if (groupFailed) add(catalog.localized("书籍已导入书架，但未能加入分组。", "Could not add the imported books to the group. They are still in your library."))
+            }
             if (skippedCount > 0) add(catalog.localized("重复 {n} 本", "Skipped {n} duplicates", skippedCount.toString()))
             if (failed > 0) add(catalog.localized("失败 {n} 本", "{n} failed", failed.toString()))
             if (unreadable > 0) add(catalog.localized("{n} 项无法访问", "{n} inaccessible entries", unreadable.toString()))
@@ -1415,6 +1472,13 @@ class ReaderModel(application: Application) : AndroidViewModel(application) {
             CloudRuntime.libraryChanged()
             completed()
         }
+
+    fun createImportGroup(name: String, select: (String) -> Unit) = runOperation {
+        val result = core.createImportGroup(name)
+        mutable.update { it.withShelfSnapshot(result.shelf) }
+        select(result.id)
+        CloudRuntime.libraryChanged()
+    }
 
     fun createBookGroup(name: String) = updateShelf { core.createBookGroup(name) }
     fun renameBookGroup(id: String, name: String) = updateShelf { core.renameBookGroup(id, name) }

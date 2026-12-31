@@ -32,6 +32,7 @@ private struct HomeView: View {
     @State private var selected: BookSummary?
     @State private var shelfImmersive = false
     @State private var importing = false
+    @State private var importDestination: ImportDestination?
     @State private var profile = false
     @State private var settings = false
     private struct FeedbackRequest: Identifiable {
@@ -95,7 +96,8 @@ private struct HomeView: View {
                         if let core = library.core { totals = try? await core.statistics() }
                     }
                 } else {
-                    LibraryShelf(library: library, immersive: $shelfImmersive, selected: $selected, details: $details) {
+                    LibraryShelf(library: library, immersive: $shelfImmersive, selected: $selected, details: $details) { destination in
+                        importDestination = destination
                         importing = true
                     }
                 }
@@ -140,7 +142,7 @@ private struct HomeView: View {
         #endif
         .accessibilityHidden(importing || library.folderProgress != nil)
         .overlayPreferenceValue(ImportAnchor.self) { anchor in
-            ShelfImport(library: library, presented: $importing, anchor: anchor) { draft in
+            ShelfImport(library: library, presented: $importing, destination: $importDestination, anchor: anchor) { draft in
                 feedback = FeedbackRequest(draft: draft)
             }
                 .foregroundStyle(palette.ink)

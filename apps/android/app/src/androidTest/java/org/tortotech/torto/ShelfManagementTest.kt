@@ -22,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.tortotech.torto.core.BookGroup
 import org.tortotech.torto.core.BookSummary
+import org.tortotech.torto.core.ImportDestination
 import org.tortotech.torto.core.ShelfFilter
 import org.tortotech.torto.core.ShelfOrder
 import org.tortotech.torto.core.shelfResults
@@ -71,7 +72,20 @@ class ShelfManagementTest {
             await("Desk")
             assertFalse("Group details should not show shelf search", exists("Search title or author"))
             assertFalse("Group details should not have shelf categories", exists("To Read"))
-            assertFalse("Import belongs on the shelf", exists("Import"))
+            click("Import")
+            click("Import from folder")
+            await("Import into group")
+            click("Desk")
+            click("Archive")
+            await("Archive")
+            click("Archive")
+            click("New group")
+            await("Group name")
+            click("Cancel")
+            await("Import into group")
+            await("Archive")
+            click("Cancel")
+            await("Desk")
             if (host.resources.configuration.fontScale < 1.3f) {
                 val edit = clickableBounds("Edit group")
                 val cover = clickableBounds("Shelf volume 1")
@@ -215,6 +229,13 @@ class ShelfManagementTest {
             click("To Read")
             await("Shelf volume 2")
             await("Shelf volume 17")
+            click("Import")
+            click("Import from folder")
+            await("Import into group")
+            click("To Read")
+            click("Finished")
+            await("Finished")
+            click("Cancel")
             assertFalse("Status tabs show individual books", exists("Desk"))
             longClick("Shelf volume 2")
             await("1 selected")
@@ -224,6 +245,13 @@ class ShelfManagementTest {
             await("Select")
             click("Finished")
             await("Shelf volume 15")
+            click("Import")
+            click("Import from folder")
+            await("Import into group")
+            click("Finished")
+            click("No group")
+            await("No group")
+            click("Cancel")
             click("Groups")
             val add = clickableBounds("New group")
             val firstGroup = clickableBounds("Desk")
@@ -244,6 +272,58 @@ class ShelfManagementTest {
         } finally {
             instrumentation.runOnMainSync { activity?.finish() }
             instrumentation.removeMonitor(monitor)
+        }
+    }
+
+    @Test
+    fun folderImportGroupsOnlyNewBooks() = runBlocking {
+        val context = instrumentation.targetContext
+        val core = NativeRuntime.core(context)
+        val token = SystemClock.elapsedRealtimeNanos()
+        val file = File(context.cacheDir, "folder-$token.txt")
+        val ids = mutableListOf<String>()
+        val groups = mutableListOf<String>()
+        try {
+            repeat(2) { groups += core.createImportGroup("Group $token").id }
+            assertTrue(groups[0] != groups[1])
+            file.writeText("First book $token")
+            core.beginFolderImport().use { batch ->
+                batch.stageBook(file.absolutePath)
+                ids += batch.finish(ImportDestination.Group(groups[0], "Group $token")).addedIds.single()
+            }
+            core.beginFolderImport().use { batch ->
+                batch.stageBook(file.absolutePath)
+                file.writeText("Second book $token")
+                batch.stageBook(file.absolutePath)
+                batch.stageBook(file.absolutePath)
+                file.delete()
+                val result = batch.finish(ImportDestination.Group(groups[1], "Group $token"))
+                assertFalse(result.groupFailed)
+                ids += result.addedIds.single()
+            }
+            for (target in listOf(ImportDestination.ToRead, ImportDestination.Finished)) {
+                core.beginFolderImport().use { batch ->
+                    file.writeText("First book $token")
+                    assertFalse(batch.stageBook(file.absolutePath))
+                    file.writeText("New book ${ids.size} $token")
+                    assertTrue(batch.stageBook(file.absolutePath))
+                    val result = batch.finish(target)
+                    assertFalse(result.groupFailed)
+                    ids += result.addedIds.single()
+                }
+            }
+            val shelf = core.bookGroups()
+            assertEquals(groups[0], shelf.assignments[ids[0]])
+            assertEquals(groups[1], shelf.assignments[ids[1]])
+            assertEquals(listOf(ids[2]), ids.filter { it in shelf.toReadIds })
+            assertEquals(listOf(ids[3]), ids.filter { it in shelf.finishedIds })
+            assertTrue(ids.drop(2).none { it in shelf.assignments })
+        } finally {
+            if (ids.size > 2) core.setShelfToRead(listOf(ids[2]), false)
+            if (ids.size > 3) core.setShelfFinished(listOf(ids[3]), false)
+            groups.forEach { core.deleteBookGroup(it) }
+            ids.forEach { core.removeBook(it) }
+            file.delete()
         }
     }
 

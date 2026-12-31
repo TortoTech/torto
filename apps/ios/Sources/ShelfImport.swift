@@ -31,9 +31,20 @@ private struct ImportScroll<Content: View>: View {
     }
 }
 
+extension ImportDestination {
+    var importLabel: String {
+        switch self {
+        case .toRead: mobileText("待读", "To Read")
+        case .finished: mobileText("已读完", "Finished")
+        case let .group(_, name): name
+        }
+    }
+}
+
 struct ShelfImport: View {
     @ObservedObject var library: LibraryModel
     @Binding var presented: Bool
+    @Binding var destination: ImportDestination?
     let anchor: Anchor<CGRect>?
     let report: (String) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -41,6 +52,8 @@ struct ShelfImport: View {
     @State private var picking = false
     @State private var folder: URL?
     @State private var formats = Set<String>()
+    @State private var naming = false
+    @State private var groupName = ""
     private var palette: MobilePalette { MobilePalette(scheme) }
 
     var body: some View {
@@ -82,6 +95,19 @@ struct ShelfImport: View {
                 folder = nil
                 library.importNotice = nil
                 formats = BookFormats.selection(UserDefaults.standard.stringArray(forKey: BookFormats.preference))
+            }
+        }
+        .onChange(of: library.shelf.groups) { _, groups in
+            if presented, case let .group(id, _)? = destination {
+                destination = groups.first { $0.id == id }.map { .group(id: $0.id, name: $0.name) }
+            }
+        }
+        .shelfGroupNameAlert(isPresented: $naming, name: $groupName) { name in
+            Task {
+                if let id = await library.createImportGroup(name),
+                   let group = library.shelf.groups.first(where: { $0.id == id }) {
+                    destination = .group(id: id, name: group.name)
+                }
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: choosingFolder ? [.folder] :
@@ -172,6 +198,7 @@ struct ShelfImport: View {
                             }.buttonStyle(MobileInkButtonStyle()).accessibilityAddTraits(checked ? .isSelected : [])
                         }
                     }
+                    groupSelector.padding(.vertical, 6)
                     Text(mobileText("将扫描所选文件夹及其所有子文件夹，导入所有符合所选格式的书籍。",
                                     "Books in the selected formats will be imported from this folder and all its subfolders."))
                         .font(.footnote).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
@@ -185,7 +212,9 @@ struct ShelfImport: View {
                 Button {
                     guard let folder else { return }
                     presented = false
-                    Task { [formats] in await library.importFolder(folder, formats: formats) }
+                    Task { [formats, destination] in
+                        await library.importFolder(folder, formats: formats, destination: destination)
+                    }
                 } label: {
                     actionLabel(mobileText("导入", "Import"))
                 }
@@ -195,6 +224,44 @@ struct ShelfImport: View {
         }
         .padding(.horizontal, 20).padding(.top, 20).frame(maxWidth: 420)
         .background(palette.surface, in: RoundedRectangle(cornerRadius: 16)).padding(18)
+    }
+
+    private var groupSelector: some View {
+        let none = mobileText("不分组", "No group")
+        return HStack(spacing: 12) {
+            Text(mobileText("导入分组", "Import into group")).font(.subheadline).foregroundStyle(palette.secondary)
+            Spacer(minLength: 0)
+            Menu {
+                Picker(mobileText("导入分组", "Import into group"), selection: $destination) {
+                    Text(none).tag(ImportDestination?.none)
+                    Text(ImportDestination.toRead.importLabel).tag(Optional(ImportDestination.toRead))
+                    Text(ImportDestination.finished.importLabel).tag(Optional(ImportDestination.finished))
+                    if !library.shelf.groups.isEmpty { Divider() }
+                    ForEach(library.shelf.groups, id: \.id) { group in
+                        Text(group.name).tag(Optional(ImportDestination.group(id: group.id, name: group.name)))
+                    }
+                }.pickerStyle(.inline)
+                Divider()
+                Button {
+                    groupName = ""
+                    naming = true
+                } label: {
+                    Label(mobileText("新建分组", "New group"), systemImage: "plus")
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(destination?.importLabel ?? none).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption).foregroundStyle(palette.secondary)
+                }
+                .font(.subheadline).foregroundStyle(palette.ink)
+                .padding(.horizontal, 12).frame(minHeight: 42)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.outline))
+            }
+            .menuOrder(.fixed)
+            .frame(maxWidth: 160, alignment: .trailing)
+            .disabled(library.working)
+            .accessibilityIdentifier("folder-import-group")
+        }
     }
 
     private func actionRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -263,7 +330,8 @@ struct ShelfImport: View {
     private func progressCard(_ progress: FolderProgress) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(mobileText("正在导入书籍", "Importing books")).font(.headline)
-            if progress.stopping { Text(mobileText("正在取消…", "Cancelling…")) }
+            if progress.saving { Text(mobileText("正在保存…", "Saving…")) }
+            else if progress.stopping { Text(mobileText("正在取消…", "Cancelling…")) }
             else if progress.total == 0 { Text(mobileText("正在扫描文件夹…", "Scanning folder…")) }
             else {
                 ProgressView(value: Double(progress.done), total: Double(progress.total))
@@ -273,7 +341,7 @@ struct ShelfImport: View {
             actionRow {
                 Button(role: .cancel) { library.cancelImport() } label: {
                     actionLabel(mobileText("取消", "Cancel"))
-                }.disabled(progress.stopping)
+                }.disabled(progress.stopping || progress.saving)
             }
         }.padding(.horizontal, 20).padding(.top, 20).frame(maxWidth: 360)
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 16)).padding(.horizontal, 18)

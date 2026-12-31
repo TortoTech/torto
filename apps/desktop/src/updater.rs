@@ -350,16 +350,6 @@ impl DesktopUpdater {
                         .size(crate::ui::scaled_font_size(19.0))
                         .color(palette().text),
                 );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{}  →  {}",
-                        env!("CARGO_PKG_VERSION"),
-                        view.release().version
-                    ))
-                    .strong()
-                    .color(palette().accent_text),
-                );
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
                     .max_height(220.0)

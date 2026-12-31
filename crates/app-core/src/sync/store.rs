@@ -536,28 +536,43 @@ impl SyncStore {
     }
 
     pub fn set_book_present(&self, book_id: &str, present: bool) -> SyncResult<()> {
+        self.set_books_present([book_id], present)
+    }
+
+    /// A folder publishes one manifest. Register its membership in one write
+    /// transaction so sync doesn't wake up for every book in the folder.
+    pub fn set_books_present<'a>(
+        &self,
+        book_ids: impl IntoIterator<Item = &'a str>,
+        present: bool,
+    ) -> SyncResult<()> {
         let mut connection = self.connection()?;
         let transaction = write_transaction(&mut connection)?;
-        let current = transaction
-            .query_row(
-                "SELECT present FROM book_membership WHERE book_id = ?1",
-                [book_id],
-                |row| row.get::<_, bool>(0),
-            )
-            .optional()?;
-        if current == Some(present) {
-            transaction.commit()?;
-            return Ok(());
+        let mut changed = false;
+        for book_id in book_ids {
+            let current = transaction
+                .query_row(
+                    "SELECT present FROM book_membership WHERE book_id = ?1",
+                    [book_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?;
+            if current == Some(present) {
+                continue;
+            }
+            let changed_at = tick(&transaction, &self.device_id, None)?;
+            transaction.execute(
+                "INSERT INTO book_membership(book_id, present, changed_hlc) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(book_id) DO UPDATE SET present = excluded.present, \
+                 changed_hlc = excluded.changed_hlc",
+                params![book_id, present, serde_json::to_string(&changed_at)?],
+            )?;
+            changed = true;
         }
-        let changed_at = tick(&transaction, &self.device_id, None)?;
-        transaction.execute(
-            "INSERT INTO book_membership(book_id, present, changed_hlc) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(book_id) DO UPDATE SET present = excluded.present, \
-             changed_hlc = excluded.changed_hlc",
-            params![book_id, present, serde_json::to_string(&changed_at)?],
-        )?;
         transaction.commit()?;
-        self.wake.changed(super::SyncChange::Library);
+        if changed {
+            self.wake.changed(super::SyncChange::Library);
+        }
         Ok(())
     }
 
