@@ -25,23 +25,53 @@
   <a href="https://tortotech.github.io/en/">Website</a> ·
   <a href="https://tortotech.github.io/en/download/">Downloads</a> ·
   <a href="https://tortotech.github.io/en/docs/">Guides</a> ·
+  <a href="#supported-formats">Formats</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#development">Development</a>
 </p>
 
 ## About
 
-Click **+** on desktop or tap **Import** on mobile. Pick individual files, or choose **Import from folder** and select the formats to include. Desktop and mobile both search subfolders. Your library stays on your device. No account is required. Connect your own WebDAV service to continue reading on another device.
+Torto uses Rust to parse and lay out ebooks. Read locally without an account, or connect your own WebDAV storage to sync books, progress and notes across devices.
 
-Markdown files (`.md` and `.markdown`) open with built-in formatting. To include local images on mobile, import the containing folder or select a ZIP with one Markdown file and its images. Keep images beside the document or in a subfolder. Folder scans recognize Markdown archives named `.mdz`, `.md.zip` or `.markdown.zip`.
+![The desktop library in Grid view with groups on the left and search, import and view controls at the top right](assets/screenshots/library-en.jpg)
 
-![Desktop bookshelf with cover thumbnails, search and import controls](assets/screenshots/library-en.jpg)
+Choose **Import** to add files or a folder. For a folder, choose the formats to include and a destination group. Torto also searches subfolders.
+
+On desktop, use **Grid view** to find a familiar cover. Switch to **List view** to compare authors, publishers and publication years. Hover over a book to reveal its checkbox, then select several books to move them to a group or add them to To Read.
+
+<details>
+<summary>See the library in List view</summary>
+
+![Book titles, formats, authors, publishers, years and reading progress in List view](assets/screenshots/library-list-en.jpg)
+
+</details>
 
 Books open in the current desktop window by default. To compare two books, Shift-click, middle-click or right-click a book and choose **Open in new window**. If the book is already open, Torto brings its window forward. Change the default under **Settings → System → Open books in a new window**.
 
+## Supported formats
+
+Torto opens the following DRM-free books and documents.
+
+| Type | File extensions |
+| --- | --- |
+| EPUB | `.epub`, including EPUB folders exported by Apple Books |
+| PDF | `.pdf` |
+| Kindle | `.mobi`, `.azw`, `.azw3` (KF8) |
+| Markdown | `.md`, `.markdown`, `.mdz`, `.md.zip`, `.markdown.zip` |
+| FictionBook | `.fb2`, `.fbz`, `.fb2.zip` |
+| Comics | `.cbz` |
+| Plain text | `.txt` |
+| Compiled HTML Help | `.chm` |
+| Microsoft Reader | `.lit` |
+
+**Markdown** uses the built-in layout and supports a table of contents, tables, code blocks, footnotes and math. Reference images by relative paths beside the document or in a subfolder. On mobile, import the whole folder or package one document and its images in a ZIP. Select a plain `.zip` directly. Folder scans recognize Markdown archives ending in `.mdz`, `.md.zip` or `.markdown.zip`. [See an import example](https://tortotech.github.io/en/guides/formats/)
+
 ## Focus Mode
 
-Open a reflowable book and select **Focus** under **Layout → Page turning** in the reading panel. The active passage stays at a steady reading position. Preview footnotes, figures and tables in context. Choose a highlighted background or dim the surrounding text. On mobile, tap the page and open **Page turning** in the bottom reading controls.
+Read one paragraph, a figure with its caption, or a group of list items at a time. Short passages settle at a steady reading position. Scroll through a long passage before moving on. On desktop, press `3` to put each sentence of the current paragraph on its own line.
+
+Open a reflowable book and select **Focus** under **Layout → Page turning**. Choose a highlighted background or dim the surrounding text. On mobile, tap the page and open **Page turning** in the bottom reading controls. Focus keeps lists together where possible and uses a shared background to group related items as you step through them.
 
 | Desktop action | Default shortcut |
 | --- | --- |
@@ -54,9 +84,9 @@ Open a reflowable book and select **Focus** under **Layout → Page turning** in
 
 | Feature | How it works |
 | --- | --- |
-| Formats | Read DRM-free EPUB, MOBI, AZW, AZW3/KF8, FB2, FBZ, CBZ, CHM, TXT, Markdown, LIT and PDF files. |
-| Navigation and themes | Desktop offers Focus, one or two columns, and continuous scrolling. Save fonts, text size and colors as a theme. Mobile offers Focus, horizontal swipes and vertical scrolling. |
-| Book formatting | Leave Focus to use the publisher’s styles in reflowable books, including embedded fonts, backgrounds, text wrapping and ruby annotations. |
+| Interface and book translation | Choose Simplified Chinese, Traditional Chinese, English, Japanese, German, French, Spanish, Portuguese or Russian. Translation requires a configured model. |
+| Navigation and themes | Desktop offers Focus, one or two columns, and continuous scrolling. Compare changes to fonts, size and colors before saving or switching themes. Mobile offers Focus, horizontal swipes and vertical scrolling. |
+| Book formatting | Leave Focus to use the publisher’s styles in supported reflowable books, including embedded fonts, backgrounds, text wrapping and ruby annotations. |
 | Fixed-layout EPUB and original PDF pages | View one or two pages, scroll, zoom, select available text and translate it on desktop while preserving the original page design. |
 | PDF reflow | Reflow text PDFs locally on desktop or use PaddleOCR or MinerU for scans. Reflowed PDFs support Focus Mode. |
 | Highlights and notes | Find annotations in the left sidebar. Hover to reveal the delete button or right-click an item. Review the passage before confirming. |
@@ -123,7 +153,7 @@ Press `Ctrl + F` to search a book and `Ctrl + ,` to open Settings. On macOS use 
 - WebDAV passwords and API keys are stored locally as plaintext in a separate `credentials.json` file, excluded from library cloud sync and diagnostic exports.
 - AI layout, translation, chat, and cloud OCR connect directly to the providers you configure. When enabled, AI layout and translation automatically send relevant text or images within the active scheduling range.
 - WebDAV sync connects directly from Torto to your chosen server with no Torto-operated relay.
-- Submitting in-app feedback publishes your description, optional screenshots, and the reading context shown in the dialog to a public GitHub Issue via TortoTech's feedback service. See the [privacy policy](PRIVACY.md).
+- Submitting in-app feedback publishes your description, any attached screenshots or books, and the reading context shown in the dialog to a public GitHub Issue via TortoTech's feedback service. See the [privacy policy](PRIVACY.md).
 
 ## Development
 
