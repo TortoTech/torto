@@ -942,7 +942,7 @@ async fn dispatch(
             // A gateway's model name never changes its configured API protocol.
             let config = if matches!(
                 provider.kind,
-                AiProviderKind::OpenAi | AiProviderKind::Custom
+                AiProviderKind::OpenAi | AiProviderKind::Custom | AiProviderKind::AiApiNetwork
             ) {
                 config.with_route(if responses && provider.kind == AiProviderKind::OpenAi {
                     Route::Responses

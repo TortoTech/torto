@@ -116,6 +116,7 @@ pub enum AiProviderKind {
     Moonshot,
     MiniMax,
     Zai,
+    AiApiNetwork,
     Ollama,
     LlamaCpp,
 }
@@ -136,7 +137,7 @@ impl AiProviderKind {
         };
         self.label().to_lowercase().contains(query) || aliases.contains(query)
     }
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Custom,
         Self::OpenAi,
         Self::DeepSeek,
@@ -150,6 +151,7 @@ impl AiProviderKind {
         Self::Moonshot,
         Self::MiniMax,
         Self::Zai,
+        Self::AiApiNetwork,
         Self::Ollama,
         Self::LlamaCpp,
     ];
@@ -169,6 +171,7 @@ impl AiProviderKind {
             Self::Moonshot => "Moonshot",
             Self::MiniMax => "MiniMax",
             Self::Zai => "Z.ai",
+            Self::AiApiNetwork => "AI API (aiapi.network)",
             Self::Ollama => "Ollama",
             Self::LlamaCpp => "llama.cpp",
         }
@@ -189,6 +192,7 @@ impl AiProviderKind {
             Self::Moonshot => Some("https://api.moonshot.ai/v1"),
             Self::MiniMax => Some("https://api.minimax.io/v1"),
             Self::Zai => Some("https://api.z.ai/api/paas/v4"),
+            Self::AiApiNetwork => Some("https://api.aiapi.network/v1"),
             Self::Ollama => Some("http://localhost:11434"),
             Self::LlamaCpp => Some("http://localhost:8080/v1"),
         }
@@ -957,6 +961,15 @@ mod tests {
         assert_eq!(provider.name, "DeepSeek");
         assert_eq!(provider.base_url, "https://api.deepseek.com");
         assert!(provider.models.is_empty());
+
+        provider.select_kind(AiProviderKind::AiApiNetwork);
+
+        assert_eq!(provider.name, "AI API (aiapi.network)");
+        assert_eq!(provider.base_url, "https://api.aiapi.network/v1");
+        assert_eq!(
+            serde_json::to_value(provider.kind).unwrap(),
+            "ai-api-network"
+        );
     }
 
     #[test]
